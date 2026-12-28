@@ -163,6 +163,19 @@ public:
     KJ_REQUIRE(through == last && log.drained(), "incomplete owner drain");
   }
 
+  // Upload what has landed so far, whatever may follow.
+  template <class Writer>
+  kj::Promise<void> publish(Writer& writer) {
+    if (!co_await ensureReady()) co_return;
+    auto last = publication().released;
+    if (last > through) {
+      KJ_REQUIRE(co_await latest(term), "superseded owner before the last upload");
+      if (last > through)
+        co_await writer.upload(FileKey{db, {File::SMALL_LOG, through + 1, last, term}}, {});
+    }
+    co_await saveCoverage();
+  }
+
   bool compactionAllowed() const override { return hooks.compactionAllowed && hooks.compactionAllowed(); }
   uint64_t monotonicMs() const override { return io.monotonicMs(); }
   OwnerLog::Publication publication() const { return log.publication(); }

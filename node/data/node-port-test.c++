@@ -1251,6 +1251,38 @@ struct EmptyWriter {
             little(1, 4) + little(1, 4) + little(0, 1)));
   }
 
+  // The first commit of an open that attach() has finished: one zero-filled
+  // page in a fresh WAL. Leaves the answer on the socket.
+  void commit(uint32_t facet, uint64_t request) {
+    auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
+    auto be = [](uint32_t n) {
+      auto bytes = little(n, 4);
+      return std::string(bytes.rbegin(), bytes.rend());
+    };
+    auto id = little(firstOpen + facet, 8);
+    auto send = [&](std::string body) {
+      auto data = little(body.size(), 4) + body;
+      peer->write(kj::arrayPtr(data.data(), data.size()).asBytes()).wait(io.waitScope);
+    };
+    auto action = [&](uint8_t n, std::string payload) {
+      return little(12, 1) + little(n + facet * 100, 8) + id + little(n, 1) + payload;
+    };
+    send(action(5, id + little(1, 8) + little(4096, 4) + little(0, 4) + little(1, 4) + little(1, 4) +
+        little(1, 4) + little(0, 1)));
+    char granted[4 + 19];
+    peer->read(kj::arrayPtr(granted, sizeof(granted)).asBytes()).wait(io.waitScope);
+    KJ_REQUIRE(!granted[4 + 18], "commit not admitted");
+    send(action(6, id + little(1, 8)));
+    auto ref = makeRootStorageRef(root.namespaceId, root.objectId, root.dataEpoch);
+    auto name = durableHostName(root.namespaceId, root.objectId, root.dataEpoch);
+    send(little(2, 1) + id + little(request, 8) + text(name + "/" + std::to_string(facet)) + text(name) +
+        text(ref.storageId) + little(facet, 4) + little(0, 4) + text(facet ? "room" : "") + little(1, 8) +
+        little(0, 8) + little(4096, 4) + little(1, 4) + little(1, 4) + little(1, 4) + std::string(24, 0) +
+        little(1, 1) + be(0x377f0683) + be(3007000) + be(4096) + std::string(12, 0) + be(0x1604e6d7) +
+        be(0xbcddce90) + be(1) + be(1) + std::string(8, 0) + be(0x335e0a33) + be(0x50db0b2d) +
+        std::string(4096, 0));
+  }
+
   auto reserve(uint64_t epoch, uint64_t generation) {
     KJ_REQUIRE(port.openObject(root, epoch).wait(io.waitScope).ready);
     auto place = port.reserveObject(root, epoch, process, generation, "v1").wait(io.waitScope);
@@ -4593,6 +4625,21 @@ void nodePortTest(std::string_view mode) {
         parking->transitions->parkedOpen.store(1, std::memory_order_release);
     };
     retiringPlace.hold.finish();
+    // One request has a write in the root and one in a facet. The partner
+    // never answers them, and the request cannot end before they have.
+    EmptyWriter busy{io, port, *channel};
+    busy.process = "busy";
+    busy.root = writer.root;
+    busy.root.objectId.back() = 'e';
+    busy.launch(15);
+    auto busyPlace = busy.reserve(1, 15);
+    busyPlace.hold.sent();
+    busy.attach(false);
+    busy.attach(false, 7);
+    busy.commit(0, 41);
+    busy.commit(7, 42);
+    char written[2 * (4 + 10)];
+    auto answers = busy.peer->read(kj::arrayPtr(written, sizeof(written)).asBytes()).fork();
     refused(append(), wait);  // The immutable end for term 1 still fences the old sender.
     bool sawContinuation = false;
     shards.onShardTaken([&](const std::string& ns, uint32_t shard, uint64_t term, uint64_t prior, uint64_t data) {
@@ -4618,7 +4665,18 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(!late.ready && late.status == 409, "late reservation crossed the partner barrier");
     auto frame = port.resumeSocket(writer.root, "empty", 12, "v1");
     KJ_REQUIRE(!frameReady(2) && !frame.poll(wait), "ordinary frame crossed the partner barrier");
+    KJ_REQUIRE(!answers.addBranch().poll(wait), "a write was confirmed without its partner");
     place.hold.finish();
+    // The change uploads both before it waits for the request.
+    timer.timeoutAfter(2 * kj::SECONDS, answers.addBranch()).wait(wait);
+    std::map<uint8_t, uint8_t> outcome;
+    for (auto at: {written, written + sizeof(written) / 2}) {
+      KJ_REQUIRE(std::string_view(at, 5) == little(10, 4) + little(1, 1));
+      outcome[at[5]] = at[4 + 9];
+    }
+    KJ_REQUIRE(outcome == (std::map<uint8_t, uint8_t>{{41, 0}, {42, 0}}), "a write that is in the bucket was not confirmed",
+        outcome[41], outcome[42]);
+    busyPlace.hold.finish();
     timer.timeoutAfter(kj::SECONDS, kj::mv(stopped)).wait(wait);
     auto switched = [&]() -> kj::Promise<ShardRoute> {
       for (;;) {

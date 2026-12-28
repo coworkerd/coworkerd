@@ -264,8 +264,9 @@ struct OpenedShard {
     }
   }
 
-  kj::Promise<void> drainOwners(bool continuing = false) {
+  kj::Promise<void> drainOwners(DurableLogPort& port, bool continuing = false) {
     KJ_REQUIRE(draining, "owner drain before fence");
+    if (!writers.empty()) co_await port.answerWaiting(std::make_shared<const TermRecord>(winner));
     // No new owner or eviction can complete once the fence is set.
     // Keep each pin alive even if its installation is cancelled.
     while (!writers.empty()) {
@@ -768,7 +769,7 @@ kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
     KJ_REQUIRE(held->winner.owner == local && held->draining && held->pending.empty() &&
         openings.at(key) == held && peers.ready(local), "unsettled departure opening");
     if (!session->superseded(held->winner)) {
-      co_await held->drainOwners();
+      co_await held->drainOwners(port);
     } else if (!held->writers.empty()) {
       // The successor invalidated the live writer's grant. Join its I/O
       // without publishing, then recover from the serialized journal.
@@ -955,7 +956,7 @@ NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
         // confirmations. Keep the lease and answered cuts for publication.
         held->stopOwners();
       }, [this](PartnerBlocker reason) { coverage.progress(original.number, reason); },
-          [this] { return held->drainOwners(true); }),
+          [this] { return held->drainOwners(grant->node->port, true); }),
       coverage(original.shard, grant->record.shards, original.owner,
           [this](const TermRecord& old) { return !active() || store().fenced(old); },
           [this](const TermRecord&) {

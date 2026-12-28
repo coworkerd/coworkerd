@@ -66,6 +66,10 @@ struct NodeImage {
   // down a failed stream. Reconciliation alone cannot reopen the slot.
   std::function<kj::Promise<void>(FlushCheck, SuffixRecovery&)> reconcileFlush = {};
   std::function<bool(SizeHistory&, OwnerLog&)> ownsWriter = {};
+  // Whether a confirmed write may still tell its caller. That goes on after
+  // admission closes. optional: without it, only while the writer is current.
+  std::function<bool()> mayAnswer = {};
+  bool answers() const { return mayAnswer ? mayAnswer() : writerCurrent(); }
   // The frame validator supplies the physical tip after confirmation.
   // A checkpoint request must match it before recycling the WAL.
   std::shared_ptr<WalDelivery> delivered = std::make_shared<WalDelivery>();
