@@ -234,6 +234,9 @@ public:
   static bool enabled(const Settings& settings, const ObjectStoreConfig& store) {
     return settings.objectStore && !store.endpoint.empty();
   }
+  // The database files of all namespaces or of one. Only while no object of
+  // them is open here.
+  void dropDatabases(const std::optional<std::string>& namespaceId = {});
 
 private:
   // What this node's own objects of the tenant hold.
@@ -242,11 +245,6 @@ private:
   void taskFailed(kj::Exception&& error) override;
   void recordConfirmations(uint64_t commits, double elapsedMs);
   void log(const std::string& event, const std::string& fields) const;
-  kj::Promise<std::vector<std::filesystem::path>> objectDirectories(std::error_code& code);
-  // Only a matching kernel boot permits local cache reuse.
-  std::string bootId() const;
-  bool readCacheMarker(std::string& previousBoot, std::string& reason);
-  bool writeCacheMarker(const std::string& boot);
 
   friend class data::LocalPartner;
   friend class data::WriterHost;
@@ -342,11 +340,8 @@ private:
   uint64_t diskUsedBytes = 0, filesDropped = 0;
   double confirmMsTotal = 0;
   std::vector<double> confirmSamples;
-  std::string startupNote;
-  bool diskTrusted = true;
+  std::shared_ptr<std::atomic<bool>> dropping = std::make_shared<std::atomic<bool>>(false);  // set: leave the rest
   bool startupReady = false, startupInitializing = false;
-  uint64_t startupMarkerFailures = 0;
-  uint64_t startupCleanupFailures = 0;
   uint64_t startupPeakRssBytes = 0;
   uint64_t diskLimitBytes = 0;
   kj::Promise<void> compactionReminder = nullptr;

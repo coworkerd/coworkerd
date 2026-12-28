@@ -47,25 +47,6 @@ uint64_t decimal(const std::string& text) {
   return value;
 }
 
-bool syncFile(int fd) {
-#ifdef __APPLE__
-  return ::fsync(fd) == 0;
-#else
-  return ::fdatasync(fd) == 0;
-#endif
-}
-class StartupSlice {
-public:
-  bool elapsed() {
-    if (++items < 64 && monotonicTimeMs() < deadline) return false;
-    return true;
-  }
-  void reset() { items = 0; deadline = monotonicTimeMs() + 0.75; }
-private:
-  unsigned items = 0;
-  double deadline = monotonicTimeMs() + 0.75;
-};
-
 uint64_t peakResidentBytes() {
   struct rusage usage;
   if (::getrusage(RUSAGE_SELF, &usage) != 0) return 0;
@@ -75,32 +56,6 @@ uint64_t peakResidentBytes() {
   return uint64_t(usage.ru_maxrss) * 1024;
 #endif
 }
-bool syncDirectory(const std::filesystem::path& directory) {
-  const int fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (fd < 0) return false;
-  const bool ok = ::fsync(fd) == 0;
-  ::close(fd);
-  return ok;
-}
-bool atomicLocalFile(const std::filesystem::path& path, const std::string& bytes, bool sync) {
-  const auto temporary = std::filesystem::path(path.string() + ".new");
-  const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (fd < 0) return false;
-  size_t done = 0;
-  while (done < bytes.size()) {
-    const auto written = ::write(fd, bytes.data() + done, bytes.size() - done);
-    if (written < 0 && errno == EINTR) continue;
-    if (written <= 0) break;
-    done += size_t(written);
-  }
-  bool ok = done == bytes.size() && (!sync || syncFile(fd));
-  if (::close(fd) != 0) ok = false;
-  if (!ok) return false;
-  std::error_code code;
-  std::filesystem::rename(temporary, path, code);
-  return !code && (!sync || syncDirectory(path.parent_path()));
-}
-
 std::string hmacSha256(const std::string& key, const std::string& message) {
   unsigned char out[EVP_MAX_MD_SIZE];
   size_t length = 0;
@@ -551,6 +506,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
 
 DurableLog::~DurableLog() noexcept(false) {
   stopped = true;
+  *dropping = true;
   if (rebuildFileWorkers) rebuildFileWorkers->stop();
 }
 
@@ -570,22 +526,6 @@ void DurableLog::log(const std::string& event, const std::string& fields) const 
       std::to_string(nodeEpoch) + "\"" + (fields.empty() ? "" : "," + fields) + "}";
   if (hooks.line) hooks.line(std::move(line));
   else std::cout << line << std::endl;
-}
-
-kj::Promise<std::vector<std::filesystem::path>> DurableLog::objectDirectories(std::error_code& code) {
-  StartupSlice budget;
-  std::vector<std::filesystem::path> directories;
-  for (std::filesystem::directory_iterator it(settings.stackDirectory / "do", code), end;
-      !code && it != end; it.increment(code)) {
-    if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
-    const auto status = it->symlink_status(code);
-    if (code) break;
-    if (std::filesystem::is_directory(status) &&
-        isObjectStorageDirectory(it->path().filename().string()))
-      directories.push_back(it->path());
-  }
-  std::sort(directories.begin(), directories.end());
-  co_return directories;
 }
 
 kj::Promise<void> DurableLog::setNodeEpoch(uint64_t epoch) {
@@ -616,56 +556,49 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
   }
 }
 
-std::string DurableLog::bootId() const {
-  // Linux names the boot of the running kernel; without a stable boot id,
-  // cached databases are never reused. Tests can name their own boot.
-  if (const char* given = std::getenv("COWORKERD_BOOT_ID_FOR_TEST"); given != nullptr && *given != '\0') return given;
-  try {
-    auto value = readFile("/proc/sys/kernel/random/boot_id");
-    while (!value.empty() && (value.back() == '\n' || value.back() == '\r')) value.pop_back();
-    return value;
-  } catch (const kj::Exception&) {
-    return {};
-  }
-}
+constexpr const char* DROPPED = "dropped";  // in do/, so that a rename always reaches it
 
-bool DurableLog::readCacheMarker(std::string& previousBoot, std::string& reason) {
-  const auto path = settings.stackDirectory / "do" / "cache.json";
-  std::string bytes;
+// No opening looks at these files again. Their names hold the term in which
+// the shard was taken, and after a start or in a new registration this node
+// takes every shard anew. So they go as a whole: renamed at once, removed
+// beside the work. What a stop leaves, the next call finds.
+void DurableLog::dropDatabases(const std::optional<std::string>& namespaceId) {
+  const auto from = settings.stackDirectory / "do", to = from / DROPPED;
+  std::vector<std::string> names;
   try {
-    bytes = readFile(path);
-  } catch (const kj::Exception&) {
-    reason = "no marker: this node has not kept Durable Object files here";
-    return false;
-  }
-  try {
-    capnp::MallocMessageBuilder message;
-    auto value = message.initRoot<capnp::JsonValue>();
-    capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), value);
-    auto reader = value.asReader();
-    previousBoot = json::text(reader, "bootId");
-    const auto current = bootId();
-    if (!current.empty() && current == previousBoot) {
-      reason = "the same boot of this machine: only the daemon or a durable process restarted";
-      return true;
+    for (auto& entry: std::filesystem::directory_iterator(from)) {
+      auto name = entry.path().filename().string();
+      if (namespaceId ? name == rootNamespaceUniqueKey(*namespaceId) : isObjectStorageDirectory(name))
+        names.push_back(std::move(name));
     }
-    reason = current.empty() ? "kernel boot identity unavailable" : "kernel boot changed";
-    return false;
-  } catch (const kj::Exception&) {
-    reason = "the marker does not read as one";
-    return false;
+    if (!names.empty()) std::filesystem::create_directories(to);
+    for (auto& name: names) {
+      std::filesystem::rename(from / name, to / (name + "." + std::to_string(realClockUnixMs())));
+    }
+    if (names.empty() && (!std::filesystem::exists(to) || std::filesystem::is_empty(to))) return;
+  } catch (const std::filesystem::filesystem_error& error) {
+    // They only take room. The next start tries again.
+    log("databases-not-dropped", "\"reason\":" + quote(error.code().message()));
+    return;
   }
-}
-
-bool DurableLog::writeCacheMarker(const std::string& boot) {
-  const auto directory = settings.stackDirectory / "do";
-  std::error_code code;
-  std::filesystem::create_directories(directory, code);
-  const auto path = directory / "cache.json";
-  if (code) return false;
-  std::string bytes = "{\"bootId\":" + quote(boot) + ",\"clean\":false" +
-      ",\"nodeId\":" + quote(settings.nodeId) + ",\"atUnixMs\":" + std::to_string(realClockUnixMs()) + "}\n";
-  return atomicLocalFile(path, bytes, true);
+  auto work = backgroundValue([to, stop = dropping] {
+    uint64_t files = 0;
+    std::error_code ignored;
+    for (auto& directory: std::filesystem::directory_iterator(to, ignored)) {
+      for (auto& file: std::filesystem::directory_iterator(directory.path(), ignored)) {
+        if (stop->load()) return files;
+        files += std::filesystem::remove(file.path(), ignored);
+      }
+      std::filesystem::remove_all(directory.path(), ignored);
+    }
+    return files;
+  });
+  tasks.add(work.then([this, namespaces = names.size()](uint64_t files) {
+    filesDropped += files;
+    log("databases-dropped", "\"namespaces\":" + std::to_string(namespaces) + ",\"files\":" + std::to_string(files));
+  }, [this](kj::Exception&& error) {
+    log("databases-not-dropped", "\"reason\":" + quote(error.getDescription().cStr()));
+  }));
 }
 
 kj::Promise<void> DurableLog::start() {
@@ -675,41 +608,10 @@ kj::Promise<void> DurableLog::start() {
   startupInitializing = true;
   KJ_DEFER(startupInitializing = false);
   std::error_code code;
-  std::string previousBoot;
-  diskTrusted = readCacheMarker(previousBoot, startupNote);
-  // Keep the previous boot until untrusted database images are gone.
-  // The owner and partner journals have their own recovery proofs.
-  if (!writeCacheMarker(previousBoot)) {
-    ++startupMarkerFailures;
-    KJ_FAIL_REQUIRE("failed to persist the cache marker before touching object files");
-  }
-  if (!diskTrusted) {
-    // The machine restarted and nothing says it was clean: with synchronous=OFF the files may hold pages the kernel
-    // never wrote, so every object is rebuilt from its replicated history instead.
-    uint64_t removed = 0;
-    const auto directories = co_await objectDirectories(code);
-    StartupSlice cleanup;
-    for (const auto& directory : directories) {
-      if (code) break;
-      for (std::filesystem::directory_iterator entry(directory, code), end;
-          !code && entry != end; entry.increment(code)) {
-        if (cleanup.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); cleanup.reset(); }
-        std::filesystem::remove_all(entry->path(), code);
-        if (code) break;
-        ++removed;
-      }
-    }
-    if (code) {
-      ++startupCleanupFailures;
-      KJ_FAIL_REQUIRE("untrusted files remain, retaining the previous boot marker", code.message().c_str());
-    }
-    filesDropped += removed;
-    log("cache-dropped", "\"reason\":" + quote(startupNote) + ",\"entries\":" + std::to_string(removed));
-    if (!writeCacheMarker(bootId())) {
-      ++startupMarkerFailures;
-      KJ_FAIL_REQUIRE("failed to persist the cleaned cache's boot marker");
-    }
-  }
+  std::filesystem::create_directories(settings.stackDirectory / "do", code);
+  KJ_REQUIRE(!code, "cannot create the directory of the local databases", code.message().c_str());
+  std::filesystem::remove(settings.stackDirectory / "do" / "cache.json", code);  // of a version before this one
+  dropDatabases();
   diskLimitBytes = settings.config.diskBytes;
   if (!diskLimitBytes) {
     auto space = std::filesystem::space(settings.stackDirectory, code);
@@ -737,12 +639,12 @@ kj::Promise<void> DurableLog::start() {
   }
   startupPeakRssBytes = peakResidentBytes();
   startupReady = true;
-  log("started", "\"trusted\":" + std::string(diskTrusted ? "true" : "false") + ",\"reason\":" + quote(startupNote) +
-      ",\"diskBytes\":\"" + std::to_string(diskLimitBytes) + "\",\"peers\":" + std::to_string(settings.config.peers));
+  log("started", "\"diskBytes\":\"" + std::to_string(diskLimitBytes) + "\",\"peers\":" + std::to_string(settings.config.peers));
 }
 
 kj::Promise<void> DurableLog::stop() {
   stopped = true;
+  *dropping = true;
   compactionReminder = nullptr;
   if (rebuildFileWorkers) rebuildFileWorkers->stop();
   if (epochChanging) co_await epochChange->addBranch();
@@ -919,7 +821,13 @@ kj::Promise<void> DurableLog::sampleDiskUsage() {
       const bool database = std::string_view(name) == "do";
       auto directory = root / name;
       if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory))) continue;
-      for (auto& file: std::filesystem::recursive_directory_iterator(directory)) {
+      for (std::filesystem::recursive_directory_iterator it(directory), end; it != end; ++it) {
+        auto& file = *it;
+        // They go while this walk runs.
+        if (database && it.depth() == 0 && file.path().filename() == DROPPED) {
+          it.disable_recursion_pending();
+          continue;
+        }
         bool regular = std::filesystem::is_regular_file(file.symlink_status());
         if (!regular) {
           if (database) observe(file, 0, false);
@@ -1372,8 +1280,7 @@ std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, ui
       << ",\"storeClient\":" << (store ? store->stats().json() : std::string("null"))
       << ",\"compactionWait\":" << quote(enabled() ? compactionWait(leaseClockMs()).reason : "")
       << ",\"storeProcess\":" << objectStoreProcessConnections().json()
-      << ",\"localRecovery\":{\"startupReady\":" << ((!enabled() || startupReady) ? "true" : "false")
-      << ",\"startupMarkerFailures\":" << startupMarkerFailures << ",\"startupCleanupFailures\":" << startupCleanupFailures << "}"
+      << ",\"localRecovery\":{\"startupReady\":" << ((!enabled() || startupReady) ? "true" : "false") << "}"
       << ",\"startup\":{\"peakRssBytes\":\"" << startupPeakRssBytes << "\"}"
       << ",\"peers\":{\"want\":" << peerCount() << ",\"configured\":" << settings.config.peers;
   if (!peerAckGateForTest.empty()) out << ",\"heldAcksForTest\":" << heldPeerAcksForTest;
@@ -1391,8 +1298,7 @@ std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, ui
       << ",\"maxCheckpointWalBytes\":" << threadedHomeCheckpointMaxWalBytes
       << "},\"objects\":{\"rootInstalls\":" << rootInstalls
       << ",\"activeFileJobs\":" << activeFiles << ",\"queuedFileJobs\":" << queuedFiles
-      << "},\"disk\":{\"trusted\":"
-      << (diskTrusted ? "true" : "false") << ",\"note\":" << quote(startupNote) << ",\"limitBytes\":\""
+      << "},\"disk\":{\"limitBytes\":\""
       << diskLimitBytes << "\",\"usedBytes\":\"" << diskUsedBytes << "\",\"filesDropped\":" << filesDropped
       << "},\"recovery\":{\"recordLimitRefusals\":" << recordLimitRefusals
       << ",\"objectFailures\":" << objectFailures << "},\"alarms\":" << alarms

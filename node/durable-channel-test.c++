@@ -902,7 +902,25 @@ struct DurableLogChannelTest {
     store.directory = std::filesystem::path(temp) / "store";
     store.endpoint = "unused";
     MembershipView membership;
+    // What an earlier run left. Its last removal was cut short.
+    auto cache = std::filesystem::path(temp) / "do", dropped = cache / "dropped";
+    const std::string first(64, 'a'), second(64, 'b');
+    auto put = [&](const std::filesystem::path& file) {
+      std::filesystem::create_directories(file.parent_path());
+      std::ofstream(file) << "test";
+    };
+    auto image = [&](const std::string& ns, const char* name) { return cache / rootNamespaceUniqueKey(ns) / name; };
+    for (auto name: {"1.sqlite", "1.sqlite-wal"}) put(image(first, name));
+    put(image(second, "2.sqlite"));
+    put(dropped / "left" / "3.sqlite");
+    for (auto name: {"cache.json", "format"}) put(cache / name);
     DurableLogPort port({"node", "instance", temp, {}}, store, io.provider->getTimer(), membership, {});
+    auto awaitDropped = [&](uint64_t files) {
+      while (onLog(port, [](DurableLog& log) { return log.filesDropped; }) < files) {
+        io.provider->getTimer().afterDelay(1 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      KJ_REQUIRE(onLog(port, [](DurableLog& log) { return log.filesDropped; }) == files && std::filesystem::is_empty(dropped));
+    };
     const auto owner = std::filesystem::path(temp) / "owner-records";
     const auto partner = std::filesystem::path(temp) / "partner-records";
     for (auto& directory: {owner, partner}) {
@@ -930,12 +948,21 @@ struct DurableLogChannelTest {
     });
     asked.get();
     duringLog(port, [&](DurableLog&) { return kj::mv(opening); }).wait(io.waitScope);
-    auto cache = std::filesystem::path(temp) / "do";
     KJ_REQUIRE(written == std::vector<uint64_t>({1, 2, 4}) && !std::filesystem::exists(cache / "log"));
     KJ_REQUIRE(readFile(owner / "retained") == std::string(4096, 'a') &&
         readFile(partner / "retained") == std::string(4096, 'a'));
-    KJ_REQUIRE(onLog(port, [](DurableLog& log) { return log.diskUsedBytes; }) ==
-        std::filesystem::file_size(cache / "cache.json") + 8192);
+    KJ_REQUIRE(!std::filesystem::exists(cache / "cache.json") && std::filesystem::exists(cache / "format"));
+    awaitDropped(4);
+    put(image(first, "4.sqlite"));
+    put(image(second, "5.sqlite"));
+    onLog(port, [&](DurableLog& log) { log.dropDatabases(first); });
+    awaitDropped(5);
+    KJ_REQUIRE(!std::filesystem::exists(image(first, "")) && std::filesystem::exists(image(second, "5.sqlite")),
+        "a deleted namespace took a neighbor's databases along");
+    onLog(port, [&](DurableLog& log) { log.dropDatabases(); });
+    awaitDropped(6);
+    // The format file is the only other one.
+    KJ_REQUIRE(onLog(port, [](DurableLog& log) { return log.diskUsedBytes; }) == 8196);
 
     // A fault before or after the walk must not hide new bytes from FULL.
     for (int failAt: {1, 2}) {
@@ -968,7 +995,7 @@ struct DurableLogChannelTest {
         KJ_REQUIRE(faults.front().find(stage) != std::string::npos);
       }).wait(io.waitScope);
       KJ_REQUIRE(onLog(port, [](DurableLog& log) { return log.diskUsedBytes; }) ==
-          std::filesystem::file_size(cache / "cache.json") + 8192 + 4 * failAt);
+          uint64_t(8196 + 4 * failAt));
       // A healthy pass re-arms the diagnostic for the next outage.
       duringLog(port, [](DurableLog& log) { return log.sampleDiskUsage(); }).wait(io.waitScope);
     }

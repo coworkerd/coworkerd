@@ -612,6 +612,7 @@ kj::Promise<bool> DurableLogPort::LogSide::restoreOwners(data::SessionStart star
   } else {
     if (!co_await endWriters(current)) co_return false;
     if (!current()) co_return false;
+    log.dropDatabases();  // This registration takes every shard anew.
     inventory = co_await log.rescanOwners();
   }
   if (!current()) co_return false;

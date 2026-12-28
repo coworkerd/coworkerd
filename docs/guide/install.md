@@ -1164,8 +1164,9 @@ access to `alarm-wake/` across owners. See the
 
 **Size the disks for unuploaded writes.** Keep the original directory with its node ID.
 Leave space for SQLite databases, WAL files, owner and partner logs, and temporary files
-for recovery and publication. Include idle databases and files left after ownership changes.
-The node does not evict them to make room ([#952](https://github.com/coworkerd/coworkerd/issues/952)).
+for recovery and publication. Include idle databases, and databases of shards that have moved to another node
+since this one started. The node does not evict them to make room
+([#952](https://github.com/coworkerd/coworkerd/issues/952)). When it starts it removes the database files of its earlier runs.
 Disk exhaustion can prevent a first open or a write. Deleting a log can destroy the only confirmed copy.
 
 **Check the term before diagnosing a delay.** Inspect `durableLog.data` on the
@@ -1320,7 +1321,8 @@ only surviving copy of a confirmed write.
 across `do/` and both journals reaches the effective `diskBytes` limit, the node answers
 `FULL` to incoming partner records even if the filesystem still has free space.
 Writes that need a partner acknowledgement can stall when every partner is full.
-Neither idle time nor disk pressure triggers database file eviction
+A start of the node clears `do/`: it never uses a database file of an earlier run. The two journals stay.
+While it runs, neither idle time nor disk pressure triggers database file eviction
 ([#952](https://github.com/coworkerd/coworkerd/issues/952)). Once a minute the node logs the files that could go as
 `database-would-evict`, with their size and age. It removes none of them.
 

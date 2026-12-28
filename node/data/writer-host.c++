@@ -1721,6 +1721,7 @@ kj::Promise<void> WriterHost::releaseDeleted(SessionStart start, std::string id,
     }
   });
   registrations.erase(id);
+  log.dropDatabases(id);
   if (log.usageWake.get() && log.usageWake->isWaiting()) log.usageWake->fulfill();
 }
 

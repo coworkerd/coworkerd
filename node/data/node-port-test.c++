@@ -5415,6 +5415,9 @@ void nodePortTest(std::string_view mode) {
   }
   auto earlierBudget = grant->uploadBudget();
   auto earlierInventory = grant->retainedOwners();
+  auto databases = std::filesystem::path(root) / "do" / rootNamespaceUniqueKey(scope.namespaceId);
+  std::filesystem::create_directories(databases);
+  std::ofstream(databases / "earlier.sqlite") << "old";
   registerNode(2);
   port.setNodeEpoch(2);
   KJ_REQUIRE(!grant->live());
@@ -5432,6 +5435,7 @@ void nodePortTest(std::string_view mode) {
       bool(fresh->retainedOwners()) && fresh->retainedOwners() != earlierInventory &&
       fresh->retainedOwners()->streams.size() == earlierInventory->streams.size(),
       "registration kept the earlier node owner account");
+  KJ_REQUIRE(!std::filesystem::exists(databases), "kept database files of the earlier registration");
   if (proof) {
     refused(port.departureInventory(self), wait);
     refused(proof->verify(previous), wait);
