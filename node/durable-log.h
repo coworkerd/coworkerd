@@ -52,7 +52,7 @@ enum class DeletionBasis;
 }
 class DurableRootGuard;
 
-namespace data { struct PartnerQueue; class LocalPartner; class WriterHost; class GrowthAccount; }
+namespace data { struct PartnerQueue; class LocalPartner; class WriterHost; class ReplacedRecords; class GrowthAccount; }
 
 // The id of an object's local storage, as workerd derives it from the namespace's unique key and the name
 // (src/workerd/server/actor-id-impl.c++): HMAC-SHA256 of the key over the name, its first 16 bytes, then the HMAC of
@@ -257,6 +257,7 @@ private:
   class RebuildFileWorkers;
   kj::Promise<void> rotateNodeEpoch(uint64_t epoch);
   kj::Promise<void> sampleDiskUsage();
+  kj::Promise<void> dropReplaced(std::shared_ptr<data::ReplacedRecords>);
   kj::Promise<void> diskUsageLoop();
   uint32_t peerCount() const;
   void fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,

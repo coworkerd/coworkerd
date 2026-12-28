@@ -760,6 +760,37 @@ kj::Promise<void> DurableLog::waitForPeerAckGateForTest() {
 
 // Account for both journals and the database cache without delaying
 // journal writes. A sample is never authority to discard a file.
+// In small steps. Every write of this node waits for the same file worker.
+kj::Promise<void> DurableLog::dropReplaced(std::shared_ptr<data::ReplacedRecords> found) {
+  auto files = std::make_shared<const std::vector<data::ReplacedRecords::Older>>(found->take());
+  found.reset();
+  if (files->empty() || !logWorker) co_return;
+  uint64_t removed = 0;
+  std::string kept;
+  for (size_t first = 0; first < files->size() && !stopped; first += 32) {
+    auto step = co_await logWorker->submit([stack = settings.stackDirectory, files, first] {
+      auto directory = kj::newDiskDirectory(KJ_SYSCALL_FD(
+          ::open((stack / "owner-records").c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
+      // The names of the last records of these terms went earlier.
+      if (!first) directory->sync();
+      std::pair<uint64_t, std::string> result;
+      for (auto at = first; at < std::min(first + 32, files->size()); ++at) {
+        auto error = kj::runCatchingExceptions([&] {
+          result.first += data::ReplacedRecords::remove(*directory, (*files)[at]);
+        });
+        KJ_IF_SOME(e, error) result.second = e.getDescription().cStr();
+      }
+      return result;
+    });
+    removed += step.first;
+    if (!step.second.empty()) kept = std::move(step.second);
+  }
+  if (removed || !kept.empty()) {
+    log("replaced-records-dropped", "\"files\":" + std::to_string(removed) +
+        (kept.empty() ? std::string() : ",\"error\":" + quote(kept)));
+  }
+}
+
 kj::Promise<void> DurableLog::sampleDiskUsage() {
   auto inventory = [&] { return hooks.idleImages ? hooks.idleImages() : data::CacheInventory{}; };
   // Preview failures must never leave the FULL check with an old total.
@@ -770,7 +801,8 @@ kj::Promise<void> DurableLog::sampleDiskUsage() {
     // No inventory for this pass. Still measure every file.
   }
   const bool inventoryReady = preview.has_value();
-  auto sample = co_await backgroundValue([root = settings.stackDirectory, cache = std::move(preview)]() mutable {
+  auto replaced = std::make_shared<data::ReplacedRecords>();
+  auto sample = co_await backgroundValue([root = settings.stackDirectory, cache = std::move(preview), replaced]() mutable {
     uint64_t total = 0;
     auto observe = [&](const auto& file, uint64_t size, bool regular) {
       if (!cache || cache->files.empty()) return;
@@ -781,7 +813,7 @@ kj::Promise<void> DurableLog::sampleDiskUsage() {
       }
     };
     for (auto name: {"do", "owner-records", "partner-records"}) {
-      const bool database = std::string_view(name) == "do";
+      const bool database = std::string_view(name) == "do", owner = std::string_view(name) == "owner-records";
       auto directory = root / name;
       if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory))) continue;
       for (std::filesystem::recursive_directory_iterator it(directory), end; it != end; ++it) {
@@ -802,11 +834,13 @@ kj::Promise<void> DurableLog::sampleDiskUsage() {
         KJ_REQUIRE(!code, "could not measure a database file", code.message().c_str());
         total += size;
         if (database) observe(file, size, true);
+        if (owner) replaced->observe(file.path().filename().native());
       }
     }
     return std::pair(total, std::move(cache));
   });
   diskUsedBytes = sample.first;
+  co_await dropReplaced(std::move(replaced));
   // Report once per outage, on the log loop and after accounting. A
   // broken log sink must not fail the sample or suppress the next retry.
   auto fault = [&](const char* stage) {

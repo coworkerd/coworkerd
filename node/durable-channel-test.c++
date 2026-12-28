@@ -936,6 +936,22 @@ struct DurableLogChannelTest {
         "a deleted namespace took a neighbor's databases along");
     onLog(port, [&](DurableLog& log) { log.dropDatabases(); });
     awaitDropped(6);
+    // The walk that measures the files also finds the journal of a term that a
+    // later one replaced.
+    {
+      auto records = kj::newDiskFilesystem()->getRoot().openSubdir(kj::Path::parse(owner.string().substr(1).c_str()),
+          kj::WriteMode::MODIFY);
+      const data::Database db{{first, second}, 0};
+      auto journal = [&](data::Term term) { return owner / (data::ownerStem(db, term) + ".recovery"); };
+      for (data::Term term: {3, 4}) {
+        data::RecoveryJournal saved(*records, db, term);
+        saved.registered({first, "tenant", state::NamespaceRegistration::CLASS, 1, 1});
+        saved.published({db, {data::File::SMALL_LOG, 1, 1, term}});
+      }
+      duringLog(port, [](DurableLog& log) { return log.sampleDiskUsage(); }).wait(io.waitScope);
+      KJ_REQUIRE(!std::filesystem::exists(journal(3)) && std::filesystem::remove(journal(4)));
+      duringLog(port, [](DurableLog& log) { return log.sampleDiskUsage(); }).wait(io.waitScope);
+    }
     // The format file is the only other one.
     KJ_REQUIRE(onLog(port, [](DurableLog& log) { return log.diskUsedBytes; }) == 8196);
 
