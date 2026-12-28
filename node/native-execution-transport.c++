@@ -565,6 +565,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       }
     };
     const auto loadCheck = json::field(root.asReader(), "loadCheck");
+    const bool checkingLoad = loadCheck.isBoolean() && loadCheck.getBoolean();
     const auto trial = json::field(root.asReader(), "trial");
     const bool preparation = trial.isBoolean() && trial.getBoolean();
     KJ_REQUIRE(!load.definition || (!threadedDurable && !preparation &&
@@ -652,7 +653,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
     });
     bool reselected = false;
     const char* openKind = sharedSql ? "sql" : alarm ? "alarm" : socketEvent ? "socket"
-        : loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check" : preparation ? "trial" : "application";
+        : checkingLoad ? "load-check" : preparation ? "trial" : "application";
     for (;;) {
       if (!maySubmit()) throw refuseEndedLease();
       if (timer->now() >= registrationDeadline) throw refuseRegistrationDeadline();
@@ -743,6 +744,11 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
           .send([&](const NativeExecutionAttempt& attempt) {
         endpoint = attempt.endpoint;
         sequence = attempt.sequence;
+        // CONTROL has one idle slot for load probes across all generations.
+        // A non-probe submission promotes this session to the normal CONTROL
+        // lifetime. Pending opens and exported capabilities already pin it.
+        if (nodeOwner == 0 && !threadedDurable && idleSessions && !checkingLoad)
+          connection->disableIdleCache();
         if (threadedSql) {
           KJ_REQUIRE(budgetTicket != 0, "shared SQL must have a durable budget ticket");
           if (!durableControl->reserveSql(budgetTicket, attempt, sharedMemory))

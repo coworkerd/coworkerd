@@ -1488,6 +1488,10 @@ public:
   std::function<uint32_t(const std::string&, uint64_t)> retiring;
   ProcessPoolConfig config;
   std::shared_ptr<InvocationSocketBudget> ordinaryBudget;
+  // The first ingress request often uses another loop after CONTROL has
+  // checked a replica. Only the most recently idle probe is useful for an
+  // immediate follow-up. Do not pin a parallel session per resident replica.
+  std::shared_ptr<NativeSessionIdleBudget> idleProbe = std::make_shared<NativeSessionIdleBudget>(1);
   std::shared_ptr<NativeExecutionByteBudget> sharedMemory;
   std::shared_ptr<ControlNativeStarts> nativeStarts;
   std::string directory, runDirectory, bindingAddress, sourceAddress, bindingAddressesJson;
@@ -2835,6 +2839,7 @@ public:
         r->threadedDurable = p->durable;
         KJ_REQUIRE(executionIncarnation != nullptr, "native execution requires the published node incarnation");
         r->nativeSockets = ordinaryBudget;
+        if (!p->durable) r->idleSessions = idleProbe;
         r->sharedMemory = sharedMemory;
         r->executionIncarnation = executionIncarnation;
         r->durableBudgets = p->durableBudgets;

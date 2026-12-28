@@ -150,7 +150,7 @@ struct ChildState {
   bool holdOpen = false, failOpen = false;
   unsigned cancels = 0;
   kj::Own<kj::PromiseFulfiller<void>> openGate;
-  bool staleReuse = false;
+  bool staleReuse = false, sameSession = false, controlLocal = false;
   bool holdRegistration = false;
   kj::Own<kj::PromiseFulfiller<void>> registrationGate;
   bool refuseFreshRegistration = false;
@@ -215,12 +215,15 @@ public:
     if (state.durable) {
       KJ_REQUIRE(!params.getOrdinaryCpuHeadroom() && !params.hasBudgetLifetime() && !params.hasLease());
       state.budgetTicket = params.getBudgetTicket(); KJ_REQUIRE(state.budgetTicket != 0);
+    } else if (state.controlLocal) {
+      KJ_REQUIRE(endpoint.nodeOwner == 0 && !params.hasBudgetLifetime() && !params.hasLease());
     } else {
       KJ_REQUIRE((params.getOrdinaryCpuHeadroom() == (endpoint.nodeOwner == 1)) && params.hasBudgetLifetime() && params.hasLease());
     }
-    KJ_REQUIRE(params.getAttempt().getInvocationId() == "grant-test" && params.getAttempt().getSequence() == 1);
+    KJ_REQUIRE(params.getAttempt().getInvocationId() == "grant-test" &&
+        params.getAttempt().getSequence() == (state.sameSession ? state.opens + 1 : 1));
     ++state.opens;
-    if (!state.durable) { state.budget = params.getBudgetLifetime(); state.lease = params.getLease(); }
+    if (!state.durable && !state.controlLocal) { state.budget = params.getBudgetLifetime(); state.lease = params.getLease(); }
     if (state.holdOpen) {
       auto gate = kj::newPromiseAndFulfiller<void>(); state.openGate = kj::mv(gate.fulfiller);
       co_await gate.promise;
@@ -817,7 +820,61 @@ void bindingDrainDuringOpen() {
       "a drained Binding open returns every reservation exactly once");
 }
 
-void evictedRegistration(bool refuseFresh) {
+// Mirror loadProbe: CONTROL, no budget token or lease. A different named
+// entry point on the same version can reuse the same probe session. Once
+// ordinary work uses it, a later check cannot make it evictable again.
+void controlProbeReuse() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  Errors errors; kj::TaskSet deletes(errors), children(errors);
+  auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("epoch");
+  auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+  auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
+      "127.0.0.1:" + std::to_string(listener->getPort()));
+  ChildState child; child.controlLocal = true; child.sameSession = true;
+  auto transport = std::make_shared<NativeExecutionTransport>();
+  transport->destination = destination; transport->executionIncarnation = epoch;
+  transport->nativeSockets = std::make_shared<InvocationSocketBudget>(64);
+  transport->sharedMemory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
+  transport->timer = &timer; transport->deferredDeletes = &deletes;
+  transport->address = io.provider->getNetwork().parseAddress(destination->address.c_str()).wait(io.waitScope);
+  transport->idleSessions = std::make_shared<NativeSessionIdleBudget>(1);
+  children.add(serve(*listener, child, 0));
+  for (unsigned i = 0; i < 4; ++i) {
+    auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto descriptor = std::string(i == 2 ? "{" : "{\"trial\":true,\"loadCheck\":true,") +
+        "\"workerId\":\"tenant/app\",\"versionId\":\"v1\",\"definitionHash\":\"hash\","
+        "\"invocationId\":\"grant-test\",\"rootSelection\":{},\"rootPlan\":{\"versionFingerprint\":\"revision\"},"
+        "\"entrypoint\":\"" + (i == 1 ? "named" : "default") + "\","
+        "\"lease\":{\"expiresAtMonotonicMs\":" + std::to_string(ms + 30000) + "}}";
+    bool submitted = false, admitted = false;
+    {
+      auto op = std::make_shared<NativeExecutionState>("grant-test", 9,
+          std::make_shared<NativeInvocationOutcomes>(), false, std::make_shared<NativeExecutionLifetime>(),
+          [&] { admitted = true; });
+      auto opened = transport->open(std::move(descriptor), {}, kj::none, [&] { submitted = true; },
+          [](PreExecutionRefusal, kj::StringPtr) { KJ_FAIL_REQUIRE("unexpected refusal"); },
+          false, {}, std::move(op), {});
+      timer.timeoutAfter(3 * kj::SECONDS, kj::mv(opened.ready)).wait(io.waitScope);
+      timer.timeoutAfter(3 * kj::SECONDS, opened.dispatcher.getHttpServiceRequest().send().ignoreResult())
+          .wait(io.waitScope);
+      KJ_REQUIRE(admitted && submitted && !transport->idleSessions->used());
+    }
+    auto end = timer.now() + 3 * kj::SECONDS;
+    while (i < 2 && !transport->idleSessions->used() && timer.now() < end)
+      timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(transport->idleSessions->used() == (i < 2 ? 1u : 0u));
+  }
+  KJ_REQUIRE(child.registrations == 1 && child.opens == 4 && child.calls == 4);
+  transport.reset();
+  timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
+}
+
+enum class RegistrationUse { INGRESS, LOAD_ONLY, ALSO_APPLICATION };
+void evictedRegistration(bool refuseFresh, RegistrationUse usage = RegistrationUse::INGRESS) {
+  const bool ingress = usage == RegistrationUse::INGRESS;
+  const bool shared = usage == RegistrationUse::ALSO_APPLICATION;
+  const unsigned owner = ingress ? 1 : 0;
   auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
   Errors errors; kj::TaskSet deletes(errors), children(errors);
@@ -828,26 +885,28 @@ void evictedRegistration(bool refuseFresh) {
   auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
       "127.0.0.1:" + std::to_string(listener->getPort()));
   NativeStartReports reports(memory); ExecutionBudgetReturns budgets(memory);
-  ChildState child; child.staleReuse = true; child.refuseFreshRegistration = refuseFresh;
+  ChildState child; child.staleReuse = !shared; child.sameSession = shared; child.refuseFreshRegistration = refuseFresh;
 
   auto transport = std::make_shared<NativeExecutionTransport>();
   transport->destination = destination; transport->executionIncarnation = epoch;
-  transport->nodeOwner = 1; transport->nativeSockets = sockets; transport->sharedMemory = memory;
+  transport->nodeOwner = owner; transport->nativeSockets = sockets; transport->sharedMemory = memory;
   transport->timer = &timer; transport->deferredDeletes = &deletes;
   transport->address = io.provider->getNetwork().parseAddress(destination->address.c_str()).wait(io.waitScope);
   transport->idleSessions = std::make_shared<NativeSessionIdleBudget>(0);
   for (unsigned i = 0; i < 2; ++i) {
-    children.add(serve(*listener, child, 1));
+    if (!shared || i == 0) children.add(serve(*listener, child, owner));
     auto start = reports.reserve(7 + i, 80 + i, 9); KJ_REQUIRE(start.has_value());
     const auto id = start->identity();
     auto client = ExecutionClientState::reserve(memory, start->identity());
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    const auto descriptor = "{\"workerId\":\"tenant/app\",\"versionId\":\"v1\",\"definitionHash\":\"hash\","
+    const bool probe = !ingress && (!shared || i == 0);
+    const auto descriptor = std::string(probe ? "{\"loadCheck\":true,\"trial\":true," : "{") +
+        "\"workerId\":\"tenant/app\",\"versionId\":\"v1\",\"definitionHash\":\"hash\","
         "\"invocationId\":\"grant-test\",\"rootSelection\":{},\"rootPlan\":{\"versionFingerprint\":\"revision\"},"
         "\"lease\":{\"expiresAtMonotonicMs\":" + std::to_string(ms + 30000) + "}}";
     {
       ExecutionGrant grant("grant-test", 7 + i, 80 + i, "ordinary", 9, "hash", descriptor, false);
-      grant.ordinaryCpuHeadroom = true; grant.destination = destination; grant.nodeIncarnation = epoch;
+      grant.ordinaryCpuHeadroom = ingress; grant.destination = destination; grant.nodeIncarnation = epoch;
       grant.nativeStart = std::move(start); grant.clientState = client;
       grant.budgetReturn = budgets.reserve("grant-test", 7 + i, 80 + i, 9);
       auto opened = transport->openGranted(std::move(grant), {}, std::make_shared<RequestLease>(timer));
@@ -869,14 +928,32 @@ void evictedRegistration(bool refuseFresh) {
             "a refused fresh registration must not become an uncertain native open");
       }
     }
+    // The first peer still owns both capabilities even after the local
+    // reply is dropped. An ordinary Open can reuse and promote this session.
+    if (shared && i == 0) {
+      timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(transport->awaitingSharedDrain());
+      continue;
+    }
     child.budget = nullptr; child.lease = nullptr;
+    if (shared) {
+      auto end = timer.now() + 3 * kj::SECONDS;
+      unsigned returned = 0;
+      while (returned < 2 && timer.now() < end) {
+        timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+        while (budgets.take()) ++returned;
+      }
+      KJ_REQUIRE(returned == 2 && transport->awaitingSharedDrain(),
+          "the application must retain its normal cache after both budget capabilities return");
+      continue;
+    }
     auto end = timer.now() + 3 * kj::SECONDS;
     while (transport->awaitingSharedDrain() && timer.now() < end)
       timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
     KJ_REQUIRE(!transport->awaitingSharedDrain(), "idle session must actually be evicted");
     while (reports.take()) {} while (budgets.take()) {}
   }
-  KJ_REQUIRE(child.registrations == 3 && child.opens == (refuseFresh ? 1 : 2),
+  KJ_REQUIRE(child.registrations == (shared ? 1u : 3u) && child.opens == (refuseFresh ? 1 : 2),
       "a stale reuse answer permits exactly one fresh retry and no open for a refused registration");
   transport.reset();
   timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
@@ -1563,7 +1640,11 @@ int main(int argc, char** argv) {
     runGrant(3, true, false, false, true, true); return 0;
   }
   KJ_REQUIRE(argc == 1);
+  controlProbeReuse();
   evictedRegistration(false); evictedRegistration(true);
+  evictedRegistration(false, RegistrationUse::LOAD_ONLY);
+  evictedRegistration(true, RegistrationUse::LOAD_ONLY);
+  evictedRegistration(false, RegistrationUse::ALSO_APPLICATION);
   ownerCaches(1); ownerCaches(2); ownerCaches(4); ownerCacheBudget();
   runGrant(1, false); runGrant(2, false, true); runGrant(3, true);
   runGrant(1, false, false, false, true); runGrant(2, false, true, false, true);

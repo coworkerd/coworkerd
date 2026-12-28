@@ -700,8 +700,14 @@ kj::Promise<ServerCore::LoadProbe> ServerCore::loadProbe(const VersionDefinition
     // Only the native pre-execution receipt proves a capacity refusal. A
     // generic transport exception (including OVERLOADED) is not proof.
     probe.capacityRejected = process->preExecutionRefusal == coworkerd::PreExecutionRefusal::CAPACITY;
+    // A confirmed registration refusal before the first Open has no
+    // execution to wait for. A lost reply or an earlier submission is not
+    // sufficient evidence, even when the transport reports the same error.
+    if (!probe.timedOut && !process->dispatched &&
+        process->preExecutionRefusal == coworkerd::PreExecutionRefusal::UNAVAILABLE)
+      probe.notSent = "load check registration unavailable";
   }
-  if (!probe.failure.empty() && !probe.timedOut && !probe.capacityRejected) {
+  if (!probe.failure.empty() && !probe.timedOut && !probe.capacityRejected && probe.notSent.empty()) {
     // The connection to workerd failed: let the pool observe the exit (it reads the culprit then), bounded.
     std::string ended;
     try { co_await timer.timeoutAfter(1000 * kj::MILLISECONDS, process->onExit()); }
