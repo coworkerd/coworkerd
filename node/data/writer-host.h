@@ -106,6 +106,11 @@ public:
   kj::Promise<void> quiesce(std::shared_ptr<const TermRecord>, std::string partner);
   kj::Promise<void> answerWaiting(std::shared_ptr<const TermRecord>);
   kj::Promise<uint64_t> drain(Opening, bool continuing, std::function<void(Opening)> retireSockets);
+  // What a former term of this owner leaves of a database that is still open
+  // in its process. `home`: the term under which the shard was opened.
+  // `channel`: only from this process.
+  std::shared_ptr<const CarriedDatabase> carried(const Database&, Term home,
+      const std::optional<std::string>& channel) const;
   void closePreserved(const TermRecord&);
   bool charged(const std::string& id) const { return registrations.contains(id); }
   kj::Promise<void> releaseDeleted(SessionStart start, std::string id, std::shared_ptr<NodeUploadBudget> uploads);

@@ -1562,6 +1562,7 @@ void pendingSmallLog(kj::WaitScope& wait) {
     };
     rejects([&] { f.uploader.upload({db, first}, {}).wait(wait); });
     KJ_REQUIRE(puts.size() == 1 && store.objects.empty() && !f.source.uploadedThrough);
+    KJ_REQUIRE(std::holds_alternative<const char*>(f.uploader.selected()), "handed over an open question");
     h.add(term, 2, 'b', 2);
     f.source.now = policy.intervalMs;
     auto retry = [&] { f.uploader.tick(4096, 2, f.source.now).wait(wait); };
@@ -1582,6 +1583,7 @@ void pendingSmallLog(kj::WaitScope& wait) {
     KJ_REQUIRE(puts.size() == (late ? 2 : 3) && puts.back().first == second);
     KJ_REQUIRE(puts.front().first == first && (late || puts[0] == puts[1]));
     KJ_REQUIRE(f.source.hints.size() == 1 && f.source.uploadedThrough == 2 && f.read().through == 2);
+    KJ_REQUIRE(std::get<Uploader::Selected>(f.uploader.selected()).plan.through == 2);
   }
 
   Fixture f;
@@ -2888,6 +2890,67 @@ void latePartnerPut(kj::WaitScope& wait) {
   }
 }
 
+// An owner hands its state to its next term again and again, through merges,
+// snapshots and deletions. What it hands over is what a reader of the bucket
+// would choose, and the next one goes on from there without a listing.
+void handedOver(kj::WaitScope& wait) {
+  for (bool partner : {false, true}) {
+    auto p = policy;
+    p.mergeCount = 3;
+    p.snapshotFloorBytes = 1;
+    p.retentionMs = 0;
+    Fixture f(p);
+    auto& source = f.source;
+    auto& store = f.store;
+    auto* now = &f.uploader;
+    std::unique_ptr<Uploader> next;
+    unsigned moves = 0, merged = 0, snapshots = 0, listings = 0;
+    for (uint64_t n = 1; n <= 60; ++n) {
+      source.history.add(term, 1, char(n), 1);
+      source.now += policy.intervalMs;
+      // Small enough for a snapshot now and then, else its logs are merged.
+      const uint64_t bytes = n % 15 ? 256 * MiB : 1;
+      now->tick(bytes, n, source.now, Uploader::Trigger::INTERVAL).wait(wait);
+      if (n % 7 == 0) {
+        source.now += policy.idleMs;
+        now->tick(bytes, n, 0, Uploader::Trigger::CLEANUP).wait(wait);
+      }
+      if (partner && n == 20) {
+        // A partner uploads what it holds. Nobody tells the owner.
+        auto& h = source.history;
+        File late{File::SMALL_LOG, n - 1, n, term};
+        KJ_REQUIRE(store.createSmallLog({db, late}, f.codec.files.encode({91, 17, pageSize, 1, late.start, late.end,
+            h.commits[late.start - 1].preChecksum, h.commits[late.end - 1].payload.unixMs},
+            h.commits[late.end - 1].postChecksum,
+            [&](const ltx::Page& emit) { emit(1, h.states[late.end].at(1)); })).wait(wait).created);
+      }
+      auto state = now->selected();
+      auto files = std::get_if<Uploader::Selected>(&state);
+      KJ_REQUIRE(files, "nothing to hand over after a complete pass", n, std::get<const char*>(state));
+      auto& plan = files->plan;
+      source.history.check(plan, [&](const File& file) -> const Image& { return f.image(file); });
+      KJ_REQUIRE(plan.through == n);
+      for (auto& item : files->logs) KJ_REQUIRE(store.objects.contains(item.key), item.key.c_str());
+      if (!partner) {
+        auto read = f.read();
+        KJ_REQUIRE(plan.snapshot == read.snapshot && plan.logs == read.logs, "another choice than the bucket's", n);
+      }
+      merged += std::ranges::any_of(plan.logs, [](auto& file) { return file.kind == File::MERGED_LOG; });
+      snapshots += plan.snapshot.has_value();
+      if (n % 3) continue;
+      auto before = store.lists;
+      auto successor = std::make_unique<Uploader>(db, term, p, store, source, f.codec, f.rules, f.sums);
+      successor->firstOpen(files->logs, plan);
+      if (!files->sweep) successor->swept();
+      next = std::move(successor);
+      now = next.get();
+      ++moves;
+      listings += store.lists - before;
+    }
+    KJ_REQUIRE(moves == 20 && !listings && merged && snapshots && f.read().through == 60, moves, merged, snapshots);
+  }
+}
+
 void idleAfterPruning(kj::WaitScope& wait) {
   for (auto [start, lost] : {std::pair{1u, false}, {1u, true}, {11u, false}}) {
     Fixture f;
@@ -2923,6 +2986,7 @@ void idleAfterPruning(kj::WaitScope& wait) {
     if (lost) {
       rejects([&] { f.uploader.tick(4096, selected.through, 0).wait(wait); });
       KJ_REQUIRE(!store.objects.contains(name(late)) && !store.reads && !store.begins);
+      KJ_REQUIRE(std::holds_alternative<const char*>(f.uploader.selected()), "handed over an open deletion");
     }
     f.uploader.tick(4096, selected.through, 0).wait(wait);
     // Idleness merges small logs only. Two merged logs below the count
@@ -4144,6 +4208,7 @@ void histories(kj::WaitScope& wait) {
     KJ_REQUIRE(!pending.poll(wait));
     rejects([&] { f.uploader.upload({db, {File::SNAPSHOT, 1, 4, term}}, {}).wait(wait); });
     KJ_REQUIRE(f.source.snapshots == 1);
+    KJ_REQUIRE(std::holds_alternative<const char*>(f.uploader.selected()), "handed over a running snapshot");
     bool written = false, swept = false, earlyPartner = false;
     f.store.changed = [&] { f.read(); };
     bool sawPartner = false;
@@ -4278,6 +4343,7 @@ int main() {
   latestStart(io.waitScope, File::MERGED_LOG);
   competingThresholds(io.waitScope);
   latePartnerPut(io.waitScope);
+  handedOver(io.waitScope);
   idleAfterPruning(io.waitScope);
   selectedSmallLogs(io.waitScope);
   logCountWithoutSnapshot(io.waitScope);

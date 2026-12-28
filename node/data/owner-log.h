@@ -58,6 +58,10 @@ struct RecoveredDatabase {
   // shard uploads the preserved prefix before opening that term (§6.1).
   // After a registry conflict, the losing binding needs a fresh number.
   std::optional<Term> lastDiscardedTerm = std::nullopt;
+  // The page checksums come from this owner's log of an earlier term, which
+  // kept them itself, commit by commit. Nobody else can have written since,
+  // so no page is read again.
+  bool sidecarKept = false;
 };
 
 // The owner log implements this account. Inject one per node into every

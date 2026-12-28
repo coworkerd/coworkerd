@@ -98,6 +98,12 @@ ltx::Sidecar recover(const RecoveredDatabase& db, Term term, ltx::Sidecar cache,
     return {db.pageSize, {}};
   }
   if (db.through == 0) throw std::invalid_argument("non-empty database without a commit");
+  if (db.sidecarKept) {
+    if (cache.pageSize != db.pageSize || cache.checksums.size() != db.pageCount ||
+        sums.databaseChecksum(db.pageSize, cache.checksums) != db.checksum)
+      throw std::runtime_error("wrong checksum of a kept database");
+    return cache;
+  }
 
   // The aggregate is an XOR. Swapping two cached entries preserves it
   // but corrupts a subsequent overwrite. The sidecar has no authenticated

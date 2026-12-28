@@ -948,6 +948,15 @@ void ProcessWriters::cancelInstall(const WriterRoute& route, Continuation state)
   slot.preserved = std::move(state);
 }
 
+std::shared_ptr<void> ProcessWriters::keptLedger(const std::string& objectName, const Database& db) const {
+  const auto prefix = objectName + "/";
+  for (auto it = routes.lower_bound(prefix); it != routes.end() && it->first.starts_with(prefix); ++it) {
+    auto& slot = *it->second;
+    if (slot.preserved && slot.database() == db && canContinue(slot.route)) return slot.preserved->ledger;
+  }
+  return nullptr;
+}
+
 const ProcessWriters::Continuation* ProcessWriters::preserved(const WriterRoute& route) {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   if (it == routes.end() || !it->second->preserved) return nullptr;
