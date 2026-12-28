@@ -1043,9 +1043,9 @@ private:
         if (control->waits) control->waits->observeChain(shard, data::ShardWaitTracker::Chain::EXHAUSTED);
         co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "exhausted shard");
       }
-      auto policy = data::quorum(ordered.size(), inputs.policy.partners, inputs.policy.confirmations);
-      proposal = {shard, previous + 1, self, instance, termNonce(),
-          data::choosePartners(ordered, self.nodeId, {}, policy.partners), policy.confirmations};
+      auto fresh = data::freshPartners(ordered, snapshot.draining, self.nodeId,
+          inputs.policy.partners, inputs.policy.confirmations);
+      proposal = {shard, previous + 1, self, instance, termNonce(), std::move(fresh.ids), fresh.confirmations};
     }
     claim.begin(proposal);
     if (originalOwner) {
@@ -1062,7 +1062,7 @@ private:
       KJ_REQUIRE(directory->boundNodeId() == self.nodeId && directory->recorded(*originalOwner) &&
           directory->recorded(current) && live() && grant->live(), "unverified partnered return");
     }
-    claim.selection = std::move(ordered);
+    claim.selection = std::move(snapshot);
     claim.sending = [this, key, original, originalOwner, proof = claim.candidate](
         const data::TermRecord& proposal, bool sending) {
       KJ_REQUIRE(!original.expired(), "obsolete selection");
