@@ -35,6 +35,7 @@ struct OpenedShard;
 struct DataState;
 struct RouteInputs;
 struct WriterOpening;
+struct CarriedDatabase;
 class DepartureSession;
 struct DepartureInventory;
 struct TermRecord;

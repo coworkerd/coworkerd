@@ -69,7 +69,8 @@ public:
       std::function<void()> beforeProposal = {},
       kj::Own<kj::PromiseFulfiller<void>> attached = {}, Reports reports = {});
   // O2 retains a verified, idle SQLite attachment across an unbroken
-  // change of partners. The old ledger stays pinned but cannot admit.
+  // change of partners, and the file of a database that is closed. The
+  // old ledger stays pinned but cannot admit.
   bool canContinue(const WriterRoute&) const;
   struct Continuation {
     std::shared_ptr<void> ledger;
@@ -78,10 +79,15 @@ public:
     std::shared_ptr<WriterHome> home = {};
   };
   void preserve(const WriterRoute&, Continuation);
-  const Continuation* preserved(const WriterRoute&);
+  // Null also for a closed database. Its file stays for registerWriter()
+  // if `file`, and is given up otherwise.
+  const Continuation* preserved(const WriterRoute&, bool file);
+  // The former ledger of a database that can go on here, or null.
+  std::shared_ptr<void> keptLedger(const std::string& objectName, const Database&) const;
   void cancelInstall(const WriterRoute&, Continuation);
   // Retained SQLite opens remain visible to maintenance even when
-  // there is no dispatchable stream between two terms.
+  // there is no dispatchable stream between two terms. None of these
+  // databases goes on, whether it is closed already or only now.
   bool closePreserved(const std::function<bool(const TermRecord&)>& matches);
   void discardUnused(const WriterRoute& route);
 

@@ -195,10 +195,13 @@ public:
   kj::Promise<void> stage(std::function<void()> work) override;
   Dispose disposeScratch() const override;
   bool ready() const { return prefixInBucket(db, term, through); }
+  const FileEnds& fileEnds() const { return ends; }
   // A successful PUT can still be waiting for its local coverage sync.
   bool settledAt(uint64_t last) const {
-    return !saving && pending.empty() && through == last && ready();
+    return atRest(last) && ready();
   }
+  // The same after the term has ended, when nobody may publish any more.
+  bool atRest(uint64_t last) const { return !saving && pending.empty() && through == last; }
   // An idle reopened facet has no flush to initiate this verification.
   kj::Promise<bool> ensureReady() {
     if (name && cutAnswered(db, term) && !registered()) co_await io.ensureFacet(db, term);

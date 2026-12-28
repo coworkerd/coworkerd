@@ -243,6 +243,8 @@ private:
   kj::Promise<void> quiesceWriters(std::shared_ptr<const data::TermRecord>, std::string partner = {});
   kj::Promise<void> answerWaiting(std::shared_ptr<const data::TermRecord>);
   kj::Promise<uint64_t> drainWriter(std::shared_ptr<const data::WriterOpening>, bool continuing = false);
+  kj::Promise<std::shared_ptr<const data::CarriedDatabase>> carriedDatabase(data::Database, data::Term home,
+      std::optional<std::string> channel = {});
   void closePreserved(std::shared_ptr<const data::TermRecord>);
   void forgetWriter(std::shared_ptr<const data::WriterOpening>);
   friend void data::bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, data::DataHooks);

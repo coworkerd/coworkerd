@@ -213,6 +213,9 @@ struct ProcessPin {
 struct RootRoute {
   std::shared_ptr<const WriterDispatch> target;
   ServingOpens::Open opening;
+  // Whether any of it came from what a former term knew of a database, not from
+  // the bucket. The installation can outlive this route.
+  std::shared_ptr<bool> usedKept = std::make_shared<bool>(false);
 };
 
 struct OpenedShard {
@@ -238,6 +241,8 @@ struct OpenedShard {
 
   std::map<OpeningKey, std::shared_ptr<ProcessPin>> writers;
   bool mayHavePreserved = false;
+  // Objects whose kept state did not lead to an opening. They read the bucket.
+  std::set<std::string> readAgain;
   void release(DurableLogPort& port) {
     stopOwners();
     for (auto& [_, pin]: writers) pin->owner.reset();
@@ -647,9 +652,14 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
         : installRoot(node, held, db, held->term, spec, std::move(previous), *route);
     auto work = installing.then(
         [held, key, term = held->term] {
+      held->readAgain.erase(key.first);
       if (held->term == term) held->failures.succeeded(key.first);
     }).catch_(
-        [held, db, term = held->term, node, tenant = selected.tenant](kj::Exception&& error) {
+        [held, db, term = held->term, node, tenant = selected.tenant, kept = route->usedKept](kj::Exception&& error) {
+      if (*kept) {
+        held->readAgain.insert(db.object.objectId);
+        return kj::Promise<void>(kj::mv(error));
+      }
       KJ_LOG(ERROR, "database installation failed", held->winner.shard.number, term,
           db.object.objectId.c_str(), error);
       // An unchanged binding can be reselected immediately after a catalog refresh.
@@ -668,6 +678,10 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
       [] { return true; }, [](kj::Exception&&) { return false; });
   if (!installed) {
     if (!node->serving->current(processId, generation)) co_return unavailable();
+    if (*route->usedKept) {
+      failed.notReady = true;
+      co_return failed;
+    }
     failed.notReady = co_await refreshedOpening(node->tenants, node->dispatch, selected,
         held->winner.shard, held->term, {target.namespaceId, target.objectId});
     co_return failed;
@@ -1236,6 +1250,15 @@ kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> pare
   KJ_REQUIRE(current(), "lost facet parent during first open");
 }
 
+kj::Promise<std::shared_ptr<const CarriedDatabase>> NodeGrant::carried(
+    std::shared_ptr<OpenedShard> held, Database db, std::optional<std::string> channel) const {
+  if (!held->mayHavePreserved || !held->cuts.answeredCut(db) || held->readAgain.contains(db.object.objectId))
+    co_return nullptr;
+  auto kept = co_await node->port.carriedDatabase(db, held->home, std::move(channel));
+  if (kept && held->cuts.answeredCut(db) != kept->cut) kept.reset();
+  co_return kept;
+}
+
 kj::Promise<DatabaseSize> NodeGrant::measureSibling(
     std::shared_ptr<const WriterOpening> root, Database db) {
   auto held = node->openings.at({shard.namespaceId, shard.number});
@@ -1254,9 +1277,16 @@ kj::Promise<DatabaseSize> NodeGrant::measureSibling(
     if (held->cuts.answeredCut(db) == cut && size.database == db && size.term == root->term())
       co_return size;
   }
-  auto size = co_await measureSize(db, root->term(), [held](const Database& other) {
-    return std::make_shared<FirstRoot>(held, other);
-  }, 4096, allowed);
+  DatabaseSize size;
+  if (auto kept = co_await carried(held, db)) {
+    auto& end = kept->image->recovered.database;
+    size = {db, root->term(), kept->cut.start, end.through, end.pageSize, end.pageCount,
+        uint64_t(end.pageSize) * end.pageCount};
+  } else {
+    size = co_await measureSize(db, root->term(), [held](const Database& other) {
+      return std::make_shared<FirstRoot>(held, other);
+    }, 4096, allowed);
+  }
   auto cut = held->cuts.answeredCut(db);
   KJ_REQUIRE(allowed() && cold() && cut && cut->start == size.answeredCut, "changed cold sibling");
   pin->cold.insert_or_assign(db.number, std::make_pair(*cut, size));
@@ -1483,10 +1513,27 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     KJ_REQUIRE(admitted() && held->cuts.answeredCut(db) == measured.cut, "lost cold measurement");
     co_return measured;
   }
-  auto position = co_await data::openDatabase(store, privateImage, db, term, Handoff::SAME_PROCESS,
-      bucketReadRules(), ltx::codec(), [&](auto logs, const ReadPlan& plan) {
-    privateImage.install(logs, plan);
-  });
+  // The process of this request may still have the database from an earlier
+  // term of this owner. Otherwise the bucket supplies everything.
+  std::shared_ptr<const CarriedDatabase> kept;
+  if (request.process && !recoverEarlier && !restore) {
+    auto& process = *request.process;
+    kept = co_await carried(held, db, process.processId + "-" + std::to_string(process.generation));
+    KJ_REQUIRE(admitted(), "lost database before opening it again");
+  }
+  LocalPosition position;
+  if (kept) {
+    if (auto active = route.lock()) *active->usedKept = true;
+    position = privateImage.adopt(*kept);
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+    if (test::keptAdopted) co_await test::keptAdopted(db);
+#endif
+  } else {
+    position = co_await data::openDatabase(store, privateImage, db, term, Handoff::SAME_PROCESS,
+        bucketReadRules(), ltx::codec(), [&](auto logs, const ReadPlan& plan) {
+      privateImage.install(logs, plan);
+    });
+  }
   auto staged = privateImage.result(position);
   auto cut = held->cuts.answeredCut(db);
   KJ_REQUIRE(cut.has_value() && admitted(), "missing opening cut");

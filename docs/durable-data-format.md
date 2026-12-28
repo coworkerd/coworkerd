@@ -718,7 +718,22 @@ rebinding an idle root on the same process connection. Check the owner,
 instance, bucket, database, cut, final position and image checksum again.
 Keep the open id, WAL check state, request sequence and code version. Do not
 replace a live SQLite file. Pending grants, unconfirmed writes, a code
-drain or a socket handoff require ordered retirement. Attached facets are
+drain or a socket handoff require ordered retirement. The stream of the old term
+hands on what it knows: the final position, the checksum of every page, the
+files that it goes by and their endpoints. That is what an opening would read
+back, and nobody but this owner has written since. So the bucket is not read.
+Files that partners have uploaded meanwhile are found by the next listing, as
+within one term. If the store owes an answer to an upload or a deletion or if a
+compaction runs, open the database from the bucket like any other.
+
+This holds as well for a database that the same process has closed, if the next
+request of the same term could open its file again (Local database cache). The
+file stays, and the first request of the new term opens it in that way, with
+every page checked. Its facets do the same, each when it is used. What was kept
+belongs to this one ownership of the shard. Drop it when the shard is released
+or lost, when another process opens the object and when the process ends.
+
+Attached facets of an open root are
 verified again after the root, parents first. If one of them cannot
 continue, the whole tree retires.
 
@@ -1577,8 +1592,8 @@ written to it for this, and no upload has to finish first. When the kernel folds
 it asks the node before, and the node takes note.
 
 The owner reads the database from the bucket again when it has no such knowledge or may not trust it: after it has taken the
-shard over, after a change of partners, after a restart of the node, when the durable process ended, and when a write is
-unconfirmed. Nothing on the disk says how far a file goes, and a node never looks there for an answer.
+shard over, after a restart of the node, when the durable process ended, and when a write is unconfirmed. A change of
+partners is no such reason (6.1). Nothing on the disk says how far a file goes, and a node never looks there for an answer.
 
 An object closes with its facets. The next request opens the object's own file, and each facet opens its file when it is
 used. If one of these databases must be read from the bucket again, the whole object is. The owner reads the names of the
