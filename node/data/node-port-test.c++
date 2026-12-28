@@ -4068,11 +4068,11 @@ void nodePortTest(std::string_view mode) {
       } else if (renewed) {
         // Keep a partner in the placement but only this node eligible to serve.
         auto peer = routeProbe.peer;
-        auto draining = memberRecordJson({peer.nodeId, "127.0.0.1:4567", "draining", "other",
+        auto noAddress = memberRecordJson({peer.nodeId, "", "active", "other",
             peer.nodeEpoch, 1, 1, 1, 0, INTER_NODE_GENERATION});
         for (auto path: {memberRegistrationKey(peer.nodeId, peer.nodeEpoch),
-            memberHeartbeatKey(peer.nodeId, peer.nodeEpoch), memberDrainKey(peer.nodeId, peer.nodeEpoch)})
-          KJ_REQUIRE(objects.createOnce(path, draining).wait(wait).created);
+            memberHeartbeatKey(peer.nodeId, peer.nodeEpoch)})
+          KJ_REQUIRE(objects.createOnce(path, noAddress).wait(wait).created);
         auto old = local();
         waitForRead();
         KJ_REQUIRE(!old.poll(wait) && !shards.heldCount());
@@ -4098,6 +4098,17 @@ void nodePortTest(std::string_view mode) {
         KJ_REQUIRE(!joined.poll(wait) && shards.json().find("\"waits\":1,") != std::string::npos);
         fresh.gate.fulfiller->fulfill();
         KJ_REQUIRE(kj::mv(replacement).wait(wait).nodeEpoch == 2 && kj::mv(joined).wait(wait).nodeEpoch == 2);
+        // Once it is leaving, nobody waits for its answers in a new term.
+        auto partners = [&](uint32_t shard) {
+          auto opened = decodeTerm(objects.get(key(TermKey{{scope.namespaceId, shard}, 1, TermKey::TERM}))
+              .wait(wait).bytes, expected.format);
+          KJ_REQUIRE(opened.has_value() && opened->confirmations == opened->partners.size());
+          return opened->partners;
+        };
+        KJ_REQUIRE(objects.createOnce(memberDrainKey(peer.nodeId, peer.nodeEpoch), noAddress).wait(wait).created);
+        KJ_REQUIRE(shards.route(scope.namespaceId, scope.number + 1).wait(wait).kind == ShardRoute::Kind::LOCAL);
+        KJ_REQUIRE(partners(scope.number) == std::vector<std::string>{peer.nodeId} &&
+            partners(scope.number + 1).empty(), "a leaving member is the only partner");
       } else if (scenario.starts_with("selection-doubt-")) {
         // The lease ran out and a heartbeat still decides. The node may not open a term, nor end another node's.
         leaseAheadMs = 60000;
@@ -4176,7 +4187,7 @@ void nodePortTest(std::string_view mode) {
       auto until = timer.now() + 2 * kj::SECONDS;
       while (!shards.heldShardEpoch(scope.namespaceId, scope.number) && timer.now() < until)
         timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
-      KJ_REQUIRE(shards.heldCount() == (progress ? 2 : 1) &&
+      KJ_REQUIRE(shards.heldCount() == (progress || renewed ? 2 : 1) &&
           shards.heldShardEpoch(scope.namespaceId, scope.number) == number);
       auto reader = shards.dataGrant(scope).wait(wait);
       auto store = reader->terms({});
@@ -4704,7 +4715,9 @@ void nodePortTest(std::string_view mode) {
     // forbids forwarding. Only a second full read may select a successor.
     Shard rolling{scope.namespaceId, scope.number + 2};
     const auto peer = routeProbe.peer;
-    auto info = memberRecordJson({peer.nodeId, "127.0.0.1:4567", "active", "other",
+    // It leaves, hands the shard over and stays present. Then it can be a
+    // partner, but not take a shard: the bucket has no address of it.
+    auto info = memberRecordJson({peer.nodeId, "", "active", "other",
         peer.nodeEpoch, 1, 1, 1, 0, INTER_NODE_GENERATION});
     membership.members[peer.nodeId] = {peer.nodeId, "127.0.0.1:4567", "8", 1, "active", 0, 0, 1,
         "other", 0, INTER_NODE_GENERATION};
@@ -4743,6 +4756,7 @@ void nodePortTest(std::string_view mode) {
       auto mark = encodeEnd({rolling, 1, peer, EndMark::RELEASED}, expected.format);
       auto put = co_await objects.createOnce(key(TermKey{rolling, 1, TermKey::END}), mark);
       KJ_REQUIRE(put.created);
+      co_await objects.remove(memberDrainKey(peer.nodeId, peer.nodeEpoch));
     };
     auto routed = shards.route(rolling.namespaceId, rolling.number).wait(wait);
     KJ_REQUIRE(routeProbe.scans >= firstScan + 2 && routed.kind == ShardRoute::Kind::LOCAL &&

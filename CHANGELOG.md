@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.14 (2026-12-29)
+
+Upgrade from 0.7.4 to 0.7.13, one node at a time. The bucket does not change. You can go back to 0.7.13. See the
+[0.7.14 release notes](docs/releases/0.7.14.md).
+
+- After a node had stopped without notice, a small database that was written just before could stay closed on that node, with
+  `cannot install the selected database`. 0.7.13 had made this common. No confirmed write was lost.
+  [#1189](https://github.com/coworkerd/coworkerd/pull/1189)
+
 ## 0.7.13 (2026-12-28)
 
 Upgrade from 0.7.4 to 0.7.12, one node at a time. The format of the bucket does not change. You can go back to 0.7.12. See the

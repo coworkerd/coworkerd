@@ -116,6 +116,16 @@ struct Connection {
 std::vector<std::string> choosePartners(std::span<const Member> bucketMembersInShardOrder,
     std::string_view owner, std::span<const Connection>, uint32_t count);
 
+// For the first term of a new owner. `members` are all in shard order, also
+// those that are leaving. These come last. If the others cannot give the
+// confirmations without them, the term is proposed as if they had left.
+struct FreshPartners {
+  std::vector<std::string> ids;
+  uint32_t confirmations;
+};
+FreshPartners freshPartners(std::span<const Member> members, std::span<const Member> leaving,
+    std::string_view owner, std::optional<uint32_t> partners = {}, std::optional<uint32_t> confirmations = {});
+
 // First member after the lost owner in shard order, wrapping once to the
 // owner itself when no other member is present. A protected restart
 // still counts as present. A retired node is never a member.
@@ -346,7 +356,7 @@ PartnerGrowth checkPartnerGrowth(const TermStore&, const OwnerDrain&, const Term
 // precede the create. A visible winner still needs its locator to serve.
 kj::Promise<Takeover> takeOver(TermStore&, TermPartners&, TermRecord next,
     std::vector<Member> bucketMembers, DatabaseSink markDue,
-    std::optional<uint64_t> uploadedSoleTerm = {}, PartnerPolicy policy = {});
+    std::optional<uint64_t> uploadedSoleTerm = {}, PartnerPolicy policy = {}, std::vector<Member> leaving = {});
 // Stop confirmations, finish uploads, write continued, then old+1.
 // Losing either create means the owner steps back.
 // After its reads the plan may no longer ask for this proposal, for

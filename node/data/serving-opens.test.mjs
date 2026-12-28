@@ -285,7 +285,7 @@ try {
       }
       const chain = [...objects.keys()].filter(k => k.includes('/terms/'));
       const expected = scenario.endsWith('-2') ? ['00000001', '00000001.end', '00000002'] : ['00000001'];
-      const shards = scenario === 'selection-progress-2' ? [3, 4] : [3];
+      const shards = ['selection-progress-2', 'selection-registration-1'].includes(scenario) ? [3, 4] : [3];
       assert.equal(chain.length, expected.length * shards.length);
       for (const n of shards) {
         assert.deepEqual(chain.filter(k => k.includes('/shards/' + n + '/')).map(k => k.split('/').at(-1)), expected);

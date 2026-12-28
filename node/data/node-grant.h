@@ -35,7 +35,7 @@ struct NodeClaim {
   std::function<bool(const TermRecord&)> dispatched = {};
   // A route's successor and partners must use the same complete view.
   // The term module repeats that read immediately before a fresh PUT.
-  std::optional<std::vector<Member>> selection = {};
+  std::optional<BucketMembers::Snapshot> selection = {};
   NamespaceRevocations::Proof candidate = {};
   void begin(const TermRecord& proposal) {
     KJ_REQUIRE(bool(revocations), "missing candidate registry");
@@ -258,12 +258,11 @@ private:
     KJ_REQUIRE(canAcquire(proposal), "shard already held");
     bindLocator(checks, claim, proposal);
     auto store = terms(members.bind(shard, std::move(checks)));
-    std::vector<Member> view;
-    if (claim.selection) view = std::move(*claim.selection);
-    else view = co_await members.read(shard);
+    if (!claim.selection) claim.selection = co_await members.routingView(shard);
+    auto view = std::move(*claim.selection);
     node->beginTakeover(local);
-    auto result = co_await takeOver(store, partners, proposal, std::move(view),
-        std::move(markDue), uploadedSoleTerm, policy);
+    auto result = co_await takeOver(store, partners, proposal, std::move(view.participants),
+        std::move(markDue), uploadedSoleTerm, policy, std::move(view.draining));
     if (result.status == Takeover::OPEN) {
       auto current = [&] { return !store.fenced(proposal); };
       if (!co_await adopt(proposal.number, claim.candidate, current,

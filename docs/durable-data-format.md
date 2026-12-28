@@ -1,6 +1,6 @@
 # Durable Object data in the bucket: the 0.7 format
 
-**Status: 0.7.2 to 0.7.13.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
+**Status: 0.7.2 to 0.7.14.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
 covers both desired state and Durable Object data. Start with a fresh bucket
 and fresh node directories. These versions refuse format 1. Later changes follow section 9.
 
@@ -112,7 +112,7 @@ the selected database (section 10).
    request remains unexcluded, the successor completes deletion by step 1 under
    **its own** term instead of opening the facet.
 3. Once the owner sends its cut it keeps that choice through retries (6.5). The cut excludes even an older request that arrives after the listing. A request whose writer passed step 1's term check was already visible before a successor took over. That successor therefore sees the request or the permanent mark. Neither eviction nor a change of partners reopens a number with an unresolved deletion.
-4. The permanent mark always wins. Cleanup removes everything under that number's database prefix, including the prefix object itself and late arrivals on later passes. No release up to 0.7.13 runs this cleanup ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)). It leaves the registry and permanent mark in place. Using the same parent and name again starts an empty database with a fresh, higher number.
+4. The permanent mark always wins. Cleanup removes everything under that number's database prefix, including the prefix object itself and late arrivals on later passes. No release up to 0.7.14 runs this cleanup ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)). It leaves the registry and permanent mark in place. Using the same parent and name again starts an empty database with a fresh, higher number.
    Only after confirming `.deleted` for that exact number may the current owner
    remove a deletion request. Check the term and lease under section 5 and
    remove only exact names for that number from the current or earlier terms.
@@ -199,7 +199,7 @@ A disconnect after dispatch leaves the winning term's list and count intact.
   would make an otherwise identical repeat conflict.
 - The owner sends it to the shard's partner nodes. The record carries the term, the commit number, the commit's wall-clock time and the database checksum before and after it.
 - A partner writes the record to a file and answers. It does not wait for the disk. One thread of each node writes everything back behind the answers, one round after another for as long as there is something. The answer is cumulative: "I hold everything up to this number". When enough partners have answered, the commit is confirmed and the request is answered. A partner has a position for each database in a term: the number up to which it holds the records or was told that they are in the bucket. It takes a record only when it is the next one after that position, or when it lies beyond it and says that everything of the database before it is in the bucket. A database's first record in a term says so, and a later one does when the owner knows every commit before it to be uploaded; the partner then counts everything before such a record as uploaded. A repeat at or below the position never advances it (4.3). Any other record the partner does not keep: it says where it stands, and the owner sends from there, also if the partner once held more. So what a partner has still to upload of a database in a term has no gaps, and what lies before it was in the bucket when it was sent.
-- **What a loss of power can take.** A confirmed write is in files on the owner and on the partners that answered, and no process has to stay alive for them. It is lost if the machines that hold it lose their power at nearly the same time, before the disk of one of them has it. That is the last moment of writing: as long as one round of the thread that writes back, which grows with the load of the disk. Each database is written back by itself, so of a request that wrote to an object and its facets a part can remain. It is also lost if the partners that answered lose their power right after their answers and the owner is gone before it has sent the record again or uploaded it. If only some of them lost it, a successor can still find it with another one: once it has enough answers it waits for the rest for up to `confirmTimeoutMs`, 5 seconds by default (6.3). A partner that cannot be reached or takes longer is left out. A machine that comes back ends each stream before the first record that is missing or unusable, and says so when it is asked. A term without partners keeps the only copy: there the owner flushes the record and its directory before it confirms.
+- **What a loss of power can take.** A confirmed write is in files on the owner and on the partners that answered, and no process has to stay alive for them. It is lost if the machines that hold it lose their power at nearly the same time, before the disk of one of them has it. That is the last moment of writing: as long as one round of the thread that writes back, which grows with the load of the disk. Each database is written back by itself, so of a request that wrote to an object and its facets a part can remain. It is also lost if the partners that answered lose their power right after their answers and the owner is gone before it has sent the record again or uploaded it. If only some of them lost it, a successor can still find it with another one: once it has enough answers it waits for the rest for up to `confirmTimeoutMs`, 5 seconds by default (6.3). A partner that cannot be reached or takes longer is left out. A machine that comes back ends each stream before the first record that is missing or unusable, and says so when it is asked. A term without partners keeps the only copy: there the owner flushes the record and its directory before it confirms. Records that wait for the disk at the same time, of any databases, share one flush: all their files, then the directory once, then the answers. Nobody waits for others to come. If that flush fails, none of them is confirmed.
 - The number of partners follows the size of the cluster: none for 1 node, 1 for 2, 2 for 3, 3 for 4 and more; it can be configured higher. The owner waits for the answers of half the partners, rounded up: 2 of 3, 1 of 1 or 2; without partners the owner waits for its own flush, a contiguous recoverable prefix through that commit and the facet checks below. A later flush that finishes first cannot confirm across a missing predecessor, even on the original write path.
 - These figures are defaults. In 0.7.0 the confirmation floor applies only to fresh proposals. The partner count is limited by the eligible set. With P selected partners the default and minimum are both ⌈P/2⌉. An independent override must be between that minimum and the number selected, inclusive. With no partners only zero is valid. If the override falls outside this range, refuse the fresh proposal before stopping confirmations, draining the old term or creating a new one. Never adjust the override silently. If fewer partners remain than the explicit count requires, writes that need a new term wait for repair or reconfiguration. Readers always use the count recorded in the term file, even when it is below that minimum. The term file fixes both the partner list and the count. Changing either requires a new term (6.1).
 - If the answer to a term create is lost, read back the exact proposal including its nonce.
@@ -532,7 +532,7 @@ database is still opening is not followed by a listing. If the database is close
 before that merge, the files stay until it is used again.
 
 Namespace deletion (section 10) removes a whole directory. Explicit facet
-deletion (section 2.1) should, but does not up to 0.7.12: the
+deletion (section 2.1) should, but does not up to 0.7.14: the
 facet's files stay until its namespace is deleted
 ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)).
 
@@ -799,10 +799,17 @@ shard that nobody uses (section 11). Others forward once. A forwarded request
 reaching a node that does not select itself gets `409 DO_SHARD_EPOCH_MISMATCH`. Concurrent handovers can repeat the
 partner round. The conditional create decides who wins.
 
-Skip a member already draining when choosing a fresh partner for a slot.
-Take the next eligible member in shard order, limiting the count to the
-eligible set (4.1). With one slot and B before C, a drain of B known at
-dispatch gives the slot to eligible C. A drain first seen after dispatch
+When the same owner fills a slot, skip a member already draining and take the
+next eligible one in shard order, limiting the count to the eligible set (4.1).
+With one slot and B before C, a drain of B known at dispatch gives the slot to
+eligible C. A new owner proposes its first term from all present members (4.1).
+Members already draining come last there. While the others alone can give the
+confirmations, a draining one still fills a slot that would stay empty: it usually
+returns, and the term need not change then. If they cannot, count and choose as if
+the draining members had left. So with two nodes the term has no partner, and with
+three or four nodes the list is the one that it would be without the drain. Up to
+0.7.14 the first term could name a draining member as the only partner. Its
+writes then waited for a node that was gone. A drain first seen after dispatch
 leaves B on the winning list. Draining preserves existing roles, including
 retained partners, recorded votes and handover obligations.
 
