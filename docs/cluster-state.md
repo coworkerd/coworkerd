@@ -585,13 +585,13 @@ input. The node remembers up to 256 such file names across reopens. The
 skipped files still count for replay. Closing an owner stops the merge
 before the next input and discards the unfinished output.
 
-**0.7.3 to 0.7.10 remove no replaced file.** By default the owner neither checks nor logs which files it could remove
-([#1022](https://github.com/coworkerd/coworkerd/pull/1022)). After an open and after a publication it still
-lists the directory and plans the replay again. Allow space for the inputs, the merged logs and the snapshots
-([#987](https://github.com/coworkerd/coworkerd/issues/987)). Tests that need records of the candidates set
-`COWORKERD_RECORD_CLEANUP_FOR_TEST=1` when the node starts. Two cases with lowered thresholds on three nodes
-check a root, a facet and D1. [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
-checks merges on first open, after restart and after takeover, and that the original keys remain.
+**An owner removes the files that a merge or snapshot replaces**, in the listing it makes after publishing one
+([deleting](durable-data-format.md#5-deleting)). 0.7.3 to 0.7.10 remove none
+([#1022](https://github.com/coworkerd/coworkerd/pull/1022)). A later version removes what they left when it first
+opens the database. Each pass that found something logs `covered-files` with the number of files listed and removed.
+Two cases with lowered thresholds on three nodes check a root, a facet and D1, and keep replaced files for a day to
+inspect them. [`publication-merges`](../tests/cluster/faults/publication-merges.case.mjs)
+checks merges on first open, after restart and after takeover.
 [`publication-snapshots`](../tests/cluster/faults/publication-snapshots.case.mjs)
 checks that a successor opens the latest snapshot plus one log.
 Parts of abandoned multipart uploads [stay in the bucket](durable-data-format.md#8-file-contents) too.

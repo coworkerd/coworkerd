@@ -66,24 +66,15 @@ struct MultipartCandidates {
 
 // Background cleanup only. A writer still resolves its own uncertain PUT,
 // and an explicit facet deletion still removes its marked directory.
+// Unfinished multipart uploads are only recorded, and only by a test (#987).
 struct UploadCleanup {
   bool recordOnly = true;
-  // Only this open stream remembers completed reports. Eviction releases
-  // both sets. Reopening can report the same names once again.
-  struct Reports {
-    std::set<std::string> files;
-    std::set<std::pair<std::string, std::string>> uploads;  // file name and upload ID
-  } reported;
-  bool reportedFile(const File& file) const {
-    return recordOnly && !reported.files.empty() && reported.files.contains(fileName(file));
-  }
-
-  // Emit proofs incrementally for wide ranges. Only the final call (null
-  // witness) identifies a candidate that passed every check.
-  std::function<void(const FileKey&, const File*)> prune;
+  // Only this open stream remembers completed reports, as file name and
+  // upload ID. Reopening can report the same ones once again.
+  std::set<std::pair<std::string, std::string>> reported;
   std::function<void(const MultipartCandidate&)> expire;
-  // A record-only stream without reporters has no proof work.
-  bool enabled() const { return !recordOnly || prune || expire; }
+  // A record-only stream without a reporter has no proof work.
+  bool enabled() const { return !recordOnly || expire; }
 };
 
 class UploadSource {
@@ -139,6 +130,17 @@ public:
   // of namespace deletion. A missing term fails latest just like replacement.
   virtual bool leaseValid(Term) const = 0;
   virtual kj::Promise<bool> latest(Term) = 0;
+  // Covered files (§5). An owner of the live database hands them to one queue
+  // of the whole node, which removes them beside the work. Everybody else
+  // keeps them. remove() returns false if the queue is full, and
+  // removalsWaiting() says that another listing for more is of no use yet.
+  virtual bool removes() const { return false; }
+  // The same as latest(), or what the node knows while its lease holds beyond
+  // doubt. Asked after the listing that proves the files covered.
+  virtual kj::Promise<bool> owns(Term term) { return latest(term); }
+  virtual bool remove(const FileKey&) { return false; }
+  virtual bool removalsWaiting() const { return false; }
+  virtual void removedCovered(uint64_t listed, uint64_t removed, bool more) {}
   // Deliver exact coverage only on the store's answer under a live epoch,
   // including new contiguous files found by a completed snapshot listing.
   // A late completion cannot confirm commits for a replaced owner.
@@ -172,12 +174,6 @@ public:
   virtual ~UploadStore() = default;
   virtual kj::Promise<ObjectListingPage> list(Database, std::string continuation) = 0;
   virtual kj::Promise<std::optional<ListedObject>> probe(FileKey) = 0;  // HEAD for initial size and ETag
-  // Refresh missing or invalidated listing evidence even at zero retention.
-  // Use listPage(key, 1) and require exact key equality. Keep that page's
-  // store time and the listed modification time. Do not use HEAD for age.
-  // A prefix collision or missing clock cannot authorize deletion. Fail I/O
-  // errors and share a lookup among files covered by the same replacement.
-  virtual kj::Promise<std::optional<ListedObject>> replacement(FileKey) = 0;
   virtual kj::Promise<std::string> range(FileKey, uint64_t offset, uint64_t size, std::string etag) = 0;
   virtual kj::Promise<CreateResult> createSmallLog(FileKey, std::string bytes) = 0;
   virtual kj::Promise<std::string> begin(FileKey) = 0;
@@ -186,9 +182,6 @@ public:
   virtual kj::Promise<bool> abort(FileKey, std::string id) = 0;  // false only for NoSuchUpload
   virtual kj::Promise<MultipartCandidates> multipart(Database, std::string keyMarker,
       std::string uploadIdMarker) = 0;
-  // Check the hypothetical survivors without reserving a DELETE.
-  virtual void previewRemoval(const File&) {}
-  virtual kj::Promise<void> remove(FileKey) = 0;
 
   // A request is scoped to one numbered facet and one term (§2.1).
   // Create only if absent, with the same format-only body as the mark.
@@ -280,14 +273,14 @@ public:
   void checkSmallLogs();
   // Use the monotonic clock, the last write and the maintained log window.
   // A second merge combines accumulated merged logs under the log1- prefix.
-  enum class Trigger { ON_DEMAND, INTERVAL, CLEANUP, COMPACTION_ONLY };
+  enum class Trigger { ON_DEMAND, INTERVAL, COMPACTION_ONLY };
   bool due(uint64_t databaseBytes, uint64_t committedThrough, uint64_t lastWriteMonotonicMs,
       Trigger trigger = Trigger::INTERVAL) const;
   kj::Promise<void> tick(uint64_t databaseBytes, uint64_t committedThrough,
       uint64_t lastWriteMonotonicMs, Trigger trigger = Trigger::ON_DEMAND);
   // Only an unavailable reader or staging slot re-arms the opening turn.
   bool takeOpeningRetry();
-  // A late snapshot, listing or cleanup must not block the next log.
+  // A late snapshot or listing must not block the next log.
   kj::Promise<void> uploadDue(uint64_t committedThrough, Trigger trigger = Trigger::ON_DEMAND);
   // Refresh the directory even when no further writes trigger compaction.
   kj::Promise<void> sweep();
@@ -309,15 +302,6 @@ public:
   // A rejected continuation fails the pass. Start from the beginning
   // on the next scheduled call, without retrying inside this call.
   kj::Promise<void> expire();
-  // Retention elapsed, replacement present, latest term freshly confirmed,
-  // then delete. Never remove a higher-term or unrecognized file.
-  // For every contributor compare its modification time with the store
-  // time on its own listing page. Keep both across pages in CoverageState,
-  // even at zero retention. Require coverage of the entire range. Off-chain
-  // cuts alone bypass retention. Check our cut against the same listing
-  // and discard the pass on a validator change (§§5, 6.5, 10).
-  // Recheck lease before each deletion. Await before reusing carry.
-  kj::Promise<void> prune(std::vector<ListedObject> page, CoverageState& carry);
 
   // The owner requests deletion of this instance's assigned facet. Reject
   // database zero before I/O. Close admission and settle admitted work

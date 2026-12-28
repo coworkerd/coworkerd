@@ -8,7 +8,7 @@ import { publicationFixture } from './publication-merges.case.mjs';
 // a snapshot before the merge count is reached.
 const options = {
   nodeEnvironment: () => ({
-    COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,16,33554432,235520,300000,0',
+    COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,16,33554432,235520,300000,86400000',
   }),
 };
 
@@ -92,7 +92,7 @@ async function run(cluster) {
     await publish(9);
     await verify('successor');
     const final = new Set(await list());
-    for (const key of retained) assert.ok(final.has(key), 'record-only lost ' + key);
+    for (const key of retained) assert.ok(final.has(key), 'lost ' + key);
   } finally {
     await daemon.restore('kill');
   }

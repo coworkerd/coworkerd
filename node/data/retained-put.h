@@ -58,7 +58,6 @@ public:
   }
 
   kj::Promise<ObjectListingPage> list(Database, std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<std::optional<ListedObject>> replacement(FileKey) override { KJ_UNREACHABLE; }
   kj::Promise<std::string> range(FileKey, uint64_t, uint64_t, std::string) override { KJ_UNREACHABLE; }
   kj::Promise<std::string> begin(FileKey) override { KJ_UNREACHABLE; }
   kj::Promise<std::string> part(FileKey, std::string, uint32_t, std::string) override { KJ_UNREACHABLE; }
@@ -66,7 +65,6 @@ public:
   kj::Promise<bool> abort(FileKey, std::string) override { KJ_UNREACHABLE; }
   kj::Promise<MultipartCandidates> multipart(Database, std::string,
       std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<void> remove(FileKey) override { KJ_UNREACHABLE; }
   kj::Promise<CreateResult> markFacetIntent(FacetIntentKey) override { KJ_UNREACHABLE; }
   kj::Promise<bool> facetIntentPresent(FacetIntentKey) override { KJ_UNREACHABLE; }
   kj::Promise<void> removeFacetIntent(FacetIntentKey) override { KJ_UNREACHABLE; }

@@ -3619,10 +3619,10 @@ void nodePortTest(std::string_view mode) {
         {"snapshotSlotDenied", [](PublicationHooks& h) { h.snapshotSlotDenied = {}; }},
         {"compactionAllowed", [](PublicationHooks& h) { h.compactionAllowed = {}; }},
         {"abandoned", [](PublicationHooks& h) { h.abandoned = {}; }, true},
-        {"cleanup.prune", [](PublicationHooks& h) { h.cleanup.prune = {}; }, true},
         {"cleanup.expire", [](PublicationHooks& h) { h.cleanup.expire = {}; }, true},
         {"latest", [](PublicationHooks& h) { h.latest = {}; }},
         {"hint", [](PublicationHooks& h) { h.hint = {}; }},
+        {"removal", [](PublicationHooks& h) { h.removal = {}; }},
         {"reconcile", [](PublicationHooks& h) { h.reconcile = {}; }},
         {nullptr, nullptr}}) {
       if (recordOnly && mode != "startup-hooks-record") continue;

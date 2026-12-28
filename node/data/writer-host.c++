@@ -528,7 +528,7 @@ struct WriterHost::Writer final: OwnerIO {
   kj::Promise<void> reconcile(uint64_t uploaded) {
     auto own = home;
     auto alarm = own->alarm;
-    if (!alarm || host.oldHints.size() > 1000) co_return;
+    if (!alarm || host.obsolete.size() > OBSOLETE_BATCH) co_return;
     auto observed = alarm->candidate(uploaded);
     if (!observed) co_return;
     auto& first = *opening;
@@ -559,7 +559,8 @@ struct WriterHost::Writer final: OwnerIO {
         KJ_REQUIRE(co_await latest(first.term(), OwnerCheck::SERVE), "lost owner during hint reconciliation");
         co_return true;
       };
-      ObjectHints::View view(own->hints, *hints, [&](AlarmHint hint) { host.removeHint(opening, std::move(hint)); });
+      ObjectHints::View view(own->hints, *hints,
+          [&](AlarmHint hint) { host.remove({first.start.local.nodeEpoch, {}, key(hint)}); });
       co_await reconcileHints(view, authority, first.winner.shard, first.db().object,
           first.term(), *observed, first.space.shards, std::move(cleanup));
     }
@@ -659,11 +660,6 @@ struct WriterHost::Writer final: OwnerIO {
       hooks.abandoned = [this](const MultipartCandidate& candidate) {
         return expiredOwnerUpload(opening->term(), candidate);
       };
-      hooks.cleanup.prune = [this](const FileKey& victim, const File* cover) {
-        auto fields = "\"key\":" + json::quote(key(victim));
-        if (cover) fields += ",\"cover\":" + json::quote(key(FileKey{victim.database, *cover}));
-        host.log.log(cover ? "publication-prune-proof" : "publication-would-remove", fields);
-      };
       hooks.cleanup.expire = [this](const MultipartCandidate& item) {
         host.log.log("publication-would-abort", "\"key\":" + json::quote(key(item.key)) +
             ",\"uploadId\":" + json::quote(item.id) + ",\"ageMs\":" +
@@ -671,6 +667,14 @@ struct WriterHost::Writer final: OwnerIO {
       };
     }
     hooks.latest = [this](Term term) { return latest(term, OwnerCheck::PUBLISH); };
+    hooks.removal = {[this](Term term) { return latest(term, OwnerCheck::SERVE); }, [this](const FileKey& file) {
+      return host.remove({opening->start.local.nodeEpoch, databasePrefix(file.database), key(file)});
+    }, [this] { return host.obsolete.size() > OBSOLETE_BATCH; },
+        [this](uint64_t listed, uint64_t removed, bool more) {
+      host.log.log("covered-files", "\"database\":" + json::quote(databasePrefix(opening->db())) +
+          ",\"term\":" + std::to_string(opening->term()) + ",\"listed\":" + std::to_string(listed) +
+          ",\"removed\":" + std::to_string(removed) + ",\"more\":" + (more ? "true" : "false"));
+    }};
     hooks.reconcile = [this](uint64_t through) { return reconcile(through); };
     hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
 #ifdef COWORKERD_DURABLE_CHANNEL_TEST
@@ -825,26 +829,28 @@ void WriterHost::requireComplete() {
   writer.deliveryHooks().requireComplete();
 }
 
-void WriterHost::removeHint(Opening opening, AlarmHint hint) {
-  oldHints.emplace_back(std::move(opening), std::move(hint));
-  if (hintRemovers < 8) removals.add(removeHints());
+bool WriterHost::remove(Obsolete object) {
+  if (obsolete.size() >= OBSOLETE_LIMIT) return false;
+  obsolete.push_back(std::move(object));
+  if (removers < 8) removals.add(removeObsolete());
+  return true;
 }
 
-// A removal that fails or is cut off leaves a hint behind. It costs one
-// needless opening in the next term, which finds it.
-kj::Promise<void> WriterHost::removeHints() {
-  ++hintRemovers;
-  KJ_DEFER(--hintRemovers);
-  while (!oldHints.empty()) {
-    auto [opening, hint] = std::move(oldHints.front());
-    oldHints.pop_front();
+// What fails or is cut off stays in the bucket. The next listing of the
+// database or the scan at the start of the next term finds it.
+kj::Promise<void> WriterHost::removeObsolete() {
+  ++removers;
+  KJ_DEFER(--removers);
+  auto& store = log.store.value();
+  while (!obsolete.empty()) {
+    auto [epoch, directory, name] = std::move(obsolete.front());
+    obsolete.pop_front();
+    if (!log.holdsDataEpoch(epoch)) continue;
     try {
-      auto store = opening->revocations->makeHintStore(log.store.value(), opening->space.namespaceId,
-          state::formatOnlyBody(opening->start.expected.format),
-          [this, epoch = opening->start.local.nodeEpoch] { return log.holdsDataEpoch(epoch); }, opening->space.shards);
-      co_await store->remove(std::move(hint));
+      if (directory.empty()) (void)co_await store.remove(name);
+      else co_await store.removeListed(std::move(directory), name);
     } catch (const kj::Exception& error) {
-      log.log("alarm-hint-kept", "\"object\":" + json::quote(opening->db().object.objectId) +
+      log.log("removal-failed", "\"key\":" + json::quote(name) +
           ",\"reason\":" + json::quote(error.getDescription().cStr()));
     }
   }

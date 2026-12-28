@@ -26,35 +26,28 @@ async function restart(cluster, { daemon, owner }) {
   await waitForDurableMembership(cluster);
 }
 
-// At an idle checkpoint the latest image covers the entire history.
-// A successor opening that image adds one cut for the next commit.
-function cleanupPlan(keys, dir, through) {
-  const files = keys.filter(k => k.startsWith(dir));
-  const images = only(files, dir, 'snapshot-' + hex(through));
-  assert.equal(images.length, 1, dir);
-  const keep = [...images, ...only(files, dir, 'cut-' + hex(through + 1))];
-  assert.ok(keep.length <= 2, 'too many uncovered files in ' + dir);
-  return { files, keep, covered: files.filter(k => !keep.includes(k)) };
-}
-
-async function checkFiles(cluster, { list, retained, scopes }, through, stage) {
-  const current = await list();
-  const present = new Set(current);
-  for (const key of retained) assert.ok(present.has(key), 'record-only lost ' + key);
-  const reported = (await events(cluster, 'publication-would-remove')).map(e => e.key);
-  for (const [name, dir] of Object.entries(scopes)) {
-    const { files, keep, covered } = cleanupPlan(current, dir, through);
-    const named = new Set(reported.filter(k => k.startsWith(dir)));
-    assert.equal(only(files, dir, 'log0').length, through, dir);
-    assert.deepEqual(named, new Set(covered), 'wrong cleanup set for ' + dir);
-    console.log('lifetime', stage, name, dir, 'files', files.length, 'reported', named.size,
-      'remaining', files.length - named.size, 'limit 2', ...keep.map(k => k.slice(dir.length)));
-  }
+// At an idle checkpoint the latest image covers the entire history, and
+// everything it covers is gone. A successor opening that image adds one cut
+// for the next commit.
+async function checkFiles({ list, retained, scopes }, through, stage) {
+  await eventually('only the latest image remains ' + stage, async () => {
+    const current = await list();
+    for (const [name, dir] of Object.entries(scopes)) {
+      const files = current.filter(k => k.startsWith(dir));
+      const images = only(files, dir, 'snapshot-' + hex(through));
+      assert.equal(images.length, 1, dir);
+      const keep = [...images, ...only(files, dir, 'cut-' + hex(through + 1))];
+      assert.ok(keep.length <= 2, 'too many uncovered files in ' + dir);
+      assert.deepEqual(files, keep.sort(), 'covered files remain in ' + dir);
+      console.log('lifetime', stage, name, dir, 'files', files.length, 'seen so far',
+        [...retained].filter(k => k.startsWith(dir)).length, ...keep.map(k => k.slice(dir.length)));
+    }
+  }, { timeout: 45000, interval: 1000 });
 }
 
 // Tie the image (or the cold reader's new cut) to an open shard term.
 // A previous owner may already have been replaced before the kill.
-async function owners(cluster, fixture, file, previous, merge) {
+async function owners(cluster, fixture, file, previous, merge, merged = []) {
   const keys = await fixture.list();
   const { records } = await fixtureStore(cluster, 'chains', 'do/');
   const result = {};
@@ -66,7 +59,7 @@ async function owners(cluster, fixture, file, previous, merge) {
     const record = records[prefix + term];
     assert.ok(record && !records[prefix + term + '.end'], 'expected open term for ' + matches[0]);
     assert.equal(record.term, parseInt(term, 16));
-    if (merge) assert.ok(keys.includes(dir + merge + '-' + term + '.ltx'), 'wrong merge term for ' + name);
+    if (merge) assert.ok(merged.includes(dir + merge + '-' + term + '.ltx'), 'wrong merge term for ' + name);
     const { nodeId, nodeEpoch, instance } = record;
     if (previous) {
       assert.ok(cluster.nodes.includes(nodeId) && nodeId !== fixture.owner, 'wrong successor for ' + name);
@@ -103,9 +96,11 @@ async function history(cluster, fixture, kind) {
       : 'UPDATE ledger SET value=' + n + ', body=' + blob);
     rows = await contents();
     assert.equal(rows[0].value, n);
-    await eventually('all three logs through ' + n, async () => {
+    // A merge or an image may already have replaced the small log.
+    await eventually('all three databases uploaded through ' + n, async () => {
       const keys = await list();
-      for (const dir of dirs) assert.equal(only(keys, dir, 'log0').length, n, dir);
+      for (const dir of dirs) assert.ok(keys.some(k => k.startsWith(dir) &&
+        /\/(log[01]|snapshot)-/.test(k) && parseInt(k.split('-').at(-2), 16) >= n), dir);
     });
   }
 
@@ -115,24 +110,15 @@ async function history(cluster, fixture, kind) {
     await write(start, 1024);
     await write(start + 1, 1024);
     const merge = 'log1-' + hex(start) + '-' + hex(start + 1);
-    await eventually('two distinct logs merged at ' + start, async () => {
+    const merged = await eventually('two distinct logs merged at ' + start, async () => {
       const keys = await list();
       for (const dir of dirs) assert.ok(only(keys, dir, merge).length, dir);
+      return keys;
     });
     await write(start + 2, 98304);
     await write(start + 3, 98304);
-    const files = await eventually('image for round ' + round, async () => {
-      const keys = await list();
-      for (const dir of dirs) assert.ok(only(keys, dir, 'snapshot-' + hex(start + 3)).length, dir);
-      return keys;
-    });
-    // Wait for all four kinds, including old images and covered cuts.
-    const covered = dirs.flatMap(dir => cleanupPlan(files, dir, start + 3).covered);
-    await eventually('all covered files named in record-only cleanup', async () => {
-      const reported = new Set((await events(cluster, 'publication-would-remove')).map(e => e.key));
-      for (const key of covered) assert.ok(reported.has(key), key);
-    }, { timeout: 45000, interval: 1000 });
-    await checkFiles(cluster, fixture, start + 3, 'after cleanup ' + round);
+    // All four kinds go, old images and covered cuts included.
+    await checkFiles(fixture, start + 3, 'after round ' + round);
     const name = 'retire-' + round;
     assert.deepEqual(await scratch(name, 'POST'), [{ name }, { name }]);
     assert.equal(await scratch(name, 'DELETE'), true);
@@ -140,7 +126,7 @@ async function history(cluster, fixture, kind) {
       const keys = await list();
       assert.equal(keys.filter(k => k.endsWith('/facets/00000001.deleted')).length, round);
     });
-    const current = await owners(cluster, fixture, 'snapshot-' + hex(start + 3), previous, merge);
+    const current = await owners(cluster, fixture, 'snapshot-' + hex(start + 3), previous, merge, merged);
     if (round === 1) await restart(cluster, fixture);
     if (kind === 'node' && round === 2) {
       previous = current;
@@ -168,7 +154,7 @@ async function deleteTenant(cluster, fixture) {
     assert.ok(keys.some(k => /\/terms\/[a-f0-9]{8}$/.test(k)));
     return keys;
   });
-  await checkFiles(cluster, fixture, rounds * 4, 'before tenant deletion');
+  await checkFiles(fixture, rounds * 4, 'before tenant deletion');
   const result = await cluster.api(tenant.path, { method: 'DELETE', timeout: 60000 });
   assert.equal(result.deleted, true);
   await cluster.api(tenant.path, { status: 404 });
@@ -205,21 +191,20 @@ async function coldRead(cluster, fixture, read) {
     assert.equal(entry.logs, 0);
     console.log('lifetime cold open', name, entry.nodeId, 'through', entry.snapshotThrough, 'logs', entry.logs);
   }
-  await checkFiles(cluster, fixture, rounds * 4, 'after cold open');
+  await checkFiles(fixture, rounds * 4, 'after cold open');
 }
 
 async function returnedOwner(cluster, fixture, read) {
   await fixture.daemon.restore('kill');
   await waitForDurableMembership(cluster);
   await read('after the previous owner returns');
-  await checkFiles(cluster, fixture, rounds * 4, 'after owner return');
+  await checkFiles(fixture, rounds * 4, 'after owner return');
 }
 
 export function lifetime(kind) {
   const options = {
     nodeEnvironment: () => ({
-      COWORKERD_RECORD_CLEANUP_FOR_TEST: '1',
-      COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,2,33554432,163840,6000,1000',
+      COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,2,33554432,163840,6000,0',
     }),
   };
   return { name: 'lifetime-' + kind, options, weight: 2, timeoutMs: 360000, async run(cluster) {

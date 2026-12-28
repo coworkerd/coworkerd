@@ -127,6 +127,8 @@ public:
   std::string endingJson() const;
 
 private:
+  // Nobody lists more while a batch waits, and the queue ends at the limit.
+  static constexpr size_t OBSOLETE_BATCH = 1000, OBSOLETE_LIMIT = 20000;
   struct Writer;
   std::optional<uint32_t> cutForTest(const std::string& channel);
   struct Process;
@@ -171,12 +173,18 @@ private:
   std::map<std::string, uint64_t> generations;
   std::map<std::string, std::shared_ptr<Process>> children;
   std::map<uint64_t, Request> requests;
-  // Hints that are of no use any more, of all objects on this node. They go
-  // beside the work of the objects.
-  std::deque<std::pair<Opening, AlarmHint>> oldHints;
-  unsigned hintRemovers = 0;
-  void removeHint(Opening, AlarmHint);
-  kj::Promise<void> removeHints();
+  // Alarm hints and covered files of all databases on this node that are of no
+  // use any more. They go beside the work, eight at a time. Their names are
+  // never needed again, so they may go at any time later (§5, §11).
+  struct Obsolete {
+    uint64_t nodeEpoch;
+    std::string directory;  // of a data file
+    std::string key;
+  };
+  std::deque<Obsolete> obsolete;
+  unsigned removers = 0;
+  bool remove(Obsolete);
+  kj::Promise<void> removeObsolete();
   kj::TaskSet removals;
 };
 
