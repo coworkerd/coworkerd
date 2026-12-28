@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.11 (2026-12-28)
+
+Upgrade from 0.7.4 to 0.7.10, one node at a time. The bucket does not change. You can go back to 0.7.10. See the
+[0.7.11 release notes](docs/releases/0.7.11.md).
+
+- A stopping node hands over all its shards within seconds, those in use first, most of them with one request each.
+  [#1165](https://github.com/coworkerd/coworkerd/pull/1165), [#1167](https://github.com/coworkerd/coworkerd/pull/1167),
+  [#1168](https://github.com/coworkerd/coworkerd/pull/1168), [#1170](https://github.com/coworkerd/coworkerd/pull/1170)
+- A shard that nobody uses has no owner after a restart and costs no requests. Alarms still go off on time.
+  [#1169](https://github.com/coworkerd/coworkerd/pull/1169)
+- An object no longer stays unavailable with `409 DO_SHARD_EPOCH_MISMATCH` after its shard changed partners. This could happen
+  since 0.7.3. [#1166](https://github.com/coworkerd/coworkerd/pull/1166)
+- When a node comes back, its shards get their partners in turns, eight at a time. The node goes on answering, a write that is
+  under way is confirmed, and databases go on from their local files.
+  [#1171](https://github.com/coworkerd/coworkerd/pull/1171), [#1174](https://github.com/coworkerd/coworkerd/pull/1174),
+  [#1175](https://github.com/coworkerd/coworkerd/pull/1175), [#1176](https://github.com/coworkerd/coworkerd/pull/1176)
+- The first opening of an object, a database or a facet asks the store far less.
+  [#1164](https://github.com/coworkerd/coworkerd/pull/1164), [#1173](https://github.com/coworkerd/coworkerd/pull/1173)
+
 ## 0.7.10 (2026-12-27)
 
 Upgrade from 0.7.4 to 0.7.9, one node at a time. The bucket does not change. You can go back to 0.7.9, not further. See the
