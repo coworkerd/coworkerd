@@ -2629,7 +2629,8 @@ void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
 void selectFixtureGeneration(DurableLogPort&);
 void setPublicationFault(DurableLogPort&, test::PublicationFault);
 bool discoveryRequested(AlarmSchedule&);
-kj::Promise<void> discoverOnce(AlarmSchedule&);
+// Whether the pass left something for the next one.
+kj::Promise<bool> discoverOnce(AlarmSchedule&);
 void coldChain(DurableLogPort&, const Shard&);
 bool idleJournal(DurableLogPort&, uint64_t uploaded);
 ControlPeers::StopWatch watchStops(DurableLogPort&, Member, ControlPeers::Stop);
@@ -3894,7 +3895,7 @@ void nodePortTest(std::string_view mode) {
       timer.timeoutAfter(5 * kj::SECONDS, gate->read(kj::arrayPtr(&signal, 1).asBytes())).wait(wait);
     };
     if (scenario == "unused-shards") {
-      auto discover = [&] { timer.timeoutAfter(3 * kj::SECONDS, discoverOnce(alarms)).wait(wait); };
+      auto discover = [&] { return timer.timeoutAfter(3 * kj::SECONDS, discoverOnce(alarms)).wait(wait); };
       auto put = [&](const std::string& name, std::string bytes) {
         KJ_REQUIRE(objects.createOnce(name, bytes).wait(wait).created);
       };
@@ -3924,11 +3925,12 @@ void nodePortTest(std::string_view mode) {
       auto alarm = term(7, 1), lost = term(8, 1, {self.nodeId});
       put(alarmsPrefix(alarm.shard) + std::string(64, '7') + "/00000001-0000000000000001-0000000000000009", "");
       end(alarm, EndMark::RELEASED);
-      discover();
+      KJ_REQUIRE(discover(), "a pass that gave two shards an owner was the last one");
       KJ_REQUIRE(!held(5) && !held(6) && held(7) == 2 && held(8) == 2 && shards.heldCount() == 2,
           shards.heldCount(), held(5), held(6), held(7), held(8));
       for (auto& record: unused) KJ_REQUIRE(!clue(record), "a clue of an unused shard stayed", record.number);
       KJ_REQUIRE(clue(alarm) && clue(lost));
+      KJ_REQUIRE(!discover(), "searched on although nothing is left");
       // Its terms stay, and the next request finds it.
       auto route = shards.route(scope.namespaceId, 5).wait(wait);
       KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 4, route.code.c_str(), route.reason.c_str());
@@ -3943,7 +3945,7 @@ void nodePortTest(std::string_view mode) {
       bool continued = scenario == "selection-continued-2" || progress;
       bool renewed = scenario == "selection-registration-1";
       Member owner = self;
-      auto discover = [&] { timer.timeoutAfter(3 * kj::SECONDS, discoverOnce(alarms)).wait(wait); };
+      auto discover = [&] { return timer.timeoutAfter(3 * kj::SECONDS, discoverOnce(alarms)).wait(wait); };
       if (idleSelection || continued) {
         discover();
         KJ_REQUIRE(!discoveryRequested(alarms) && !shards.heldCount());
@@ -3985,7 +3987,7 @@ void nodePortTest(std::string_view mode) {
           Shard unused{scope.namespaceId, scope.number + 2};
           auto absent = [&] { return shards.accept(unused.namespaceId, unused.number, 1).wait(wait); };
           KJ_REQUIRE(absent().status == 409);
-          discover();
+          KJ_REQUIRE(discover(), "a pass that took a shard over was the last one");
           timer.timeoutAfter(2 * kj::SECONDS, kj::mv(hold.entered.promise)).wait(wait);
           KJ_REQUIRE(shards.heldCount() == 1 && shards.heldShardEpoch(other.namespaceId, other.number) == 2);
           auto reader = shards.dataGrant(other).wait(wait);
@@ -4004,7 +4006,7 @@ void nodePortTest(std::string_view mode) {
         } else {
           // A transient lookup leaves the key for the next regular pass.
           namespaces.probe.fault = FinishProbe::UNKNOWN;
-          discover();
+          KJ_REQUIRE(discover(), "a pass that failed was the last one");
           KJ_REQUIRE(!shards.heldCount() && !discoveryRequested(alarms));
           KJ_REQUIRE(accept(1).wait(wait).status == 409 && !discoveryRequested(alarms));
           discover();
@@ -4130,6 +4132,7 @@ void nodePortTest(std::string_view mode) {
       KJ_REQUIRE(!tip.damaged && !tip.end && tip.term && tip.term->number == number &&
           tip.term->owner == owner && tip.term->instance == membership.instance &&
           objects.exists(key(termLocator(*tip.term))).wait(wait));
+      if (continued) KJ_REQUIRE(!discover(), "searched on although every shard has its owner");
       if (number == 2) {
         auto prior = objects.get(key(TermKey{scope, 1, TermKey::END})).wait(wait);
         auto kind = continued ? EndMark::CONTINUED : EndMark::TAKEN;

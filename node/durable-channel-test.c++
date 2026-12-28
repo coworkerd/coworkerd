@@ -3491,7 +3491,7 @@ void setPublicationFault(DurableLogPort& port, test::PublicationFault fault) {
   DurableLogChannelTest::onLog(port, [fault](DurableLog&) { test::publicationFault = fault; });
 }
 bool discoveryRequested(AlarmSchedule& alarms) { return DurableLogChannelTest::discoveryRequested(alarms); }
-kj::Promise<void> discoverOnce(AlarmSchedule& alarms) { return DurableLogChannelTest::discoverOnce(alarms).ignoreResult(); }
+kj::Promise<bool> discoverOnce(AlarmSchedule& alarms) { return DurableLogChannelTest::discoverOnce(alarms); }
 bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
   return DurableLogChannelTest::idleJournal(port, uploaded);
 }

@@ -885,6 +885,7 @@ void countedNotices(kj::WaitScope& wait) {
   check(polls() && age() > 0, "a listing vouched for a poll that began before it");
   held.fulfiller->fulfill();
   check(!driver.poll(wait), "driver stopped");
+  polls();
   tick();
   check(polls(), "a count that arrived during a poll was taken as read");
   tick(5);

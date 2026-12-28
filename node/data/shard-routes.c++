@@ -594,8 +594,10 @@ private:
   // under it. Everything of it was in the bucket before the mark, the hints
   // too. The next request finds the shard by its key, so no clue up to this
   // term leads anywhere any more (§11).
+  // Sets `wanted` if the shard needed an owner. The next pass shows whether
+  // it has one.
   kj::Promise<std::optional<uint64_t>> follow(data::AlarmLocator clue, data::Member self,
-      data::LocatorStore& locators) {
+      data::LocatorStore& locators, bool& wanted) {
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->routes);
     if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) {
@@ -634,6 +636,7 @@ private:
       },
       [&](data::AlarmLocator name) { return locators.locatorPresent(std::move(name)); }
     });
+    wanted = true;
     co_await recovery.follow(std::move(clue), self);
     co_return {};
   }
@@ -686,7 +689,7 @@ private:
     auto live = [&] { return !original.expired() && service.eligible() && service.ownEpoch() == self.nodeEpoch; };
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->revocations);
-    bool failed = false;
+    bool left = false;  // for the next pass
     auto visit = [&](std::vector<data::Shard> page) -> kj::Promise<void> {
       auto work = [&]() -> kj::Promise<void> {
         while (!page.empty() && live()) {
@@ -705,7 +708,7 @@ private:
           } catch (kj::Exception& error) {
             if (!live()) co_return;
             if (!control->revocations->isNamespaceDeleted(key.first)) {
-              failed = true;
+              left = true;
               service.taskFailed(kj::mv(error));
             }
           }
@@ -745,7 +748,7 @@ private:
         try {
           Key key{clue.shard.namespaceId, clue.shard.number};
           auto name = clue;
-          auto since = co_await follow(std::move(clue), self, *locators);
+          auto since = co_await follow(std::move(clue), self, *locators, left);
           if (auto it = seen.find(key); it != seen.end()) {
             auto& clues = it->second;
             clues.decided = true;
@@ -759,7 +762,7 @@ private:
             }
           }
         } catch (kj::Exception& error) {
-          failed = true;
+          left = true;
           service.taskFailed(kj::mv(error));
         }
       }
@@ -795,7 +798,7 @@ private:
       for (auto& [ns, number]: revisits) batch.push_back({ns, number});
       co_await visit(std::move(batch));
     }
-    co_return failed || !revisits.empty();
+    co_return left || !revisits.empty();
   }
 
   ShardRoute opened(const Key& key, const data::TermRecord& proposal, data::Takeover::Status status,

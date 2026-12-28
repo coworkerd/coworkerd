@@ -188,6 +188,30 @@ void periodic(kj::WaitScope& wait) {
       "new admission did not replace the oldest id");
 }
 
+// A deletion that is under way does not wait for the rest to be over.
+void unfinished(kj::WaitScope& wait) {
+  World w(wait);
+  PeriodicMaintenance<Objects, Reports> jobs(w.api, w.reports, w.timer, 2 * kj::SECONDS, 10000);
+  auto m = w.seed("a");
+  auto visits = [&] {
+    w.o.events.clear();
+    jobs.observe("a");
+    for (unsigned step = 0; step < 20; ++step) {
+      try {
+        jobs.tick().wait(wait);
+      } catch (const kj::Exception&) {}  // an interrupted visit starts again
+    }
+    return w.o.count("list " + manifestsPrefix("a"));
+  };
+  const auto one = visits();
+  m.databases["db"] = {{db, 1, "deleting", 1024}, {}};
+  w.o.seed(m);
+  check(one && visits() > one, "a deletion under way was left alone for the rest");
+  m.databases.clear();
+  w.o.seed(m);
+  check(visits() == one, "went on after the deletion");
+}
+
 void reports(kj::WaitScope& wait) {
   World w(wait);
   auto m = w.seed("a");
@@ -987,6 +1011,7 @@ int main(int argc, char** argv) {
   kj::WaitScope wait(loop);
   if (argc == 2 && std::string_view(argv[1]) == "--periodic") {
     periodic(wait);
+    unfinished(wait);
     return 0;
   }
   if (argc == 2 && std::string_view(argv[1]) == "--graphs") {
