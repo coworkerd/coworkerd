@@ -1,6 +1,6 @@
 # Durable Object data in the bucket: the 0.7 format
 
-**Status: 0.7.2 to 0.7.12.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
+**Status: 0.7.2 to 0.7.13.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
 covers both desired state and Durable Object data. Start with a fresh bucket
 and fresh node directories. These versions refuse format 1. Later changes follow section 9.
 
@@ -112,7 +112,7 @@ the selected database (section 10).
    request remains unexcluded, the successor completes deletion by step 1 under
    **its own** term instead of opening the facet.
 3. Once the owner sends its cut it keeps that choice through retries (6.5). The cut excludes even an older request that arrives after the listing. A request whose writer passed step 1's term check was already visible before a successor took over. That successor therefore sees the request or the permanent mark. Neither eviction nor a change of partners reopens a number with an unresolved deletion.
-4. The permanent mark always wins. Cleanup removes everything under that number's database prefix, including the prefix object itself and late arrivals on later passes. No release up to 0.7.12 runs this cleanup ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)). It leaves the registry and permanent mark in place. Using the same parent and name again starts an empty database with a fresh, higher number.
+4. The permanent mark always wins. Cleanup removes everything under that number's database prefix, including the prefix object itself and late arrivals on later passes. No release up to 0.7.13 runs this cleanup ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)). It leaves the registry and permanent mark in place. Using the same parent and name again starts an empty database with a fresh, higher number.
    Only after confirming `.deleted` for that exact number may the current owner
    remove a deletion request. Check the term and lease under section 5 and
    remove only exact names for that number from the current or earlier terms.
@@ -520,10 +520,16 @@ Section 7 covers local database files.
 ## 5. Deleting
 
 The owner of a shard removes the files that others replace. It looks for them in
-the listings it makes anyway: after each merge and snapshot it publishes, and
-once after it opens a database. There is no timer for it, so a database that
-nobody uses costs no request. 0.7.3 to 0.7.12 keep every covered file. The first
-later owner of such a directory removes them.
+the listings it makes anyway: after a merge or snapshot it publishes, and
+once after it opens a database from the bucket. There is no timer for it, so a
+database that nobody uses costs no request. 0.7.3 to 0.7.12 keep every covered
+file. The first later owner of such a directory removes them.
+
+Two cases wait for the next merge or snapshot of the database, which five idle
+minutes make due (section 4.2). A database that goes on from its local file over a
+change of partners is not listed again. A merge that is published while the
+database is still opening is not followed by a listing. If the database is closed
+before that merge, the files stay until it is used again.
 
 Namespace deletion (section 10) removes a whole directory. Explicit facet
 deletion (section 2.1) should, but does not up to 0.7.12: the
