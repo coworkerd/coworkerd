@@ -20,6 +20,12 @@ namespace {
 using namespace coworkerd;
 using namespace coworkerd::data;
 
+// As a file worker that has just started.
+OwnerIndexReply runIndex(const std::filesystem::path& stack, const OwnerIndexJob& job) {
+  OwnerReceiptNames names;
+  return OwnerIndexReply::run(stack, job, names);
+}
+
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 0};
 const Term term{7};
 const FileKey cut{db, {File::CUT, 1, 1, term}};
@@ -456,7 +462,7 @@ void recover(kj::AsyncIoContext& io, Case which, Facet facet = Facet::ROOT) {
   TermRecord old{{space.namespaceId, 0}, term, {"owner", 1}, "original",
       std::string(32, 'a'), {}, 0};
   OwnerIndexJob index{*f.epoch, f.epoch, space, old, {}};
-  auto roster = OwnerIndexReply::run(temp, index).index;
+  auto roster = runIndex(temp, index).index;
   auto stream = roster->page(old, 0).streams.at(0);
   Handover frozen{1,
     [&](TermRecord holder, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
@@ -465,7 +471,7 @@ void recover(kj::AsyncIoContext& io, Case which, Facet facet = Facet::ROOT) {
     [&](Database database, Term epoch) -> kj::Promise<OwnerEvidence> {
       auto job = index;
       job.read = OwnerIndexJob::Read{roster, database, epoch};
-      return OwnerIndexReply::run(temp, job).evidence.value();
+      return runIndex(temp, job).evidence.value();
     }, [&](std::string mark) -> kj::Promise<bool> {
       KJ_REQUIRE(db.number && mark == key(FacetKey{db, true}));
       return bucket.registry.contains(mark);
@@ -1250,7 +1256,7 @@ void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
   KJ_REQUIRE(kj::runCatchingExceptions([&] { handover.verify(old, next).wait(wait); }) != kj::none &&
       reads == 2, "selected cut supplied a sibling publication");
   cold.published({sibling, {File::SMALL_LOG, 1, 1, term}});
-  auto frozen = OwnerIndexReply::run(temp, job).index;
+  auto frozen = runIndex(temp, job).index;
   handover.page = [&](TermRecord holder, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
     return std::optional{frozen->page(holder, offset)};
   };
