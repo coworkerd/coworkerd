@@ -4676,7 +4676,9 @@ void nodePortTest(std::string_view mode) {
     // forbids forwarding. Only a second full read may select a successor.
     Shard rolling{scope.namespaceId, scope.number + 2};
     const auto peer = routeProbe.peer;
-    auto info = memberRecordJson({peer.nodeId, "127.0.0.1:4567", "active", "other",
+    // It leaves, hands the shard over and stays present. Then it can be a
+    // partner, but not take a shard: the bucket has no address of it.
+    auto info = memberRecordJson({peer.nodeId, "", "active", "other",
         peer.nodeEpoch, 1, 1, 1, 0, INTER_NODE_GENERATION});
     membership.members[peer.nodeId] = {peer.nodeId, "127.0.0.1:4567", "8", 1, "active", 0, 0, 1,
         "other", 0, INTER_NODE_GENERATION};
@@ -4715,6 +4717,7 @@ void nodePortTest(std::string_view mode) {
       auto mark = encodeEnd({rolling, 1, peer, EndMark::RELEASED}, expected.format);
       auto put = co_await objects.createOnce(key(TermKey{rolling, 1, TermKey::END}), mark);
       KJ_REQUIRE(put.created);
+      co_await objects.remove(memberDrainKey(peer.nodeId, peer.nodeEpoch));
     };
     auto routed = shards.route(rolling.namespaceId, rolling.number).wait(wait);
     KJ_REQUIRE(routeProbe.scans >= firstScan + 2 && routed.kind == ShardRoute::Kind::LOCAL &&
