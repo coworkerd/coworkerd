@@ -634,6 +634,48 @@ void rejectStaleRegistration() {
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(stale)).wait(io.waitScope);
   KJ_REQUIRE(session->getFd() == kj::none, "the failed registration owns no transport");
 }
+void exerciseSocketOffer() {
+  using Route = coworkerd::native::UpgradeRoute;
+  using Context = Route::Context;
+  auto io = kj::setupAsyncIo();
+  struct Sink final: Context::Server {
+    explicit Sink(uint& calls): calls(calls) {}
+    kj::Promise<void> startWebSocket(StartWebSocketContext context) override {
+      ++calls;
+      auto headers = context.getParams().getHeaders();
+      KJ_REQUIRE(headers.size() == 1 && headers[0].getUncommon().getValue() == "hello");
+      return kj::READY_NOW;
+    }
+    uint& calls;
+  };
+  uint calls = 0;
+  auto invoke = [&](Context::Client& offer, bool accept) {
+    auto request = offer.startWebSocketRequest();
+    request.initHeaders(1)[0].initUncommon().setValue("hello");
+    bool success = false;
+    try {
+      request.send().wait(io.waitScope);
+      success = true;
+    } catch (const kj::Exception& error) {
+      KJ_REQUIRE(!accept && error.getType() == kj::Exception::Type::FAILED, error);
+    }
+    KJ_REQUIRE(success == accept);
+  };
+  auto route = std::make_shared<Route>();
+  Context::Client early = kj::heap<Route::Offer>(route);
+  invoke(early, false);
+  route->target = Context::Client(kj::heap<Sink>(calls));
+  invoke(early, false);
+  Context::Client live = kj::heap<Route::Offer>(route);
+  invoke(live, true);
+  KJ_REQUIRE(route->target == kj::none);
+  invoke(live, false);
+  Context::Client expired = kj::heap<Route::Offer>(route);
+  route.reset();
+  invoke(expired, false);
+  KJ_REQUIRE(calls == 1);
+}
+
 class WholeSocket final: public capnp::WebSocket::Server {
 public:
   WholeSocket(size_t& messages, bool& stalled, kj::Promise<void> blocked,
@@ -978,6 +1020,7 @@ int main() {
   run("stale registration", rejectStaleRegistration);
   run("registration resource", reportRegistrationResource);
   run("registration unavailable", reportRegistrationUnavailable);
+  run("one-shot WebSocket offer", exerciseSocketOffer);
   run("native WebSocket", [] { exerciseNativeWebSocket(); });
   // The advertised logical-message maximum crosses the bounded native wire
   // window in fragments. Both payload kinds retain credit until delivery.

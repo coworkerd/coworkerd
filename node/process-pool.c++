@@ -1273,7 +1273,7 @@ void ProcessCall::noteNativeRefused(PreExecutionRefusal reason, kj::StringPtr me
 void ProcessCall::sqlClientDisconnected() noexcept {
   nativeLifetime.sqlClientDisconnected();
 }
-void ProcessCall::snapshotAfterFailure() noexcept {
+static void snapshotFailedCall(ProcessGeneration* process) noexcept {
   if (process->crashInFlight) return;
   try {
     // RPC rejection can beat the pipe observer. This read is confined to the
@@ -1283,6 +1283,17 @@ void ProcessCall::snapshotAfterFailure() noexcept {
   } catch (...) {
     // Diagnostics must not replace the request's original failure.
   }
+}
+void ProcessCall::snapshotAfterFailure() noexcept {
+  snapshotFailedCall(process.get());
+}
+std::string SocketGeneration::limitAfterFailure(const std::string& invocationId,
+    const std::string& workerId, const std::string& versionId) const {
+  snapshotFailedCall(process.get());
+  if (process->terminated(2, invocationId, workerId, versionId)) return "PROCESS_MEMORY_PRESSURE";
+  if (process->terminated(1, invocationId, workerId, versionId)) return "MEMORY_LIMIT_EXCEEDED";
+  if (process->terminated(0, invocationId, workerId, versionId)) return "CPU_LIMIT_EXCEEDED";
+  return {};
 }
 kj::Promise<void> ProcessCall::rejectAfterCrash(kj::Exception&& error) {
   snapshotAfterFailure();
@@ -1333,7 +1344,8 @@ void ProcessCall::finish() {
   if (auto found = process->calls.find(invocationId);
       found != process->calls.end() && found->second == this) process->calls.erase(found);
 }
-kj::Promise<void> ProcessCall::onExit() {
+kj::Promise<void> ProcessCall::onExit() { return socketGeneration().onExit(); }
+kj::Promise<void> SocketGeneration::onExit() const {
   return KJ_ASSERT_NONNULL(process->exitSignal).addBranch().then([]() -> kj::Promise<void> {
     return KJ_EXCEPTION(DISCONNECTED, "dispatched workerd generation exited; result uncertain");
   });

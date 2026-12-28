@@ -53,15 +53,24 @@ namespace {
 // drain waits for -- still follows the backend.
 // An upgrade request at the ingress (GatewayService) owns one node place while the handshake is pending or the relay
 // is open. The tenant is recorded for diagnostics.
-struct IngressWebSocket {
+// The registry place transfers independently of the handshake and its
+// routing metadata. Keep the original reservation tenant through cleanup.
+struct IngressSocketPlace {
   WebSocketRegistry& registry;
-  std::string tenant, workerId, versionId, treeId, executingNodeId;
+  std::string tenant;
+  bool reserved;
+  IngressSocketPlace(WebSocketRegistry& registry, std::string tenant)
+      : registry(registry), tenant(std::move(tenant)), reserved(registry.reserve(this->tenant)) {}
+  IngressSocketPlace(IngressSocketPlace&& other) noexcept
+      : registry(other.registry), tenant(std::move(other.tenant)), reserved(std::exchange(other.reserved, false)) {}
+  void release() { if (std::exchange(reserved, false)) registry.release(tenant); }
+  ~IngressSocketPlace() { release(); }
+};
+struct IngressWebSocket: IngressSocketPlace {
+  using IngressSocketPlace::IngressSocketPlace;
+  std::string workerId, versionId, treeId, executingNodeId;
   bool forwarded = false;
   double receivedAtMonotonicMs = monotonicTimeMs();
-  const bool reserved;
-  IngressWebSocket(WebSocketRegistry& registry, std::string tenant)
-      : registry(registry), tenant(std::move(tenant)), reserved(registry.reserve(this->tenant)) {}
-  ~IngressWebSocket() { if (reserved) registry.release(tenant); }
 };
 
 class HttpForwarder final: private kj::TaskSet::ErrorHandler {

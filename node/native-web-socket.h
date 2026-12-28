@@ -167,8 +167,21 @@ struct MessageAssembly {
   MessageAssembly(capnp::WebSocket::Client target, bool text, size_t size, kj::Own<void> credit)
       : target(kj::mv(target)), text(text), memory(kj::mv(credit)), bytes(kj::heapArray<kj::byte>(size)) {}
 
+  // Only a live receiver can have an in-flight message. Its destructor
+  // detaches this link before canceling a delivery. Old RPC receipts may
+  // outlive either party, but cannot affect the next message.
+  std::shared_ptr<MessageAssembly>* pending = nullptr;
+
+  void delivered() {
+    KJ_REQUIRE(state == State::DELIVERING && pending && pending->get() == this,
+        "native message canceled during delivery");
+    state = State::DELIVERED;
+    std::exchange(pending, nullptr)->reset();
+  }
+
   void abort() {
     if (state == State::ABORTED || state == State::DELIVERED) return;
+    pending = nullptr;
     state = State::ABORTED;
     delivery.cancel("native message canceled");
     bytes = nullptr;
@@ -204,7 +217,8 @@ public:
   }
 
   kj::Promise<void> end(EndContext) override {
-    auto& frame = *assembly;
+    auto held = assembly;
+    auto& frame = *held;
     if (frame.state != MessageAssembly::State::READING || frame.received != frame.bytes.size()) {
       frame.abort();
       kj::throwRecoverableException(KJ_EXCEPTION(FAILED, "incomplete native message"));
@@ -224,7 +238,7 @@ public:
     frame.bytes = nullptr;
     KJ_DEFER(if (frame.state == MessageAssembly::State::DELIVERING) frame.abort());
     co_await frame.delivery.wrap(kj::mv(sent));
-    frame.state = MessageAssembly::State::DELIVERED;
+    frame.delivered();
   }
 
 private:
@@ -255,11 +269,11 @@ public:
     const auto params = context.getParams();
     KJ_REQUIRE(!closed && sequence != kj::maxValue && params.getSequence() == sequence + 1,
         "unexpected native WebSocket message sequence");
-    KJ_REQUIRE(!last || last->state == MessageAssembly::State::DELIVERED,
-        "previous native WebSocket message did not finish");
+    KJ_REQUIRE(!last, "previous native WebSocket message did not finish");
     const auto size = params.getBytes();
     auto credit = transport->reserveIncomingMessage(size);
     last = std::make_shared<MessageAssembly>(kj::cp(target), params.getText(), size, kj::mv(credit));
+    last->pending = &last;
     ++sequence;
     auto results = context.getResults();
     results.setBody(kj::heap<MessageBody>(last));
@@ -268,8 +282,8 @@ public:
   }
 
   kj::Promise<void> close(CloseContext context) override {
-    KJ_REQUIRE(!closed && (!last || last->state == MessageAssembly::State::DELIVERED ||
-        last->state == MessageAssembly::State::ABORTED), "native WebSocket close overtook a message");
+    KJ_REQUIRE(!closed && (!last || last->state == MessageAssembly::State::ABORTED),
+        "native WebSocket close overtook a message");
     closed = true;
     auto params = context.getParams();
     auto req = target.closeRequest();
@@ -560,10 +574,37 @@ private:
   std::shared_ptr<HttpReplyStart> reply;
 };
 
+// Only lend the reply destination to one upgrade. Data endpoints do not
+// pass through the dispatcher's JS value and invocation membranes. The
+// private lease and SocketOwner govern cancellation in both directions.
+struct UpgradeRoute {
+  using Context = capnp::HttpService::ClientRequestContext;
+  kj::Maybe<Context::Client> target;
+  class Offer final: public Context::Server {
+  public:
+    explicit Offer(std::weak_ptr<UpgradeRoute> route): route(std::move(route)) {}
+    kj::Promise<void> startWebSocket(StartWebSocketContext context) override {
+      auto active = std::exchange(route, {}).lock();
+      KJ_REQUIRE(active != nullptr, "expired or repeated socket offer");
+      auto& destination = KJ_REQUIRE_NONNULL(active->target, "socket offer outside HTTP upgrade");
+      auto request = destination.startWebSocketRequest();
+      active->target = kj::none;
+      auto params = context.getParams();
+      request.setHeaders(params.getHeaders());
+      request.setUpSocket(params.getUpSocket());
+      context.releaseParams();
+      return context.tailCall(kj::mv(request));
+    }
+  private:
+    std::weak_ptr<UpgradeRoute> route;
+  };
+};
+
 class HttpBridge final: public capnp::HttpService::Server {
 public:
-  HttpBridge(capnp::HttpService::Client target, std::shared_ptr<BulkTransport> transport, HttpSide side)
-      : target(kj::mv(target)), transport(std::move(transport)), side(side) {}
+  HttpBridge(capnp::HttpService::Client target, std::shared_ptr<BulkTransport> transport, HttpSide side,
+      std::shared_ptr<UpgradeRoute> route = {})
+      : target(kj::mv(target)), transport(std::move(transport)), side(side), route(std::move(route)) {}
 
   kj::Promise<void> request(RequestContext context) override {
     auto params = context.getParams();
@@ -571,10 +612,16 @@ public:
     auto req = target.requestRequest();
     req.setRequest(metadata);
     auto reply = std::make_shared<HttpReplyStart>();
-    req.setContext(kj::heap<SocketContext>(params.getContext(), transport, side,
-        metadata.getMethod() == capnp::HttpMethod::HEAD, reply));
+    UpgradeRoute::Context::Client callback = kj::heap<SocketContext>(params.getContext(), transport, side,
+        metadata.getMethod() == capnp::HttpMethod::HEAD, reply);
     auto size = metadata.getBodySize();
     const bool hasBody = !size.isFixed() || size.getFixed() != 0;
+    auto opening = std::move(route);
+    if (opening && !hasBody && metadata.getMethod() == capnp::HttpMethod::GET) {
+      opening->target = kj::cp(callback);
+    }
+    req.setContext(kj::mv(callback));
+    KJ_DEFER(if (opening) opening->target = kj::none);
     // The outgoing request owns the metadata and the independent callback
     // capability. A long-lived socket only needs the original call's result.
     context.releaseParams();
@@ -609,6 +656,7 @@ private:
   capnp::HttpService::Client target;
   std::shared_ptr<BulkTransport> transport;
   const HttpSide side;
+  std::shared_ptr<UpgradeRoute> route;
 };
 
 } // namespace coworkerd::native

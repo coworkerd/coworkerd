@@ -33,9 +33,23 @@ struct DurableAttemptMemoryRefused {};
 class ProcessPool;
 class RequestLease;
 
+// Once a local socket is admitted it needs to observe the original
+// generation, but not the finished call's admission and dispatch state.
+class SocketGeneration final {
+public:
+  kj::Promise<void> onExit() const;
+  std::string limitAfterFailure(const std::string& invocationId,
+      const std::string& workerId, const std::string& versionId) const;
+private:
+  friend class ProcessCall;
+  explicit SocketGeneration(std::shared_ptr<ProcessGeneration> process): process(std::move(process)) {}
+  std::shared_ptr<ProcessGeneration> process;
+};
+
 class ProcessCall final {
 public:
   ~ProcessCall();
+  SocketGeneration socketGeneration() const { return SocketGeneration(process); }
   void finish();
   void markDurableResponseComplete();
   // Exceptional completion only: capture a dying generation before its calls are released.

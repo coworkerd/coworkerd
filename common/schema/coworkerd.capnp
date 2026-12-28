@@ -307,7 +307,10 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
   # authenticated FENCED reselection; it never suppresses owner validity checks.
   open @0 (attempt :NativeExecutionAttempt, cfBlobJson :Text, coworkerdProps :AnyPointer,
            budgetLifetime :Capability, budgetTicket :UInt64, lease :NativeLeaseControl,
-           ordinaryCpuHeadroom :Bool, ordinaryReselected :Bool, residentInstance :UInt64)
+           ordinaryCpuHeadroom :Bool, ordinaryReselected :Bool, residentInstance :UInt64,
+           # Optional one-shot offer for this attempt. Only startWebSocket
+           # is implemented. No dispatch, JS RPC, or replay through this path.
+           socketUpgrade :import "/capnp/compat/http-over-capnp.capnp".HttpService.ClientRequestContext)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)

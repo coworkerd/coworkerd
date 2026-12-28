@@ -42,22 +42,9 @@ std::string escape(const std::string& value) {
 }
 }  // namespace
 
-namespace {
-class ReturnedBudgetLifetime final: public v1::rpc::InvocationBudgetLifetime::Server {
-public:
-  explicit ReturnedBudgetLifetime(ExecutionBudgetReturns::Token token): token(std::move(token)) {}
-private:
-  ExecutionBudgetReturns::Token token;
-};
-}  // namespace
-
-capnp::Capability::Client newExecutionBudgetToken(ExecutionBudgetReturns::Token token) {
-  return kj::heap<ReturnedBudgetLifetime>(std::move(token));
-}
-
 OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
     std::shared_ptr<capnp::MallocMessageBuilder> localProps,
-    std::shared_ptr<RequestLease> localLease, std::function<void()> afterReport) {
+    std::shared_ptr<RequestLease> localLease, std::function<void()> afterReport, bool offerSocketUpgrade) {
   KJ_REQUIRE(!grant.direct && grant.nativeStart.has_value() && grant.budgetReturn.has_value() &&
       (!grant.threadedSql || threadedDurable),
       "native transport requires reserved start and budget returns");
@@ -87,14 +74,14 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
       std::make_shared<NativeExecutionLifetime>(std::move(grant.clientState)),
       std::move(admitted), std::move(outcomes),
       [source, flush] { source->neverSubmitted(); flush(); });
-  kj::Maybe<capnp::Capability::Client> budget;
-  std::shared_ptr<ExecutionBudgetReturns::Token> transferred;
-  if (threadedDurable) transferred = std::make_shared<ExecutionBudgetReturns::Token>(std::move(*grant.budgetReturn));
-  else budget = newExecutionBudgetToken(std::move(*grant.budgetReturn));
+  // The export itself holds the local return. A fenced retry can briefly
+  // share the token, but only its last owner returns the budget.
+  auto transferred = std::make_shared<ExecutionBudgetReturns::Token>(std::move(*grant.budgetReturn));
+  operation->offerSocketUpgrade = offerSocketUpgrade && localLease && !threadedDurable;
   auto ordinary = threadedDurable ? nullptr : operation->lifetime;
   auto sqlLifetime = grant.threadedSql ? operation->lifetime : nullptr;
   auto result = open(std::move(grant.descriptor), std::move(localProps),
-      kj::mv(budget), std::move(submitted), std::move(refused),
+      kj::none, std::move(submitted), std::move(refused),
       grant.threadedSql, localLease, std::move(operation), {}, std::move(transferred),
       std::move(grant.ordinaryLoad));
   result.ordinary = ordinary;
@@ -127,13 +114,14 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
 
 // An ordinary invocation's RPC export keeps its connection alive through its existing drain.
 // Durable objects report drain independently over the generation's parent socket.
+template <typename Token>
 class ThreadedBudgetLifetime final: public v1::rpc::InvocationBudgetLifetime::Server {
 public:
-  ThreadedBudgetLifetime(NativeRpcSession::Use connection, capnp::Capability::Client token)
+  ThreadedBudgetLifetime(NativeRpcSession::Use connection, Token token)
       : connection(std::move(connection)), token(kj::mv(token)) {}
 private:
   NativeRpcSession::Use connection;
-  capnp::Capability::Client token;
+  Token token;
 };
 
 class NativeLeaseControl final: public v1::rpc::NativeLeaseControl::Server {
@@ -689,8 +677,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         throw;
       }
       capnp::Capability::Client budgetToken = nullptr;
-      if (transferredBudget) {
-        KJ_REQUIRE(threadedDurable && durableControl != nullptr);
+      if (transferredBudget && !threadedDurable) {
+        budgetToken = kj::heap<ThreadedBudgetLifetime<decltype(transferredBudget)>>(connection, transferredBudget);
+      } else if (transferredBudget) {
+        KJ_REQUIRE(durableControl != nullptr);
         try { budgetTicket = durableControl->retain(transferredBudget, sharedMemory); }
         catch (const kj::Exception& error) {
           if (error.getType() == kj::Exception::Type::OVERLOADED) {
@@ -706,7 +696,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
           budgetTicket = durableBudgets->control->allocateTicket();
           KJ_ASSERT(durableBudgets->tokens.emplace(budgetTicket, capnp::Capability::Client(token)).second);
         } else {
-          budgetToken = kj::heap<ThreadedBudgetLifetime>(connection, capnp::Capability::Client(token));
+          budgetToken = kj::heap<ThreadedBudgetLifetime<capnp::Capability::Client>>(
+              connection, capnp::Capability::Client(token));
         }
       }
       auto invocationId = json::field(root.asReader(), "invocationId");
@@ -731,7 +722,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
             phase, openKind, threadedDurable ? "durable" : "ordinary", escape(invocationId.getString().cStr()).c_str(),
             (unsigned long long)endpoint.processGeneration, (unsigned long long)endpoint.executionOwner,
             (unsigned long long)endpoint.sessionIncarnation, (unsigned long long)sequence,
-            (unsigned long long)budgetTicket, transferredBudget ? "true" : "false",
+            (unsigned long long)budgetTicket, threadedDurable && transferredBudget ? "true" : "false",
             (unsigned long long)resident, wire.size());
       };
       // After the send boundary, only a validated reply can establish a refusal or preparation.
@@ -748,7 +739,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
       auto submitted = connection->prepareOpen(invocationId.getString(), wire, props,
           kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease), !threadedDurable && operation->ordinaryCpuHeadroom,
-          !threadedDurable && reselected, resident)
+          !threadedDurable && reselected, resident, operation->offerSocketUpgrade)
           .send([&](const NativeExecutionAttempt& attempt) {
         endpoint = attempt.endpoint;
         sequence = attempt.sequence;

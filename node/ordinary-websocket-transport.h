@@ -77,9 +77,13 @@ public:
         KJ_REQUIRE(inner->setReceiveAllocator(webSocketReceiveAllocator(this->hooks.receiveBudget)),
             "native WebSocket lacks a budgeted pipe");
       }
-      KJ_REQUIRE(outer->setReceiveAllocator(webSocketReceiveAllocator(this->hooks.receiveBudget)),
+      // Only the decoders need the budget after installation. Credits for
+      // already decoded frames retain it independently through each write.
+      KJ_REQUIRE(outer->setReceiveAllocator(webSocketReceiveAllocator(std::move(this->hooks.receiveBudget))),
           "accepting WebSocket lacks a budgeted decoder");
       this->hooks.clientReceiveBudgeted = true;
+    } else {
+      this->hooks.budgetWorkerReceive = false;
     }
   }
   OrdinaryWebSocketTransport(const OrdinaryWebSocketTransport&) = delete;
@@ -90,16 +94,17 @@ public:
     // The end signal is the lifetime. Cancellation must detach any borrowed
     // writer before the owner can drop the streams, even during startup.
     auto stop = kj::defer([this] { stopPumps(); fenceHandoff(); });
-    // Native worker frames arrive on the RPC receiver. Only the public
-    // stream needs a read. Transferable and peer streams retain both pumps.
+    // Native worker frames arrive on the RPC receiver. Arm just one public
+    // receive, with no suspended relay coroutine in either direction.
     KJ_IF_SOME(endpoint, kj::dynamicDowncastIfAvailable<IngressWorkerSocket>(*inner)) {
       KJ_REQUIRE(!handoff && !resumedReads && !hooks.beforeFrame && execution && !forwarded);
       direct = &endpoint;
       direct->subscribe(*this);
+      readClient();
     } else {
       toClient = pump(false);
+      toWorker = pump(true);
     }
-    toWorker = pump(true);
     return end.promise.then([this]() -> kj::Promise<void> {
       if (activePumps != 0 || (handoff && handoff->committed)) return kj::READY_NOW;
       // Observe both pump results only once both sides have actually exited.
@@ -259,8 +264,48 @@ private:
       case End::CAPACITY: nodeClose(1013, FRAME_CAPACITY_REASON, "frame-capacity"); co_return;
     }
   }
+
+  // A local endpoint never pauses for handoff or ownership checks. Attach the
+  // next action to the decoder itself. Each task retires after scheduling its
+  // successor, so neither completed frames nor pending pump stacks accumulate.
+  void readClient() {
+    auto read = kj::evalNow([this] { return outer->receive(MAX_MESSAGE_BYTES); });
+    tasks.add(read.then([this](kj::WebSocket::Message message) {
+      KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) {
+        toWorker = endClient(closeFrom(true, close.code, std::string(close.reason.begin(), close.reason.size())));
+        return;
+      }
+      ++progress.toWorker;
+      handoffProgress.beganWrite();
+      auto written = kj::defer([this] { handoffProgress.finishedWrite(); });
+      if (hooks.message) hooks.message({progress.toWorker, timer.now()});
+      auto send = kj::evalNow([&] { return innerWriter.send(*inner, kj::mv(message)); });
+      // The credit and frame stay with the writer through the RPC send. The
+      // next public read cannot start while that write is outstanding.
+      tasks.add(send.attach(kj::mv(written)).then([this] { readClient(); },
+          [this](kj::Exception&&) { toWorker = endClient(sideFailed(true)); }));
+    }, [this](kj::Exception&& error) {
+      if (hooks.clientReceiveBudgeted && webSocketFrameCapacityExceeded(error)) {
+        nodeClose(1013, FRAME_CAPACITY_REASON, "frame-capacity");
+        toWorker = endClient(kj::READY_NOW);
+      } else {
+        toWorker = endClient(sideFailed(false));
+      }
+    }).catch_([this](kj::Exception&& error) {
+      // Preserve a throwing observation hook for the same two-sided join
+      // as the transferable relay. It isn't a read or write failure.
+      toWorker = endClient(kj::mv(error));
+    }));
+  }
+  kj::Promise<void> endClient(kj::Promise<void> terminal) {
+    KJ_DEFER(if (--activePumps == 0) finish());
+    co_await terminal;
+  }
   void stopPumps() {
-    if (direct) direct->detach();
+    if (direct) {
+      direct->detach();
+      tasks.clear();
+    }
     toWorker = nullptr;
     toClient = nullptr;
   }
@@ -353,7 +398,7 @@ private:
         }
       } catch (const kj::Exception& error) {
         failed = true;
-        capacity = (towardWorker ? hooks.clientReceiveBudgeted : hooks.receiveBudget && hooks.budgetWorkerReceive) &&
+        capacity = (towardWorker ? hooks.clientReceiveBudgeted : hooks.budgetWorkerReceive) &&
             webSocketFrameCapacityExceeded(error);
       }
       if (failed) {

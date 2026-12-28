@@ -87,13 +87,18 @@ private:
   uint sentStatus = 0;
 };
 
-void phaseTiming(const char* stage, double started, const std::shared_ptr<coworkerd::ProcessCall>& call) {
+void phaseTimingFor(const char* stage, double started, const std::string* invocationId,
+    std::string_view treeId = {}, std::string_view processId = {}, uint64_t generation = 0) {
   if (std::getenv("COWORKERD_TIMING") == nullptr) return;
   std::cout << "[phase-time] {\"stage\":\"" << stage << "\",\"elapsedMicros\":"
       << std::setprecision(17) << (monotonicTimeMs() - started) * 1000;
-  if (call) std::cout << ",\"invocationId\":\"" << call->invocationId << "\",\"treeId\":\"" << call->treeId
-      << "\",\"processId\":\"" << call->processId << "\",\"processGeneration\":" << call->generation;
+  if (invocationId) std::cout << ",\"invocationId\":\"" << *invocationId << "\",\"treeId\":\"" << treeId
+      << "\",\"processId\":\"" << processId << "\",\"processGeneration\":" << generation;
   std::cout << "}" << std::endl;
+}
+void phaseTiming(const char* stage, double started, const std::shared_ptr<coworkerd::ProcessCall>& call) {
+  if (call) phaseTimingFor(stage, started, &call->invocationId, call->treeId, call->processId, call->generation);
+  else phaseTimingFor(stage, started, nullptr);
 }
 // A response header by name, whatever its case ("" when absent).
 std::string headerValue(const kj::HttpHeaders& headers, std::string_view name) {

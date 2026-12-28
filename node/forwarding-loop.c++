@@ -1712,7 +1712,8 @@ public:
       auto transport = co_await native.get(delivery->grant.destination, delivery->grant.nodeIncarnation);
       KJ_REQUIRE(!withdrawn, "ingress attempt caller cancelled during address resolution");
       clientState = delivery->grant.clientState;
-      opened = transport->openGranted(std::move(delivery->grant), props, lease);
+      opened = transport->openGranted(std::move(delivery->grant), props, lease, {},
+          !selected->isInternalCall() && !peerCaller && selected->socketReports != nullptr);
       release = std::exchange(opened.requestReleased, {});
       co_await kj::mv(opened.ready);
     };
@@ -3040,7 +3041,7 @@ private:
             const auto reply = co_await control.webSocketLimitRequest().send();
             co_return reply.getCode().cStr();
           },
-          .propagateAbruptClose = true, .receiveBudget = memory, .budgetWorkerReceive = true,
+          .propagateAbruptClose = true, .receiveBudget = std::move(memory), .budgetWorkerReceive = true,
           .preserveHandoffReads = adopted != nullptr});
     startup.notify();
     if (workerEnd != Reports::WorkerEnd::PENDING) {
@@ -3356,7 +3357,8 @@ public:
           (timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS));
       auto open = [&]() -> kj::Promise<void> {
         auto transport = co_await native.get(delivery->grant.destination, delivery->grant.nodeIncarnation);
-        opened = transport->openGranted(std::move(delivery->grant), {}, lease);
+        opened = transport->openGranted(std::move(delivery->grant), {}, lease, {},
+            method == kj::HttpMethod::GET && headers.isWebSocket());
         releaseRequest = std::move(opened.requestReleased); opened.requestReleased = {};
         co_await kj::mv(opened.ready);
       };

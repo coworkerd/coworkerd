@@ -12,9 +12,6 @@
 
 namespace coworkerd {
 
-// Construct the capability on its transport loop, never on another owner.
-capnp::Capability::Client newExecutionBudgetToken(ExecutionBudgetReturns::Token token);
-
 class RequestLease;
 struct DurableBudgetRegistry;
 
@@ -86,7 +83,8 @@ public:
   // calls open() with its accounting owner and reserves neither channel.
   OpenEvent openGranted(ExecutionGrant grant,
       std::shared_ptr<capnp::MallocMessageBuilder> localProps = {},
-      std::shared_ptr<RequestLease> localLease = {}, std::function<void()> afterReport = {});
+      std::shared_ptr<RequestLease> localLease = {}, std::function<void()> afterReport = {},
+      bool offerSocketUpgrade = false);
 
   kj::Promise<v1::rpc::EventDispatcher::Client> openThreaded(std::string ownedDescriptor,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
@@ -105,7 +103,7 @@ public:
     auto ready = kj::newPromiseAndFulfiller<void>();
     auto refusal = threadedDurable ? kj::newPromiseAndFulfiller<PreExecutionRefusal>()
         : kj::PromiseFulfillerPair<PreExecutionRefusal>{PreExecutionRefusal::NONE, {}};
-    const bool retainReceipt = pendingDurableAdmission || transferredBudget != nullptr;
+    const bool retainReceipt = pendingDurableAdmission || (threadedDurable && transferredBudget != nullptr);
     v1::rpc::EventDispatcher::Client dispatcher(openThreaded(std::move(descriptor), std::move(nativeProps),
         kj::mv(budgetLifetime), std::move(onDispatched), std::move(onRefused), kj::mv(ready.fulfiller),
         kj::mv(refusal.fulfiller), threadedSql, std::move(lease), std::move(operation), std::move(transferredBudget),
