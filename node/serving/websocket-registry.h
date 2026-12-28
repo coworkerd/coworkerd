@@ -99,15 +99,19 @@ public:
     KJ_REQUIRE(socket.setReceiveAllocator(coworkerd::webSocketReceiveAllocator(frameMemory)),
         "WebSocket endpoint lacks a budgeted decoder");
   }
-  // Reserve before dispatch so that upgrades in progress and open connections both count.
-  bool reserve(const std::string& tenant) {
+  // The key of a std::map entry stays put through insertions. Each successful
+  // reservation keeps its own tenant's entry alive until the matching release.
+  // The place can therefore move through HTTP, a relay and a managed handoff
+  // without owning another copy of the tenant or inferring it from a worker.
+  const std::string* reserve(const std::string& tenant) {
     if (ingressInUse >= ingressLimit) {
       noteRefusal(tenant);
-      return false;
+      return nullptr;
     }
-    ++places[tenant];
+    auto entry = places.try_emplace(tenant, 0).first;
+    ++entry->second;
     ++ingressInUse;
-    return true;
+    return &entry->first;
   }
   void release(const std::string& tenant) {
     auto found = places.find(tenant);

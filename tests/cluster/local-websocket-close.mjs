@@ -62,6 +62,17 @@ export async function localWebSocketClose(cluster) {
   async function closure(open, execution, ingress) {
     return eventually('both close rows have arrived', async () => {
       const seen = (await rows('[websocket]')).filter(row => row.event === 'close' && row.treeId === open.treeId);
+      assert.equal(seen.length, 2, 'one close row per local role');
+      for (const row of seen) {
+        for (const key of ['nodeId', 'workerId', 'versionId', 'tenant', 'forwarded']) assert.equal(row[key], open[key]);
+        const executing = row.role === 'execution';
+        assert.equal(row.invocationId, executing ? open.invocationId : '');
+        assert.equal(row.peerNodeId, executing ? open.nodeId : '');
+        if (executing) {
+          assert.equal(row.processId, open.processId);
+          assert.equal(row.processGeneration, open.processGeneration);
+        }
+      }
       assert.deepEqual(Object.fromEntries(seen.map(row => [row.role, [row.code, row.direction, row.cause]])),
         { execution, ingress });
     });
@@ -141,6 +152,30 @@ export async function localWebSocketClose(cluster) {
       assert.ok(!(await settlement(open)).includes('websocket-workerd-grace-expired'));
     });
   }
+
+  // Both registrations pin the same tenant entry. Retiring one must leave
+  // the other usable, and only the final close can remove the tenant.
+  const places = count => eventually('local WebSocket place count ' + count, async () => {
+    const { webSockets } = await cluster.state(node);
+    assert.equal(webSockets.inUse, count);
+    assert.equal(webSockets.open, count);
+    for (const counts of [webSockets.places, webSockets.ingress.tenants, webSockets.execution.tenants]) {
+      assert.equal(counts[tenant.name], count || undefined);
+    }
+  });
+  await withSocket('sharing-first', async (first, firstOpen, firstClosed) => {
+    await withSocket('sharing-second', async (second, secondOpen, secondClosed) => {
+      await places(2);
+      first.close(1000, 'first');
+      assert.deepEqual(await firstClosed, [1000, 'first']);
+      await closure(firstOpen, [1000, 'client', ''], [1000, 'client', '']);
+      await places(1);
+      second.send('close');
+      assert.deepEqual(await secondClosed, [1000, 'worker-first']);
+      await closure(secondOpen, [1000, 'worker', ''], [1000, 'worker', '']);
+      await places(0);
+    });
+  });
 
   await withSocket('manual', async (socket, open, closed) => {
     socket.close(1000, 'manual');

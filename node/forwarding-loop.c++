@@ -2819,7 +2819,7 @@ private:
 };
 
 class AcceptingIngressWebSocket final: public std::enable_shared_from_this<AcceptingIngressWebSocket>,
-    public NativeSocketEndpoint {
+    public NativeSocketEndpoint, private OrdinaryWebSocketTransport::Completion {
   using Control = v1::rpc::IngressExecutionControl;
   using Reports = WebSocketPolicyReports;
   friend class SocketCommands<AcceptingIngressWebSocket>;
@@ -2920,7 +2920,11 @@ public:
         client = co_await kj::mv(transfer).exclusiveJoin(kj::mv(cutoff));
         if (completed) completed((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
         createOwner = {};
-        upgrade.lifetime = ownConnection(kj::mv(client), kj::mv(worker), invocation);
+        if (closeDeadline == kj::none && kj::dynamicDowncastIfAvailable<IngressWorkerSocket>(*worker) != kj::none) {
+          prepareDirect(upgrade, *connections, kj::mv(client), kj::mv(worker), invocation);
+        } else {
+          upgrade.lifetime = ownConnection(kj::mv(client), kj::mv(worker), invocation);
+        }
         upgrade.owner = connections;
         decide(true);
         co_return;
@@ -3014,6 +3018,55 @@ private:
     if (adoption.get() && adoption->isWaiting()) adoption->fulfill(kj::mv(accepted));
     adoption = nullptr;
   }
+  // A local stream lives in the accepting loop's existing registration.
+  // Only setup (when still pending) and termination enter the task set.
+  struct Direct {
+    std::shared_ptr<AcceptingIngressWebSocket> socket;
+    kj::Own<kj::WebSocket> client, worker;
+    kj::Canceler setup;
+    Direct(std::shared_ptr<AcceptingIngressWebSocket> socket, kj::Own<kj::WebSocket> client,
+        kj::Own<kj::WebSocket> worker)
+        : socket(std::move(socket)), client(kj::mv(client)), worker(kj::mv(worker)) {}
+    ~Direct() noexcept(false) {
+      socket->ownedKey = nullptr;
+      setup.cancel("local WebSocket ended");
+      if (socket->transport) socket->transport->stopOwned();
+      if (!socket->settledOrdinary) socket->settle();
+    }
+  };
+  const std::string* ownedKey = nullptr;
+  kj::TaskSet* ownerTasks = nullptr;
+  void prepareDirect(HttpRelayUpgrade& upgrade, kj::TaskSet& tasks,
+      kj::Own<kj::WebSocket> client, kj::Own<kj::WebSocket> worker, const std::string& invocation) {
+    auto streams = kj::heap<Direct>(shared_from_this(), kj::mv(client), kj::mv(worker));
+    auto rollback = kj::defer([registry = socketReports, invocation] { registry->close(invocation); });
+    upgrade.adopt = [this, rollback = kj::mv(rollback), streams = kj::mv(streams), invocation,
+                        &tasks](kj::Maybe<kj::Promise<void>> setup) mutable {
+      auto& endpoint = KJ_ASSERT_NONNULL(kj::dynamicDowncastIfAvailable<IngressWorkerSocket>(*streams->worker));
+      startTransport(*streams->client, endpoint, true);
+      KJ_IF_SOME(call, setup) {
+        tasks.add(streams->setup.wrap(kj::mv(call)).catch_([weak = weak_from_this()](kj::Exception&& error) {
+          if (auto owner = weak.lock(); owner && owner->ownedKey) owner->httpSettled(&error);
+        }));
+      }
+      ownerTasks = &tasks;
+      transport->startOwned(endpoint, *this);
+      ownedKey = &socketReports->adopt(invocation, kj::mv(streams));
+      rollback.cancel();
+    };
+  }
+  void transportEnded() override {
+    // A close callback may still be on the stack of the final sender.
+    // Defer both joining the two results and removing our registration.
+    auto close = kj::defer([self = shared_from_this()] {
+      if (self->ownedKey) self->socketReports->close(*self->ownedKey);
+    });
+    ownerTasks->add(kj::evalLater([this] { return transport->drainOwned(); }).then([this] {
+      transport->stopOwned();
+      return finishTransport();
+    }).attach(kj::mv(close)));
+  }
+
   // Attach the stream owners to the transport's own end signal. No second
   // lifetime task, HTTP input or borrowed caller state survives this return.
   kj::Promise<void> ownConnection(kj::Own<kj::WebSocket> client, kj::Own<kj::WebSocket> worker,
@@ -3890,6 +3943,9 @@ public:
         if (assetConfig) assets.emplace(assetConfig->reader, assetConfig->stats, timer, assetConfig->ttlMs, *headers);
         auto* assetLayer = assets ? &*assets : nullptr;
         auto assetCutoff = kj::newPromiseAndCrossThreadFulfiller<void>();
+        // Cancel active setup/terminal tasks before releasing idle streams,
+        // while the reporting task set and its loop are still available.
+        KJ_DEFER(socketReports.stopOwned());
         kj::TaskSet connections(errors);
         ForwardingService service(kj::mv(selectedGateway), factory,
             routing, mailbox, sockets, memory, draining, refusals, loopHeader, id,
@@ -3928,6 +3984,7 @@ public:
             // Wait until the last HTTP handler has either returned or handed
             // its stream to connections before observing the empty set.
             .then([&connections] { return connections.onEmpty(); })
+            .then([&socketReports] { return socketReports.whenDrained(); })
             .then([&]() -> kj::Promise<void> { handoff->drained->fulfill(); return kj::NEVER_DONE; });
         handoff->started.set_value({kj::mv(close.fulfiller), kj::mv(drain.fulfiller), kj::mv(stop.fulfiller),
             kj::mv(assetCutoff.fulfiller)});

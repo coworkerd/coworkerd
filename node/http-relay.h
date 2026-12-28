@@ -15,6 +15,9 @@ namespace coworkerd {
 struct HttpRelayUpgrade {
   kj::TaskSet* owner = nullptr;
   kj::Promise<void> lifetime = nullptr;
+  // A direct registration can retain the streams without a lifetime task.
+  // Its capture rolls back if the HTTP handler is canceled before delivery.
+  kj::Maybe<kj::Function<void(kj::Maybe<kj::Promise<void>>)>> adopt;
 };
 
 struct HttpRelayHooks {
@@ -261,7 +264,11 @@ inline kj::Promise<void> relayHttp(kj::TaskSet& background, kj::Own<kj::HttpServ
   // the backend and all its inputs alive without retaining the client writer.
   if (ref.upgraded()) {
     auto upgrade = ref.takeUpgrade();
-    if (upgrade.owner) {
+    KJ_IF_SOME(adopt, upgrade.adopt) {
+      kj::Maybe<kj::Promise<void>> setup;
+      if (!ref.backendSettled()) setup = HttpRelayExchange::waitForWorker(kj::mv(exchange));
+      adopt(kj::mv(setup));
+    } else if (upgrade.owner) {
       if (!ref.backendSettled()) {
         // A supporting worker completes this call after ownership transfer.
         // Legacy workers report the terminal result on the original call.

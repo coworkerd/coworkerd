@@ -89,28 +89,36 @@ public:
   OrdinaryWebSocketTransport(const OrdinaryWebSocketTransport&) = delete;
   OrdinaryWebSocketTransport& operator=(const OrdinaryWebSocketTransport&) = delete;
 
+  struct Completion {
+    // Called at most once. Defer destruction beyond the current event.
+    virtual void transportEnded() = 0;
+  };
+  void startOwned(IngressWorkerSocket& endpoint, Completion& owner) {
+    KJ_REQUIRE(!started && &endpoint == inner);
+    started = true;
+    completion = &owner;
+    startDirect(endpoint);
+  }
+  kj::Promise<void> drainOwned() { return drainPumps(); }
+  void stopOwned() {
+    completion = nullptr;
+    stopPumps();
+    fenceHandoff();
+  }
   kj::Promise<void> run() {
     KJ_REQUIRE(!started, "WebSocket transport already started"); started = true;
-    // The end signal is the lifetime. Cancellation must detach any borrowed
-    // writer before the owner can drop the streams, even during startup.
-    auto stop = kj::defer([this] { stopPumps(); fenceHandoff(); });
-    // Native worker frames arrive on the RPC receiver. Arm just one public
-    // receive, with no suspended relay coroutine in either direction.
+    auto stop = kj::defer([this] { stopOwned(); });
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    end = kj::mv(pair.fulfiller);
     KJ_IF_SOME(endpoint, kj::dynamicDowncastIfAvailable<IngressWorkerSocket>(*inner)) {
-      KJ_REQUIRE(!handoff && !resumedReads && !hooks.beforeFrame && execution && !forwarded);
-      direct = &endpoint;
-      direct->subscribe(*this);
-      readClient();
+      startDirect(endpoint);
     } else {
       toClient = pump(false);
       toWorker = pump(true);
     }
-    return end.promise.then([this]() -> kj::Promise<void> {
-      if (activePumps != 0 || (handoff && handoff->committed)) return kj::READY_NOW;
-      // Observe both pump results only once both sides have actually exited.
-      return kj::joinPromises(kj::arr(kj::mv(toWorker), kj::mv(toClient)));
-    }).attach(kj::mv(stop));
+    return pair.promise.then([this] { return drainPumps(); }).attach(kj::mv(stop));
   }
+
   void goAway(const std::string& why) {
     if (progress.closing || (handoff && handoff->committed)) return;
     nodeClose(1001, why == "drain" ? "the node is draining" : why == "owner-expired" ? "the node no longer owns this object"
@@ -547,7 +555,20 @@ private:
       finish();
     }).eagerlyEvaluate(nullptr);
   }
-  void finish() { if (end.fulfiller->isWaiting()) end.fulfiller->fulfill(); }
+  void startDirect(IngressWorkerSocket& endpoint) {
+    KJ_REQUIRE(!handoff && !resumedReads && !hooks.beforeFrame && execution && !forwarded);
+    direct = &endpoint;
+    direct->subscribe(*this);
+    readClient();
+  }
+  kj::Promise<void> drainPumps() {
+    if (activePumps != 0 || (handoff && handoff->committed)) return kj::READY_NOW;
+    return kj::joinPromises(kj::arr(kj::mv(toWorker), kj::mv(toClient)));
+  }
+  void finish() {
+    if (auto* owner = std::exchange(completion, nullptr)) owner->transportEnded();
+    else if (end.get() && end->isWaiting()) end->fulfill();
+  }
 
   kj::Timer& timer;
   kj::WebSocket* const outer;
@@ -563,7 +584,8 @@ private:
   kj::Promise<void> toWorker = nullptr, toClient = nullptr;
   IngressWorkerSocket* direct = nullptr;
   unsigned activePumps = 2;
-  kj::PromiseFulfillerPair<void> end = kj::newPromiseAndFulfiller<void>();
+  Completion* completion = nullptr;
+  kj::Own<kj::PromiseFulfiller<void>> end;
   bool settled = false;
   kj::Own<kj::PromiseFulfiller<void>> innerDoneFulfiller;
   std::optional<kj::ForkedPromise<void>> innerDone;

@@ -57,13 +57,18 @@ namespace {
 // routing metadata. Keep the original reservation tenant through cleanup.
 struct IngressSocketPlace {
   WebSocketRegistry& registry;
-  std::string tenant;
-  bool reserved;
-  IngressSocketPlace(WebSocketRegistry& registry, std::string tenant)
-      : registry(registry), tenant(std::move(tenant)), reserved(registry.reserve(this->tenant)) {}
+  const std::string* reserved;
+  IngressSocketPlace(WebSocketRegistry& registry, const std::string& tenant)
+      : registry(registry), reserved(registry.reserve(tenant)) {}
   IngressSocketPlace(IngressSocketPlace&& other) noexcept
-      : registry(other.registry), tenant(std::move(other.tenant)), reserved(std::exchange(other.reserved, false)) {}
-  void release() { if (std::exchange(reserved, false)) registry.release(tenant); }
+      : registry(other.registry), reserved(std::exchange(other.reserved, nullptr)) {}
+  const std::string& tenant() const {
+    KJ_REQUIRE(reserved != nullptr, "no ingress WebSocket place");
+    return *reserved;
+  }
+  void release() {
+    if (auto* tenant = std::exchange(reserved, nullptr)) registry.release(*tenant);
+  }
   ~IngressSocketPlace() { release(); }
 };
 struct IngressWebSocket: IngressSocketPlace {
