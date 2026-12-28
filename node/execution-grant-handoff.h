@@ -51,6 +51,12 @@ public:
         KJ_REQUIRE(text->capacity() < UINT64_MAX - bytes, "grant handoff size overflow");
         bytes += text->capacity() + 1;
       }
+      // Charge even a shared definition while queued. A grant can be its
+      // last owner after an eviction, including across a version switch.
+      const auto& load = grant.ordinaryLoad;
+      if (load.definition) {
+        bytes += load.definition->capacity() + load.secrets.capacity() + 2;
+      }
       auto memory = std::make_unique<NativeExecutionByteCredit>(
           shared->budget, NativeExecutionBytes::INGRESS, bytes);
       std::lock_guard lock(shared->mutex);

@@ -94,21 +94,22 @@ public:
       kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
       bool threadedSql, std::shared_ptr<RequestLease> lease,
       std::shared_ptr<NativeExecutionState> operation,
-      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {});
+      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {}, OrdinaryLoad load = {});
   kj::Own<kj::NetworkAddress> address;
   OpenEvent open(std::string descriptor, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
       kj::Maybe<capnp::Capability::Client> budgetLifetime, std::function<void()> onDispatched,
       std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused, bool threadedSql,
       std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation,
       std::shared_ptr<void> pendingDurableAdmission,
-      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {}) {
+      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {}, OrdinaryLoad load = {}) {
     auto ready = kj::newPromiseAndFulfiller<void>();
     auto refusal = threadedDurable ? kj::newPromiseAndFulfiller<PreExecutionRefusal>()
         : kj::PromiseFulfillerPair<PreExecutionRefusal>{PreExecutionRefusal::NONE, {}};
     const bool retainReceipt = pendingDurableAdmission || transferredBudget != nullptr;
     v1::rpc::EventDispatcher::Client dispatcher(openThreaded(std::move(descriptor), std::move(nativeProps),
         kj::mv(budgetLifetime), std::move(onDispatched), std::move(onRefused), kj::mv(ready.fulfiller),
-        kj::mv(refusal.fulfiller), threadedSql, std::move(lease), std::move(operation), std::move(transferredBudget)));
+        kj::mv(refusal.fulfiller), threadedSql, std::move(lease), std::move(operation), std::move(transferredBudget),
+        std::move(load)));
     if (retainReceipt) {
       // The application can drop its dispatcher before the child's cancel or
       // refusal arrives. Keep the charged preparation and its decision alive

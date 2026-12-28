@@ -929,6 +929,7 @@ ServerCore::ExecutionPreparation ServerCore::prepareExecution(
     lease->platformSource = InvocationLeaseState::PlatformSource{
         definition, coworkerd::versionPin(*version), process->processId, std::to_string(process->generation)};
   }
+  coworkerd::OrdinaryLoad ordinaryLoad;
   auto descriptor = encodeDescriptor(
       *version,
       invocationId,
@@ -939,7 +940,7 @@ ServerCore::ExecutionPreparation ServerCore::prepareExecution(
       expiresAtMonotonicMs,
       pins, *process, ingressServerId, slot ? slot->entrypoint : "", false, false, {}, coldLoaded, durable, root,
       slot ? slot->dispatchReceipt : std::string(), slot ? slot->durableLog : nullptr,
-      nullptr, lease->workerSource.get());
+      nullptr, lease->workerSource.get(), durable ? nullptr : &ordinaryLoad);
   pathMark(timing, "descriptor");
   process->workerId = version->workerId; process->versionId = version->versionId;
   process->invocationId = invocationId; process->treeId = treeId;
@@ -1081,6 +1082,7 @@ ServerCore::ExecutionPreparation ServerCore::prepareExecution(
       direct ? std::string() : version->definitionHash,
       std::string(descriptor.cStr(), descriptor.size()), threadedSql);
   if (slot) slot->objectHold.sent();
+  grant.ordinaryLoad = std::move(ordinaryLoad);
   grant.ordinaryCpuHeadroom = process->ordinaryCpuHeadroom;
   grant.destination = process->executionDestination();
   grant.nodeIncarnation = runtime.executionIncarnationPublication();
@@ -1223,7 +1225,8 @@ kj::String ServerCore::encodeDescriptor(
     bool loadCheck, const std::string& sourceInvocationId, bool coldLoaded,
     const DurableTarget* durable, const coworkerd::RootDispatch* root,
     const std::string& dispatchReceipt, const coworkerd::DurableLogPort* durableLog,
-    const coworkerd::WorkerLimits* trialLimits, const WorkerSource* source) const {
+    const coworkerd::WorkerLimits* trialLimits, const WorkerSource* source,
+    coworkerd::OrdinaryLoad* ordinaryLoad) const {
   // Warm execution can skip the source endpoint. Check the deployment
   // here as well, before reading any file-backed dispatch state.
   const bool tenantWorker = workerLoads.has_value() && !(durable && durable->platformClass);
@@ -1274,12 +1277,29 @@ kj::String ServerCore::encodeDescriptor(
     caller.setWorker(call.source.worker.c_str());
     caller.setVersion(call.source.version.c_str());
   }
-  auto flags = descriptor.initCompatibilityFlags(version.compatibilityFlags.size());
-  for (size_t i = 0; i < version.compatibilityFlags.size(); ++i) flags.set(i, version.compatibilityFlags[i].c_str());
-  auto variables = descriptor.initVariables(version.variables.size());
-  for (size_t i = 0; i < version.variables.size(); ++i) {
-    variables[i].setName(version.variables[i].name.c_str()); variables[i].setType(version.variables[i].type.c_str());
-    variables[i].setValue(version.variables[i].value.c_str());
+  auto setEnvironment = [&](rpc::InvocationDescriptor::Builder target) {
+    auto flags = target.initCompatibilityFlags(version.compatibilityFlags.size());
+    for (size_t i = 0; i < version.compatibilityFlags.size(); ++i) flags.set(i, version.compatibilityFlags[i].c_str());
+    auto variables = target.initVariables(version.variables.size());
+    for (size_t i = 0; i < version.variables.size(); ++i) {
+      variables[i].setName(version.variables[i].name.c_str());
+      variables[i].setType(version.variables[i].type.c_str());
+      variables[i].setValue(version.variables[i].value.c_str());
+    }
+  };
+  if (ordinaryLoad == nullptr) {
+    setEnvironment(descriptor);
+  } else {
+    KJ_REQUIRE(!trial && !durable);
+    // Keep the same secret source and dictionary admission on every call.
+    // Never memoize plaintext values. Only the full fallback consumes them.
+    if (descriptor.hasSecrets()) {
+      auto values = capnp::JsonCodec().encode(descriptor.getSecrets().asReader());
+      ordinaryLoad->secrets = std::string(",\"secrets\":") + values.cStr();
+      (void)descriptor.disownSecrets();
+    }
+    (void)descriptor.disownCompatibilityDate();
+    (void)descriptor.disownMainModule();
   }
   // The shared dictionary holds every value a descriptor carries before the descriptor is returned (and so before
   // it can reach a runtime), for as long as the process it goes to may hold them (node/secret-dictionary.h).
@@ -1411,6 +1431,26 @@ kj::String ServerCore::encodeDescriptor(
   if (!dispatchReceipt.empty()) encoded += ",\"dispatchReceipt\":\"" + dispatchReceipt + '"';
   encoded += '}';
   holdSecrets(plain.plan);
+  if (ordinaryLoad != nullptr) {
+    auto revision = std::string(coworkerd::plainPlanFingerprint(plain.plan));
+    KJ_REQUIRE(!revision.empty(), "ordinary dispatch requires a version fingerprint");
+    ordinaryLoad->definition = ordinaryDefinitions.get(revision, [&] {
+      capnp::MallocMessageBuilder storage;
+      auto definition = storage.initRoot<rpc::InvocationDescriptor>();
+      setEnvironment(definition);
+      capnp::JsonCodec codec;
+      return std::string(",\"rootPlan\":") + plain.plan +
+          ",\"compatibilityDate\":" + coworkerd::json::quote(version.compatibilityDate) +
+          ",\"mainModule\":" + coworkerd::json::quote(version.mainModule) +
+          ",\"compatibilityFlags\":" + codec.encode(definition.getCompatibilityFlags().asReader()).cStr() +
+          ",\"variables\":" + codec.encode(definition.getVariables().asReader()).cStr();
+    });
+    encoded.pop_back();
+    encoded += ",\"rootSelection\":" + plain.selection;
+    ordinaryLoad->prefixBytes = encoded.size();
+    encoded += ",\"rootPlan\":{\"versionFingerprint\":" + coworkerd::json::quote(revision) + "}}";
+    return kj::str(encoded.c_str());
+  }
   return kj::str(plain.descriptor(std::move(encoded)).c_str());
 }
 

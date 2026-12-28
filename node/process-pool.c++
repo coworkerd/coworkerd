@@ -4287,7 +4287,7 @@ OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionG
     auto result = call->process->runtime->open(std::move(grant.descriptor), std::move(nativeProps),
         kj::mv(budgetLifetime), [owner] { owner->submitted(); },
         [owner](PreExecutionRefusal reason, kj::StringPtr message) { owner->refused(reason, message); },
-        false, std::move(requestLease), std::move(operation), {});
+        false, std::move(requestLease), std::move(operation), {}, {}, std::move(grant.ordinaryLoad));
     result.httpEvents = {[owner] { owner->httpResponseStarted(); },
         [owner] { owner->httpRequestFinished(); },
         [owner](uint status, kj::StringPtr code) { owner->httpOutcome(status, code); }};

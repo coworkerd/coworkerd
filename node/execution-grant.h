@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ordinary-definition.h"
+
 #include "execution-budget-returns.h"
 #include "execution-destination.h"
 #include "execution-incarnation.h"
@@ -24,6 +26,7 @@ struct ExecutionGrant {
   uint64_t processGeneration;
   std::string definitionHash;
   std::string descriptor;
+  OrdinaryLoad ordinaryLoad;
   bool threadedSql;
   bool ordinaryCpuHeadroom = false;
   // Binding transports own a local lease, but may not end their parent's

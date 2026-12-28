@@ -1374,7 +1374,11 @@ void executionGrantHandoff() {
     auto receiver = Handoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
     auto sender = receiver->sender();
     KJ_REQUIRE(!receiver->take(), "pending take must not consume a future delivery");
-    KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::ACCEPTED);
+    auto initial = grant();
+    initial.ordinaryLoad.definition = std::make_shared<const std::string>(32768, 'x');
+    auto before = memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)];
+    KJ_REQUIRE(sender.publish(std::move(initial)) == Handoff::Published::ACCEPTED);
+    KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] >= before + 32768);
     KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::ALREADY_SETTLED);
     settled(1, 1); // The accepted first grant is still waiting for its consumer.
     auto result = receiver->take(); KJ_REQUIRE(result.has_value() && result->grant.invocationSequence == 1);
@@ -1446,6 +1450,32 @@ void executionGrantHandoff() {
 }
 
 void executionGrantOwnership() {
+  {
+    OrdinaryDefinitions cache;
+    uint builds = 0;
+    auto original = [&] {
+      ++builds;
+      return std::string(R"(,"variables":[{"name":"STABLE","type":"text","value":"v1"}])");
+    };
+    auto plan = cache.get("tenant-A:revision-1", original);
+    KJ_REQUIRE(cache.get("tenant-A:revision-1", original) == plan && builds == 1);
+    KJ_REQUIRE(cache.get("tenant-B:revision-1", original) != plan);
+    KJ_REQUIRE(cache.get("tenant-A:revision-2", original) != plan);
+    const std::string prefix = R"({"invocationId":"first")";
+    const std::string dynamic = prefix + R"(,"rootPlan":{"versionFingerprint":"x"}})";
+    OrdinaryLoad old{plan, R"(,"secrets":[{"name":"S","value":"old"}])", prefix.size()};
+    OrdinaryLoad fresh{plan, R"(,"secrets":[{"name":"S","value":"new"}])", prefix.size()};
+    // Metadata is shared, while the two grants use their own deployment views.
+    KJ_REQUIRE(old.full(dynamic) == prefix + *plan + old.secrets + "}");
+    KJ_REQUIRE(fresh.full(dynamic) == prefix + *plan + fresh.secrets + "}");
+    KJ_REQUIRE(plan->find("secrets") == std::string::npos);
+    for (size_t i = 0; i <= OrdinaryDefinitions::MAX_BYTES / 32768; ++i) {
+      cache.get(std::to_string(i), [] { return std::string(32768, 'x'); });
+    }
+    KJ_REQUIRE(cache.get("tenant-A:revision-1", original) != plan);
+    KJ_REQUIRE(old.full(dynamic) == prefix + *plan + old.secrets + "}",
+        "eviction must not change a grant already in the mailbox");
+  }
   static_assert(!std::is_copy_constructible_v<ExecutionGrant>);
   static_assert(std::is_nothrow_move_constructible_v<ExecutionGrant>);
   auto produce = [] {

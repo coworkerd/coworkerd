@@ -1257,7 +1257,8 @@ private:
       bool loadCheck = false, const std::string& sourceInvocationId = {}, bool coldLoaded = false,
       const DurableTarget* durable = nullptr, const coworkerd::RootDispatch* root = nullptr,
       const std::string& dispatchReceipt = {}, const coworkerd::DurableLogPort* durableLog = nullptr,
-      const coworkerd::WorkerLimits* trialLimits = nullptr, const WorkerSource* source = nullptr) const;
+      const coworkerd::WorkerLimits* trialLimits = nullptr, const WorkerSource* source = nullptr,
+      coworkerd::OrdinaryLoad* ordinaryLoad = nullptr) const;
 
   void debitBinding(coworkerd::InvocationBudget& budget, bool database,
       const std::string& treeId, const std::string& invocationId,
@@ -1290,6 +1291,7 @@ private:
   struct PreparationBytes { uint64_t bytes, used; };
   std::map<std::string, PreparationBytes> preparationBytes;
   mutable coworkerd::PlainPlanCache plainPlanCache;
+  mutable coworkerd::OrdinaryDefinitions ordinaryDefinitions;
   uint64_t preparationByteSequence = 0, preparationByteComputations = 0;
   std::map<std::string, std::shared_ptr<kj::ForkedPromise<std::string>>> preparationByteFlights;
   struct PreparationErrors final: kj::TaskSet::ErrorHandler { void taskFailed(kj::Exception&&) override {} } preparationErrors;
