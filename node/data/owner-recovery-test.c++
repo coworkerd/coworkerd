@@ -17,6 +17,12 @@ namespace {
 using namespace coworkerd;
 using namespace coworkerd::data;
 
+// As a file worker that has just started.
+OwnerIndexReply runIndex(const std::filesystem::path& stack, const OwnerIndexJob& job) {
+  OwnerReceiptNames names;
+  return OwnerIndexReply::run(stack, job, names);
+}
+
 const Database facet{{std::string(64, 'a'), std::string(64, 'b')}, 3};
 const Database root{facet.object, 0};
 const Term term{7};
@@ -530,11 +536,16 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   TermRecord old{{space.namespaceId, shard}, 1, *ticket, "original",
       std::string(32, 'a'), {}, 0};
   OwnerIndexJob job{*ticket, ticket, space, old, {}, 7, OwnerIndexJob::PROPOSE};
-  auto start = [&] { OwnerIndexReply::run(path, job); };
+  // One file worker for all of it, with the names that it has listed once.
+  OwnerReceiptNames receiptNames;
+  auto runIndex = [&](const std::filesystem::path& stack, const OwnerIndexJob& job) {
+    return OwnerIndexReply::run(stack, job, receiptNames);
+  };
+  auto start = [&] { runIndex(path, job); };
   auto freeze = [&] {
     auto read = job;
     read.action = OwnerIndexJob::INDEX;
-    return OwnerIndexReply::run(path, read).index->page(old, 0);
+    return runIndex(path, read).index->page(old, 0);
   };
   reject([&] { freeze(); });
   // An idle partnered term has neither a solo receipt nor a writer
@@ -545,12 +556,12 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   idle.previous.confirmations = 1;
   reject([&] { idle.afterDepartureFreeze("other-process"); });
   idle.afterDepartureFreeze("original");
-  auto idlePage = OwnerIndexReply::run(path, idle).index->page(idle.previous, 0);
+  auto idlePage = runIndex(path, idle).index->page(idle.previous, 0);
   expect(idlePage.total == 0, "idle maintenance required a journal");
   auto liveIdle = idle;
   idle.owner.nodeEpoch++;
   idle.afterDepartureFreeze("new-process");
-  reject([&] { OwnerIndexReply::run(path, idle); });
+  reject([&] { runIndex(path, idle); });
   job.frozenHere = true;
   expect(freeze().total == 0, "fenced live process required an earlier registration's receipt");
   job.frozenHere = false;
@@ -558,19 +569,46 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
     auto scan = job;
     scan.action = OwnerIndexJob::RECEIPTS;
     scan.scope = old.shard;
-    return OwnerIndexReply::run(path, scan).receipts;
+    return runIndex(path, scan).receipts;
   };
   auto discard = [&] {
     auto drop = job;
     drop.action = OwnerIndexJob::DISCARD;
-    OwnerIndexReply::run(path, drop);
+    runIndex(path, drop);
   };
   expect(receipts().empty(), "unexpected proposal");
   start();
   OwnerInventory::reclaimNamespace(path, std::string(64, 'f'), DeletionBasis::NAMESPACE);
   expect(receipts().size() == 1, "unrelated deletion discarded proposal");
   OwnerInventory::reclaimNamespace(path, space.namespaceId, DeletionBasis::REGISTRATION_GONE);
-  expect(receipts().empty(), "proposal survived removal of its registration");
+  expect(receipts().empty(), "a name without its file, or a proposal that survived removal of its registration");
+  // Nobody else puts a receipt there. So one that appears beside the worker
+  // shows that it did not list the directory again.
+  {
+    auto records = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::MODIFY);
+    auto beside = old;
+    beside.number = 9;
+    auto name = kj::Path::parse(receiptName(beside.shard, beside.number).c_str());
+    records->openFile(name, kj::WriteMode::CREATE)->writeAll(("0" + encodeTerm(beside, 7)).c_str());
+    expect(receipts().empty(), "listed the whole directory for one shard");
+    receiptNames.forget();
+    expect(receipts().size() == 1, "missed a receipt after listing the directory again");
+    receiptNames.forget();
+    records->remove(name);
+    expect(receipts().empty(), "kept a receipt that is gone");
+    // Journals of other shards and terms are not read, whatever is in them.
+    auto other = std::string(root.object.objectId);
+    while (shardOf(other, space.shards) == shard) other = std::string(63, '0') + char('1' + (other.back() + 1) % 9);
+    for (auto stem: {ownerStem({{space.namespaceId, other}, 0}, Term{1}), ownerStem(root, Term{77}),
+             ownerStem({{std::string(64, 'e'), root.object.objectId}, 0}, Term{1})})
+      records->openFile(kj::Path::parse((stem + ".recovery").c_str()), kj::WriteMode::CREATE)->writeAll("not a journal");
+    start();
+    expect(freeze().total == 0, "read the journal of another shard");
+    for (auto& entry: records->listNames())
+      if (entry.endsWith(".recovery")) records->remove(kj::Path::parse(entry));
+    discard();
+    expect(receipts().empty(), "stale receipt");
+  }
   start();
   start();
   expect(receipts() == std::vector<OwnerReceipt>{{old, true}}, "missing state-0 receipt");
@@ -580,9 +618,9 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   discard();
   discard();
   expect(receipts().empty(), "stale receipt after refusal");
-  auto released = OwnerIndexReply::run(path, liveIdle).index->page(liveIdle.previous, 0);
+  auto released = runIndex(path, liveIdle).index->page(liveIdle.previous, 0);
   expect(released.total == 0, "missing owner journal blocked maintenance");
-  reject([&] { OwnerIndexReply::run(path, idle); });
+  reject([&] { runIndex(path, idle); });
   start();
   expect(freeze().total == 0, "unwritten winner owed data");
   job.previous.nonce = std::string(32, 'b');
@@ -777,7 +815,8 @@ void settledInstall(const kj::Directory& stack, const std::filesystem::path& pat
       expect(!files.read(5) && saved.settled == 5 && saved.published == 4 && saved.exposed == 5 &&
           saved == journal.read(), "lost installed admission bound during trim");
     }
-    FrozenOwnerIndex index(path, job);
+    OwnerReceiptNames names;
+    FrozenOwnerIndex index(path, job, names);
     bool deleted = false;
     Handover verify{space.shards,
       [&](TermRecord record, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
@@ -928,7 +967,7 @@ void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   TermRecord previous{{space.namespaceId, shard}, term, {"owner", 1}, "original",
       std::string(32, 'a'), {}, 0};
   auto ticket = std::make_shared<const Member>(previous.owner);
-  auto capture = [&] { return FrozenOwnerIndex(path, {*ticket, ticket, space, previous, {}}); };
+  auto capture = [&] { OwnerReceiptNames names; return FrozenOwnerIndex(path, {*ticket, ticket, space, previous, {}}, names); };
   reject([&] { capture(); });
   auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
   reject([&] { capture(); });
@@ -1100,7 +1139,7 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   earlier.published({root, {File::SMALL_LOG, 1, 9, prior}});
   auto ticket = std::make_shared<const Member>(Member{"owner", 2});
   OwnerIndexJob job{*ticket, ticket, space, old, {}};
-  auto run = [&] { return OwnerIndexReply::run(path, job); };
+  auto run = [&] { return runIndex(path, job); };
   auto result = run();
   auto& index = *result.index;
   auto a = index.page(old, 0), b = index.page(old, 32);
@@ -1184,7 +1223,7 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   job.read.reset();
   auto different = job;
   different.space.namespaceId = std::string(64, 'f');
-  reject([&] { FrozenOwnerIndex(path, different); });
+  reject([&] { OwnerReceiptNames names; FrozenOwnerIndex(path, different, names); });
   auto changed = old;
   ++changed.owner.nodeEpoch;
   reject([&] { index.page(changed, 0); });

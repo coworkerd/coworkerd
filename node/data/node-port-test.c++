@@ -41,6 +41,12 @@
 namespace coworkerd::data {
 void cancelServingOpen(DurableLogPort&, const std::string&);
 namespace {
+
+// As a file worker that has just started.
+OwnerIndexReply runIndex(const std::filesystem::path& stack, const OwnerIndexJob& job) {
+  OwnerReceiptNames names;
+  return OwnerIndexReply::run(stack, job, names);
+}
 namespace xs = state::integration;
 const Shard scope{std::string(64, 'a'), 3};
 const Member self{"owner", 1};
@@ -3782,7 +3788,7 @@ void nodePortTest(std::string_view mode) {
     deleted.endsAt(2);
     deleted.settle(2, DeletionBasis::FACET);
     auto ticket = std::make_shared<const Member>(self);
-    OwnerIndexReply::run(root, {self, ticket, namespaces.record, emptyTerm, {}, expected.format, OwnerIndexJob::PROPOSE});
+    runIndex(root, {self, ticket, namespaces.record, emptyTerm, {}, expected.format, OwnerIndexJob::PROPOSE});
   }
   if (remote) {
     KJ_REQUIRE(std::filesystem::create_directory(holderRoot));
