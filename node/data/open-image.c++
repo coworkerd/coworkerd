@@ -193,6 +193,9 @@ std::optional<PartnerImage> stagePartnerPrefix(const Database& db, Term term, ui
     // The originals can be gone once such a log holds what was in them.
     if (later && later->through < held && !(excluded && excluded - 1 <= later->through)) return later;
     if (later) {
+      // Cleanup may have removed some of the originals and not yet the
+      // others. What is left proves nothing and stands in nobody's way.
+      proof.originals.clear();
       proof.merged = true;
       proof.supersededFrom = previous + 1;
       return proof;

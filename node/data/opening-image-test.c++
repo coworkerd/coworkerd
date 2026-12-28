@@ -348,6 +348,18 @@ void partnerHistory(kj::AsyncIoContext& io, File::Kind kind) {
         partly->checksum == s.post && partly->pageSize == 4096 && partly->originals.empty());
     auto whole = run(1, 2, 4);
     KJ_REQUIRE(whole.has_value() && whole->merged && whole->supersededFrom == 2);
+    // A merge that reaches over 3 proves that, too. Cleanup has removed the
+    // original of 2 and not yet the one of 3.
+    const auto wide = key(FileKey{db, {kind, 1, 3, term}});
+    ltx::codec().write({format.version, format.flags, 4096, 100, 1, 3, 0, 1000}, s.post,
+        [&](const ltx::Page& page) {
+      for (uint32_t n = 1; n <= 100; ++n)
+        page(n, std::string_view(s.expected).substr((n - 1) * 4096, 4096));
+    }, [&](auto bytes) { s.files[wide].bytes += bytes; });
+    auto half = run(1, 3, 4);
+    KJ_REQUIRE(half.has_value() && half->merged && half->supersededFrom == 2 && half->originals.empty(),
+        "an original that is not removed yet spoils the proof");
+    s.files.erase(wide);
     auto after = run(2, 3, 4);
     KJ_REQUIRE(after.has_value() && !after->merged && after->originals.size() == 1);
     s.files.erase(rest);
