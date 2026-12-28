@@ -92,6 +92,8 @@ void AlarmSchedule::discardEarlierAlarm(const std::string& key, uint64_t epoch) 
 void AlarmSchedule::adoptHint(const std::string& ns, const std::string& object, uint32_t shard,
     uint64_t epoch, const std::string& tenant, uint64_t at) {
   if (stopped || (alarmHeld && alarmHeld(ns, shard) != epoch)) return;
+  if (auto it = scans.find({ns, shard}); it != scans.end() && it->second.epoch == epoch)
+    it->second.objects.insert(object);
   const auto key = ns + "/" + object + "/0";
   discardEarlierAlarm(key, epoch);
   auto found = alarms.find(key);
@@ -201,6 +203,8 @@ kj::Promise<void> AlarmSchedule::readAlarmHints(std::string namespaceId, uint32_
   while (scan && !stopped && alarmHeld && alarmHeld(namespaceId, shard) == shardEpoch) {
     try {
       co_await scan(namespaceId, shard, shardEpoch);
+      if (auto it = scans.find({namespaceId, shard}); it != scans.end() && it->second.epoch == shardEpoch &&
+          alarmHeld(namespaceId, shard) == shardEpoch) it->second.complete = true;
       co_return;
     } catch (kj::Exception& error) {
       taskFailed(kj::mv(error));
@@ -654,11 +658,20 @@ kj::Promise<void> AlarmSchedule::fireAlarm(std::string key, uint64_t token) {
 
 void AlarmSchedule::shardTaken(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch) {
   if (!enabled()) return;
+  scans[{namespaceId, shard}] = {shardEpoch, false, {}};
   tasks.add(readAlarmHints(namespaceId, shard, shardEpoch));
+}
+
+std::optional<bool> AlarmSchedule::hinted(const std::string& ns, uint32_t shard, uint64_t epoch,
+    const std::string& object) const {
+  auto it = scans.find({ns, shard});
+  if (it == scans.end() || it->second.epoch != epoch || !it->second.complete) return {};
+  return it->second.objects.contains(object);
 }
 
 uint32_t AlarmSchedule::shardGone(const std::string& namespaceId, uint32_t shard) {
   uint32_t droppedAlarms = 0;
+  scans.erase({namespaceId, shard});
   for (auto it = alarms.begin(); it != alarms.end();) {
     if (it->second.namespaceId == namespaceId && it->second.shard == shard) {
       unindexAlarm(it->first, it->second);

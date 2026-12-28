@@ -127,7 +127,7 @@ struct PartnerImage {
   uint32_t pageSize;
   uint64_t supersededFrom = 0;
   std::vector<PartnerOriginal> originals = {};
-  bool snapshot = false;
+  bool snapshot = false, merged = false;  // which file of a later term it is, neither: a cut
 };
 struct PartnerListedFile {
   std::string name, etag;  // relative name and the validator returned by LIST

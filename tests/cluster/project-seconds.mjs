@@ -28,7 +28,6 @@ export default {
   "accepting-started-limit-outcome": 55,
   "actor-request-lease": 82,
   "alarm-cleanup": 139,
-  "alarm-cleanup-record": 36,
   "bounded-child-request-leases": 81,
   "cold-facets": 48,
   "combined-preview": 39,

@@ -558,7 +558,7 @@ void recover(kj::AsyncIoContext& io, Case which, Facet facet = Facet::ROOT) {
     },
     [&](AlarmHint hint) -> kj::Promise<void> {
       KJ_REQUIRE(hint.dueUnixMs == (hint.commit == end ? 0 : hint.commit) &&
-          hint.commit == base + bucket.hints.size() + 1, "wrong alarm order");
+          hint.commit > (bucket.hints.empty() ? base : bucket.hints.back()), "wrong alarm order");
       if (bounded && bucket.hints.empty()) {
         KJ_REQUIRE(peakBytes() < ceiling, peakBytes(), ceiling, "unbounded retained page storage");
       }
@@ -675,7 +675,7 @@ void recover(kj::AsyncIoContext& io, Case which, Facet facet = Facet::ROOT) {
       budget->reserve(db, term, total) != nullptr, "did not settle exact startup debt");
   KJ_REQUIRE(borrowed.expired() && exposures == end - base, "repeated exposure during split");
   auto logs = random ? 32u : twoSlots || which == Case::SPLIT || which == Case::DISTINCT ? 2u : 1u;
-  KJ_REQUIRE(bucket.puts == logs && bucket.hints.size() == (db.number ? 0 : end - base), "lost upload batching");
+  KJ_REQUIRE(bucket.puts == logs && bucket.hints.size() == (db.number ? 0 : logs), "lost upload batching");
   for (auto& [name, bytes]: bucket.files) {
     if (name == key(cut) || name == key(first)) continue;
     auto log = std::get<FileKey>(*parseKey(name));

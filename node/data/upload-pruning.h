@@ -14,12 +14,6 @@ namespace coworkerd::data {
 struct PruningProgress {
   std::optional<bool> validChain;
   size_t cutComparisons = 0;
-  // Seed once from the same complete listing as cutChain. Keep this
-  // separate from the witnesses that rotate with each victim page.
-  // A changed validator aborts the pass with a storage error and leaves
-  // the original evidence here for the caller's report.
-  std::optional<ListedObject> ownerCut;
-  bool ownerCutChanged = false;
   // Store one line per candidate term, even if the capture contains
   // more terms than fit in memory. A snapshot fences every candidate
   // strictly below it, so round its term up to the next candidate.
@@ -47,12 +41,6 @@ struct PruningProgress {
     auto at = snapshotEnds.upper_bound(term);
     return at == snapshotEnds.end() ? aboveLast : at->second;
   }
-
-  // Seed from the same captured scan, keeping versions for the page's
-  // witnesses. Carry forward overlapping entries, including a disengaged
-  // value deferring that name. Even at zero retention a known version
-  // change invalidates the proof.
-  std::map<std::string, std::optional<ListedObject>> versions;
 };
 
 // One database and one continuous ownership. The uploader owns these dependencies
@@ -64,26 +52,28 @@ struct PruningContext {
   UploadStore& store;
   UploadSource& source;
   const ReadRules& rules;
-  bool& paused;  // set before requesting deletion, including an unresolved attempt
+  bool& paused;  // set before a facet's own deletion begins
   bool& deleted;  // latched when the immutable facet mark is confirmed
   PruningProgress* progress = nullptr;  // omit for a single independent page
 };
 
-// For each victim page seed a fresh carry with the same verified chain
-// and answered cut. Feed all captured merges and snapshots through
+// Which files of this page one complete listing proves covered (§5). For each
+// page seed a fresh carry with the verified chain and the answered cut of
+// that listing, and feed all its merges and snapshots through
 // ReplacementFiles::forPage, including those not selected for replay.
-// A direct publication can instead supply its single cover. Require timed
-// evidence for the entire range even at zero retention. Without progress
-// an off-chain deletion needs the owner's cut listed in this same page.
-// Discard progress on failure or completion of this sweep.
-kj::Promise<void> pruneUploads(PruningContext, std::vector<ListedObject> page, CoverageState& carry);
+//
+// No request is made for that. Only an owner removes files, and never a last
+// cover: each of its removals rests on a cover that was visible before it
+// confirmed its term. So a cover from this listing is replaced by a larger one
+// if it ever goes. What has to follow is the confirmation of the caller's own
+// term, after this listing and before anything is removed.
+std::vector<File> coveredVictims(const PruningContext&, std::span<const ListedFile> page, CoverageState& carry);
 // A single small log exceeded the page budget. Replay the same captured
-// covers and their versions into each scoped query. With null progress
-// only check capacity, without probes or deletes. A logical subrange is
-// never used as an object name.
+// covers into each scoped query. With null progress only check capacity. A
+// logical subrange is never used as an object name.
 // False requests a narrower slice. I/O failures reject the entire pass.
 using ReplayCovers = std::function<kj::Promise<bool>(CoverageState&, std::span<const ListedFile>)>;
-kj::Promise<void> pruneWideLog(PruningContext, ListedFile, const CoverageState& boundaries, ReplayCovers);
+kj::Promise<bool> coveredWideLog(PruningContext, ListedFile, const CoverageState& boundaries, ReplayCovers);
 
 // The caller serializes opening and deletion, drains admitted work and
 // keeps unresolved requests closed through eviction and partner changes

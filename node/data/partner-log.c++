@@ -1164,7 +1164,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   // Supersession is not a publication. Fence the whole term and let
   // close() start its other uploads before retiring this exact suffix.
   kj::Promise<void> supersede(const StreamId& id, Stream& stream, uint64_t from,
-      bool snapshot, uint64_t checkedThrough) {
+      const char* proof, uint64_t checkedThrough) {
     co_await requestClose(id.scope(), id.term);
     while (stream.trimming) co_await stream.trimming->addBranch();
     if (stream.deleted) co_return;
@@ -1185,7 +1185,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         "unproven partner suffix");
     auto directory = co_await io.supersede(row->durable);
     stream.superseded = true;
-    io.reportSettlement(row->durable, row->firstRetained, snapshot ? "snapshot" : "cut", false, directory);
+    io.reportSettlement(row->durable, row->firstRetained, proof, false, directory);
   }
 
   kj::Promise<void> publish(const StreamId& id, Stream& stream, Prefix& published,
@@ -1341,7 +1341,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
                 firstTrim.reset();
               }
               if (through > stream.bucket) co_await cover(id, stream, through, false);
-              co_await supersede(id, stream, from, image->snapshot, checkedThrough);
+              co_await supersede(id, stream, from,
+                  image->snapshot ? "snapshot" : image->merged ? "merge" : "cut", checkedThrough);
               co_return;
             }
             if (through >= first) continue;

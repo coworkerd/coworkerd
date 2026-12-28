@@ -131,7 +131,6 @@ struct NodeControl {
   // False: a change notice is missing or unreadable, so the caller has to
   // read the namespace itself.
   kj::Promise<bool> inform(Member local) const;
-  bool reportingLocator(const Shard&, uint64_t, const std::string& name) const;
   std::set<std::string> missingPeers(const Member& local, const MemberTable&) const;
   void fenceOpening(const Shard&, uint64_t through);
   std::map<std::pair<std::string, uint32_t>, std::shared_ptr<OpenedShard>> openings = {};

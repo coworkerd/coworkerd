@@ -6133,7 +6133,7 @@ void snapshotConflict(kj::WaitScope& wait) {
       io.attempts.empty() && io.fences.empty());
 }
 
-void samePartnerNewTerm(kj::WaitScope& wait) {
+void samePartnerNewTerm(kj::WaitScope& wait, bool merged) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
   Record next{2};
@@ -6145,6 +6145,7 @@ void samePartnerNewTerm(kj::WaitScope& wait) {
   io.later = true;
   PartnerImage proof{};
   proof.supersededFrom = 2;
+  proof.merged = merged;
   io.evidenceForOld = proof;
   io.imageRead.hold = true;
   auto scan = log.tick(90000);
@@ -6154,6 +6155,8 @@ void samePartnerNewTerm(kj::WaitScope& wait) {
   scan.wait(wait);
   wait.poll();
   KJ_REQUIRE(io.retired && io.fenced(shard, old) && !io.fenced(shard, old + 1));
+  std::vector<Fake::Report> expected{{2, 3, merged ? "merge" : "cut", false}};
+  KJ_REQUIRE(io.reports == expected);
   KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().database == other &&
       io.durable.size() == 1 && io.durable.begin()->second.term == old + 1);
   confirmed(Record{2, db, old + 1}.send(log, 90001).wait(wait), 2, db, old + 1);
@@ -6713,7 +6716,8 @@ int main() {
   partialOriginal(wait);
   earlierPartner(wait);
   snapshotConflict(wait);
-  samePartnerNewTerm(wait);
+  samePartnerNewTerm(wait, false);
+  samePartnerNewTerm(wait, true);
   ineligibleNames(wait);
   lateFileBeyondCut(wait);
   prunedCutDuringVerification(wait);

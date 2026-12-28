@@ -126,6 +126,9 @@ private:
   std::optional<DepartureWork::Inventory> inventory;
   DepartureTerms::Index owned, retained, superseded;
   std::set<OwnedPosition> published, proposals;
+  // Terms that an ordinary stop has done with. A repeated pass, for a shard
+  // that another node took in between, does not begin again with them.
+  std::set<OwnedPosition> finished;
   std::set<std::string> reclaimed;
   std::optional<Publication> publication;
   bool running = false, ownersStopped = false, partnersClosed = false, partnersSettled = false;

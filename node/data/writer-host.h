@@ -76,7 +76,10 @@ public:
   using SelectFacet = std::function<kj::Promise<void>(Opening, uint32_t, std::string)>;
   using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
   using StopFacet = std::function<kj::Promise<void>(Opening)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, SelectFacet, OpenFacet, StopFacet,
+  // Whether the scan at the start of the term saw a hint of this object.
+  // Empty while it still runs.
+  using Hinted = std::function<kj::Promise<std::optional<bool>>(Opening)>;
+  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, SelectFacet, OpenFacet, StopFacet, Hinted,
       OwnerDelivery::Lookup, OwnerDelivery::Submit, std::function<void(Opening)> reconsider,
       std::function<void(Opening)> resetHome);
   ~WriterHost() noexcept;
@@ -124,6 +127,8 @@ public:
   std::string endingJson() const;
 
 private:
+  // Nobody lists more while a batch waits, and the queue ends at the limit.
+  static constexpr size_t OBSOLETE_BATCH = 1000, OBSOLETE_LIMIT = 20000;
   struct Writer;
   std::optional<uint32_t> cutForTest(const std::string& channel);
   struct Process;
@@ -154,6 +159,7 @@ private:
   SelectFacet selectFacet;
   OpenFacet openFacet;
   StopFacet stopFacet;
+  Hinted hinted;
   OwnerDelivery::Lookup lookup;
   OwnerDelivery::Submit submit;
   std::function<void(Opening)> reconsider, resetHome;
@@ -167,6 +173,19 @@ private:
   std::map<std::string, uint64_t> generations;
   std::map<std::string, std::shared_ptr<Process>> children;
   std::map<uint64_t, Request> requests;
+  // Alarm hints and covered files of all databases on this node that are of no
+  // use any more. They go beside the work, eight at a time. Their names are
+  // never needed again, so they may go at any time later (§5, §11).
+  struct Obsolete {
+    uint64_t nodeEpoch;
+    std::string directory;  // of a data file
+    std::string key;
+  };
+  std::deque<Obsolete> obsolete;
+  unsigned removers = 0;
+  bool remove(Obsolete);
+  kj::Promise<void> removeObsolete();
+  kj::TaskSet removals;
 };
 
 }  // namespace coworkerd::data
