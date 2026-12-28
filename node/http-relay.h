@@ -225,41 +225,58 @@ inline kj::Promise<void> relayHttp(kj::TaskSet& background, kj::Own<kj::HttpServ
     kj::HttpService::Response& response, HttpRelayHooks hooks, kj::Own<void> upgradeDispatcher = {}) {
   auto exchange = kj::heap<HttpRelayExchange>(response, method, std::move(hooks), kj::mv(upgradeDispatcher));
   auto& ref = *exchange;
-  auto body = kj::newOneWayPipe(input.tryGetLength());
-  auto ownHeaders = kj::heap(kj::mv(headers));
-  auto backend = service->request(method, url, *ownHeaders, *body.in, ref);
-  ref.track(kj::mv(backend).attach(kj::mv(body.in), kj::mv(service), kj::mv(url), kj::mv(ownHeaders)));
-  class UploadInput final: public kj::AsyncInputStream {
-  public:
-    explicit UploadInput(kj::AsyncInputStream& inner): inner(inner) {}
-    kj::Promise<size_t> tryRead(void* buffer, size_t min, size_t max) override {
-      try {
-        co_return co_await inner.tryRead(buffer, min, max);
-      } catch (const kj::Exception&) {
-        failed = true;
-        throw;
+  const auto length = input.tryGetLength();
+  if ((method == kj::HttpMethod::GET || method == kj::HttpMethod::HEAD) &&
+      length.orDefault(1) == 0 && !ref.supportsWebSocket() && !headers.isWebSocket()) {
+    // KJ's zero-length pipe already drops the reader on construction. Give
+    // the backend the same EOF without a pipe, pump or upload/disconnect
+    // race. It can still read after the client and its request have gone.
+    struct EmptyRequest {
+      explicit EmptyRequest(kj::HttpHeaders&& headers): headers(kj::mv(headers)) {}
+      kj::HttpHeaders headers;
+      kj::NullStream body;
+    };
+    auto request = kj::heap<EmptyRequest>(kj::mv(headers));
+    auto backend = service->request(method, url, request->headers, request->body, ref);
+    ref.track(kj::mv(backend).attach(kj::mv(service), kj::mv(url), kj::mv(request)));
+    co_await ref.whenDone();
+  } else {
+    auto body = kj::newOneWayPipe(length);
+    auto ownHeaders = kj::heap(kj::mv(headers));
+    auto backend = service->request(method, url, *ownHeaders, *body.in, ref);
+    ref.track(kj::mv(backend).attach(kj::mv(body.in), kj::mv(service), kj::mv(url), kj::mv(ownHeaders)));
+    class UploadInput final: public kj::AsyncInputStream {
+    public:
+      explicit UploadInput(kj::AsyncInputStream& inner): inner(inner) {}
+      kj::Promise<size_t> tryRead(void* buffer, size_t min, size_t max) override {
+        try {
+          co_return co_await inner.tryRead(buffer, min, max);
+        } catch (const kj::Exception&) {
+          failed = true;
+          throw;
+        }
       }
-    }
-    kj::Maybe<uint64_t> tryGetLength() override { return inner.tryGetLength(); }
-    bool readFailed() const { return failed; }
-  private:
-    kj::AsyncInputStream& inner;
-    bool failed = false;
-  } uploadInput(input);
-  auto upload = uploadInput.pumpTo(*body.out).ignoreResult().catch_([&uploadInput](kj::Exception&& error)
-      -> kj::Promise<void> {
-    if (error.getType() != kj::Exception::Type::DISCONNECTED || uploadInput.readFailed()) return kj::mv(error);
-    return kj::READY_NOW;
-  });
-  // An early backend response may leave the upload unread. Stop pumping when
-  // the backend drops the reader and let its response determine the result.
-  // Each client read settles its byte count in tryRead() before the pump can be canceled.
-  // Closing the writer also publishes upload EOF while a duplex reply is open.
-  auto disconnected = body.out->whenWriteDisconnected();
-  upload = kj::mv(disconnected).exclusiveJoin(kj::mv(upload)).then([out = kj::mv(body.out)]() mutable {
-    out = nullptr;
-  });
-  co_await kj::joinPromisesFailFast(kj::arr(kj::mv(upload), ref.whenDone()));
+      kj::Maybe<uint64_t> tryGetLength() override { return inner.tryGetLength(); }
+      bool readFailed() const { return failed; }
+    private:
+      kj::AsyncInputStream& inner;
+      bool failed = false;
+    } uploadInput(input);
+    auto upload = uploadInput.pumpTo(*body.out).ignoreResult().catch_([&uploadInput](kj::Exception&& error)
+        -> kj::Promise<void> {
+      if (error.getType() != kj::Exception::Type::DISCONNECTED || uploadInput.readFailed()) return kj::mv(error);
+      return kj::READY_NOW;
+    });
+    // An early backend response may leave the upload unread. Stop pumping when
+    // the backend drops the reader and let its response determine the result.
+    // Each client read settles its byte count in tryRead() before the pump can be canceled.
+    // Closing the writer also publishes upload EOF while a duplex reply is open.
+    auto disconnected = body.out->whenWriteDisconnected();
+    upload = kj::mv(disconnected).exclusiveJoin(kj::mv(upload)).then([out = kj::mv(body.out)]() mutable {
+      out = nullptr;
+    });
+    co_await kj::joinPromisesFailFast(kj::arr(kj::mv(upload), ref.whenDone()));
+  }
   // Known-length/HEAD responses can finish before backend waitUntil work. Keep
   // the backend and all its inputs alive without retaining the client writer.
   if (ref.upgraded()) {
