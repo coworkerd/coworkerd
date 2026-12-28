@@ -7,6 +7,9 @@ import { publicationFixture } from './publication-merges.case.mjs';
 const rounds = 3;
 const hex = n => n.toString(16).padStart(16, '0');
 const only = (keys, dir, prefix) => keys.filter(k => k.startsWith(dir + prefix + '-'));
+// The last commit in the bucket below dir. A merge or an image may already have replaced its small log.
+const through = (keys, dir) => Math.max(0, ...keys.filter(k => k.startsWith(dir) && /\/(log[01]|snapshot)-/.test(k))
+  .map(k => parseInt(k.split('-').at(-2), 16)));
 
 async function events(cluster, event) {
   const log = await cluster.compose(['logs', '--no-color', ...cluster.nodes], { maxBuffer: 32 << 20 });
@@ -96,11 +99,9 @@ async function history(cluster, fixture, kind) {
       : 'UPDATE ledger SET value=' + n + ', body=' + blob);
     rows = await contents();
     assert.equal(rows[0].value, n);
-    // A merge or an image may already have replaced the small log.
     await eventually('all three databases uploaded through ' + n, async () => {
       const keys = await list();
-      for (const dir of dirs) assert.ok(keys.some(k => k.startsWith(dir) &&
-        /\/(log[01]|snapshot)-/.test(k) && parseInt(k.split('-').at(-2), 16) >= n), dir);
+      for (const dir of dirs) assert.equal(through(keys, dir), n, dir);
     });
   }
 
@@ -150,7 +151,7 @@ async function deleteTenant(cluster, fixture) {
   const adjacent = async () => (await fixtureStore(cluster, 'list', 'do/' + other.namespaceId + '/')).keys;
   const before = await eventually('neighbor published before deletion', async () => {
     const keys = await adjacent();
-    assert.ok(keys.some(k => k.includes('/log0-')));
+    assert.ok(through(keys, 'do/' + other.namespaceId + '/'));
     assert.ok(keys.some(k => /\/terms\/[a-f0-9]{8}$/.test(k)));
     return keys;
   });
@@ -166,13 +167,16 @@ async function deleteTenant(cluster, fixture) {
   const marks = (await fixtureStore(cluster, 'list', 'namespaces/')).keys;
   for (const id of ids) assert.ok(marks.includes('namespaces/' + id + '.deleted'));
   const after = new Set(await adjacent());
-  for (const key of before) assert.ok(after.has(key), 'neighbor lost ' + key);
+  // Its own merges may have replaced a file meanwhile. Nothing else is gone.
+  const own = 'do/' + other.namespaceId + '/';
+  assert.equal(through([...after], own), through(before, own), 'neighbor lost a commit');
+  for (const key of before) assert.ok(after.has(key) || key.includes('/objects/'), 'neighbor lost ' + key);
   await query('INSERT INTO ledger VALUES (74)');
   assert.deepEqual((await query('SELECT value FROM ledger ORDER BY value')).results, [{ value: 73 }, { value: 74 }]);
   await eventually('neighbor published after deletion', async () => {
-    assert.ok((await adjacent()).some(k => k.includes('/log0-') && !after.has(k)));
+    assert.ok(through(await adjacent(), own) > through(before, own));
   });
-  console.log('lifetime neighbor retained', before.length, 'keys and published a new log');
+  console.log('lifetime neighbor kept its data and published a new commit');
 }
 
 async function coldRead(cluster, fixture, read) {
