@@ -68,7 +68,8 @@ const store = createServer(async (req, res) => {
     return reply(200);
   }
   if (req.method === 'DELETE') {
-    assert.equal(scenario, 'unused-shards');
+    // Elsewhere only the locators of the terms before the current one.
+    if (scenario !== 'unused-shards') assert.match(key, /^alarm-wake\//);
     objects.delete(key);
     return reply(204);
   }

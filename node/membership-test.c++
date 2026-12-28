@@ -1498,11 +1498,29 @@ void testControlRounds() {
   membership->refreshMembers().wait(io.waitScope);
   KJ_REQUIRE(age() < 250, "listings stopped counting", age());
 
-  // Each background round reads this node's own retirement once, however the listing ends. Without anybody who needs
-  // it nothing is read.
+  // The listing shows the node its own heartbeat. It reads that back only when it is not one it wrote.
+  unsigned own = 0;
+  const auto mine = memberHeartbeatKey("node-1", std::stoull(membership->view().epoch));
+  store.onGet = [&](const std::string& name) -> kj::Promise<std::optional<uint>> {
+    if (name == mine) ++own;
+    co_return std::nullopt;
+  };
+  for (int i = 0; i < 5; ++i) membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(own == 0, "read its own heartbeat back", own);
+  // The same registration in other bytes, as from another version of this process: read once in each listing.
+  const auto kept = store.objects.at(mine);
+  store.put(mine, kept.bytes + " ");
+  membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(own == 1 && !membership->view().identityTaken, "went by a heartbeat that it did not write", own);
+  store.objects[mine] = kept;
+  membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(own == 1, own);
+  store.onGet = {};
+
+  // The own retirement is read once for a registration, tried again until there is an answer, and never by the clock.
+  // Neither holds up a listing.
   unsigned reads = 0;
-  bool refuse = false;
-  pause();
+  bool refuse = true;
   auto retirement = [&] { return rounds->ageMs(ControlRounds::RETIREMENT); };
   KJ_REQUIRE(retirement() < 0);
   rounds->readOwnRetirement = [&]() -> kj::Promise<void> {
@@ -1510,57 +1528,74 @@ void testControlRounds() {
     co_await timer.afterDelay(200 * kj::MILLISECONDS);
     KJ_REQUIRE(!refuse, "no answer");
   };
-  auto round = [&] {
-    const auto before = reads;
-    membership->refreshMembers().wait(io.waitScope);
-    pause();
-    return reads - before;
-  };
-  KJ_REQUIRE(round() == 1 && round() == 1 && retirement() >= 299 && retirement() < 5000, "aged from the answer", retirement());
-  const auto last = retirement();
-  refuse = true;
-  for (int i = 0; i < 3; ++i) KJ_REQUIRE(round() == 1);
-  KJ_REQUIRE(retirement() >= last + 899 && age() < 5000 && !membership->view().selfExpired,
-      "a read of the retirement that failed counted, or it held up the members", retirement(), last);
+  pumpUntil(io, [&] { return reads >= 2; }, 10000, "a second attempt after a failure");
+  KJ_REQUIRE(retirement() < 0 && !membership->view().selfExpired, "a read of the retirement that failed counted");
+  auto from = monotonicTimeMs();
+  membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(monotonicTimeMs() - from < 250 && age() < 250, "a read of the retirement held up the listing");
   refuse = false;
-  KJ_REQUIRE(round() == 1 && retirement() < 899, "the reads stopped counting");
-  // One that gets no answer holds up no listing, and there is never a second one beside it.
-  unsigned active = 0, most = 0;
-  rounds->readOwnRetirement = [&]() -> kj::Promise<void> {
-    most = std::max(most, ++active);
-    KJ_DEFER(--active);
-    co_await kj::Promise<void>(kj::NEVER_DONE);
-  };
-  membership->refreshMembers().wait(io.waitScope);  // the read begins with the round after this one
-  for (int i = 0; i < 4; ++i) {
-    const auto from = monotonicTimeMs();
-    membership->refreshMembers().wait(io.waitScope);
-    KJ_REQUIRE(monotonicTimeMs() - from < 250, "a slow read of the retirement held up the listing");
-    timer.afterDelay(50 * kj::MILLISECONDS).wait(io.waitScope);
-  }
-  KJ_REQUIRE(most == 1, most);
-  // A renewal has the listing and the read of the own retirement, both begun after the question. One that is under
-  // way answers nobody who comes later. All who wait for the next one share it.
-  rounds->readOwnRetirement = nullptr;
-  pumpUntil(io, [&] { return active == 0; }, 10000, "the read without an answer");
+  pumpUntil(io, [&] { return retirement() == 0; }, 10000, "an answer about the retirement");
+  const auto answered = reads;
+  timer.afterDelay(1200 * kj::MILLISECONDS).wait(io.waitScope);
+  membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(reads == answered && retirement() == 0, "the retirement was read again without a new registration", reads);
+  rounds->newGeneration();
+  KJ_REQUIRE(retirement() < 0, "a new registration took over the answer about the old one");
+  pumpUntil(io, [&] { return retirement() == 0; }, 10000, "an answer for the new registration");
+  KJ_REQUIRE(reads == answered + 1, reads);
+
+  // A renewal has a listing that began after the question. One that is under way answers nobody who comes later. All
+  // who wait for the next one share it.
   unsigned began = 0;
-  rounds->readOwnRetirement = [&]() -> kj::Promise<void> {
+  rounds->renewCatalog = [&]() -> kj::Promise<void> {
     ++began;
-    co_await timer.afterDelay(20 * kj::MILLISECONDS);
+    return timer.afterDelay(100 * kj::MILLISECONDS);
   };
-  rounds->renewCatalog = [&]() -> kj::Promise<void> { return timer.afterDelay(100 * kj::MILLISECONDS); };
-  const auto asked = rounds->begin(ControlRounds::RETIREMENT), listed = rounds->begin(ControlRounds::MEMBERS);
+  const auto listed = rounds->begin(ControlRounds::MEMBERS);
   auto first = rounds->renew();
   timer.afterDelay(50 * kj::MILLISECONDS).wait(io.waitScope);
-  KJ_REQUIRE(began >= 1 && !first.poll(io.waitScope), began);
-  const auto later = rounds->begin(ControlRounds::RETIREMENT);
+  KJ_REQUIRE(began == 1 && !first.poll(io.waitScope), began);
+  const auto later = rounds->begin(ControlRounds::MEMBERS);
   auto second = rounds->renew(), third = rounds->renew();
   first.wait(io.waitScope);
-  KJ_REQUIRE(rounds->since(asked) && rounds->since(listed) && !rounds->since(later), "a late question was answered early");
-  const auto until = began;
+  KJ_REQUIRE(rounds->since(listed) && !rounds->since(later), "a late question was answered early");
   second.wait(io.waitScope);
   third.wait(io.waitScope);
-  KJ_REQUIRE(rounds->since(later) && began > until, "a late question got no renewal");
+  KJ_REQUIRE(rounds->since(later) && began == 2, "a late question got no renewal, or one for each");
+  rounds->renewCatalog = nullptr;
+
+  // What the control planes say of their notices comes with each listing, dated at its start. One that says nothing
+  // makes the counts void.
+  std::vector<ControlRounds::Counts> counts;
+  rounds->announced = [&](ControlRounds::Start start, const ControlRounds::Counts& told) {
+    KJ_REQUIRE(start.kind == ControlRounds::CHANGES && start.atMs <= rounds->nowMs());
+    counts.push_back(told);
+  };
+  auto told = [&] {
+    counts.clear();
+    membership->refreshMembers().wait(io.waitScope);
+    KJ_REQUIRE(counts.size() == 1, counts.size());
+    return counts[0];
+  };
+  ControlPlaneRecord plane{"apiserver:1", {"10.0.0.9"}};
+  auto put = [&](const char* id, std::optional<ChangeCount> changes) {
+    plane.changes = changes;
+    store.put(controlPlaneRegistrationKey(id), controlPlaneRecordJson(plane));
+  };
+  KJ_REQUIRE(told().has_value(), "without a control plane there is nothing to read");
+  KJ_REQUIRE(counts[0]->empty());
+  put("cp-a", ChangeCount{3});
+  put("cp-b", ChangeCount{});
+  KJ_REQUIRE(told() == ControlRounds::Counts(ChangeCounts{{"cp-a", {3}}, {"cp-b", {}}}));
+  put("cp-a", ChangeCount{4, 1});
+  KJ_REQUIRE(told() == ControlRounds::Counts(ChangeCounts{{"cp-a", {4, 1}}, {"cp-b", {}}}));
+  store.put(controlPlaneRegistrationKey("cp-c"), "unreadable");
+  KJ_REQUIRE(told() == ControlRounds::Counts(std::nullopt), "an unreadable registration was left out");
+  store.objects.erase(controlPlaneRegistrationKey("cp-c"));
+  KJ_REQUIRE(told().has_value());
+  put("cp-b", std::nullopt);
+  KJ_REQUIRE(told() == ControlRounds::Counts(std::nullopt), "a control plane that does not count was left out");
+  rounds->announced = nullptr;
   membership->stop().wait(io.waitScope);
 
   // The lease clock goes forward by a pause as soon as one answer of the store shows it. What was fresh before the

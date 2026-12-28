@@ -58,6 +58,8 @@ ClockCheck checkClock(const ClockSample& sample, uint32_t toleranceMs);
 constexpr const char* MEMBERS_PREFIX = "members/";
 constexpr uint64_t CONTROL_PLANE_EXPIRY_MS = 10 * 60 * 1000;
 constexpr uint64_t CONTROL_PLANE_DROP_GRACE_MS = 30 * 1000;
+// One that missed three renewals has ended as far as its change notices go.
+constexpr uint64_t CONTROL_PLANE_SILENT_MS = 35 * 1000;
 constexpr uint64_t CONTROL_PLANE_PRUNE_AGE_MS = 24ULL * 60 * 60 * 1000;
 constexpr size_t CONTROL_PLANE_MAX_INSTANCES = 16;
 constexpr size_t CONTROL_PLANE_MAX_ADDRESSES = 64;
@@ -81,7 +83,7 @@ struct ListedEpoch {
   uint64_t registeredUnixMs = 0, heartbeatUnixMs = 0, pageDateUnixMs = 0;
   bool registered = false, heartbeat = false, draining = false, suspects = false, summary = false;
   uint64_t drainKeyUnixMs = 0, suspectsUnixMs = 0, summaryUnixMs = 0, summaryPageDateUnixMs = 0;
-  std::string suspectsEtag, summaryEtag;
+  std::string heartbeatEtag, suspectsEtag, summaryEtag;
 };
 struct ListedNode {
   std::string id;
@@ -285,7 +287,7 @@ public:
   // Best-effort single attempt (used at node startup before opening ingress).
   kj::Promise<bool> publishOnce();
   // Main loop: at most one write in flight; writes immediately (coalesced) on structural or epoch changes,
-  // refreshes every refreshIntervalMs (30 s) for moving numbers, and rewrites once after recovering from an
+  // looks every refreshIntervalMs (30 s) whether a moving number differs from what it wrote, and rewrites once after recovering from an
   // unknown write outcome so a late-arriving older write cannot overwrite a newer revision.
   kj::Promise<void> run();
 
@@ -313,7 +315,8 @@ private:
   bool hasWritten = false;
   std::string writtenEpoch;
   std::string writtenFingerprint;
-  double writtenAtMs = 0;
+  std::string writtenBody;
+  double writtenAtMs = 0;  // or found to be still the same
   bool unknownOutcomePending = false;
   std::string unknownOutcomeEpoch;
   std::optional<double> confirmAfterMs;
@@ -338,9 +341,20 @@ struct ListedControlPlane {
 };
 std::vector<ListedControlPlane> readControlPlaneListing(const ObjectListing& listing);
 
+// What a control plane says of its change notices. It writes its registration again whenever this has changed, so that
+// nodes see it in the listing that they make anyway.
+struct ChangeCount {
+  uint64_t published = 0;
+  uint64_t abandoned = 0;  // edits that ended without a confirmed notice: a tenant can have changed all the same
+  bool operator==(const ChangeCount&) const = default;
+};
+using ChangeCounts = std::map<std::string, ChangeCount>;  // by control plane
+
 struct ControlPlaneRecord {
   std::string instance;
   std::vector<std::string> addresses;  // IPv6 literals bracketed ([::1]) as EgressService reads HOST[:PORT]
+  // Absent from a version that does not count: then nodes look for notices by the clock.
+  std::optional<ChangeCount> changes = {};
 };
 std::string controlPlaneRecordJson(const ControlPlaneRecord& record);
 std::optional<ControlPlaneRecord> parseControlPlaneRecord(const std::string& bytes, std::string* error = nullptr);
@@ -348,6 +362,7 @@ std::optional<ControlPlaneRecord> parseControlPlaneRecord(const std::string& byt
 struct ControlPlaneEntry {
   std::string id, key, etag, instance;
   std::vector<std::string> addresses;
+  std::optional<ChangeCount> changes = {};
   uint64_t lastModifiedUnixMs = 0;
   // Store-clock age at the listing that last saw this entry (clamped >= 0), and the monotonic ms of that listing.
   uint64_t ageAtListMs = 0;
@@ -382,6 +397,9 @@ public:
       std::function<kj::Promise<ControlPlaneFetchResult>(const std::string& key)> fetch);
 
   std::vector<std::string> endpoints() const;
+  // The counts of the control planes that still renew their registration. Nothing if one of them does not count, or if
+  // the last listing did not show what all of them say.
+  std::optional<ChangeCounts> changes() const;
   std::string json(double nowMonotonicMs) const;
 
   const std::map<std::string, ControlPlaneEntry>& entries() const { return current; }
@@ -395,6 +413,7 @@ private:
   std::optional<double> listingsSucceededSinceMs;
   std::map<std::string, ControlPlaneEntry> current;
   uint64_t reads = 0, readFailures = 0, refused = 0;
+  bool incomplete = false;  // the last listing left something out
 };
 
 // ---- Whether the store's create-if-absent holds under concurrency ----
