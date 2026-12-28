@@ -1,4 +1,5 @@
 #include "execution-http.h"
+#include "ingress-worker-socket.h"
 #include <capnp/compat/byte-stream.h>
 #include <kj/timer.h>
 
@@ -268,7 +269,7 @@ private:
   capnp::WebSocket::Client& down;
 };
 
-enum class Path { GENERIC, NO_TRANSFER, RETRY, NATIVE, DROP_NATIVE };
+enum class Path { GENERIC, NO_TRANSFER, RETRY, NATIVE, DROP_NATIVE, DIRECT };
 
 void retainedPath(kj::WaitScope& wait, Path path) {
   capnp::ByteStreamFactory bytes;
@@ -286,6 +287,9 @@ void retainedPath(kj::WaitScope& wait, Path path) {
   coworkerd::HttpRelayHooks hooks;
   hooks.transferCall = path != Path::NO_TRANSFER;
   hooks.nativeSocket = path != Path::GENERIC;
+  if (path == Path::DIRECT || !hooks.nativeSocket || path == Path::RETRY) {
+    hooks.bind = coworkerd::IngressWorkerSocket::bind;
+  }
   hooks.webSocket = [&](kj::HttpHeaders, kj::Own<kj::WebSocket> socket, coworkerd::HttpRelayUpgrade&) {
     endpoint = kj::mv(socket);
     return kj::Promise<void>(kj::READY_NOW);
@@ -295,6 +299,18 @@ void retainedPath(kj::WaitScope& wait, Path path) {
   auto pending = service->request(kj::HttpMethod::GET, "http://test/", headers, body, exchange);
   KJ_REQUIRE(!pending.poll(wait) && endpoint.get() != nullptr);
   auto resolved = down.whenResolved();
+  const bool direct = kj::dynamicDowncastIfAvailable<coworkerd::IngressWorkerSocket>(*endpoint) != kj::none;
+  KJ_REQUIRE(direct == (path == Path::DIRECT));
+  if (direct) {
+    resolved.wait(wait);
+    auto early = down.sendTextRequest();
+    early.setText("hello");
+    auto send = early.send();
+    KJ_REQUIRE(!send.poll(wait));
+    endpoint = nullptr;
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { send.wait(wait); }) != kj::none);
+    return;
+  }
   if (path == Path::NATIVE || path == Path::DROP_NATIVE) {
     KJ_REQUIRE(resolved.poll(wait), "the native bridge cannot shorten the socket path");
     resolved.wait(wait);
@@ -343,7 +359,7 @@ int main() {
     run(wait, end, false);
     run(wait, end, true);
   }
-  for (auto path: {Path::GENERIC, Path::NO_TRANSFER, Path::RETRY, Path::NATIVE, Path::DROP_NATIVE}) {
+  for (auto path: {Path::GENERIC, Path::NO_TRANSFER, Path::RETRY, Path::NATIVE, Path::DROP_NATIVE, Path::DIRECT}) {
     retainedPath(wait, path);
   }
 }

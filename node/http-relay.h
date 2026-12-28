@@ -28,6 +28,7 @@ struct HttpRelayHooks {
   bool transferCall = false;
   // The direct native wire endpoint owns disconnect and cannot shorten the RPC path.
   bool nativeSocket = false;
+  capnp::HttpOverCapnpFactory::WebSocketReceiver::WebSocketCall::Bind bind = nullptr;
 };
 
 class HttpRelayExchange final: public capnp::HttpOverCapnpFactory::WebSocketReceiver {
@@ -40,7 +41,7 @@ public:
     doneFulfiller = kj::mv(signal.fulfiller);
     if (this->hooks.transferCall) {
       auto handoff = kj::newPromiseAndFulfiller<void>();
-      call = WebSocketCall{kj::mv(handoff.promise), kj::none, this->hooks.nativeSocket};
+      call = WebSocketCall{kj::mv(handoff.promise), kj::none, this->hooks.nativeSocket, this->hooks.bind};
       committed = kj::mv(handoff.fulfiller);
     }
   }

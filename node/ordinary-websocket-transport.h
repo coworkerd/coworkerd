@@ -1,6 +1,7 @@
 #pragma once
 
 #include "websocket-transport.h"
+#include "ingress-worker-socket.h"
 #include "websocket-policy-reports.h"
 #include "websocket-handoff-progress.h"
 #include <functional>
@@ -39,7 +40,7 @@ inline kj::Promise<void> holdHandoffWriteForTest(kj::Timer& timer, bool towardWo
 // must be represented by an owner-local client, never by a borrowed registry.
 // Managed/parked handoff keeps its separate transport until it can provide the
 // same ownership contract.
-class OrdinaryWebSocketTransport final {
+class OrdinaryWebSocketTransport final: private IngressWorkerSocket::Sink {
 public:
   static constexpr size_t MAX_MESSAGE_BYTES = WebSocketReadSlot::MAX_MESSAGE_BYTES;
   static constexpr uint32_t CLOSE_GRACE_MS = 2000;
@@ -87,13 +88,19 @@ public:
   kj::Promise<void> run() {
     KJ_REQUIRE(!started, "WebSocket transport already started"); started = true;
     KJ_DEFER(stopPumps(); fenceHandoff());
-    // Both coroutine bodies start immediately. Either the last pump or a forced stop
-    // wakes the sole waiter. Dropping run() cancels both pumps before fencing the handoff.
+    // Native worker frames arrive on the RPC receiver. Only the public
+    // stream needs a read. Transferable and peer streams retain both pumps.
+    KJ_IF_SOME(endpoint, kj::dynamicDowncastIfAvailable<IngressWorkerSocket>(*inner)) {
+      KJ_REQUIRE(!handoff && !resumedReads && !hooks.beforeFrame && execution && !forwarded);
+      direct = &endpoint;
+      direct->subscribe(*this);
+    } else {
+      toClient = pump(false);
+    }
     toWorker = pump(true);
-    toClient = pump(false);
     co_await end.promise;
     if (activePumps == 0 && !(handoff && handoff->committed)) {
-      // Both bodies have exited. Observe unexpected exceptions without a permanent join.
+      // Both sides have exited. Observe unexpected exceptions without a permanent join.
       co_await toWorker;
       co_await toClient;
     }
@@ -228,7 +235,31 @@ private:
     else if (ready->isWaiting()) ready->fulfill(handoffWatermark());
   }
 
+  kj::Promise<void> deliver(kj::WebSocket::Message message) override {
+    ++progress.toClient;
+    handoffProgress.beganWrite();
+    return outerWriter.send(*outer, kj::mv(message))
+        .attach(kj::defer([this] { handoffProgress.finishedWrite(); }));
+  }
+
+  using End = IngressWorkerSocket::End;
+  void ended(End reason, uint16_t code, std::string detail) override {
+    // Return from the RPC before any close can release its own receiver.
+    toClient = kj::evalLater([this, reason, code, detail = std::move(detail)]() mutable {
+      return endWorker(reason, code, std::move(detail));
+    }).eagerlyEvaluate(nullptr);
+  }
+  kj::Promise<void> endWorker(End reason, uint16_t code, std::string detail) {
+    KJ_DEFER(if (--activePumps == 0) finish());
+    switch (reason) {
+      case End::CLOSE: co_return co_await closeFrom(false, code, std::move(detail));
+      case End::LOST: co_return co_await sideFailed(true);
+      case End::WRITE_FAILED: co_return co_await sideFailed(false);
+      case End::CAPACITY: nodeClose(1013, FRAME_CAPACITY_REASON, "frame-capacity"); co_return;
+    }
+  }
   void stopPumps() {
+    if (direct) direct->detach();
     toWorker = nullptr;
     toClient = nullptr;
   }
@@ -484,6 +515,7 @@ private:
   Writer outerWriter;
   Writer innerWriter;
   kj::Promise<void> toWorker = nullptr, toClient = nullptr;
+  IngressWorkerSocket* direct = nullptr;
   unsigned activePumps = 2;
   kj::PromiseFulfillerPair<void> end = kj::newPromiseAndFulfiller<void>();
   bool settled = false;

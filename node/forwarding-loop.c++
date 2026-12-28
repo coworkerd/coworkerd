@@ -3171,6 +3171,7 @@ HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEve
       if (auto attempt = opened.ordinary.lock()) {
         attempt->socket = socket;
         hooks.nativeSocket = true;
+        hooks.bind = IngressWorkerSocket::bind;
       }
     }
     hooks.transferCall = connections != nullptr;

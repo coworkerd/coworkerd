@@ -1,0 +1,41 @@
+diff --git a/c++/src/capnp/compat/http-over-capnp.c++ b/c++/src/capnp/compat/http-over-capnp.c++
+index 418d0ee..588de2a 100644
+--- a/c++/src/capnp/compat/http-over-capnp.c++
++++ b/c++/src/capnp/compat/http-over-capnp.c++
+@@ -399,6 +399,16 @@ public:
+     auto headers = factory.capnpToKj(params.getHeaders());
+     KJ_IF_SOME(receiver, kj::dynamicDowncastIfAvailable<WebSocketReceiver>(kjResponse)) {
+       if (receiver.retainsWebSocket(headers)) {
++        if (nativeSocket) {
++          auto* call = receiver.webSocketCall();
++          if (call != nullptr && call->bind != nullptr) {
++            KJ_IF_SOME(endpoint, call->bind(headers, params.getUpSocket())) {
++              context.getResults(MessageSize { 16, 1 }).setDownSocket(kj::mv(endpoint.receiver));
++              receiver.takeWebSocket(headers, kj::mv(endpoint.socket));
++              return kj::READY_NOW;
++            }
++          }
++        }
+         // The native wire bridge terminates both capabilities. There is no shorter path,
+         // and disconnect is owned by the retained call rather than a promise resolution.
+         kj::Maybe<kj::Promise<Capability::Client>> shortening;
+diff --git a/c++/src/capnp/compat/http-over-capnp.h b/c++/src/capnp/compat/http-over-capnp.h
+index 3602411..651115c 100644
+--- a/c++/src/capnp/compat/http-over-capnp.h
++++ b/c++/src/capnp/compat/http-over-capnp.h
+@@ -100,7 +100,15 @@ public:
+       // Only for a retained native endpoint whose wire bridge cannot shorten paths and
+       // whose owner cancels the call on disconnect. Never infer this from a WebSocket GET.
+       bool nativeSocket = false;
++      // The receiving loop may consume RPC frames directly. Returning none
++      // retains the original pipe (e.g. for transferable WebSocket reads).
++      struct Endpoint {
++        kj::Own<kj::WebSocket> socket;
++        capnp::WebSocket::Client receiver;
++      };
++      using Bind = kj::Maybe<Endpoint> (*)(const kj::HttpHeaders&, capnp::WebSocket::Client);
++      Bind bind = nullptr;
+     };
+     virtual WebSocketCall* webSocketCall() { return nullptr; }
+
+     virtual bool retainsWebSocket(const kj::HttpHeaders& headers) = 0;

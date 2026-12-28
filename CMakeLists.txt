@@ -31,6 +31,10 @@ find_package(Git REQUIRED)
 # latest patch first when reusing an already configured dependency tree.
 set(capnp_http_patches capnp-http-upload.diff capnp-http-response-end.diff capnp-http-retain-websocket.diff)
 execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
+  "${CMAKE_CURRENT_SOURCE_DIR}/patches/capnp-http-ingress-events.diff"
+  WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE capnp_ingress_events_patch
+  OUTPUT_QUIET ERROR_QUIET)
+execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
   "${CMAKE_CURRENT_SOURCE_DIR}/patches/capnp-http-native-websocket.diff"
   WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE capnp_native_socket_patch
   OUTPUT_QUIET ERROR_QUIET)
@@ -42,7 +46,7 @@ execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
   "${CMAKE_CURRENT_SOURCE_DIR}/patches/capnp-http-retain-websocket.diff"
   WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE capnp_websocket_patch
   OUTPUT_QUIET ERROR_QUIET)
-if(capnp_native_socket_patch EQUAL 0 OR capnp_call_patch EQUAL 0 OR capnp_websocket_patch EQUAL 0)
+if(capnp_ingress_events_patch EQUAL 0 OR capnp_native_socket_patch EQUAL 0 OR capnp_call_patch EQUAL 0 OR capnp_websocket_patch EQUAL 0)
   set(capnp_http_patches)
 else()
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
@@ -54,7 +58,7 @@ else()
   endif()
 endif()
 # The native endpoint also extends the receive allocator's pumpTo() guard.
-if(NOT capnp_native_socket_patch EQUAL 0)
+if(NOT capnp_ingress_events_patch EQUAL 0 AND NOT capnp_native_socket_patch EQUAL 0)
   set(kj_receive_patch kj-websocket-receive-allocation.diff)
   list(APPEND capnp_http_patches capnp-http-websocket-call.diff capnp-http-native-websocket.diff)
 endif()
@@ -69,7 +73,7 @@ if(kj_read_patch EQUAL 0)
 endif()
 foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff kj-unix-listen-addresses.diff
     capnp-rpc-result-lifetime.diff ${kj_receive_patch} ${kj_upgrade_patches}
-    ${capnp_http_patches})
+    ${capnp_http_patches} capnp-http-ingress-events.diff)
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
     WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE patch_check
