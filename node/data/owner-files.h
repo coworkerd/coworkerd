@@ -16,7 +16,8 @@ public:
 
   static kj::Path roster(const Shard&, uint64_t number);
   void prepare(const state::NamespaceRegistration&, const File& answered, const VerifiedHistory&);
-  // Returns once the record is in its file, or on the disk if flushed.
+  // Returns once the record is in its file, or on the disk if flushed. With
+  // a RecordGroup the group flushes it.
   OwnerEvidence append(const Commit&, bool flush = true);
   std::optional<Commit> read(uint64_t number) const;
   void published(const FileKey&, uint64_t previous, bool onlyCopy = true);
