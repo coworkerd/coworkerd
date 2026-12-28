@@ -207,6 +207,37 @@ static kj::String ordinaryRoutingKey(capnp::JsonCodec& codec, capnp::JsonValue::
   return kj::str(sha256Hex(std::string_view(identity.begin(), identity.size())).c_str());
 }
 
+// Keep the invocation and its independently selected targets. The resident
+// already owns the environment and binding definitions. Preserve unknown
+// fields by default, and keep the fingerprint and namespace inputs used to
+// recompute the ordinary routing key on the receiving side. This deliberately
+// cannot pass the full plan checks if it ever reaches the cold loader.
+static std::string residentDescriptor(capnp::JsonValue::Reader root) {
+  auto retained = [](kj::StringPtr name) {
+    return name != "variables" && name != "secrets" && name != "mainModule" &&
+        name != "compatibilityDate" && name != "compatibilityFlags";
+  };
+  uint count = 0;
+  for (auto entry: root.getObject()) count += retained(entry.getName());
+  capnp::MallocMessageBuilder message(192);
+  auto compact = message.initRoot<capnp::JsonValue>();
+  auto members = compact.initObject(count);
+  uint pos = 0;
+  for (auto entry: root.getObject()) {
+    if (!retained(entry.getName())) continue;
+    auto output = members[pos++];
+    output.setName(entry.getName());
+    if (entry.getName() == "rootPlan") {
+      auto revision = output.initValue().initObject(1)[0];
+      revision.setName("versionFingerprint");
+      revision.setValue(json::field(entry.getValue(), "versionFingerprint"));
+    } else {
+      output.setValue(entry.getValue());
+    }
+  }
+  return json::encodeCompact(compact.asReader());
+}
+
 void NativeExecutionTransport::forgetSharedRoute(std::string_view route, uint64_t session) {
   auto at = sharedSessionRoutes.find(route);
   if (at == sharedSessionRoutes.end() || at->second.session != session) return;
@@ -668,7 +699,14 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       KJ_REQUIRE(!threadedSql || !operation->lifetime->sqlClientGone, "SQL client disconnected before native execution submission");
       // Charge the copied invocation envelope, framing, and RPC question before
       // Cap'n Proto builds the request, including for a fenced resubmission.
-      const auto openBytes = envelopeBytes + (4ull << 10);
+      // A pre-execution fence may reselect once. Always send a complete
+      // definition on that path. An ambiguous submission is never repeated.
+      const uint64_t resident = threadedDurable || preparation || reselected
+          ? 0 : connection->residentInstance(sharedKey);
+      std::string compact;
+      if (resident != 0) compact = residentDescriptor(root.asReader());
+      const auto wire = resident == 0 ? descriptor : kj::StringPtr(compact.c_str(), compact.size());
+      const auto openBytes = envelopeBytes - descriptor.size() + wire.size() + (4ull << 10);
       std::shared_ptr<NativeRpcSession::OpenWriteCredit> openCredit;
       try {
         openCredit = connection->reserveOpenWrite(sharedMemory, openBytes);
@@ -718,11 +756,12 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         if (!traceNativeSessions()) return;
         fprintf(stderr, "[native-shared-test] {\"phase\":\"%s\",\"kind\":\"%s\",\"role\":\"%s\","
             "\"invocationId\":\"%s\",\"generation\":%llu,\"owner\":%llu,\"session\":%llu,\"sequence\":%llu,"
-            "\"budgetTicket\":%llu,\"transferredBudget\":%s}\n",
+            "\"budgetTicket\":%llu,\"transferredBudget\":%s,\"resident\":%llu,\"descriptorBytes\":%zu}\n",
             phase, openKind, threadedDurable ? "durable" : "ordinary", escape(invocationId.getString().cStr()).c_str(),
             (unsigned long long)endpoint.processGeneration, (unsigned long long)endpoint.executionOwner,
             (unsigned long long)endpoint.sessionIncarnation, (unsigned long long)sequence,
-            (unsigned long long)budgetTicket, transferredBudget ? "true" : "false");
+            (unsigned long long)budgetTicket, transferredBudget ? "true" : "false",
+            (unsigned long long)resident, wire.size());
       };
       // After the send boundary, only a validated reply can establish a refusal or preparation.
       // Keep observing it independently of the caller's wait.
@@ -736,9 +775,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       // the exact native receipt, never by reinterpreting an uncertain send.
       if (isRetiring())
         refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
-      auto submitted = connection->prepareOpen(invocationId.getString(), descriptor, props,
+      auto submitted = connection->prepareOpen(invocationId.getString(), wire, props,
           kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease), !threadedDurable && operation->ordinaryCpuHeadroom,
-          !threadedDurable && reselected)
+          !threadedDurable && reselected, resident)
           .send([&](const NativeExecutionAttempt& attempt) {
         endpoint = attempt.endpoint;
         sequence = attempt.sequence;
@@ -869,6 +908,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
           budgetTicket = 0;
         }
         ticketSubmitted = false;
+        if (resident && denial.reason == Reason::FENCED) connection->noteResident(sharedKey, sequence, 0);
         if (denial.reason == Reason::CAPACITY) {
           using Owner = v1::rpc::NativeResourceOwner;
           using Resource = v1::rpc::NativeResource;
@@ -947,6 +987,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
             : "shared execution owner refused before dispatch");
       }
       auto& prepared = opened.get<NativeExecutionPrepared>();
+      if (!threadedDurable && !preparation) {
+        connection->noteResident(sharedKey, sequence, prepared.residentInstance);
+      }
       KJ_REQUIRE(budgetTicket == 0 || prepared.budgetAccepted, "durable execution did not accept its budget ticket");
       KJ_REQUIRE(!threadedSql || !operation->lifetime->sqlClientGone, "SQL client disconnected before native application entry");
       cancelPendingSql.cancel();

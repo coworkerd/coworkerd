@@ -73,6 +73,7 @@ struct NativeExecutionRegistrationResult {
 struct NativeExecutionPrepared {
   v1::rpc::EventDispatcher::Client dispatcher;
   bool budgetAccepted;
+  uint64_t residentInstance = 0;
 };
 
 struct NativeExecutionRefused {
@@ -273,11 +274,28 @@ public:
     co_return NativeExecutionRegistrationResult{std::move(confirmed), decision == 'H'};
   }
 
+  // The authenticated session is tied to a single execution owner. Bound this
+  // to one route and ignore delayed receipts from older attempts. Losing the
+  // session (including process restart) automatically drops the hint.
+  uint64_t residentInstance(std::string_view route) const {
+    KJ_REQUIRE(execution.get() != nullptr);
+    return !execution->durable && execution->residentRoute == route
+        ? execution->residentInstance : 0;
+  }
+  void noteResident(const std::string& route, uint64_t sequence, uint64_t instance) {
+    KJ_REQUIRE(execution.get() != nullptr && !execution->durable &&
+        sequence > 0 && sequence <= execution->lastSequence);
+    if (sequence <= execution->residentSequence) return;
+    execution->residentSequence = sequence;
+    execution->residentRoute = route;
+    execution->residentInstance = instance;
+  }
+
   PreparedOpen prepareOpen(kj::StringPtr invocationId, kj::StringPtr descriptor,
       kj::Maybe<capnp::AnyPointer::Reader> props = kj::none,
       capnp::Capability::Client budgetLifetime = nullptr, uint64_t budgetTicket = 0,
       kj::Maybe<v1::rpc::NativeLeaseControl::Client> lease = kj::none, bool ordinaryCpuHeadroom = false,
-      bool ordinaryReselected = false) {
+      bool ordinaryReselected = false, uint64_t residentInstance = 0) {
     KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
     KJ_REQUIRE(invocationId.size() > 0, "native invocation needs an identity");
     auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().openRequest();
@@ -296,6 +314,10 @@ public:
     KJ_IF_SOME(control, lease) { request.setLease(kj::mv(control)); }
     request.setOrdinaryCpuHeadroom(ordinaryCpuHeadroom);
     request.setOrdinaryReselected(ordinaryReselected);
+    if (residentInstance != 0) {
+      KJ_REQUIRE(!ordinaryReselected && !execution->durable && residentInstance == execution->residentInstance);
+      request.setResidentInstance(residentInstance);
+    }
     return PreparedOpen(use(), kj::mv(request), kj::mv(values));
   }
 
@@ -484,7 +506,7 @@ private:
         if (values.get() != nullptr) dispatcher = capnp::reverseMembrane(kj::mv(dispatcher), kj::mv(values));
         dispatcher = self->retainInvocation(kj::mv(dispatcher));
         if (self->bulk) dispatcher = kj::heap<SharedDispatcher>(kj::mv(dispatcher), self->bulk);
-        return NativeExecutionPrepared{kj::mv(dispatcher), prepared.getBudgetAccepted()};
+        return NativeExecutionPrepared{kj::mv(dispatcher), prepared.getBudgetAccepted(), prepared.getResidentInstance()};
       }
       KJ_REQUIRE(result.isRefused(), "native execution receipt has no disposition");
       auto refused = result.getRefused();
@@ -547,6 +569,9 @@ private:
     NativeExecutionEndpoint endpoint;
     const bool durable;
     uint64_t lastSequence = 0;
+    uint64_t residentSequence = 0;
+    uint64_t residentInstance = 0;
+    std::string residentRoute;
     bool submittedOpen = false;
     kj::Own<kj::PromiseFulfiller<void>> firstSubmission;
     bool submitting = false;

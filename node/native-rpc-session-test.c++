@@ -191,6 +191,8 @@ public:
     auto prepared = result.initPrepared();
     prepared.setDispatcher(kj::heap<Dispatcher>(dispatches));
     prepared.setBudgetAccepted(params.getBudgetTicket() != 0);
+    if (attempt.getInvocationId() == "A") prepared.setResidentInstance(37);
+    if (descriptor == "compact") KJ_REQUIRE(params.getResidentInstance() == 37);
     return kj::READY_NOW;
   }
 
@@ -324,6 +326,13 @@ void exerciseExecutionReceipts() {
     auto secondReady = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(sentA)).wait(io.waitScope);
     KJ_REQUIRE(firstReady.is<coworkerd::NativeExecutionPrepared>() &&
         secondReady.is<coworkerd::NativeExecutionPrepared>());
+    auto instance = secondReady.get<coworkerd::NativeExecutionPrepared>().residentInstance;
+    KJ_REQUIRE(instance == 37 && firstReady.get<coworkerd::NativeExecutionPrepared>().residentInstance == 0);
+    KJ_REQUIRE(session->residentInstance("route") == 0);
+    session->noteResident("route", 2, instance);
+    session->noteResident("route", 1, 0);
+    KJ_REQUIRE(session->residentInstance("route") == instance &&
+        session->residentInstance("new-version") == 0);
     const ExecutionBootstrap::Opens expected{{"B", 1}, {"A", 2}};
     KJ_REQUIRE(opens == expected && registered == expected,
         "every submitted open arrives in submission order, and an abandoned open consumes no sequence");
@@ -331,6 +340,14 @@ void exerciseExecutionReceipts() {
   }
 
   KJ_REQUIRE(idleBudget->used() == 1, "final dispatcher release returns session to idle");
+  {
+    auto compact = session->prepareOpen("compact", "compact", kj::none, nullptr, 0,
+        kj::none, false, false, session->residentInstance("route"));
+    auto reply = compact.send(registerAttempt).wait(io.waitScope);
+    KJ_REQUIRE(reply.is<coworkerd::NativeExecutionPrepared>());
+    session->noteResident("route", registered.back().second, 0);
+    KJ_REQUIRE(session->residentInstance("route") == 0);
+  }
 
   auto open = [&](kj::StringPtr id, kj::StringPtr descriptor, uint64_t ticket = 0) {
     return timer.timeoutAfter(5 * kj::SECONDS,
@@ -425,7 +442,7 @@ void exerciseExecutionReceipts() {
   } catch (const kj::Exception& error) {
     KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED, error);
   }
-  KJ_REQUIRE(opens.size() == 11 && opens == registered && dispatches == 1);
+  KJ_REQUIRE(opens.size() == 12 && opens == registered && dispatches == 1);
   session.reset();
   timer.timeoutAfter(5 * kj::SECONDS, deferredDeletes.onEmpty()).wait(io.waitScope);
 }

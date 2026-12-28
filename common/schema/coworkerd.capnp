@@ -277,6 +277,10 @@ struct NativeExecutionOpenResult @0x869a06fd588662bc {
     prepared :group {
       dispatcher @2 :EventDispatcher;
       budgetAccepted @3 :Bool;
+      # Nonzero only for an already loaded ordinary Worker. This is a hint
+      # scoped to the authenticated session, its exact route and live copy.
+      # Zero (including an older peer) requires the full descriptor.
+      residentInstance @7 :UInt64;
     }
     refused :group {
       reason @4 :NativeExecutionRefusal;
@@ -300,7 +304,7 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
   # authenticated FENCED reselection; it never suppresses owner validity checks.
   open @0 (attempt :NativeExecutionAttempt, cfBlobJson :Text, coworkerdProps :AnyPointer,
            budgetLifetime :Capability, budgetTicket :UInt64, lease :NativeLeaseControl,
-           ordinaryCpuHeadroom :Bool, ordinaryReselected :Bool)
+           ordinaryCpuHeadroom :Bool, ordinaryReselected :Bool, residentInstance :UInt64)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)
