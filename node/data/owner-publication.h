@@ -61,10 +61,11 @@ struct PublicationHooks {
   // optional: synchronous source for a caller with an explicit point index.
   std::function<void(const std::function<void(const ltx::Header&, const ltx::Pages&)>&)> snapshot;
   std::function<kj::Promise<bool>(Term)> latest;
+  // The same without asking the store while the lease holds beyond doubt.
+  std::function<kj::Promise<bool>(Term)> owns;
   // optional: only a live writer removes covered files. It hands them to the
-  // node's queue. `owns` answers without the store while the lease is beyond doubt.
+  // node's queue.
   struct Removal {
-    std::function<kj::Promise<bool>(Term)> owns;
     std::function<bool(const FileKey&)> remove;
     std::function<bool()> waiting;
     std::function<void(uint64_t listed, uint64_t removed, bool more)> removed;
@@ -91,7 +92,8 @@ struct PublicationHooks {
   void requireComplete(bool recordCleanup) const {
     KJ_REQUIRE(bool(latest), "missing PublicationHooks.latest");
     KJ_REQUIRE(bool(hint), "missing PublicationHooks.hint");
-    KJ_REQUIRE(removal.has_value() && removal->owns && removal->remove && removal->waiting && removal->removed,
+    KJ_REQUIRE(bool(owns), "missing PublicationHooks.owns");
+    KJ_REQUIRE(removal.has_value() && removal->remove && removal->waiting && removal->removed,
         "missing PublicationHooks.removal");
     KJ_REQUIRE(bool(reconcile), "missing PublicationHooks.reconcile");
     KJ_REQUIRE(bool(prepareSnapshot), "missing PublicationHooks.prepareSnapshot");
@@ -177,6 +179,7 @@ public:
   template <class Writer>
   kj::Promise<void> publish(Writer& writer) {
     if (!co_await ensureReady()) co_return;
+    log.settleUploads();
     auto last = publication().released;
     if (last > through) {
       KJ_REQUIRE(co_await latest(term), "superseded owner before the last upload");
@@ -189,7 +192,9 @@ public:
   bool compactionAllowed() const override { return hooks.compactionAllowed && hooks.compactionAllowed(); }
   bool removes() const override { return hooks.removal.has_value(); }
   kj::Promise<bool> owns(Term epoch) override {
-    return hooks.removal ? hooks.removal->owns(epoch) : latest(epoch);
+    if (!leaseValid(epoch)) co_return false;
+    bool current = co_await hooks.owns(epoch);
+    co_return current && leaseValid(epoch);
   }
   bool remove(const FileKey& file) override { return hooks.removal->remove(file); }
   bool removalsWaiting() const override { return hooks.removal->waiting(); }
@@ -253,7 +258,9 @@ public:
     maintenanceStopped = true;
     if (stopReplay) stopReplay->fulfill(nullptr);
   }
-  kj::Promise<bool> current() { return latest(term); }
+  // Before a regular pass. Its uploads answer no write, so it takes no more
+  // than an answer does: the lease beyond doubt, else the bucket.
+  kj::Promise<bool> current() { return owns(term); }
   bool cutAnswered(const Database& scope, Term epoch) const override {
     return opened && scope == db && leaseValid(term) && holder.cutAnswered(db, epoch);
   }

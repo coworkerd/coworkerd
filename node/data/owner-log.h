@@ -369,6 +369,9 @@ public:
   // The shard may remain leased and other databases may keep writing.
   // A drained log has no registration in flight and starts none.
   void stopConfirming();
+  // Once this term takes no more votes, a record that is already in the
+  // bucket answers its write. Call after that, without another upload.
+  void settleUploads();
   bool drained() const;
   bool answering() const;  // a write waits for its answer
   bool granted() const;    // one that was admitted can still arrive

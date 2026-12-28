@@ -403,6 +403,7 @@ void uploadDuringSend(kj::WaitScope& wait) {
   disk.land(0, wait);
   disk.land(1, wait);
   KJ_REQUIRE(disk.sends.size() == 6);
+  disk.admitting = false;
   log.uploaded(file(root, first, 2));
   log.uploaded(file(root, first, 1));
   log.uploaded(file(root, first, 2));
@@ -433,6 +434,7 @@ void uploadAnswerAfterPause(kj::WaitScope& wait) {
     auto log = makeLog(disk, record(3));
     auto a = append(log, writePage(), 100);
     disk.land(0, wait);
+    disk.admitting = false;
     KJ_REQUIRE(!a.poll(wait) && log.unuploaded(0, 3).size() == 1);
     if (paused) store += 34000;
     raw += 600;
@@ -544,6 +546,7 @@ void exactAllowance(kj::WaitScope& wait) {
   KJ_REQUIRE(log.pending().bytes == 2 * recordSize && log.pending().oldestAgeMs == 5);
   ack(log, "p", 1);
   KJ_REQUIRE(a.wait(wait) == yes && !b.poll(wait) && log.pending().oldestAgeMs == 5);
+  reverse.admitting = false;
   log.uploaded({root, {File::MERGED_LOG, 1, 2, first}});
   KJ_REQUIRE(b.wait(wait) == yes && log.unuploaded(0, 2).empty());
 }
@@ -582,6 +585,48 @@ void drain(kj::WaitScope& wait) {
 
 // The shard stops taking writes while two of them wait. Their partner's vote
 // comes too late. The bucket still answers them, in time and under the lease.
+void uploadIsNoAnswer(kj::WaitScope& wait) {
+  // A record reaches the bucket while its write waits for the partners. The
+  // write still waits. Its frames stay until it is answered or gives up.
+  enum Case { VOTE, DEADLINE, STOP, CLOSE };
+  for (auto test : {VOTE, DEADLINE, STOP, CLOSE}) {
+    Disk disk;
+    disk.budget = makeNodeUploadBudget(3 * recordSize);
+    auto log = makeLog(disk, record(2));
+    auto a = append(log, writePage());
+    auto b = append(log, writePage('b'));
+    auto c = append(log, writePage('c'));
+    for (size_t i = 0; i < 3; ++i) disk.land(i, wait);
+    ack(log, "p", 1);
+    KJ_REQUIRE(a.wait(wait) == yes);
+    log.uploaded(file(root, first, 3));
+    KJ_REQUIRE(!b.poll(wait) && !c.poll(wait), "an upload answered a write");
+    KJ_REQUIRE(disk.notices["p"] == std::vector<uint64_t>{1} && log.unuploaded(1, 3).size() == 2);
+    KJ_REQUIRE(!disk.budget->reserve(facet, nextTerm, 2 * recordSize));
+    if (test == VOTE) {
+      ack(log, "p", 2);
+      KJ_REQUIRE(b.wait(wait) == yes && !c.poll(wait) && disk.notices["p"].back() == 2);
+      ack(log, "p", 3);
+      KJ_REQUIRE(c.wait(wait) == yes);
+    } else if (test == DEADLINE) {
+      disk.advance(100);
+      KJ_REQUIRE(b.wait(wait) == no && c.wait(wait) == no);
+      disk.advance(2000);
+      wait.poll();
+    } else if (test == STOP) {
+      // The change of partners has begun, and the file is there already.
+      disk.admitting = false;
+      log.settleUploads();
+      KJ_REQUIRE(b.wait(wait) == yes && c.wait(wait) == yes);
+    } else {
+      log.stopConfirming();
+      KJ_REQUIRE(b.wait(wait) == no && c.wait(wait) == no && log.drained());
+    }
+    KJ_REQUIRE(disk.notices["p"].back() == 3 && log.unuploaded(0, 3).empty() && !log.pending().count);
+    KJ_REQUIRE(bool(disk.budget->reserve(facet, nextTerm, 3 * recordSize)));
+  }
+}
+
 void answeredByBucket(kj::WaitScope& wait) {
   for (int fault: {0, 1, 2}) {
     Disk disk;
@@ -1038,7 +1083,9 @@ void nodeBudget(kj::WaitScope& wait) {
   KJ_REQUIRE(one.pending().count == 0 && !canAdmit(one, 1));
   // Upload settles the second stream before a peer reply. Neither that
   // reply nor a duplicate upload can return the same headroom again.
+  b.admitting = false;
   two.uploaded(file(facet, first, 1));
+  b.admitting = true;
   KJ_REQUIRE(secondReply.wait(wait) == yes && canAdmit(one, recordSize));
   auto last = std::get<Ticket>(one.reserve(recordSize));
   ack(two, "p", 1, facet);
@@ -1122,6 +1169,7 @@ void coverageExpiresBetweenReplies(kj::WaitScope& wait) {
   auto b = append(log, writePage('b'));
   disk.land(0, wait);
   disk.land(1, wait);
+  disk.admitting = false;
   disk.readsToExpiry = 2;
   log.uploaded(file(root, first, 2));
   KJ_REQUIRE(a.wait(wait) == yes && b.wait(wait) == no && disk.notices.empty());
@@ -1212,6 +1260,7 @@ void drainAfterCoverage(kj::WaitScope& wait) {
   auto log = makeLog(disk, record(2), facet);
   auto reply = append(log, writePage(), 5000);
   disk.land(0, wait);
+  disk.admitting = false;
   log.uploaded({facet, {File::SNAPSHOT, 1, 1, first}});
   KJ_REQUIRE(reply.poll(wait) && reply.wait(wait) == yes);
   log.stopConfirming();
@@ -1285,6 +1334,7 @@ void capacityAfterDrop(kj::WaitScope& wait) {
     KJ_REQUIRE(bool(other));
     KJ_REQUIRE(!disk.sends[0]->isWaiting() && log.unuploaded(0, 1).empty());
   };
+  disk.admitting = false;
   log.uploaded(file(root, first, 1));
   KJ_REQUIRE(bool(other) && a.poll(wait) && a.wait(wait) == yes);
 }
@@ -1358,6 +1408,7 @@ void snapshotBeforeFlushes(kj::WaitScope& wait) {
     auto a = append(log, writePage(), 5000);
     auto b = append(log, writePage('b'), 5000);
     auto c = append(log, writePage('c'), 5000);
+    disk.admitting = false;
     const FileKey snapshot{root, {File::SNAPSHOT, 1, 3, first}};
     log.uploaded(snapshot);
     disk.land(2, wait);
@@ -1395,6 +1446,8 @@ void snapshotPastFlush(kj::WaitScope& wait) {
     auto b = append(log, writePage('b'), 5000);
     KJ_REQUIRE(log.unuploaded(0, 2).size() == (held ? 0 : 1));
     charged(2 * recordSize, 2);
+    // Only an upload answers now, as at a change of partners.
+    disk.admitting = false;
     const FileKey snapshot{facet, {File::SNAPSHOT, 1, 2, first}};
     log.uploaded(snapshot);
     KJ_REQUIRE(a.poll(wait) && a.wait(wait) == yes && !b.poll(wait));
@@ -1407,17 +1460,19 @@ void snapshotPastFlush(kj::WaitScope& wait) {
     KJ_REQUIRE(b.poll(wait) && b.wait(wait) == yes);
     KJ_REQUIRE(disk.notices.at("p") == std::vector<uint64_t>({1, 2}) && log.unuploaded(0, 2).empty());
     charged(0, 0);
+    disk.admitting = true;
     auto c = append(log, writePage('c'), 5000);
+    disk.admitting = false;
     disk.land(2, wait);
     log.uploaded(file(facet, first, 3, 3));
     KJ_REQUIRE(c.poll(wait) && c.wait(wait) == yes && log.pending().count == 0);
     KJ_REQUIRE(disk.notices.at("p") == std::vector<uint64_t>({1, 2, 3}));
     KJ_REQUIRE(bool(disk.budget->reserve(facet, nextTerm, 3 * recordSize)));
     // Settlement exposes nothing past the registration check.
-    KJ_REQUIRE(disk.sent["p"].size() == (held ? 0 : 2) && disk.registrations.size() == 1);
+    KJ_REQUIRE(disk.sent["p"].size() == (held ? 0 : 1) && disk.registrations.size() == 1);
     if (held) disk.registrations.at(0)->fulfill();
     wait.poll();
-    KJ_REQUIRE(log.unuploaded(0, 3).empty() && disk.sent["p"].size() == (held ? 0 : 2));
+    KJ_REQUIRE(log.unuploaded(0, 3).empty() && disk.sent["p"].size() == (held ? 0 : 1));
   }
 }
 
@@ -1562,6 +1617,7 @@ void cancelCovered(kj::WaitScope& wait) {
     disk.land(0, wait);
     resume(log, "p", 0, db);
     KJ_REQUIRE(disk.sends.size() == 2 && !node->reserve(root, first, 1));
+    disk.admitting = false;
     log.uploaded(file(db, first, 1));
     KJ_REQUIRE(reply.wait(wait) == yes);
     for (auto& send : disk.sends) KJ_REQUIRE(!send->isWaiting());
@@ -1591,6 +1647,7 @@ void uploadPages(kj::WaitScope& wait) {
 
   // The uploader reads each alarm from the persisted commit, publishes
   // its hint, then reports the file for which it got the store's answer.
+  disk.admitting = false;
   log.uploaded(file(root, first, 3, 2));
   log.uploaded(file(facet, first, 3));
   log.uploaded(file(root, first, 4));
@@ -1649,6 +1706,7 @@ void snapshotBeforeFirstLog(kj::WaitScope& wait) {
     };
     held();
     KJ_REQUIRE(!writing);
+    disk.admitting = false;
     hint.fulfiller->fulfill();
     wait.poll();
     held();
@@ -1664,6 +1722,7 @@ void snapshotBeforeFirstLog(kj::WaitScope& wait) {
     } else {
       KJ_REQUIRE(a.wait(wait) == yes && b.wait(wait) == yes && !c.poll(wait));
       KJ_REQUIRE(disk.notices.at("p") == std::vector<uint64_t>{2});
+      disk.admitting = true;
       KJ_REQUIRE(canAdmit(log, 2 * recordSize) && !canAdmit(log, 2 * recordSize + 1));
       auto rest = log.unuploaded(0, 3);
       KJ_REQUIRE(rest.size() == 1 && same(rest.front(), disk.local[2]));
@@ -1700,8 +1759,10 @@ void refusalAndProof(kj::WaitScope& wait) {
   KJ_REQUIRE(proof.size() == 5 && !proof.back());
   disk.sends.back()->fulfill();
   wait.poll();
+  // The first write gives up. Its record is in the bucket all the same.
+  { auto gone = kj::mv(a); }
   log.uploaded(file(root, first, 13, 13));
-  KJ_REQUIRE(a.wait(wait) == yes && !b.poll(wait));
+  KJ_REQUIRE(log.pending().count == 1 && !b.poll(wait));
   resume(log, "p", 13);
   KJ_REQUIRE(proof.size() == 6 && proof.back());
   KJ_REQUIRE(same(disk.sent["p"].back(), disk.local[1]));
@@ -1715,6 +1776,7 @@ void lastLeaseCheck(kj::WaitScope& wait) {
     auto log = makeLog(disk, record(source == 0 ? 1 : 2));
     auto reply = append(log, writePage());
     if (source != 0) disk.land(0, wait);
+    if (source == 2) disk.admitting = false;
     // The deadline check races expiry. Neither the event loop's time nor
     // the term check at entry to confirm/upload is sufficient evidence.
     disk.expireOnRead = true;
@@ -2802,6 +2864,7 @@ void deletedAfterTakeover(kj::WaitScope& wait) {
     auto log = makeLog(old, record(2), facet, 0, limits, node.get(), old.live(facet));
     auto a = append(log, writePage());
     old.land(0, wait);
+    ack(log, "p", 1, facet);
     log.uploaded(file(facet, first, 1));
     KJ_REQUIRE(a.wait(wait) == yes && old.notices.at("p").back() == 1);
     auto b = append(log, writePage('b'));
@@ -3381,6 +3444,7 @@ void namespaceGone(kj::WaitScope& wait) {
         auto log = makeLog(disk, record(2), db, 0, limits, node.get());
         auto a = append(log, writePage());
         disk.land(0, wait);
+        ack(log, "p", 1, db);
         log.uploaded(file(db, first, 1));
         KJ_REQUIRE(a.wait(wait) == yes);
         auto b = append(log, writePage('b'));
@@ -3618,10 +3682,9 @@ struct Prefixes {
   // prefix, which it settles only as far as that prefix.
   int bucket = 0;
   int expired = 0;
-  // Stays, even if a partner comes back with less.
+  // By the partners. Stays, even if one comes back with less.
   int confirmed = 0;
-  // A fence lands every flush after the lease ends. Coverage settles
-  // those positions without confirming them.
+  // A fence lands every flush after the lease ends.
   bool fenced = false;
   auto operator<=>(const Prefixes&) const = default;
 
@@ -3630,11 +3693,14 @@ struct Prefixes {
     while (flushed & (1u << n)) ++n;
     return n;
   }
-  int settled() const { return fenced ? bucket : std::min(bucket, local()); }
+  // Coverage settles no position whose write still waits for its answer.
+  int settled() const {
+    return std::min({bucket, fenced ? bucket : local(), std::max(confirmed, expired)});
+  }
   int durable() const {
     auto sorted = held;
     std::sort(sorted.begin(), sorted.end());
-    return std::max({confirmed, std::min(bucket, local()), sorted[1]});
+    return std::max(confirmed, sorted[1]);
   }
 };
 
@@ -3685,6 +3751,8 @@ struct Stream {
       case Event::EXPIRE:
         disk.advance(disk.now + 1);
         m.expired = m.written;
+        wait.poll();
+        log.settleUploads();  // the retry timer does so within a second
         break;
       case Event::RECONNECT: {
         auto& sent = disk.sent[peer];
@@ -3789,8 +3857,9 @@ void explore(kj::WaitScope& wait, Database db) {
   // For each written count and flush mask, each of the three partners
   // can hold any prefix up to the contiguous local one, and the bucket
   // any written prefix. A partner that comes back with less adds the
-  // states in which more is confirmed than the partners hold now.
-  KJ_REQUIRE(seen.size() == 3471, seen.size());
+  // states in which more is confirmed than the partners hold now. What the
+  // bucket covers confirms nothing, so the two vary independently.
+  KJ_REQUIRE(seen.size() == 4537, seen.size());
 }
 
 void admissionDuringDrain(kj::WaitScope& wait) {
@@ -3833,7 +3902,7 @@ void transportOrders(kj::WaitScope& wait) {
       auto b = append(log, writePage('b'));
       auto c = append(log, writePage('c'));
       for (int i = 0; i < 3; ++i) disk.land(i, wait);
-      bool acknowledged = false, uploaded = false;
+      bool acknowledged = false;
       for (auto event : events) {
         switch (event) {
           case 'A': ack(log, "p", 2, db); acknowledged = true; break;
@@ -3845,12 +3914,11 @@ void transportOrders(kj::WaitScope& wait) {
           case 'R':
             position(log, "p", 0, db, first, testShard, true, OwnerLog::ResumeReason::RECONNECTED);
             break;
-          case 'U': log.uploaded(file(db, first, 1)); uploaded = true; break;
+          case 'U': log.uploaded(file(db, first, 1)); break;
         }
         wait.poll();
-        KJ_REQUIRE(a.poll(wait) == (acknowledged || uploaded));
-        KJ_REQUIRE(b.poll(wait) == acknowledged && !c.poll(wait));
-        KJ_REQUIRE(log.pending().count == (acknowledged ? 1 : uploaded ? 2 : 3));
+        KJ_REQUIRE(a.poll(wait) == acknowledged && b.poll(wait) == acknowledged && !c.poll(wait));
+        KJ_REQUIRE(log.pending().count == (acknowledged ? 1 : 3));
         for (const auto& record : disk.sent.at("p")) {
           KJ_REQUIRE(same(record, disk.local.at(record.number - 1)));
         }
@@ -4014,7 +4082,9 @@ void limitsAndTimeouts(kj::WaitScope& wait) {
   KJ_REQUIRE(!canAdmit(log, recordSize) && log.pending().oldestAgeMs == 10);
   disk.advance(21);
   KJ_REQUIRE(!canAdmit(log, recordSize));
+  disk.admitting = false;
   log.uploaded(file(root, first, 1));
+  disk.admitting = true;
   KJ_REQUIRE(a.wait(wait) == yes && canAdmit(log, recordSize) && log.pending().oldestAgeMs == 0);
 }
 
@@ -4072,6 +4142,7 @@ int main() {
   interruptedFlush(wait);
   staleAbsence(wait);
   drain(wait);
+  uploadIsNoAnswer(wait);
   answeredByBucket(wait);
   lastLeaseCheck(wait);
   leaseInDoubt(wait);

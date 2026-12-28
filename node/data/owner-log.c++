@@ -860,6 +860,8 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
         return;
       }
       advance(supported());
+      // A write that gave up waiting holds the uploaded records no longer.
+      settle(bucket + 1);
       for (auto& [name, peer] : partners) {
         notify(name, peer);
         peer.refused.reset();
@@ -905,9 +907,16 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   // Settle the bucket's coverage through the contiguous flushed prefix,
   // even while registration is pending: a facet's entry precedes its
   // first upload (§2). Never pass a pending flush. Its frames stay in
-  // the tail, so its node charge stays too.
+  // the tail, so its node charge stays too. A write that waits for its
+  // partners holds its own record and the later ones back in the same way:
+  // an upload is no answer, except for a term that takes no more votes.
   void settle(uint64_t from) {
     auto through = std::min(covered, flushed);
+    if (!draining && io.mayConfirm()) {
+      for (auto n = confirmed; n < through; ++n) {
+        if (auto& reply = at(n + 1).reply; reply && reply->isWaiting()) through = n;
+      }
+    }
     from = std::min(from, bucket + 1);
     if (through > bucket) drop(through);
     // Return capacity only now that no send borrows the frames and the
@@ -918,14 +927,13 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
 
   void drop(uint64_t through) {
     // The store answered in the live epoch. Expiry between individual
-    // client replies cannot undo that coverage or confirm another request.
-    advance(through);
+    // client replies cannot undo that coverage.
     auto prior = confirmed;
     while (confirmed < through) {
       auto& entry = at(++confirmed);
       entry.protect();
-      // The shard no longer takes votes for this term. A record in the
-      // bucket stays with it all the same, so it still answers (§6.1).
+      // Only once the shard takes no more votes for this term. A record in
+      // the bucket stays with it all the same, so it still answers (§6.1).
       if (entry.reply) entry.reply->fulfill(io.monotonicMs() < entry.deadline && io.leaseHeld(record) ?
           Confirmation::CONFIRMED : Confirmation::NOT_CONFIRMED);
       ledger->release(entry.charge);
@@ -948,6 +956,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     peer.durable = through;
     peer.sent = std::max(peer.sent, through);
     advance(supported());
+    settle(bucket + 1);
     if (!draining && peer.sent < local) send(name, peer, peer.sends);
   }
 
@@ -1008,10 +1017,10 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     entry.landed = true;
     if (number != flushed + 1) return;
     do { ++flushed; } while (flushed < last() && at(flushed + 1).landed);
-    settle(bucket + 1);
     // With an exact binding, a single node need not await a second
     // registry lookup to confirm locally. Publication still waits.
     if (partners.empty() && bindingVerified) advance(flushed);
+    settle(bucket + 1);
     expose();
   }
 
@@ -1052,7 +1061,10 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
 
     while (local < flushed) at(++local).protect();
     if (partners.empty()) {
-      if (!bindingVerified) advance(local);
+      if (!bindingVerified) {
+        advance(local);
+        settle(bucket + 1);
+      }
     } else if (!draining) {
       // A stream opened mid-history starts with the verified recovered
       // bucket prefix. Give partners evidence before sending its suffix.
@@ -1128,7 +1140,10 @@ void OwnerLog::stopConfirming() {
       entry.reply = nullptr;
     }
   }
+  s.settle(s.bucket + 1);
 }
+
+void OwnerLog::settleUploads() { state->settle(state->bucket + 1); }
 
 bool OwnerLog::answering() const {
   return std::ranges::any_of(state->tail, [](auto& entry) {
