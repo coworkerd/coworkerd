@@ -800,6 +800,7 @@ public:
     std::string notSent;  // why the probe was not sent (nothing reached the process)
     uint64_t generation = 0;
     bool timedOut = false, exited = false, cpuExceeded = false, memoryExceeded = false;
+    bool capacityRejected = false;
     double elapsedMs = 0;
   };
   kj::Promise<LoadProbe> loadProbe(const VersionDefinition& version, std::shared_ptr<coworkerd::ProcessCall> process,

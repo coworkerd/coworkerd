@@ -51,6 +51,23 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
 
   const gate = join(cluster.ordinaryJoinGate, 'hold');
   const handoffGate = gate + '.handoff';
+  if (!transitionOnly) {
+    // Before the first execution the native registration belongs to the
+    // load probe. Its proven refusal must survive the HTTP adapter too.
+    const cold = gate + '.descriptors';
+    await writeFile(cold, '');
+    try {
+      const refused = json(await send(home), 503, 'cold probe resource receipt');
+      assert.equal(refused.code, 'OVERLOADED');
+      assert.equal(refused.reason, 'process admission budget is full');
+      assert.equal(refused.dispatched, false);
+      assert.equal(refused.retryable, true);
+    } finally {
+      await rm(cold, { force: true });
+    }
+    await cluster.compose(['exec', '-T', home, 'test', '!', '-e',
+      '/tmp/cluster-test-ordinary-join/hold.descriptors']);
+  }
   await writeFile(gate, '');
   let joined;
   try {

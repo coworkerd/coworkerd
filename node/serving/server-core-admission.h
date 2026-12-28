@@ -688,8 +688,11 @@ kj::Promise<ServerCore::LoadProbe> ServerCore::loadProbe(const VersionDefinition
   } catch (const kj::Exception& error) {
     probe.failure = error.getDescription().cStr();
     probe.timedOut = monotonicTimeMs() >= deadline;
+    // Only the native pre-execution receipt proves a capacity refusal. A
+    // generic transport exception (including OVERLOADED) is not proof.
+    probe.capacityRejected = process->preExecutionRefusal == coworkerd::PreExecutionRefusal::CAPACITY;
   }
-  if (!probe.failure.empty() && !probe.timedOut) {
+  if (!probe.failure.empty() && !probe.timedOut && !probe.capacityRejected) {
     // The connection to workerd failed: let the pool observe the exit (it reads the culprit then), bounded.
     std::string ended;
     try { co_await timer.timeoutAfter(1000 * kj::MILLISECONDS, process->onExit()); }
@@ -776,6 +779,11 @@ kj::Promise<LoadCheck> ServerCore::loadCheck(std::shared_ptr<const VersionDefini
   const std::string entrypointName = entrypoint.empty() ? "default" : entrypoint;
   std::string category, detail, message;
   bool coldLoad = false;
+  auto capacityRefusal = [&]() {
+    auto value = refusal("OVERLOADED", "process admission budget is full", 503, root);
+    value.notExecuted = value.retryable = true;
+    return value;
+  };
   LoadProbe probe;
   for (int attempt = 0;; ++attempt) {
     probe = co_await loadProbe(*version, std::move(process), entrypoint, deadline, forInvocation, source);
@@ -785,6 +793,8 @@ kj::Promise<LoadCheck> ServerCore::loadCheck(std::shared_ptr<const VersionDefini
       result.refusal = processRefusal(ProcessUnavailable{false, probe.notSent}, root);
     } else if (probe.timedOut) {
       result.refusal = refusal("LEASE_EXPIRED", "lease expired during the load check", 410, root);
+    } else if (probe.capacityRejected) {
+      result.refusal = capacityRefusal();
     } else if (probe.culprit == "fatal") {
       category = "evaluation"; detail = "V8_FATAL";
       message = "the workerd process ended with a V8 fatal error attributed to this load";
@@ -812,8 +822,7 @@ kj::Promise<LoadCheck> ServerCore::loadCheck(std::shared_ptr<const VersionDefini
               : "the entrypoint " + entrypointName + " is missing or has no fetch handler";
         }
       } else if (flag("capacityRejected")) {
-        result.refusal = refusal("OVERLOADED", "process admission budget is full", 503, root);
-        result.refusal->notExecuted = result.refusal->retryable = true;
+        result.refusal = capacityRefusal();
       } else if (string("stage") == "code") {
         const auto codeStage = string("codeStage"), text = string("message");
         if (codeStage == "secrets") { category = "secret-missing"; detail = "SECRET_MISSING"; message = text; }
