@@ -10,8 +10,8 @@ import { fixtureProcesses } from './register.mjs';
 const restartOwner = 'node-1';
 const options = {
   nodeEnvironment: node => ({
-    COWORKERD_RECORD_CLEANUP_FOR_TEST: '1',
-    COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,3,33554432,1073741824,300000,0',
+    // Keep covered files for a day, so that every name stays to be inspected.
+    COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,3,33554432,1073741824,300000,86400000',
     // The partnered restart rebuilds from the bucket. Give publication
     // only the verified tip, as it would receive from a reused image.
     // The two possible takeover nodes keep the full cold-open index.
@@ -193,7 +193,7 @@ async function run(cluster) {
     await daemon.restore('kill');
   }
   const final = new Set(await list());
-  for (const key of retained) assert.ok(final.has(key), 'record-only lost ' + key);
+  for (const key of retained) assert.ok(final.has(key), 'lost ' + key);
   const trace = await cluster.compose(['logs', '--no-color', ...cluster.nodes], { maxBuffer: 16 << 20 });
   for (const line of trace.split('\n')) {
     if (line.includes('publication-merge-replay')) {
@@ -203,8 +203,6 @@ async function run(cluster) {
       assert.doesNotMatch(line, /checksum|chain|plan exceeds|record limit|planning (limit|capacity)|publication boundary|too many (files|records)|merge history|merge input|file job already active/i);
     }
   }
-  for (const dir of Object.values(scopes)) assert.ok(trace.split('\n').some(line =>
-    line.includes('publication-would-remove') && line.includes(dir)), 'missing prune report for ' + dir);
 }
 
 export default { name: 'publication-merges', options, run, timeoutMs: 300000 };

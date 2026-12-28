@@ -314,7 +314,7 @@ private:
   std::function<void(const ObjectIdentity&, uint32_t)> facetDeletedHook;
   uint64_t ownerFenceEvents = 0;
   struct {
-    uint64_t original = 0, cut = 0, snapshot = 0, conflicts = 0;
+    uint64_t original = 0, cut = 0, snapshot = 0, merge = 0, conflicts = 0;
   } partnerSettlements;
   std::shared_ptr<NodeLease> lease;
   std::function<void(uint64_t epoch)> leaseEnded;

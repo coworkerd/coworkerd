@@ -145,12 +145,6 @@ public:
   kj::Promise<std::optional<ListedObject>> probe(FileKey file) override {
     return store.headObject(key(file));
   }
-  kj::Promise<std::optional<ListedObject>> replacement(FileKey file) override {
-    auto name = key(file);
-    auto page = co_await store.listPage(name, 1);
-    if (page.objects.empty() || page.objects.front().key != name) co_return std::nullopt;
-    co_return std::move(page.objects.front());
-  }
   kj::Promise<std::string> range(FileKey file, uint64_t offset, uint64_t size, std::string etag) override {
     auto response = co_await store.getRange(key(file), offset, size, std::move(etag));
     co_return std::move(response.bytes);
@@ -181,9 +175,6 @@ public:
         result.uploads.push_back({*file, std::move(item.uploadId), item.initiatedUnixMs, page.dateUnixMs});
     }
     co_return result;
-  }
-  kj::Promise<void> remove(FileKey file) override {
-    co_await store.removeListed(databasePrefix(file.database), key(file));
   }
   kj::Promise<CreateResult> markFacetIntent(FacetIntentKey intent) override {
     return store.createOnce(key(intent), formatBody);
@@ -728,10 +719,9 @@ struct Uploader::State {
   std::optional<SmallPut> pendingSmall;
   // While DELETE is outstanding either directory may be visible. Keep
   // the survivor bound through a lost answer until we install a fresh plan.
-  size_t postDeleteRecords = 0;
   static size_t records(const ReadPlan& p) { return p.logs.size() + p.excluded.size(); }
   bool canAppend(size_t limit = UPLOAD_PRESSURE_RECORDS) const {
-    return records(plan) < limit && postDeleteRecords < limit;
+    return records(plan) < limit;
   }
   // One warning for an inherited backlog, then at the next powers of two.
   static constexpr uint64_t FIRST_WARNING = 513;
@@ -809,69 +799,14 @@ struct Uploader::State {
   struct DeferredImage { uint64_t through, logBytes, smallLogs; };
   std::optional<DeferredImage> deferred;
 
-  // Only the pruning module knows which proofs passed the final probes,
-  // age and lease checks. Observe the actual deletes rather than predicting
-  // them from the replay plan or issuing a second directory listing.
-  struct PruningStore final: UploadStore {
-    State& owner;
-    UploadStore& inner;
-    explicit PruningStore(State& owner): owner(owner), inner(owner.store) {}
-    // A rejected preview also yields the next tick to compaction. Never
-    // reserve survivor capacity or install a hypothetical replay plan.
-    void previewRemoval(const File& file) override {
-      owner.beforeRemoval(file, false);
-    }
-    kj::Promise<void> remove(FileKey file) override {
-      auto proposed = owner.beforeRemoval(file.file, true);
-      // An interrupted DELETE might already have removed the object.
-      // Leave a fresh scan pending even if this coroutine is cancelled.
-      auto prior = owner.openingSweep;
-      owner.openingSweep = true;
-      owner.checkWrite();
-      co_await inner.remove(file);
-      owner.openingSweep = prior;
-      auto it = owner.files.find(fileName(file.file));
-      if (it == owner.files.end()) co_return;
-      it->second.removed = true;
-      owner.replan = true;
-      if (proposed && proposed->through == owner.plan.through) owner.install(std::move(*proposed));
-      if (file.file.kind == File::SMALL_LOG) owner.source.evictLog(file);
-    }
-    kj::Promise<ObjectListingPage> list(Database db, std::string token) override {
-      return inner.list(db, std::move(token));
-    }
-    kj::Promise<std::optional<ListedObject>> probe(FileKey file) override { return inner.probe(file); }
-    kj::Promise<std::optional<ListedObject>> replacement(FileKey file) override { return inner.replacement(file); }
-    kj::Promise<std::string> range(FileKey file, uint64_t offset, uint64_t size, std::string tag) override {
-      return inner.range(file, offset, size, std::move(tag));
-    }
-    kj::Promise<CreateResult> createSmallLog(FileKey file, std::string bytes) override {
-      return inner.createSmallLog(file, std::move(bytes));
-    }
-    kj::Promise<std::string> begin(FileKey file) override { return inner.begin(file); }
-    kj::Promise<std::string> part(FileKey file, std::string id, uint32_t part, std::string bytes) override {
-      return inner.part(file, std::move(id), part, std::move(bytes));
-    }
-    kj::Promise<void> complete(FileKey file, std::string id, std::vector<std::string> tags) override {
-      return inner.complete(file, std::move(id), std::move(tags));
-    }
-    kj::Promise<bool> abort(FileKey file, std::string id) override { return inner.abort(file, std::move(id)); }
-    kj::Promise<MultipartCandidates> multipart(Database db, std::string key, std::string id) override {
-      return inner.multipart(db, std::move(key), std::move(id));
-    }
-    kj::Promise<CreateResult> markFacetIntent(FacetIntentKey k) override { return inner.markFacetIntent(k); }
-    kj::Promise<bool> facetIntentPresent(FacetIntentKey k) override { return inner.facetIntentPresent(k); }
-    kj::Promise<void> removeFacetIntent(FacetIntentKey k) override { return inner.removeFacetIntent(k); }
-    kj::Promise<CreateResult> markFacetDeleted(FacetKey k) override { return inner.markFacetDeleted(k); }
-    kj::Promise<bool> facetDeleted(FacetKey k) override { return inner.facetDeleted(k); }
-    kj::Promise<void> removeFacetObject(Database db, std::string k) override {
-      return inner.removeFacetObject(db, std::move(k));
-    }
-  } pruning{*this};
+  // The last pass found more covered files than the node's queue had room for.
+  bool moreCovered = false;
+  uint64_t removed = 0;  // in this pass
   bool replan = false;
+  bool sweepDue() const { return openingSweep || (moreCovered && !source.removalsWaiting()); }
 
   PruningContext context(PruningProgress* progress = nullptr) {
-    return {db, term, policy.retentionMs, pruning, source, rules, paused, deleted, progress};
+    return {db, term, policy.retentionMs, store, source, rules, paused, deleted, progress};
   }
 
   enum class Selection { PUBLICATION, LISTING, PRUNED };
@@ -938,35 +873,6 @@ struct Uploader::State {
     return result;
   }
 
-  // A wide partner log can hide several shorter merges. Reserve the
-  // expanded output before issuing DELETE. If neither names nor positions
-  // leave a spare slot for a concurrent PUT, plan the survivors exactly.
-  std::optional<ReadPlan> beforeRemoval(const File& file, bool reserve) {
-    if (file.kind != File::SMALL_LOG) return {};
-    auto it = std::lower_bound(plan.logs.begin(), plan.logs.end(), file.end,
-        [](const File& log, uint64_t end) { return log.end < end; });
-    if (it == plan.logs.end() || *it != file) return {};
-    if (files.size() <= MAX_PLANNING_RECORDS) {
-      if (reserve) postDeleteRecords = files.size() - 1;
-      return {};
-    }
-    auto base = plan.snapshot ? plan.snapshot->end : 0;
-    if (plan.through - base < MAX_PLANNING_RECORDS - plan.excluded.size()) {
-      if (reserve) postDeleteRecords = plan.through - base + plan.excluded.size();
-      return {};
-    }
-    auto result = replay(files, fileName(file));
-    auto surviving = std::get_if<ReadPlan>(&result);
-    requireStorage(surviving && surviving->through == plan.through, "pruning would leave a gap");
-    // A PUT already admitted may still be invisible to the listing.
-    if (pendingSmall && records(*surviving) == MAX_PLANNING_RECORDS) {
-      openingSweep = false;
-      requireCapacity(false, "pending upload needs the last replay record");
-    }
-    if (reserve) postDeleteRecords = records(*surviving);
-    return std::move(*surviving);
-  }
-
   // Return the stop position if the directory cannot replace the installed plan.
   std::optional<uint64_t> select(const Directory& directory, Selection reason = Selection::PUBLICATION) {
     auto selected = replay(directory);
@@ -997,7 +903,6 @@ struct Uploader::State {
       if (pendingSmall && pendingSmall->file.file.end <= through) pendingSmall.reset();
     }
     install(std::move(next));
-    if (reason != Selection::PUBLICATION) postDeleteRecords = 0;
     return std::nullopt;
   }
 
@@ -1037,10 +942,13 @@ struct Uploader::State {
     KJ_REQUIRE(trailer.postChecksum == log.post, "encoded log checksum mismatch");
   }
 
+  // Of the setters that one file brings into the bucket, only the last one can
+  // still name the time of the alarm (§11).
   static void addHint(std::vector<AlarmHint>& hints, const Commit& commit) {
     const auto& db = commit.database;
     if (auto due = commit.payload.alarmDueUnixMs) {
       KJ_REQUIRE(db.number == 0, "facet cannot set an alarm");
+      hints.clear();
       hints.push_back({{db.object.namespaceId, commit.shard}, db.object.objectId, commit.term, commit.number, *due});
     }
   }
@@ -1116,7 +1024,6 @@ struct Uploader::State {
     checkLease();
     auto bytes = std::move(pendingSmall->bytes);
     pendingSmall.reset();
-    if (postDeleteRecords) ++postDeleteRecords;
     source.cacheLog(file, std::move(bytes));
     remember(file, size);
     co_await source.saveCoverage();
@@ -1439,7 +1346,7 @@ struct Uploader::State {
   kj::Promise<Compaction> compact(FileKey, std::vector<File>, SnapshotEnd, bool compactOnly = false);
 
   // Keep every snapshot boundary. Merges are relevant only to the small
-  // logs on this page. Split before any DELETE if the range is too wide
+  // logs on this page. Split before any removal if the range is too wide
   // or its proofs could exceed the planner's contributor limit.
   kj::Promise<void> prunePage(std::span<const Capture::Item> page, Capture& covers,
       const CoverageState& boundaries, PruningProgress* progress) {
@@ -1460,32 +1367,12 @@ struct Uploader::State {
         } while (carry.repeat(victims, term));
         if (!progress) co_return true;
 
-        // A repeated pass can change the selected identity without
-        // changing the count. Bind versions only after selection finishes.
-        auto identity = [](const File& file) {
-          return std::tuple{file.kind, file.term, file.start, file.end};
-        };
-        std::set<decltype(identity(File{}))> wanted;
-        decltype(progress->versions) versions;
-        for (const auto& ref : selected) {
-          auto it = progress->versions.find(key(FileKey{db, ref.file}));
-          if (it != progress->versions.end()) versions.insert(*it);
-          else wanted.insert(identity(ref.file));
-        }
         // The selected terms are now bounded. Revisit every snapshot,
-        // including those dropped when choosing the physical witnesses.
+        // including those dropped when choosing the covers.
         progress->startPage(selected);
         covers.rewind();
-        while (co_await covers.read()) for (const auto& cover: covers.batch) {
-          progress->noteBoundary(cover.ref.file);
-          if (wanted.empty() || !wanted.erase(identity(cover.ref.file))) continue;
-          auto item = cover.object(db);
-          if (item.lastModifiedUnixMs && (!policy.retentionMs || item.pageDateUnixMs) && !item.etag.empty())
-            versions.emplace(item.key, std::move(item));
-        }
+        while (co_await covers.read()) for (const auto& cover: covers.batch) progress->noteBoundary(cover.ref.file);
         progress->finishPage();
-        requireStorage(wanted.empty(), "replacement missing from captured listing");
-        progress->versions = std::move(versions);
         co_return true;
       } catch (const std::length_error&) {
         co_return false;
@@ -1495,10 +1382,11 @@ struct Uploader::State {
       checkWrite();
       auto count = page.size();
       CoverageState carry;
+      std::vector<ListedFile> victims;
       bool wide = false;
       for (;;) {
         carry = boundaries;
-        std::vector<ListedFile> victims;
+        victims.clear();
         for (const auto& item : page.first(count)) victims.push_back(item.ref);
         if (!co_await replay(carry, victims)) {
           if (count > 1) {
@@ -1508,7 +1396,6 @@ struct Uploader::State {
           const auto& file = victims.front().file;
           requireCapacity(file.kind == File::SMALL_LOG && file.start < file.end,
               "upload evidence exceeds single-position capacity");
-          carry = {};
           wide = true;
           break;
         }
@@ -1528,14 +1415,41 @@ struct Uploader::State {
         if (fits) break;
         count /= 2;
       }
+      std::vector<File> covered;
       if (wide) {
-        co_await pruneWideLog(context(progress), page.front().ref, boundaries, replay);
+        if (co_await coveredWideLog(context(progress), victims.front(), boundaries, replay))
+          covered.push_back(victims.front().file);
       } else if (progress) {
-        std::vector<ListedObject> objects;
-        for (const auto& victim : page.first(count)) objects.push_back(victim.object(db));
-        co_await pruneUploads(context(progress), std::move(objects), carry);
+        covered = coveredVictims(context(progress), victims, carry);
       }
+      if (!covered.empty()) co_await removeCovered(covered);
       page = page.subspan(count);
+    }
+  }
+
+  // The listing is complete and has proved these covered. If this is still the
+  // owner now, whoever comes after it sees the covers as well, however late the
+  // removals arrive (§5).
+  kj::Promise<void> removeCovered(std::span<const File> covered) {
+    KJ_REQUIRE(co_await source.owns(term), "superseded owner before removal");
+    checkWrite();
+    for (const auto& file : covered) {
+      // A log that replay still selects hides several shorter covers. The next
+      // snapshot takes it. Until then the plan stays as it is. The selected
+      // snapshot has no cover, and goes in no case.
+      if (plan.snapshot == file) continue;
+      auto selected = std::ranges::lower_bound(plan.logs, file.end, {}, &File::end);
+      if (selected != plan.logs.end() && *selected == file) continue;
+      if (!source.remove({db, file})) {
+        moreCovered = true;
+        continue;
+      }
+      ++removed;
+      if (file.kind == File::SMALL_LOG) source.evictLog({db, file});
+      if (auto it = files.find(fileName(file)); it != files.end()) {
+        it->second.removed = true;
+        replan = true;
+      }
     }
   }
 
@@ -1548,7 +1462,7 @@ struct Uploader::State {
     while (co_await captured.read()) for (auto& item: captured.batch) {
       // Skip only as a victim. Its bytes still exist and the full capture
       // must still feed replay selection and proofs for other files.
-      if (source.cleanup.reportedFile(item.ref.file)) continue;
+      if (progress && moreCovered) co_return;  // The next pass goes on.
       victims.push_back(std::move(item));
       if (victims.size() == 1000) {
         co_await prunePage(victims, covers, boundaries, progress);
@@ -1559,10 +1473,10 @@ struct Uploader::State {
   }
 
   // Capture once per attempt. Resolve cuts and snapshots first, replay
-  // log names next, then prune victims from precisely that same listing.
+  // log names next, then remove what precisely that listing proves covered.
   kj::Promise<void> sweep(std::shared_ptr<StagingPermit> permit) {
     openingSweep = true;
-    const bool prune = source.cleanup.enabled();
+    const bool prune = source.removes();
     auto prefix = databasePrefix(db);
     // Either planner can find the gap. Compare only the last commit reached,
     // never the later file that exposed it. A moved gap leaves the sweep
@@ -1578,6 +1492,9 @@ struct Uploader::State {
       auto planner = rules.newPlanner();
       CoverageState boundaries;
       PruningProgress progress;
+      std::optional<ListedFile> ownCut;
+      bool intact = true;
+      size_t listed = 0;
       const auto initial = plan.through;
       Directory directory;
       Capture captured(source, permit), covers(source, permit);
@@ -1594,11 +1511,19 @@ struct Uploader::State {
           auto relative = std::string_view(item.key).substr(prefix.size());
           auto file = parseFileName(relative);
           if (!file) continue;
+          // What this owner knows of a file, from its own upload or an earlier
+          // listing, must be what is there. Otherwise nothing is removed.
+          if (auto known = files.find(relative); known != files.end() && known->second.size &&
+              known->second.size != item.size) {
+            if (std::exchange(intact, false))
+              KJ_LOG(ERROR, "an uploaded file has another size", item.key.c_str(), known->second.size, item.size);
+          }
+          ++listed;
           captured.append(*file, item);
           if (captured.full()) co_await captured.flush();
           if (file->kind == File::CUT || file->kind == File::SNAPSHOT) names.push_back(relative);
           if (file->kind == File::CUT && file->term <= term && source.cutAnswered(db, file->term))
-            progress.ownerCut = item;
+            ownCut = ListedFile{*file, item.lastModifiedUnixMs, item.pageDateUnixMs};
           if (prune && (file->kind == File::SNAPSHOT || file->kind == File::MERGED_LOG)) covers.append(*file, item);
           if (covers.full()) co_await covers.flush();
         }
@@ -1628,15 +1553,8 @@ struct Uploader::State {
       }
       auto& observed = std::get<ReadPlan>(result);
       boundaries.cutChain = std::move(observed.cutChain);
-      // Keep the exact listed version for the entire pass. The pruning
-      // gate compares it with HEAD before removing each off-chain cut.
-      if (progress.ownerCut && !boundaries.cutChain.empty() &&
-          progress.ownerCut->key == key(FileKey{db, boundaries.cutChain.front()})) {
-        boundaries.ownCut = ListedFile{boundaries.cutChain.front(),
-            progress.ownerCut->lastModifiedUnixMs, progress.ownerCut->pageDateUnixMs};
-      } else {
-        progress.ownerCut.reset();
-      }
+      if (ownCut && !boundaries.cutChain.empty() && ownCut->file == boundaries.cutChain.front())
+        boundaries.ownCut = ownCut;
       covers.rewind();
       while (co_await covers.read()) for (const auto& item: covers.batch) {
         if (item.ref.file == observed.snapshot) boundaries.snapshot = item.ref;
@@ -1672,11 +1590,14 @@ struct Uploader::State {
       co_await source.saveCoverage();
       // A late partner PUT still needs the refreshed plan above even
       // when this stream has no cleanup to run.
-      if (prune) {
+      if (prune && intact) {
+        moreCovered = false;
+        removed = 0;
         // Larger directories must admit every narrowed query before any page is applied.
         if (covers.size() > MAX_PLANNING_RECORDS)
           co_await visitPages(captured, covers, boundaries, nullptr);
         co_await visitPages(captured, covers, boundaries, &progress);
+        if (removed || moreCovered) source.removedCovered(listed, removed, moreCovered);
       }
       co_await captured.close();
       co_await covers.close();
@@ -1803,7 +1724,6 @@ Uploader::~Uploader() = default;
 void Uploader::firstOpen(std::span<const ListedObject> logs, const ReadPlan& plan) {
   auto& s = *state;
   s.install(plan);
-  s.postDeleteRecords = 0;
   s.replan = false;
   s.openingSweep = true;
   s.files.clear();
@@ -1821,10 +1741,10 @@ std::variant<Uploader::Selected, const char*> Uploader::selected() const {
   auto& s = *state;
   if (s.pendingSmall) return "a small log without an answer";
   if (s.transfer.transferring) return "an unfinished multipart upload";
-  if (s.postDeleteRecords || s.replan) return "a deletion without a new plan";
+  if (s.replan) return "a deletion without a new plan";
   if (s.compacting || s.uploading) return "a running compaction";
   if (s.paused || s.deleted) return "a deleted facet";
-  Selected result{s.plan, {}, s.openingSweep};
+  Selected result{s.plan, {}, s.openingSweep || s.moreCovered};
   const auto prefix = databasePrefix(s.db);
   for (auto& [name, entry]: s.files) {
     auto file = *parseFileName(name);
@@ -1875,7 +1795,7 @@ kj::Promise<void> Uploader::expire() {
       auto name = fileName(file);
       auto& mode = s.source.cleanup;
       auto abandoned = [&] {
-        if (mode.recordOnly && mode.reported.uploads.contains({name, candidate.id})) return false;
+        if (mode.recordOnly && mode.reported.contains({name, candidate.id})) return false;
         candidate.stoppedBeforeComplete = s.transfer.stoppedBeforeComplete(name, candidate.id);
         return !active(candidate) && s.source.abandoned(candidate);
       };
@@ -1886,7 +1806,7 @@ kj::Promise<void> Uploader::expire() {
       if (mode.recordOnly) {
         if (mode.expire) {
           mode.expire(candidate);
-          mode.reported.uploads.emplace(name, candidate.id);
+          mode.reported.emplace(name, candidate.id);
         }
         continue;
       }
@@ -1901,17 +1821,6 @@ kj::Promise<void> Uploader::expire() {
 
 kj::Promise<void> Uploader::deleteFacet() {
   return removeFacet(state->context());
-}
-
-kj::Promise<void> Uploader::prune(std::vector<ListedObject> page, CoverageState& carry) {
-  if (!state->source.cleanup.enabled()) co_return;
-  // A second sweep must not replace an outstanding DELETE's reservation.
-  KJ_REQUIRE(!state->compacting, "compaction already running");
-  state->compacting = true;
-  KJ_DEFER(state->compacting = false);
-  if (carry.ownCut && !state->source.cutAnswered(state->db, carry.ownCut->file.term)) carry.ownCut.reset();
-  co_await pruneUploads(state->context(), std::move(page), carry);
-  state->afterPruning();
 }
 
 kj::Promise<void> Uploader::upload(FileKey file, std::vector<File> inputs, RetainedPack retained) {
@@ -2072,7 +1981,7 @@ bool Uploader::due(uint64_t bytes, uint64_t committed, uint64_t written, Trigger
   auto& s = *state;
   if (s.paused || s.deleted) return false;
   const bool compactOnly = trigger == Trigger::COMPACTION_ONLY;
-  if (!compactOnly && s.openingSweep && !s.compacting) return true;
+  if (!compactOnly && s.sweepDue() && !s.compacting) return true;
   auto st = s.measure(bytes, committed, written);
   // This is a timer eligibility check. Explicit publication never moves
   // the periodic deadline.
@@ -2115,11 +2024,10 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
   // The pass has had its one chance to upload a small log. A commit
   // released during PUT or LIST must not displace a due compaction.
   auto next = [&] { return nextCompaction(s.policy, st, compactOnly, s.mergeFirst); };
-  // Opening and periodic cleanup share one walk (and one retry). In
-  // particular, a moving gap defers all pruning until the next pass.
-  bool cleanup = trigger == Trigger::CLEANUP && s.source.cleanup.enabled();
-  if (!compactOnly && (s.openingSweep || cleanup) && !s.compacting && !s.paused && !s.deleted &&
-      (cleanup || next() != UploadAction::SNAPSHOT)) {
+  // One walk after an opening, and the next one of a directory with more
+  // covered files than fitted. A moving gap defers all removal until then.
+  if (!compactOnly && s.sweepDue() && !s.compacting && !s.paused && !s.deleted &&
+      next() != UploadAction::SNAPSHOT) {
     co_await s.sweepOpening();
     if (s.openingSweep) co_return;
     st = sample();

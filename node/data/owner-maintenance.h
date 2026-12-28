@@ -136,13 +136,13 @@ private:
     if (stopped) co_return;
     if (!co_await source.ensureReady() || stopped) co_return;
     auto state = source.publication();
+    // Only a test records unfinished uploads so far (#987).
     bool cleanup = mode == Pass::REGULAR && source.cleanup.enabled() &&
         started - std::min(started, cleaned) >= std::max(policy.intervalMs, policy.idleMs);
     // Charge the attempt even if a listing fails. Ordinary upload ticks
     // must not become full cleanup retries until the next idle interval.
     if (cleanup) cleaned = started;
-    auto trigger = mode == Pass::COMPACTION_ONLY ? Uploader::Trigger::COMPACTION_ONLY :
-        cleanup ? Uploader::Trigger::CLEANUP : Uploader::Trigger::INTERVAL;
+    auto trigger = mode == Pass::COMPACTION_ONLY ? Uploader::Trigger::COMPACTION_ONLY : Uploader::Trigger::INTERVAL;
     if (!cleanup && !writer.due(state.databaseBytes, state.released, state.lastWriteMs, trigger)) {
       if (mode == Pass::REGULAR) co_await source.reconcileAlarms();
       co_return;
@@ -159,9 +159,6 @@ private:
     if (mode == Pass::REGULAR && !stopped) co_await source.reconcileAlarms();
     if (!cleanup || stopped || !source.ready()) co_return;
 
-    // Revisit aged replacements and late partner objects even on an
-    // idle stream. A monotonic deadline starts a pass. Only the store
-    // timestamps in a fresh listing can establish retention or expiry.
     if (source.cleanupEnabled()) co_await writer.expire();
   }
 };

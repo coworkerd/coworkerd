@@ -1226,11 +1226,11 @@ The node that owns a database writes its history to the bucket. These thresholds
   when the node started, and half of that per tenant. A snapshot that does not fit is uploaded without a temporary copy.
   At startup the node warns `upload scratch per tenant may not fit the largest snapshot or restore` when that can happen.
   With the default `objectBytes` it warns when `/tmp` has less than about 88 GiB free. The warning needs no action.
-- **0.7.12 removes no replaced file from the bucket.** A merged log or a snapshot is written next to the files it replaces,
-  and those stay. Buckets keep growing until a later version removes them
-  ([#987](https://github.com/coworkerd/coworkerd/issues/987)). If a node stops during an upload, its
-  parts stay too. You can set a lifecycle rule on the bucket that ends incomplete multipart uploads after seven days.
-  An upload of a node normally takes seconds or minutes.
+- **Replaced files.** After a merged log or a snapshot is uploaded, the owner removes the files that it replaces. Those of a D1
+  database stay for seven days, so that it can be restored to any time in them. 0.7.3 to 0.7.12 removed nothing: what they
+  left goes when the database is opened the next time. A database that nobody opens keeps it.
+- **Unfinished uploads.** If a node stops during an upload, its parts stay in the bucket. You can set a lifecycle rule on
+  the bucket that ends incomplete multipart uploads after seven days. An upload of a node normally takes seconds or minutes.
 
 **Check that databases are compacted.** In the state of a node (`GET /__coworkerd/state`), `durableLog.data.maxSmallLogs`
 gives the `database` with the most small logs after its last snapshot or merge, and their `count`. The count normally stays

@@ -269,13 +269,10 @@ kj::Promise<kj::Maybe<kj::Exception>> scheduleHintPage(HintStore&, AlarmSource&,
 kj::Promise<void> wakeDue(HintStore&, AlarmSource&, Shard, Term, uint64_t nowUnixMs,
     uint32_t shardCount);
 
-// A record-only pass stops at each exact removal. LOG delegates the
-// bucket check to CONTROL, which owns namespace deletion observations.
-using RecordRemoval = std::function<void(const std::string&)>;
+// LOG delegates the check of the term to CONTROL, which owns namespace
+// deletion observations.
 struct HintCleanup {
   std::function<kj::Promise<bool>()> latest;
-  enum class Action { ENSURE, REMOVE };
-  std::function<void(Action, const std::string&)> record;
 };
 
 // Only after the cut for database zero is answered, and only when no local
@@ -354,21 +351,5 @@ kj::Promise<void> discoverLostOwnerLocators(LocatorStore& store,
   return discoverLostOwnerLocatorsImpl(store, std::move(shouldScanOwner),
       std::function<void(AlarmLocator)>(std::forward<ScheduleFn>(scheduleTakeover)));
 }
-
-// Retires obsolete lower-term locators for `shard` ONLY after confirming ALL of:
-// (a) `currentTerm` is confirmed OPEN via `confirmTermOpen`,
-// (b) `confirmedReplacement` matches `shard`, `currentTerm`, AND the winning
-//     owner identity `(nodeId, memberEpoch)` returned by `readTermOwner`,
-// (c) `confirmedReplacement` is confirmed present in `locStore`, and
-// (d) `hintStore.latest(shard, currentTerm)` confirms a live namespace and
-//     latest term.
-// Rechecks `source.stillOwner(shard, currentTerm)` before every removal and
-// leaves equal-term, higher-term, and other-shard locators untouched.
-kj::Promise<void> retireObsoleteLocators(LocatorStore& locStore, HintStore& hintStore,
-    AlarmSource& source, Shard shard, Term currentTerm,
-    std::optional<AlarmLocator> confirmedReplacement,
-    std::function<kj::Promise<bool>(Shard, Term)> confirmTermOpen,
-    std::function<kj::Promise<std::optional<TermOwner>>(Shard, Term)> readTermOwner,
-    std::vector<AlarmLocator> previous, RecordRemoval record = {});
 
 }  // namespace coworkerd::data

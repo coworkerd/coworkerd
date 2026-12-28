@@ -53,7 +53,10 @@ public:
     if (start.generation != generation || !(start.atMs >= 0)) return;
     auto& last = newest[start.kind];
     if (start.atMs > last) last = start.atMs;
-    if (start.kind == CHANGES) missed = false;
+    if (start.kind == CHANGES) {
+      missed = false;
+      failedChanges = -1;
+    }
   }
 
   // The node's registration changed or ended.
@@ -69,6 +72,16 @@ public:
     ++misses;
     missed = true;
     newest[CHANGES] = -1;
+  }
+  // A renewal has just ended without all notices. One of them cannot be read,
+  // and the control plane takes up to an hour to remove it.
+  void changesFailed() { failedChanges = clock(); }
+  // That was at most `limitMs` ago, and the other rounds are no older. So
+  // there is nothing that another renewal could add now.
+  bool onlyChangesMissing(double limitMs) const {
+    auto now = clock();
+    return missed && failedChanges >= 0 && now >= failedChanges && now - failedChanges <= limitMs &&
+        !stale(limitMs, CHANGES);
   }
   uint64_t changesMissed() const { return misses; }
   bool missing() const { return missed; }
@@ -116,9 +129,10 @@ public:
   }
 
   // The first kind whose newest applied round began more than `limitMs`
-  // ago, or that has none.
-  std::optional<Kind> stale(double limitMs) const {
+  // ago, or that has none. Not `except`.
+  std::optional<Kind> stale(double limitMs, std::optional<Kind> except = {}) const {
     for (auto kind: KINDS) {
+      if (kind == except) continue;
       auto age = ageMs(kind);
       if (age < 0 || age > limitMs) return kind;
     }
@@ -129,6 +143,7 @@ private:
   Clock clock;
   uint64_t generation = 0, misses = 0;
   bool missed = false;
+  double failedChanges = -1;
   std::array<double, KINDS.size()> newest{-1, -1, -1};
   // The renewal that has not begun, and the last one that has.
   kj::Maybe<kj::ForkedPromise<void>> waiting, begun;

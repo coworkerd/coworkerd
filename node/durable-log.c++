@@ -1312,6 +1312,7 @@ void DurableLog::reportPartnerSettlement(const data::PartnerPosition& end, uint6
   else if (std::string_view(proof) == "original") ++partnerSettlements.original;
   else if (std::string_view(proof) == "cut") ++partnerSettlements.cut;
   else if (std::string_view(proof) == "snapshot") ++partnerSettlements.snapshot;
+  else if (std::string_view(proof) == "merge") ++partnerSettlements.merge;
   log(conflict ? "partner-settlement-conflict" : "partner-settled",
       "\"shard\":" + std::to_string(end.shard) + ",\"term\":" + std::to_string(end.term) +
       ",\"database\":" + json::quote(databasePrefix(end.database)) +
@@ -1326,7 +1327,7 @@ std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, ui
   out << "{\"enabled\":" << (enabled() ? "true" : "false") << ",\"nodeEpoch\":\"" << nodeEpoch
       << "\",\"ownerFences\":" << ownerFenceEvents
       << ",\"partnerSettlements\":{\"original\":" << partnerSettlements.original
-      << ",\"cut\":" << partnerSettlements.cut << ",\"snapshot\":" << partnerSettlements.snapshot
+      << ",\"cut\":" << partnerSettlements.cut << ",\"snapshot\":" << partnerSettlements.snapshot << ",\"merge\":" << partnerSettlements.merge
       << ",\"conflicts\":" << partnerSettlements.conflicts << "}"
       << ",\"storeClient\":" << (store ? store->stats().json() : std::string("null"))
       << ",\"compactionWait\":" << quote(enabled() ? compactionWait(leaseClockMs()).reason : "")

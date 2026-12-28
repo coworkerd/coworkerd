@@ -81,4 +81,9 @@ async function run(cluster) {
   }
 }
 
-export default { name: 'publication-steady-writes', options: {}, run, timeoutMs: 220000, weight: 2 };
+// The usual policy, but covered logs stay for a day to be counted.
+const options = {
+  nodeEnvironment: () => ({ COWORKERD_UPLOAD_POLICY_FOR_TEST: '30000,64,33554432,4194304,300000,86400000' }),
+};
+
+export default { name: 'publication-steady-writes', options, run, timeoutMs: 220000, weight: 2 };

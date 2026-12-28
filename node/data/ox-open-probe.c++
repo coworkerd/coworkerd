@@ -52,8 +52,7 @@ struct ObservedListing {
   }
 };
 
-// Exercise the dormant DELETE branch only in the disposable native bucket.
-// The real pruning code performs the replacement and term checks.
+// Removes one covered file as an owner does, in the disposable native bucket.
 struct PruneSource final: UploadSource {
   ShardOpenings& holder;
   Disk& slot;
@@ -62,9 +61,7 @@ struct PruneSource final: UploadSource {
 
   PruneSource(ShardOpenings& holder, Disk& slot, Database db,
       std::function<kj::Promise<bool>(Term)> readLatest)
-      : holder(holder), slot(slot), db(std::move(db)), readLatest(std::move(readLatest)) {
-    cleanup.recordOnly = false;
-  }
+      : holder(holder), slot(slot), db(std::move(db)), readLatest(std::move(readLatest)) {}
   bool cutAnswered(const Database& database, Term term) const override {
     return database == db && holder.cutAnswered(database, term);
   }
@@ -205,7 +202,10 @@ void run(uint32_t shardCount) {
     auto adapter = makeUploadStore(objects, state::formatOnlyBody(expected.format));
     PruneSource source(holder, local, db, latest);
     bool paused = false, deleted = false;
-    pruneUploads({db, epoch, 0, *adapter, source, bucketReadRules(), paused, deleted}, {find(victim)}, carry).wait(wait);
+    const ListedFile page[] = {{victim, find(victim).lastModifiedUnixMs, find(victim).pageDateUnixMs}};
+    auto covered = coveredVictims({db, epoch, 0, *adapter, source, bucketReadRules(), paused, deleted}, page, carry);
+    KJ_REQUIRE(covered == std::vector<File>{victim} && latest(epoch).wait(wait) && source.leaseValid(epoch));
+    objects.removeListed(databasePrefix(db), key(FileKey{db, victim})).wait(wait);
     auto reply = objects.get(key(FileKey{db, victim})).wait(wait);
     KJ_REQUIRE(reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey");
     boundary.emit({"covered-delete", key(FileKey{db, victim})}).wait(wait);
