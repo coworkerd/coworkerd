@@ -942,7 +942,8 @@ void foreignNotices(kj::WaitScope& wait) {
     integration::NodeBucket bucket{markers, stack.proposal, stack.local, stack.directory};
     std::shared_ptr<data::NamespaceRevocations> revoked = std::make_shared<data::NamespaceRevocations>();
     LiveCatalog<Store> live;
-    std::shared_ptr<ControlRounds> rounds = std::make_shared<ControlRounds>([] { return 1.0; });
+    double now = 1;
+    std::shared_ptr<ControlRounds> rounds = std::make_shared<ControlRounds>([this] { return now; });
     Watch(kj::WaitScope& wait): stack(store, wait),
         live(bucket, source, defaultCatalogLimits(60000), "entry.test", changes,
             LiveCatalog<Store>::checkedHeads(bucket, changes).wait(wait), *revoked, cache, stack.ledger,
@@ -980,7 +981,16 @@ void foreignNotices(kj::WaitScope& wait) {
   // One that cannot be decoded, until its writer prunes it.
   n.list.objects[key(Notices::at('a', 5))] = R"({"format":2})";
   check(!poll() && !fresh() && !poll() && !fresh() && n.rounds->changesMissed() == 4, "an unreadable entry was passed over");
+  // A renewal ends all the same, with the marker read. Once the entry is gone it has the notices, too.
+  auto renew = [&](ControlRounds::Kind kind) {
+    n.now += 20000;
+    auto asked = n.rounds->begin(kind);
+    n.rounds->renew().wait(wait);
+    return n.rounds->since(asked);
+  };
+  check(renew(ControlRounds::MARKER) && !renew(ControlRounds::CHANGES), "an unreadable entry held up a renewal");
   n.list.objects.clear();
+  check(renew(ControlRounds::CHANGES) && renew(ControlRounds::MARKER), "a renewal left something out");
 }
 
 // Once in a while every loaded tenant is checked again. Nothing was lost, so
@@ -1019,10 +1029,12 @@ void routineRecheck(kj::WaitScope& wait) {
       paused.fulfiller->fulfill();
       wait.poll();
       check(n.store.reads[n.hint] > reads[n.hint], "the periodic check did not read the claim");
+      check(n.store.reads[registration] == reads[registration], "it asked for a namespace of an unchanged tenant");
       answered("the periodic check lost something");
     } else {
       paused.fulfiller->fulfill();
       wait.poll();
+      check(n.store.reads[registration] > reads[registration], "a lost notice left a namespace unread");
       reads = n.store.reads;
       answered("nothing after a lost notice");
       check(n.store.reads[mark] > reads[mark] && n.store.reads[nobody] > reads[nobody],

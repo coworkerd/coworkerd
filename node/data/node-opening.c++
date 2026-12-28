@@ -678,6 +678,19 @@ bool NodeControl::informed(const Member& local) const {
   return rounds && !rounds->stale(PartnerGrants::FRESH_MS) && peers.ready(local) && !retirements.seen(local.nodeId);
 }
 
+kj::Promise<bool> NodeControl::inform(Member local) const {
+  if (informed(local)) co_return true;
+  auto kept = rounds;
+  auto usable = [&] { return bool(kept) && peers.ready(local) && !retirements.seen(local.nodeId); };
+  KJ_REQUIRE(usable(), "inactive data registration");
+  auto marker = kept->begin(ControlRounds::MARKER), retirement = kept->begin(ControlRounds::RETIREMENT),
+       changes = kept->begin(ControlRounds::CHANGES);
+  co_await kept->renew();
+  KJ_REQUIRE(usable(), "expired data registration");
+  if (!kept->since(marker) || !kept->since(retirement)) failStorage("the node could not read the bucket marker");
+  co_return kept->since(changes);
+}
+
 uint64_t NodeControl::heldTerm(const Shard& shard) const {
   auto it = openings.find({shard.namespaceId, shard.number});
   if (it == openings.end()) return 0;

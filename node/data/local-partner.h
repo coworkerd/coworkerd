@@ -70,6 +70,8 @@ public:
   void pulse(SessionStart, Lookup);
   kj::Promise<void> drainForDeparture(SessionStart, Lookup);
   PartnerLog& journal() { return partner; }
+  // A notice came: ask about it again, also with nothing left to upload.
+  void namespaceDeleted(const std::string& id) { live.erase(id); }
   kj::Own<void> hold(const PartnerAuthority&);
 
 private:
@@ -97,6 +99,9 @@ private:
   static constexpr size_t INVENTORY_PAGE = 32;
   bool scanning = false;
   bool draining = false;
+  // Namespaces that CONTROL has called live in this registration of the node.
+  std::set<std::string, std::less<>> live;
+  std::weak_ptr<const Member> liveIn;
   std::set<std::string> checking;
   size_t pulses = 0;
   PartnerLog partner;

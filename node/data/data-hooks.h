@@ -124,6 +124,12 @@ struct NodeControl {
   // members, its own retirement, the bucket marker and the change notices is
   // fresh. Then none of it is asked again for each shard (§6.2).
   bool informed(const Member& local) const;
+  // Returns with that known: from fresh rounds, or from a renewal that began
+  // after this question. One renewal serves the whole node, whoever and
+  // however many ask. Rejects without the marker and the own retirement.
+  // False: a change notice is missing or unreadable, so the caller has to
+  // read the namespace itself.
+  kj::Promise<bool> inform(Member local) const;
   bool reportingLocator(const Shard&, uint64_t, const std::string& name) const;
   std::set<std::string> missingPeers(const Member& local, const MemberTable&) const;
   void fenceOpening(const Shard&, uint64_t through);

@@ -172,7 +172,7 @@ struct DurableShards::Registered final: Routes {
     auto retirement = data::makeRetirementStore(objects, format);
     data::DepartureAuthority authority(*node->routes->directory, *retirement,
         {self.nodeId, instance, self.nodeEpoch}, node->retirements, leased,
-        [node, self] { node->ended(self.nodeEpoch); }, informed);
+        [node, self] { node->ended(self.nodeEpoch); }, informed, [node, self] { return node->inform(self); });
     auto departure = std::make_shared<data::DepartureSession>(
         *node->routes->departure, *retirement);
     data::StopPlan plan{self, data::StopReason::MAINTENANCE, {}, {}};
@@ -190,7 +190,7 @@ struct DurableShards::Registered final: Routes {
     KJ_DEFER(node->departure.reset());
     auto active = [&](std::string id, bool ask) -> kj::Promise<bool> {
       auto watch = node->revocations->watch(id);
-      if (!ask && informed()) {
+      if (!ask && co_await node->inform(self)) {
         // A registration that the node keeps hears of the deletion by itself.
         auto found = co_await node->dispatch.resolve(id);
         if (std::holds_alternative<catalog::NamespaceOwner>(found) && authority.live() &&
@@ -208,11 +208,10 @@ struct DurableShards::Registered final: Routes {
       return data::NodeGrant::resolve(node, std::move(shard), self, objects, leased);
     };
     auto terms = [&](const data::Shard& shard, bool ask) -> std::unique_ptr<data::TermStore> {
-      auto known = [&informed, ask] { return !ask && informed(); };
       data::TermChecks checks;
       checks.live = leased;
-      checks.marker = [&, known]() -> kj::Promise<void> {
-        return known() ? kj::READY_NOW : node->peers.check(self);
+      checks.marker = [&, ask]() -> kj::Promise<void> {
+        return ask ? node->peers.check(self) : node->inform(self).ignoreResult();
       };
       checks.active = [&, shard, ask]() -> kj::Promise<bool> {
         if (!co_await active(shard.namespaceId, ask)) co_return false;
@@ -226,14 +225,17 @@ struct DurableShards::Registered final: Routes {
         auto it = node->partnered.find({term.shard.namespaceId, term.shard.number});
         return it != node->partnered.end() && *it->second == term;
       };
-      checks.retired = [&, known](std::string id) -> kj::Promise<bool> {
-        if (id == self.nodeId && known()) co_return false;
+      checks.retired = [&, ask](std::string id) -> kj::Promise<bool> {
+        if (id == self.nodeId && !ask) {
+          co_await node->inform(self);
+          co_return false;
+        }
         co_return (co_await data::readRetirement(objects, std::move(id), format)).has_value();
       };
-      checks.grant = [&, shard, known](data::TermChecks::Attempt attempt) -> kj::Promise<bool> {
+      checks.grant = [&, shard, ask](data::TermChecks::Attempt attempt) -> kj::Promise<bool> {
         auto held = co_await grant(shard);
-        co_return co_await node->dispatch.createTerm(shard, held->registration().tenantId, std::move(attempt),
-            known());
+        const bool known = !ask && co_await node->inform(self);
+        co_return co_await node->dispatch.createTerm(shard, held->registration().tenantId, std::move(attempt), known);
       };
       checks.receipt = [&, shard](const data::TermRecord& term, bool install) -> kj::Promise<void> {
         KJ_REQUIRE(!install, "new proposal while leaving");

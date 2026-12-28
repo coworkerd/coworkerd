@@ -241,7 +241,7 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
     shards, hooks.dispatch.alarmRegistry(), std::move(hooks.routes)
   });
   port.dataControl->rounds = hooks.rounds;
-  if (hooks.rounds && hooks.catalogRunning && port.config.partnerGrants) {
+  if (hooks.rounds) {
     // A takeover counts a retired partner instead of its answer. That one
     // has written no refusal, so it has to learn of its retirement itself.
     hooks.rounds->readOwnRetirement = [weak = std::weak_ptr(port.dataControl), id = port.nodeId]() -> kj::Promise<void> {
@@ -259,6 +259,8 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
         node->shards.dropAll("retired");
       }
     };
+  }
+  if (hooks.rounds && hooks.catalogRunning && port.config.partnerGrants) {
     port.dataControl->grants = std::make_shared<PartnerGrants>(PartnerGrants::Environment{
         port.dataControl->revocations, std::move(hooks.rounds), port.dataControl->retirements, hooks.tenants,
         std::move(hooks.catalogRunning),
@@ -466,16 +468,15 @@ kj::Promise<void> DurableLogPort::LogSide::checkPartner(data::PartnerAuthority a
     };
     KJ_REQUIRE(current(), "expired partner registration");
     bool known = false;
-    if (control.informed(auth.start.local)) {
+    if (co_await control.inform(auth.start.local)) {
+      KJ_REQUIRE(current(), "obsolete partner marker");
       // A registration that the node keeps hears of the deletion by itself.
       auto kept = co_await control.dispatch.resolve(id);
       auto owner = std::get_if<catalog::NamespaceOwner>(&kept);
       known = owner && owner->registration == registration;
-      KJ_REQUIRE(current(), "withdrawn partner namespace");
     }
+    KJ_REQUIRE(current(), "withdrawn partner namespace");
     if (!known) {
-      co_await control.peers.check(auth.start.local);
-      KJ_REQUIRE(current(), "obsolete partner marker");
       auto& reader = control.dispatch.checkedReader();
       auto found = co_await reader.registration(id);
       KJ_REQUIRE(current() && found == registration, "unverified partner namespace");
@@ -502,7 +503,7 @@ kj::Promise<data::PartnerRegistration> DurableLogPort::LogSide::partnerRegistrat
     };
     KJ_REQUIRE(current() && control.revocations, "inactive partner inventory");
     auto watch = control.revocations->watch(id);
-    co_await control.peers.check(start.local);
+    co_await control.inform(start.local);
     KJ_REQUIRE(current());
     auto& reader = control.dispatch.checkedReader();
     auto found = co_await reader.registration(id);

@@ -57,6 +57,7 @@ struct Reader final: state::NamespaceReader {
     KJ_REQUIRE(id == scope.namespaceId || (other && other->namespaceId == id));
     auto expected = id == scope.namespaceId ? record : *other;
     if (auto pause = std::exchange(beforeRegistration, {})) co_await pause();
+    if (probe.beforeRegistration) co_await probe.beforeRegistration();
     if (!bucket) co_return expected;
     auto response = co_await bucket->get(state::key(state::NamespaceKey{id, false}));
     if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
@@ -507,10 +508,23 @@ void firstTerm(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& objects, Node
   KJ_REQUIRE(open().wait(wait).status == Takeover::OPEN && !observed, "retry recreated a locator");
 }
 
+// No loop of these fixtures brings the node its control information. It is
+// as fresh as it can be here, on a clock that stands still unless a test moves it.
+std::shared_ptr<ControlRounds> freshRounds(ControlRounds::Clock clock = [] { return 0.0; }) {
+  auto rounds = std::make_shared<ControlRounds>(std::move(clock));
+  for (auto kind: ControlRounds::KINDS) rounds->applied(rounds->begin(kind));
+  return rounds;
+}
+
+void bindFixture(DurableShards& shards, DurableLogPort& port, AlarmSchedule& alarms, DataHooks hooks) {
+  if (!hooks.rounds) hooks.rounds = freshRounds();
+  bindDataHooks(shards, port, alarms, std::move(hooks));
+}
+
 template <class T>
-void refused(kj::Promise<T> call, kj::WaitScope& wait) {
+void refused(kj::Promise<T> call, kj::WaitScope& wait, kj::SourceLocation at = {}) {
   auto error = kj::runCatchingExceptions([&] { call.wait(wait); });
-  KJ_REQUIRE(error != kj::none, "admitted an obsolete registration");
+  KJ_REQUIRE(error != kj::none, "admitted an obsolete registration", at.lineNumber);
 }
 
 // Test-only rendezvous with the kernel process. Each turn is bound to
@@ -2542,10 +2556,9 @@ void leavingPartner(kj::AsyncIoContext& io, const std::filesystem::path& root, c
   DurableShards shards({"owner"}, config, io.provider->getNetwork(), timer, membership, [] { return true; });
   auto routes = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
   routes->departure = intent;
-  unsigned markers = 0;
   {
     DurableLogPort port({"owner", "one", root, {}}, config, timer, membership, lease);
-    bindDataHooks(shards, port, alarms, {bucket, [&] { ++markers; return kj::READY_NOW; },
+    bindFixture(shards, port, alarms, {bucket, [] { return kj::READY_NOW; },
         dispatch, catalog, recovery, {}, routes});
     port.start(1).wait(wait);
     coldChain(port, scope);
@@ -2559,7 +2572,7 @@ void leavingPartner(kj::AsyncIoContext& io, const std::filesystem::path& root, c
   }
   // The files are on the disk once the port has ended.
   PartnerFiles reopened(*files);
-  KJ_REQUIRE(markers > 1 && registry->isNamespaceDeleted(scope.namespaceId) &&
+  KJ_REQUIRE(registry->isNamespaceDeleted(scope.namespaceId) &&
       reopened.admissionClosed() && !reopened.lookup(position), "unsettled departing partner");
 }
 
@@ -2575,6 +2588,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     kj::Promise<void>& last;
     unsigned inFlight = 0, peak = 0;
     std::map<char, unsigned> reads, marks;
+    bool gone = false;
     kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
       auto name = id.front();
       peak = std::max(peak, ++inFlight);
@@ -2593,7 +2607,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     kj::Promise<bool> deleted(std::string id) override {
       ++marks[id.front()];
       KJ_REQUIRE(id.front() != 'b', "unknown namespace deletion");
-      co_return true;
+      co_return id.front() != 'f' || gone;
     }
   } names(slow, last.promise);
   auto files = root / "partner-records";
@@ -2614,6 +2628,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
       disk.trim(pos, true, 1);
     }
     for (unsigned i = 2; i <= 34; ++i) disk.trim(position('a', i), true, 1);
+    disk.trim(position('f', 1), true, 1);
     for (char id: {'a', 'b', 'c', 'd', 'e'}) {
       auto pos = position(id, 1);
       disk.append({pos.database, pos.shard, pos.term, 1, 0, uint64_t{1} << 63,
@@ -2631,15 +2646,31 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     DurableLogPort port(settings, config, timer, membership, lease);
     unsigned markers = 0;
     bool allow = false;
-    bindDataHooks(shards, port, alarms, {bucket, [&]() -> kj::Promise<void> {
+    auto marker = [&]() -> kj::Promise<void> {
       KJ_REQUIRE(++markers == 1 || allow, "unknown bucket marker");
       co_return;
-    }, dispatch, catalog, recovery, {}});
+    };
+    // Old rounds. Every pass asks once for all its namespaces, and none of them goes on without the marker.
+    auto rounds = std::make_shared<ControlRounds>([] { return 0.0; });
+    rounds->renewMembers = [&]() -> kj::Promise<void> {
+      for (auto kind: {ControlRounds::MEMBERS, ControlRounds::RETIREMENT}) rounds->applied(rounds->begin(kind));
+      co_return;
+    };
+    rounds->renewCatalog = [&]() -> kj::Promise<void> {
+      co_await marker();
+      for (auto kind: {ControlRounds::MARKER, ControlRounds::CHANGES}) rounds->applied(rounds->begin(kind));
+    };
+    bindFixture(shards, port, alarms, {bucket, marker, dispatch, catalog, recovery, {}, {}, rounds});
     port.start(1).wait(io.waitScope);
     auto exercise = [&]() -> kj::Promise<void> {
       auto step = [&] { return timer.afterDelay(10 * kj::MILLISECONDS); };
-      while (markers < 36) co_await step();
-      KJ_REQUIRE(names.reads.empty());
+      const auto from = timer.now();
+      // Between two passes, after some that failed.
+      for (unsigned seen = 0; markers < 5 || markers != seen;) {
+        seen = markers;
+        co_await timer.afterDelay(50 * kj::MILLISECONDS);
+      }
+      KJ_REQUIRE(names.reads.empty() && timer.now() - from > 100 * kj::MILLISECONDS, "each namespace asked for itself");
       allow = true;
       while (names.reads['b'] < 2) co_await step();
       KJ_REQUIRE(names.inFlight == 32 && names.peak == 32 && names.reads.at('d') == 1 &&
@@ -2657,6 +2688,13 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
           names.reads.at('a') == 1 && paused.fulfiller->isWaiting() &&
           !registry->isNamespaceDeleted(std::string(64, 'a')), "stalled lookup blocked independent recovery");
       paused.fulfiller->fulfill();
+      // Nothing is left of 'f' but the row, and it is live: one question for the registration of the node.
+      while (!names.reads['f']) co_await step();
+      const auto passes = names.reads.at('b');
+      while (names.reads.at('b') < passes + 3) co_await step();
+      KJ_REQUIRE(names.reads.at('f') == 1, "asked again about a trimmed row", names.reads.at('f'));
+      names.gone = true;
+      dispatch.onDeletion(std::string(64, 'f'));
       // The journal can limit each timer to a page of cleanups.
       while (!idleJournal(port, 0)) co_await step();
     };
@@ -2664,7 +2702,9 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     KJ_REQUIRE(port.stop(0).wait(io.waitScope));
   }
   PartnerFiles disk(*dir);
-  KJ_REQUIRE(names.marks.contains('b') && names.marks.contains('c') && names.marks.size() == 2 && !catalog.pins);
+  KJ_REQUIRE(names.marks.contains('b') && names.marks.contains('c') && names.marks.at('f') == 2 &&
+      names.reads.at('f') == 2 &&
+      names.marks.size() == 3 && !catalog.pins);
   for (char id: {'a', 'b', 'c', 'd', 'e'}) {
     bool keep = id == 'b' || id == 'e';
     KJ_REQUIRE(!registry->isNamespaceDeleted(std::string(64, id)), "partner observation outlived LOG");
@@ -2802,7 +2842,7 @@ void seedPeer(kj::AsyncIoContext& io, const ObjectStoreConfig& config, const sta
   xs::SetupStore<ObjectStore> markers(objects);
   state::MemberFeatures member{"prior", bucket.clusterId, {}};
   DurableLogPort port({"prior", "left", root, {}}, config, timer, membership, lease, {&auth});
-  bindDataHooks(shards, port, alarms, {bucket, [&]() -> kj::Promise<void> {
+  bindFixture(shards, port, alarms, {bucket, [&]() -> kj::Promise<void> {
     KJ_REQUIRE(!(co_await xs::check(markers, state::Access::READ, member)));
   }, dispatch, catalog, {*io.lowLevelProvider, scratch}, admittedPeer(bucket, {"peer", "two", 6})});
   port.start(1).wait(wait);
@@ -2941,10 +2981,13 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
   xs::SetupStore<ObjectStore> markers(objects);
   state::MemberFeatures member{holder.nodeId, bucket.clusterId, {}};
   auto marker = [&]() -> kj::Promise<void> {
-    if (active && active->beforeCheck) active->beforeCheck();
     KJ_REQUIRE(!(co_await xs::check(markers, state::Access::READ, member)));
   };
   reader.bucket = &objects;
+  reader.probe.beforeRegistration = [&]() -> kj::Promise<void> {
+    if (active && active->beforeCheck) active->beforeCheck();
+    return kj::READY_NOW;
+  };
   auto lease = std::make_shared<NodeLease>(60000, 5000);
   lease->begin(holder.nodeEpoch);
   KJ_REQUIRE(lease->settled(lease->sent(holder.nodeEpoch, false, 0, 0), true));
@@ -2970,7 +3013,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
         uint16_t endpoint) {
       unsigned admissions = 0;
       DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, sessions);
-      bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
+      bindFixture(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
           [&](const state::NodeRegistration& key) { ++admissions; return lookup(key); }});
       port.start(holder.nodeEpoch, std::move(router)).wait(wait);
       port.setMembers(peers);
@@ -2994,8 +3037,22 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
   }
   PeerAuth auth({"peer.json", 30000}, holder.nodeId, timer);
   DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, {&auth});
-  bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
-      [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; }});
+  auto rounds = freshRounds();
+  if (phase == "registration" || phase == "disconnect" || phase == "admission") {
+    // Without the notices it reads the namespace at each question, where the sender is withdrawn.
+    rounds->missedChange();
+    rounds->renewMembers = [rounds = rounds.get()]() -> kj::Promise<void> {
+      for (auto kind: {ControlRounds::MEMBERS, ControlRounds::RETIREMENT}) rounds->applied(rounds->begin(kind));
+      return kj::READY_NOW;
+    };
+    rounds->renewCatalog = [marker, rounds = rounds.get()]() -> kj::Promise<void> {
+      co_await marker();
+      rounds->applied(rounds->begin(ControlRounds::MARKER));
+    };
+  }
+  bindFixture(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
+      [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; },
+      {}, rounds});
   port.start(holder.nodeEpoch).wait(wait);
   port.setMembers(peers);
   Holder service(auth, port, shards, objects, bucket, registry, phase, peers);
@@ -3007,7 +3064,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
   auto stream = timer.timeoutAfter(15 * kj::SECONDS, listener->accept()).wait(wait);
   timer.timeoutAfter(25 * kj::SECONDS, server.listenHttp(kj::mv(stream))).wait(wait);
   KJ_REQUIRE(service.denied == 1 && !catalog.pins);
-  if (service.withdrawing()) { KJ_REQUIRE(!service.pages && service.checks == 2); }
+  if (service.withdrawing()) { KJ_REQUIRE(!service.pages && service.checks == 2, service.pages, service.checks); }
   else KJ_REQUIRE(service.pages == 2);
   KJ_REQUIRE(port.stop(0).wait(wait));
 }
@@ -3118,14 +3175,6 @@ static void activeRootTest() {
   KJ_REQUIRE(nested != nullptr && *nested == *selected);
 }
 
-// No loop of these fixtures brings the node its control information. It is
-// as fresh as it can be here, on a clock that stands still unless a test moves it.
-std::shared_ptr<ControlRounds> freshRounds(ControlRounds::Clock clock = [] { return 0.0; }) {
-  auto rounds = std::make_shared<ControlRounds>(std::move(clock));
-  for (auto kind: ControlRounds::KINDS) rounds->applied(rounds->begin(kind));
-  return rounds;
-}
-
 // The forwarding listener tests use the same marker, registration lookup and
 // CONTROL dependencies as the node port tests. Keep them alive until LOG exits.
 state::Bucket setupListenerBucket(kj::AsyncIoContext& io, const ObjectStoreConfig& config) {
@@ -3212,14 +3261,14 @@ kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, con
       routes->departure->recover().wait(io.waitScope);
       controls->leave = [departure = routes->departure] { return departure->beginDeparture(); };
     }
-    bindDataHooks(self->shards, port, self->alarms, {bucket, marker, self->dispatch, self->tenants,
+    bindFixture(self->shards, port, self->alarms, {bucket, marker, self->dispatch, self->tenants,
         {*io.lowLevelProvider, self->scratch}, lookup, routes, controls->rounds,
         [controls] { return controls->catalogRunning; }});
     return kj::mv(fixture);
   }
   auto remote = id == "a" ? state::NodeRegistration{"b", "instance-b", 9} :
       state::NodeRegistration{"a", "instance-a", 7};
-  bindDataHooks(fixture->shards, port, fixture->alarms, {bucket, marker, fixture->dispatch, fixture->tenants,
+  bindFixture(fixture->shards, port, fixture->alarms, {bucket, marker, fixture->dispatch, fixture->tenants,
       {*io.lowLevelProvider, fixture->scratch}, admittedPeer(bucket, remote)});
   return kj::mv(fixture);
 }
@@ -3418,6 +3467,25 @@ void nodePortTest(std::string_view mode) {
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
   double roundsClock = 0;
   hooks.rounds = freshRounds([&] { return roundsClock; });
+  // What the membership and the catalog do on a node when somebody finds the rounds old.
+  unsigned renewals = 0;
+  double renewalTakesMs = 0;
+  bool noticesReadable = true;
+  bool retired = bucket;  // the object directory cannot prove that a record is absent
+  auto& rounds = *hooks.rounds;
+  rounds.renewCatalog = [&]() -> kj::Promise<void> {
+    ++renewals;
+    auto checked = rounds.begin(ControlRounds::MARKER), polled = rounds.begin(ControlRounds::CHANGES);
+    roundsClock += renewalTakesMs;
+    co_await marker();
+    rounds.applied(checked);
+    KJ_REQUIRE(noticesReadable, "unreadable change notice");
+    rounds.applied(polled);
+  };
+  rounds.renewMembers = [&]() -> kj::Promise<void> {
+    if (rounds.readOwnRetirement && retired) co_await rounds.readOwnRetirement();
+    for (auto kind: {ControlRounds::MEMBERS, ControlRounds::RETIREMENT}) rounds.applied(rounds.begin(kind));
+  };
   struct Live {
     DataHooks& hooks;
     kj::Promise<void> checkMarker() { return hooks.checkMarker(); }
@@ -3507,7 +3575,7 @@ void nodePortTest(std::string_view mode) {
   }
   {
     DurableLogPort blocked({"owner", "one", root, {}}, config, timer, membership, lease);
-    bindDataHooks(shards, blocked, alarms, hooks);
+    bindFixture(shards, blocked, alarms, hooks);
     refused(blocked.start(1), wait);
     KJ_REQUIRE(reads == 1 && !std::filesystem::exists(std::filesystem::path(root) / "do/log"));
   }
@@ -3551,7 +3619,7 @@ void nodePortTest(std::string_view mode) {
       DurableLog::Settings settings{"owner", "one", root, {}};
       settings.config.segmentIntervalMs = 100;
       DurableLogPort idle(settings, config, timer, membership, lease);
-      bindDataHooks(unattended, idle, alarms, {expected, [&]() -> kj::Promise<void> {
+      bindFixture(unattended, idle, alarms, {expected, [&]() -> kj::Promise<void> {
         KJ_REQUIRE(!(co_await xs::check(reader, state::Access::READ, member)));
       }, observed, catalog, recovery, {}});
       idle.start(1).wait(wait);
@@ -3627,9 +3695,9 @@ void nodePortTest(std::string_view mode) {
   if (mode == "data-port-log" || dropped || lifetime) {
     channel = bindWriterChannels(shards, port, alarms, expected, live, recovery, *hooks.routes);
   } else {
-    bindDataHooks(shards, port, alarms, hooks);
+    bindFixture(shards, port, alarms, hooks);
   }
-  KJ_REQUIRE(kj::runCatchingExceptions([&] { bindDataHooks(shards, port, alarms, hooks); }) != kj::none);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { bindFixture(shards, port, alarms, hooks); }) != kj::none);
   auto next = kj::newPromiseAndFulfiller<void>();
   auto retiringSocket = kj::newPromiseAndFulfiller<DurableLog::ObjectIdentity>();
   port.listen({.epochWritten = [&](uint64_t n) { if (n == 2) next.fulfiller->fulfill(); },
@@ -3785,7 +3853,7 @@ void nodePortTest(std::string_view mode) {
       Hold hold, closing;
       KJ_DEFER({
         shards.closeLocalRoutes();
-        namespaces.probe.beforeMarker = {};
+        namespaces.probe.beforeRegistration = {};
         routeProbe.pause = nullptr;
       });
       if (continued) {
@@ -3886,8 +3954,8 @@ void nodePortTest(std::string_view mode) {
         if (scenario.starts_with("selection-initial-")) {
           routeProbe.pause = &hold;
         } else {
-          roundsClock = 15001;  // the marker is read after the create only with old rounds
-          namespaces.probe.beforeMarker = [&]() -> kj::Promise<void> {
+          // The namespace is read after the create in any case.
+          namespaces.probe.beforeRegistration = [&]() -> kj::Promise<void> {
             if (hold.entered.fulfiller->isWaiting() && (co_await objects.exists(name))) {
               hold.entered.fulfiller->fulfill();
               co_await kj::mv(hold.gate.promise);
@@ -4268,8 +4336,29 @@ void nodePortTest(std::string_view mode) {
   grant->terms({}).checkMarker().wait(wait);
   roundsClock = 15001;
   refused(grant->terms({}).checkMarker(), wait);
-  roundsClock = 0;
   fail = false;
+  auto renewed = [&, before = renewals]() mutable { return renewals - std::exchange(before, renewals); };
+  // Everybody who finds the rounds old at the same time shares one renewal. It
+  // counts for them, even if it takes longer than rounds stay fresh.
+  unsigned registrations = 0;
+  namespaces.probe.beforeRegistration = [&]() -> kj::Promise<void> { ++registrations; co_return; };
+  renewalTakesMs = 20000;
+  {
+    auto first = grant->terms({}), second = grant->terms({});
+    kj::joinPromises(kj::arr(first.checkMarker(), second.checkMarker())).wait(wait);
+    KJ_REQUIRE(renewed() == 1 && rounds.stale(15000), "each question had a renewal of its own");
+    KJ_REQUIRE(first.active(scope).wait(wait) && renewed() == 1 && !registrations, registrations);
+  }
+  renewalTakesMs = 0;
+  // A notice that cannot be read stops nobody. The namespace itself is read then.
+  roundsClock += 15001;
+  noticesReadable = false;
+  KJ_REQUIRE(grant->terms({}).active(scope).wait(wait) && renewed() == 1 && registrations, "nobody read the namespace");
+  noticesReadable = true;
+  registrations = 0;
+  KJ_REQUIRE(grant->terms({}).active(scope).wait(wait) && renewed() == 1 && !registrations, registrations);
+  KJ_REQUIRE(grant->terms({}).active(scope).wait(wait) && renewed() == 0, "fresh rounds were renewed");
+  namespaces.probe.beforeRegistration = {};
   reads = 2;
   TermChecks full;
   full.ask = true;
@@ -4340,15 +4429,14 @@ void nodePortTest(std::string_view mode) {
   if (dropped) {
     registerOwner(wait, objects, expected.format);
     // A peer can see the first term before its owner has finished OPEN.
-    roundsClock = 15001;  // the marker is read after the create only with old rounds
     for (bool drop: {false, true}) {
       Shard cold{scope.namespaceId, scope.number + 5 + unsigned(drop)};
       auto accept = [&](uint64_t epoch) { return shards.accept(cold.namespaceId, cold.number, epoch); };
       KJ_REQUIRE(accept(1).wait(wait).status == 409);
       Hold opening;
       auto name = key(TermKey{cold, 1, TermKey::TERM});
-      KJ_DEFER(namespaces.probe.beforeMarker = {});
-      namespaces.probe.beforeMarker = [&]() -> kj::Promise<void> {
+      KJ_DEFER(namespaces.probe.beforeRegistration = {});
+      namespaces.probe.beforeRegistration = [&]() -> kj::Promise<void> {
         if (opening.entered.fulfiller->isWaiting() && (co_await objects.exists(name))) {
           opening.entered.fulfiller->fulfill();
           co_await kj::mv(opening.gate.promise);
@@ -4384,7 +4472,6 @@ void nodePortTest(std::string_view mode) {
             "drain started a new term");
       }
     }
-    roundsClock = 0;
     // O4. Neither term came from this process's pending dispatch map.
     // The two owner records require no local database or receipt.
     for (bool partnered: {false, true}) {
@@ -4722,11 +4809,14 @@ void nodePortTest(std::string_view mode) {
       }
       connectHolder(port);
     }
-    // It breaks the marker and the namespace between two steps. That shows only while each step asks for them.
-    if (!remote) roundsClock = 15001;
+    // It breaks the namespace between two steps. That shows only while each step reads it, for want of the notices.
+    if (!remote) {
+      roundsClock += 15001;
+      noticesReadable = false;
+    }
     takeoverTest(io, objects, *grant, members, expected.format, registry, catalog.pins, false, namespaces.probe,
         remote ? &port : nullptr, expected.clusterId, false, autonomous);
-    roundsClock = 0;
+    noticesReadable = true;
     KJ_REQUIRE(port.stop(0).wait(wait));
     grant.reset();
     instance = nullptr;
@@ -4736,7 +4826,7 @@ void nodePortTest(std::string_view mode) {
     // the entire log loop and reopen the worker's private journal.
     DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
     DurableLogPort nextPort({"owner", "one", root, {}}, config, timer, membership, lease, {&auth});
-    bindDataHooks(replacement, nextPort, alarms, hooks);
+    bindFixture(replacement, nextPort, alarms, hooks);
     nextPort.start(1).wait(wait);
     auto fresh = replacement.dataGrant(scope).wait(wait);
     if (remote) connectHolder(nextPort);
@@ -4760,8 +4850,11 @@ void nodePortTest(std::string_view mode) {
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;
     }
-    // With old rounds, so that each step asks the bucket and can be counted.
-    roundsClock = 15001;
+    // With old rounds. The first step renews them, and none asks for itself.
+    // Only the retry of an open term proves once more that it is the owner.
+    roundsClock += 15001;
+    noticesReadable = !race;  // without the notices a step sees the mark by itself
+    reads = renewals = 0;
     firstTerm(wait, timer, objects, *grant, expected.format, registry, race ? &receipts : nullptr);
     if (race) {
       if (!registry->isNamespaceDeleted(scope.namespaceId)) {
@@ -4775,10 +4868,7 @@ void nodePortTest(std::string_view mode) {
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;
     }
-    // Two checks bracket proposal planning and dispatch. The locator
-    // and the second acquire each check owner authority again.
-    KJ_REQUIRE(reads == 8 && catalog.pins == 1, reads);
-    roundsClock = 0;
+    KJ_REQUIRE(reads == 2 && renewals == 1 && catalog.pins == 1, reads, renewals);
     if (opening) {
       firstDatabase(wait, objects, shards, *grant, dispatch, writer ? io.lowLevelProvider.get() : nullptr,
           rotate ? registry : nullptr, mode, root, timer);
@@ -4809,7 +4899,7 @@ void nodePortTest(std::string_view mode) {
               *inputs, [&] { routeProbe.failAt = routeProbe.scans + 2; }, catalog.refusePin);
           nextHooks.routes = std::move(inputs);
         }
-        bindDataHooks(replacement, nextPort, alarms, std::move(nextHooks));
+        bindFixture(replacement, nextPort, alarms, std::move(nextHooks));
         if (route) channel = writerChannels(nextPort);
         nextPort.start(2).wait(wait);
         auto fresh = replacement.dataGrant(scope).wait(wait);
@@ -4951,7 +5041,7 @@ void nodePortTest(std::string_view mode) {
   refused(terms.checkMarker(), wait);
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(next.promise)).wait(wait);
   auto fresh = shards.dataGrant(scope).wait(wait);
-  KJ_REQUIRE(fresh->live() && reads == (bucket ? 9u : 5u));
+  KJ_REQUIRE(fresh->live() && reads == (bucket ? 3u : 5u), reads);
   if (!bucket) {
     KJ_REQUIRE(fresh->terms({}).retirementSeen("retired"), "rotation forgot retirement");
   }
@@ -4995,7 +5085,8 @@ void nodePortTest(std::string_view mode) {
     auto key = state::key(state::RetiredNodeKey{self.nodeId});
     objects.put(key, encodeRetirement({self.nodeId, "lost", "operator", 2}, expected.format)).wait(wait);
     KJ_REQUIRE(!red->terms({}).declaredLost(self.nodeId).wait(wait), "asked although the last round is fresh");
-    roundsClock = 15001;
+    roundsClock += 15001;
+    retired = true;
     auto observing = red->terms({});
     refused(observing.declaredLost(self.nodeId), wait);
     KJ_REQUIRE(!red->live() && !fresh->live(), "retired node retained a grant");

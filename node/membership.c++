@@ -151,7 +151,17 @@ public:
   }
 
   std::shared_ptr<NodeLease> lease() override { return nodeLease; }
-  void noteRounds(std::shared_ptr<ControlRounds> value) override { rounds = std::move(value); }
+  void noteRounds(std::shared_ptr<ControlRounds> value) override {
+    rounds = std::move(value);
+    rounds->renewMembers = [this] { return renewals.wrap(renewRounds()); };
+  }
+  kj::Promise<void> renewRounds() {
+    auto listed = refreshMembers();
+    // One read of the own retirement at a time. The next one has to begin after this question.
+    while (readingRetirement) co_await timer.afterDelay(5 * kj::MILLISECONDS);
+    co_await readOwnRetirement();
+    co_await listed;
+  }
 
   void leaseEnded(uint64_t number) override {
     if (number != epoch || state.stopping || state.selfExpired || state.identityTaken || !nodeLease->summary(number).closed)
@@ -398,6 +408,7 @@ private:
     std::function<double()> silentMs;
   } neededLoop;
   kj::TaskSet tasks{*this};
+  kj::Canceler renewals;  // the rounds can outlive this
 
   void taskFailed(kj::Exception&& error) override { failed("background", error); }
 

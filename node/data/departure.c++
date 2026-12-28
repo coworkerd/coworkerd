@@ -69,10 +69,10 @@ private:
 
 DepartureAuthority::DepartureAuthority(state::NodeDirectory& directory, RetirementStore& retirement,
     state::NodeRegistration registration, RetirementView view, std::function<bool()> leased,
-    std::function<void()> stopForGood, std::function<bool()> informed)
+    std::function<void()> stopForGood, std::function<bool()> informed, std::function<kj::Promise<bool>()> inform)
     : directory(directory), retirement(retirement), registration(std::move(registration)),
       view(std::move(view)), leased(std::move(leased)), stopForGood(std::move(stopForGood)),
-      informed(std::move(informed)) {
+      informed(std::move(informed)), inform(std::move(inform)) {
   KJ_REQUIRE(!this->registration.nodeId.empty() && this->registration.epoch &&
       !this->registration.instance.empty() && this->leased && this->stopForGood,
       "incomplete departure authority");
@@ -93,15 +93,20 @@ bool DepartureAuthority::recorded(const TermRecord& term) const {
       directory.recorded({term.owner.nodeId, term.instance, term.owner.nodeEpoch});
 }
 
+kj::Promise<bool> DepartureAuthority::known() const {
+  const bool known = inform ? co_await inform() : informed();
+  co_return known && live();
+}
+
 kj::Promise<bool> DepartureAuthority::retired(bool ask) const {
-  if (!ask && informed()) co_return observe(false);
+  if (!ask && co_await known()) co_return observe(false);
   if (observe(false) || observe(co_await directory.retired(registration.nodeId))) co_return true;
   co_return observe(co_await retirement.retired(registration.nodeId));
 }
 
 kj::Promise<void> DepartureAuthority::check(bool ask) const {
   KJ_REQUIRE(live(), "departure lease lost");
-  if (!ask && informed()) co_return;
+  if (!ask && co_await known()) co_return;
   KJ_REQUIRE(co_await directory.newest(registration.nodeId) == registration, "departure registration replaced");
   KJ_REQUIRE(!(co_await retired(ask)) && live(), "departure no longer authorized");
 }
@@ -205,7 +210,7 @@ void NodeDeparture::ownerFailed(const Shard& shard, std::exception_ptr error) {
 bool NodeDeparture::settled(const TermRecord& term, const DepartureInventory& captured) const {
   auto where = position(term);
   auto it = owned.find(where);
-  return authority.known() && it != owned.end() && it->second == term && term.owner == authority.member() &&
+  return authority.live() && it != owned.end() && it->second == term && term.owner == authority.member() &&
       captured.settled.contains(where) && !superseded.contains(where) && !proposals.contains(where);
 }
 
@@ -487,7 +492,8 @@ kj::Promise<void> NodeDeparture::releaseSettledTerms() {
     while (next != terms.end()) {
       auto& term = (next++)->second;
       try {
-        if (!(co_await namespaceActive(term.shard.namespaceId)) || !settled(term, *inventory)) continue;
+        if (!(co_await namespaceActive(term.shard.namespaceId)) || !(co_await authority.known()) ||
+            !settled(term, *inventory)) continue;
         work.stopConfirming(term);
         auto store = work.terms(term.shard);
         KJ_REQUIRE(store != nullptr, "missing departure release authority");

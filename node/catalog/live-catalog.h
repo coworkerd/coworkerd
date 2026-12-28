@@ -294,7 +294,10 @@ public:
   // Where completed marker checks and change polls note their start. Call
   // it before the first poll. The driver's polls end once a leaving node has
   // handed over its shards.
-  void noteRounds(std::shared_ptr<ControlRounds> value) { rounds = std::move(value); }
+  void noteRounds(std::shared_ptr<ControlRounds> value) {
+    rounds = std::move(value);
+    if (rounds) rounds->renewCatalog = [this] { return renewals.wrap(renewRounds()); };
+  }
   std::shared_ptr<ControlRounds> controlRounds() const { return rounds; }
 
   // Also bind this to the data plane's per-attempt marker callback.
@@ -317,7 +320,9 @@ public:
   kj::Promise<void> poll(uint32_t maxEntries, bool discover, bool recheck) {
     KJ_REQUIRE(running() && !polling, "catalog poll unavailable");
     polling = true;
-    KJ_DEFER(polling = false);
+    auto done = kj::newPromiseAndFulfiller<void>();
+    polled = done.promise.fork();
+    KJ_DEFER({ polling = false; done.fulfiller->fulfill(); });
     // Only one reader runs. A marker failure during discovery invalidates
     // this attempt even if another tick verifies the marker before it ends.
     const auto failuresAtStart = pollFailures;
@@ -343,6 +348,22 @@ public:
         availability.pollFinished(PollOutcome::FAILED);
       }
       throw;
+    }
+  }
+
+  // Now, and to the end of the notices, however far the timer is away and
+  // however many pages they take.
+  kj::Promise<void> renewRounds() {
+    const auto asked = rounds->begin(ControlRounds::CHANGES);
+    co_await checkMarker();
+    while (!rounds->since(asked)) {
+      if (polling) {
+        co_await polled.addBranch();
+        continue;
+      }
+      const bool whole = !walk;  // this poll begins a walk
+      co_await poll(1000, true, false);
+      if (whole && !walk) co_return;  // to its end, or a notice was missing
     }
   }
 
@@ -600,8 +621,10 @@ private:
   bool driving = false, checkingResidents = false, markerFailed = false;
   std::shared_ptr<ControlRounds> rounds;
   std::optional<ControlRounds::Start> walk;
+  kj::ForkedPromise<void> polled = kj::Promise<void>(kj::READY_NOW).fork();
   kj::Own<kj::PromiseFulfiller<void>> driverStop;
   kj::TaskSet tasks{*this};
+  kj::Canceler renewals;  // the rounds can outlive this
 
   kj::Promise<void> drive(kj::Timer& timer, uint32_t intervalMs, uint32_t maxEntries) {
     kj::TaskSet background(*this);

@@ -8,6 +8,7 @@
 #include "object-size-account.h"
 #include "node-grant.h"
 #include "locator-recovery.h"
+#include "local-partner.h"
 #include "upload-test-policy.h"
 #include "shard-state.h"
 #include "../catalog/bucket-source.h"
@@ -1667,6 +1668,7 @@ kj::Promise<void> DurableLogPort::settleFencedWriters(data::SessionStart start,
 }
 
 void DurableLogPort::LogSide::namespaceDeleted(std::string id) {
+  if (localPartner) localPartner->namespaceDeleted(id);
   if (writers && writers->charged(id) && releasing.insert(id).second)
     commands.add(releaseDeleted(std::move(id)));
 }
