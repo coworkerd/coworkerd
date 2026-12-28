@@ -586,7 +586,7 @@ skipped files still count for replay. Closing an owner stops the merge
 before the next input and discards the unfinished output.
 
 **An owner removes the files that a merge or snapshot replaces**, in the listing it makes after publishing one
-([deleting](durable-data-format.md#5-deleting)). 0.7.3 to 0.7.11 remove none
+([deleting](durable-data-format.md#5-deleting)). 0.7.3 to 0.7.12 remove none
 ([#1022](https://github.com/coworkerd/coworkerd/pull/1022)). A later version removes what they left when it first
 opens the database. Each pass that found something logs `covered-files` with the number of files listed and removed.
 Two cases with lowered thresholds on three nodes check a root, a facet and D1, and keep replaced files for a day to
