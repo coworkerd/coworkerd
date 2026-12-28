@@ -28,7 +28,7 @@ private:
   mutable std::mutex mutex;
   bool ready = false, closed = false;
   std::map<std::string, PartnerRecovery> rows;
-  std::set<std::string> fences;
+  PartnerFences fences;
   kj::Own<const kj::Directory> directory;
 };
 
