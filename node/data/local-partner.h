@@ -60,7 +60,9 @@ struct PartnerRegistration {
 class LocalPartner final: private PartnerDisk {
 public:
   using Check = std::function<kj::Promise<void>(PartnerAuthority)>;
-  LocalPartner(DurableLog&, kj::TaskSet& commands, Check);
+  // Told of every term that this journal closes, before the refusal is on the disk.
+  using Closed = std::function<void(const Shard&, Term)>;
+  LocalPartner(DurableLog&, kj::TaskSet& commands, Check, Closed closed = {});
   KJ_DISALLOW_COPY_AND_MOVE(LocalPartner);
   kj::Promise<PartnerPage> finish(LocalFinish);
   using Lookup = std::function<kj::Promise<PartnerRegistration>(SessionStart, std::string)>;
@@ -68,6 +70,8 @@ public:
   void pulse(SessionStart, Lookup);
   kj::Promise<void> drainForDeparture(SessionStart, Lookup);
   PartnerLog& journal() { return partner; }
+  // A notice came: ask about it again, also with nothing left to upload.
+  void namespaceDeleted(const std::string& id) { live.erase(id); }
   kj::Own<void> hold(const PartnerAuthority&);
 
 private:
@@ -88,12 +92,16 @@ private:
   DurableLog& log;
   kj::TaskSet& commands;
   Check check;
+  Closed closed;
   PartnerFacetReads<ObjectStore> marks;
   std::map<std::string, Active, std::less<>> active;
   std::shared_ptr<NamespaceRevocations> revocations;
   static constexpr size_t INVENTORY_PAGE = 32;
   bool scanning = false;
   bool draining = false;
+  // Namespaces that CONTROL has called live in this registration of the node.
+  std::set<std::string, std::less<>> live;
+  std::weak_ptr<const Member> liveIn;
   std::set<std::string> checking;
   size_t pulses = 0;
   PartnerLog partner;
@@ -112,6 +120,7 @@ private:
   kj::Promise<std::optional<PartnerImage>> verifyRetained(PartnerPosition, uint64_t,
       std::vector<PartnerListedFile>) override;
   void reportSettlement(const PartnerPosition&, uint64_t, const char*, bool, const std::string&) override;
+  kj::Promise<void> fenceAndFlush(Shard, Term) override;
   bool diskFull() const override;
   bool membershipValid() const override;
   kj::Promise<void> ensureHint(AlarmHint) override;

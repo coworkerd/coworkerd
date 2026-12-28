@@ -330,6 +330,7 @@ private:
   LoopEnd<DurableLogPort> end;
   kj::Promise<void> watching;
   kj::TaskSet servingOpens{*this};
+  kj::TaskSet renewals{*this};  // of a partner's grants, which they borrow from dataControl
   std::thread thread;
   kj::Promise<void> contactDataPeer(data::Member local, std::string id);
   std::map<std::string, kj::Promise<void>> contacting;

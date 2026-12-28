@@ -194,6 +194,13 @@ public:
     }
     ready.notify_one();
     thread.join();
+    if (!behind.joinable()) return;
+    {
+      std::lock_guard lock(mutex);
+      finished = true;
+    }
+    dirty.notify_one();
+    behind.join();
   }
 
   void enqueue(kj::Function<void()> work) {
@@ -225,20 +232,41 @@ public:
   auto restoreJournals(std::filesystem::path stack) {
     KJ_REQUIRE(!partnerView, "partner journal already requested");
     partnerView = std::make_shared<data::PartnerFileIndex>();
+    behind = std::thread([this, stack] { writeBack(stack); });
     return submit([this, stack = std::move(stack)]() {
       auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
       auto directory = root->openSubdir(kj::Path({"partner-records"}),
           kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
       root->sync();
+      finishRound();
       auto inventory = std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
-      partners = std::make_unique<data::PartnerWorker>(kj::mv(root), kj::mv(directory), partnerView);
+      partners = std::make_unique<data::PartnerWorker>(kj::mv(root), kj::mv(directory), partnerView,
+          late("partner-records"));
       return inventory;
     });
   }
 
+  // Only for jobs of this worker.
+  data::LateDisk late(const char* folder) {
+    return {[this] {
+      {
+        std::lock_guard lock(mutex);
+        written = true;
+      }
+      dirty.notify_one();
+    }, [this, folder](const kj::Directory&, kj::Path name) {
+      std::lock_guard lock(mutex);
+      covered.push_back(kj::str(folder, "/", name.toString()));
+    }, [this, folder](const kj::Directory&, kj::Path name, std::string body) {
+      std::lock_guard lock(mutex);
+      replacements.insert_or_assign(std::string(folder) + "/" + name.toString().cStr(), std::move(body));
+    }, [this] { finishRound(); }};
+  }
+
   auto rescanOwners(std::filesystem::path stack) {
     KJ_REQUIRE(bool(partnerView), "owner rescan before startup");
-    return submit([stack = std::move(stack)]() {
+    return submit([this, stack = std::move(stack)]() {
+      finishRound();
       return std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
     });
   }
@@ -261,6 +289,69 @@ private:
   std::shared_ptr<data::PartnerFileIndex> partnerView;
   std::unique_ptr<data::PartnerWorker> partners;
 
+  // A round that begins after this call takes all that is there now.
+  void finishRound() {
+    std::unique_lock lock(mutex);
+    auto wanted = rounds + 1;
+    written = true;
+    dirty.notify_one();
+    ended.wait(lock, [&] { return finishedRounds >= wanted; });
+    KJ_REQUIRE(!roundFailed, "the Durable Object records do not reach the disk");
+  }
+
+  // One round after another writes back what the jobs have left behind,
+  // for as long as there is anything. No answer waits for it. A position
+  // gets its name after its contents are on the disk, and the files that it
+  // covers go after that name is there too.
+  void writeBack(const std::filesystem::path& stack) {
+    auto root = KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY));
+    auto flush = [&] {
+#if __linux__
+      KJ_SYSCALL(::syncfs(root));
+#else
+      ::sync();
+#endif
+    };
+    std::vector<kj::String> done;
+    for (;;) {
+      std::map<std::string, std::string> next;
+      {
+        std::unique_lock lock(mutex);
+        dirty.wait(lock, [this] { return written || finished; });
+        if (!written) return;
+        written = false;
+        ++rounds;
+        next.swap(replacements);
+        for (auto& name: covered) done.push_back(kj::mv(name));
+        covered.clear();
+      }
+      auto temporary = [](const std::string& name) { return name + "~"; };
+      auto error = kj::runCatchingExceptions([&] {
+        for (auto& [name, body]: next) {
+          auto fd = KJ_SYSCALL_FD(openat(root, temporary(name).c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600));
+          kj::FdOutputStream(fd.get()).write(kj::arrayPtr(body.data(), body.size()).asBytes());
+        }
+        flush();
+        for (auto& [name, _]: next)
+          KJ_SYSCALL(::renameat(root, temporary(name).c_str(), root, name.c_str()));
+        if (!next.empty()) flush();
+        for (auto& name: done) ::unlinkat(root, name.cStr(), 0);
+        done.clear();
+      });
+      std::lock_guard lock(mutex);
+      roundFailed = error != kj::none;
+      KJ_IF_SOME(e, error) {
+        // A later round that succeeds says nothing about this one. Write the
+        // positions again and leave the files that they cover to the next start.
+        KJ_LOG(ERROR, "cannot write the Durable Object records back to the disk", e);
+        done.clear();
+        replacements.merge(next);  // A newer one of the same file stays.
+      }
+      finishedRounds = rounds;
+      ended.notify_all();
+    }
+  }
+
   void run() {
     for (;;) {
       kj::Function<void()> job;
@@ -280,7 +371,13 @@ private:
   std::condition_variable ready;
   std::deque<kj::Function<void()>> jobs;
   bool stopping = false;
-  std::thread thread;
+  std::condition_variable dirty;
+  std::vector<kj::String> covered;
+  std::map<std::string, std::string> replacements;  // By path, the last one of each.
+  std::condition_variable ended;
+  uint64_t rounds = 0, finishedRounds = 0;
+  bool written = false, finished = false, roundFailed = false;
+  std::thread behind, thread;
 };
 
 // Different objects can write concurrently. An object's cleanup and file jobs
@@ -612,7 +709,7 @@ kj::Promise<void> DurableLog::stop() {
   compactionReminder = nullptr;
   if (rebuildFileWorkers) rebuildFileWorkers->stop();
   if (epochChanging) co_await epochChange->addBranch();
-  // Each journal mutation synchronizes its own files before it returns.
+  // The files reach the disk behind this at the latest with the worker's end.
   if (logWorker) co_await logWorker->submit([] { return true; });
   log("stopped", "");
 }
@@ -897,10 +994,12 @@ kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLog::ownerFiles(
   KJ_REQUIRE(bool(job) && !job->registration.expired() && job->owner.nodeId == settings.nodeId &&
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled() &&
       !stopped && logWorker, "unregistered owner file job");
-  auto result = logWorker->submit([job, lease = lease, root = settings.stackDirectory]() {
-    KJ_REQUIRE(lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
-        "lost owner before disk dispatch");
-    return std::make_shared<const data::OwnerFileReply>(job->run(root));
+  auto result = logWorker->submit([job, lease = lease, root = settings.stackDirectory,
+      late = logWorker->late("owner-records")]() mutable {
+    // The refusal of a record stands for a broken disk (OwnerLog::append). A lease in doubt must not cause that.
+    KJ_REQUIRE(job->appends() ? lease->mine(job->owner.nodeEpoch) :
+        lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD, "lost owner before disk dispatch");
+    return std::make_shared<const data::OwnerFileReply>(job->run(root, std::move(late)));
   });
   auto cut = std::get_if<data::SelectedOwnerCut>(&job->action);
   if (!cut) return result;
@@ -976,22 +1075,15 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
   KJ_REQUIRE(bool(job) && job->current() && job->owner.nodeId == settings.nodeId &&
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled(),
       "expired or unrelated database recovery");
-  // A term can be revoked within a still live registration. Both receipt
-  // writes and read-only merge replays must retain the exact opening.
-  KJ_REQUIRE(!job->liveMerge || (job->prior && !job->position && !job->publishedCursor &&
-      !job->seed && !job->input && !job->staging), "unrelated live merge replay");
-  KJ_REQUIRE((job->publishedCursor.has_value() || job->liveMerge) == bool(publisher) &&
+  // A term can be revoked within a still live registration. A read-only
+  // merge replay must retain the exact opening.
+  KJ_REQUIRE(!job->liveMerge || (job->prior && !job->input && !job->staging), "unrelated live merge replay");
+  KJ_REQUIRE(job->liveMerge == bool(publisher) &&
       (!publisher || (publisher->db() == job->db && publisher->term() == job->term &&
           publisher->start.local == job->owner && publisher->owns())), "unrelated publication producer");
   auto name = data::databasePrefix(job->db);
-  // This replay only reads the bucket. Keep the database gate available
-  // to RECORD while the worker verifies the inherited files.
+  // This replay only reads the bucket. An opening does not wait for it.
   if (job->liveMerge) name = "merge-history:" + name;
-  // Background verification reads the bucket and replaces "position".
-  // It must not occupy the gate needed by the next WAL RECORD, which
-  // replaces "wal-cursor". CachedPosition serializes the final cursor
-  // comparison and rename with RECORD under the same database lock.
-  if (job->publishedCursor) name = "publication-receipt:" + name;
   if (!rebuildFileWorkers)
     rebuildFileWorkers = std::make_unique<RebuildFileWorkers>(settings.config.rebuildConcurrency);
   return runRebuildFileJob(name, [job = std::move(job), lease = lease, pool = rebuildFileWorkers.get(),

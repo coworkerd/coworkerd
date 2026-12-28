@@ -1,5 +1,4 @@
 #include "facet-registry-owner.h"
-#include "cached-position.h"
 #include "object-size-account.h"
 #include "open-boundary.h"
 #include "test-listing-progress.h"
@@ -52,10 +51,6 @@ struct Local final: LocalDatabase {
     ack = true;
   }
   std::optional<File> answeredCut() const override { return ack ? sent : std::nullopt; }
-  std::optional<LocalCheckpoint> recorded() override { return {}; }
-  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition) override {
-    return std::optional<PinnedImage>{};
-  }
   void reset() override { KJ_FAIL_REQUIRE("unexpected reset"); }
   void stagePage(uint32_t, std::string_view) override { KJ_FAIL_REQUIRE("unexpected stage"); }
   void finishFile(uint32_t, uint32_t) override { KJ_FAIL_REQUIRE("unexpected finish"); }
@@ -746,34 +741,6 @@ void facetGate(kj::WaitScope& wait) {
   }
 }
 
-void receiptEviction() {
-  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
-  CachedPosition read{expected, {"owner", 1}, term};
-  auto live = [] {};
-  for (auto db: {root, facet}) {
-    auto save = read;
-    FileKey file{db, {File::SMALL_LOG, 1, 1, term}};
-    save.save = LocalCheckpoint{{term, 1, 42}, VerifiedEndpoint{file, "etag", 1500, 42, 4096, 5}};
-    WalCursor wal{{std::string(64, 'c'), 5, 1, 4096, 7, {2, 3}}, 42};
-    read.cursor(*dir, db, "boot", live, wal);
-    expect(save.run(*dir, db, "boot", live, wal).has_value(), "failed to install receipt");
-  }
-  auto stale = kj::runCatchingExceptions([&] {
-    evictDatabaseReceipts(*dir, facet, [] { return false; });
-  });
-  expect(stale != kj::none && dir->listNames().size() == 4, "stale eviction removed receipts");
-  unsigned checks = 0;
-  auto lost = kj::runCatchingExceptions([&] {
-    evictDatabaseReceipts(*dir, facet, [&] { return ++checks == 1; });
-  });
-  expect(lost != kj::none && dir->listNames().size() == 3 && read.cursor(*dir, facet, "boot", live),
-      "continued receipt removal after losing eviction authority");
-  for (int i = 0; i < 2; ++i) evictDatabaseReceipts(*dir, facet, [] { return true; });
-  expect(dir->listNames().size() == 2 && !read.cursor(*dir, facet, "boot", live) &&
-      !read.run(*dir, facet, "boot", live) && read.cursor(*dir, root, "boot", live) &&
-      read.run(*dir, root, "boot", live), "eviction left a receipt or removed its sibling");
-}
-
 struct TreeObjects: FacetObjects {
   std::string uncertain, lostProbe;
   bool landed = false;
@@ -911,20 +878,26 @@ void liveHandles(kj::WaitScope& wait) {
   reject(f.tree.bind(old, 8, "room", FacetAccess::LOOKUP, child), wait);
   auto restored = f.tree.bind(old, 7, "room", FacetAccess::LOOKUP, child).wait(wait);
   expect(restored == child && f.tree.current(child), "changed installed handle on restore");
+  // A lease in doubt holds back the tree and leaves its handles attached.
+  f.live = false;
+  expect(!f.tree.current(child) && !f.tree.current(root) && f.tree.attached(child) && f.tree.attached(root),
+      "detached a facet while the lease is in doubt");
+  reject(f.tree.bind(old, 9, "late", FacetAccess::CREATE), wait);
+  f.live = true;
   f.put(child);
   f.tree.evict(child);
   f.growth.evictDatabase(child->database);
   auto reopened = f.start(wait, old, 7, "room");
   expect(reopened->database == child->database && !f.tree.current(child) &&
-      f.tree.current(reopened) && f.stored(reopened), "reused local handle identity");
+      !f.tree.attached(child) && f.tree.current(reopened) && f.stored(reopened), "reused local handle identity");
   f.tree.remove(root, "room").wait(wait);
-  expect(!f.tree.current(old) && !f.tree.current(reopened) && f.marked(old) && f.marked(child) &&
+  expect(!f.tree.attached(old) && !f.tree.attached(reopened) && f.marked(old) && f.marked(child) &&
       !f.growth.localTenantBytes("tenant"), "explicit delete left a live descendant");
   auto fresh = f.start(wait, root, 42, "room");
   expect(fresh->database.number == 3 && !f.stored(fresh), "reused old number or image");
   reject(f.tree.bind(old, 7, "room", FacetAccess::CREATE), wait);
   holder.release();
-  expect(!f.tree.current(fresh), "released tree still admitted work");
+  expect(!f.tree.current(fresh) && !f.tree.attached(fresh) && !f.tree.attached(root), "released tree still admitted work");
 }
 
 void clearSubtree(kj::WaitScope& wait) {
@@ -1393,7 +1366,6 @@ void lateDelete(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
-  receiptEviction();
   liveHandles(wait);
   clearPrefixes(wait);
   clearSubtree(wait);

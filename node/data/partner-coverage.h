@@ -74,8 +74,8 @@ class PartnerCoverage {
 public:
   // The term module owns eligibility, policy and partner selection.
   // Use its current view, including the refresh being delivered here.
-  // A valid increase must stop confirmations synchronously before
-  // scheduling upload. No increase leaves ordinary writes enabled.
+  // It only tells what stands in the way. Ordinary writes go on until the
+  // change itself stops them.
   using Reconsider = std::function<PartnerBlocker(const TermRecord&)>;
 
   // Bind to the registered shard count and the same synchronous fence

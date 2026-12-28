@@ -1026,6 +1026,14 @@ void unavailableSnapshot(kj::WaitScope& wait) {
   KJ_REQUIRE(f.source.preparations == 1 && f.source.mergeAttempts == 1 &&
       f.store.objects.contains(name(merged)) && !f.store.objects.contains(name(snapshot)),
       "an unavailable snapshot must not consume the merge turn");
+  // It is put off for two intervals, but not beyond the next open.
+  constexpr auto opening = Uploader::Trigger::COMPACTION_ONLY;
+  f.source.unavailable = false;
+  KJ_REQUIRE(!f.uploader.due(1, 2, 0, opening));
+  f.uploader.reopened();
+  KJ_REQUIRE(f.uploader.due(1, 2, 0, opening));
+  f.uploader.tick(1, 2, 0, opening).wait(wait);
+  KJ_REQUIRE(f.source.preparations == 2 && f.store.objects.contains(name(snapshot)));
 }
 
 void steadyWrites(kj::WaitScope& wait) {

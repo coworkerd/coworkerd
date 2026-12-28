@@ -19,20 +19,6 @@
 
 namespace coworkerd::data {
 
-// File worker only. The caller holds the exclusive eviction slot after
-// draining the image, RECORD and publication jobs. Use the exact names
-// written by CachedPosition::run and ::cursor. No directory sweep.
-inline void evictDatabaseReceipts(const kj::Directory& stack, const Database& db,
-    const std::function<bool()>& exclusive) {
-  auto name = databasePrefix(db);
-  std::replace(name.begin(), name.end(), '/', '-');
-  for (auto suffix: {"position", "wal-cursor"}) {
-    KJ_REQUIRE(exclusive(), "stale database eviction");
-    stack.tryRemove(kj::Path({kj::str(name.c_str(), suffix)}));
-  }
-  stack.sync();
-}
-
 // An in-memory obligation for one uninterrupted acquisition. It outlives
 // individual writers, their local images and the term of a partner set.
 // The registry alone cannot reconstruct it after an uncertain marker
@@ -187,6 +173,7 @@ struct OpenInputs {
   std::function<kj::Promise<void>(FileKey, bool after)> cut = {};
   std::function<void(size_t)> planned = {};
   std::function<void(const ObjectListingPage&, bool first)> listed = {};
+  std::function<kj::Promise<bool>(Term)> serves = {};  // empty: ask the bucket each time
 };
 
 template <typename Objects, typename Progress = ListingProgress>
@@ -251,6 +238,13 @@ public:
   kj::Promise<bool> latest(Term expected) override {
     KJ_REQUIRE(leaseValid(expected) && bool(checkLatest), "missing facet authority");
     auto result = co_await checkLatest(expected);
+    checkLive();
+    co_return result;
+  }
+  kj::Promise<bool> serves(Term expected) override {
+    if (!inputs || !inputs->serves) co_return co_await latest(expected);
+    KJ_REQUIRE(leaseValid(expected), "missing facet authority");
+    auto result = co_await inputs->serves(expected);
     checkLive();
     co_return result;
   }

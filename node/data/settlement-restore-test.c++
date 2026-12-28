@@ -6,9 +6,6 @@
 #include "writer-admission.h"
 #include "../durable-transaction.h"
 
-#include <sys/wait.h>
-#include <unistd.h>
-
 namespace coworkerd::data {
 namespace {
 
@@ -18,19 +15,6 @@ struct Clock final: kj::Clock {
   int64_t ms = 9;
   kj::Date now() const noexcept override { return kj::UNIX_EPOCH + ms * kj::MILLISECONDS; }
 };
-
-// Only the test writer has this directory. Leave the second commit on
-// disk and exit without sending the settlement notice.
-pid_t writeTail(const kj::File& file, std::string_view frame) {
-  auto fd = KJ_REQUIRE_NONNULL(file.getFd());
-  pid_t pid;
-  KJ_SYSCALL(pid = fork());
-  if (pid == 0) {
-    auto n = pwrite(fd, frame.data(), frame.size(), 32 + STRIDE);
-    _exit(n == ssize_t(frame.size()) && fsync(fd) == 0 ? 0 : 1);
-  }
-  return pid;
-}
 
 struct Disk final: OwnerIO {
   OwnerFiles& files;
@@ -114,66 +98,21 @@ void settlementRestoreTest(kj::WaitScope& wait, ObjectStore& objects, const stat
         saved->payload.alarmDueUnixMs == offer.alarmDueUnixMs);
     stream.publish({db, {File::SMALL_LOG, n, n, term}}).wait(wait);
   };
-  auto path = kj::Path({"writer.wal"});
-  auto local = dir.openFile(path, kj::WriteMode::CREATE);
   grant({db, {7, 1}, WIDTH, 1, 1, 1, 1});
-  local->writeAll(input.first(32 + STRIDE));
-  local->sync();
   KJ_REQUIRE(gate.answer(admission::Action::COMMITTED, {7, 1}, true) == admission::Answer::ACCEPT);
   publish(1, wal.substr(32, STRIDE));
 
   clock.ms = 10;
   grant({db, {7, 2}, WIDTH, 1, 1, 2, 1, 1234});
-  auto pid = writeTail(*local, std::string_view(wal).substr(32 + STRIDE));
-  bool reaped = false;
-  KJ_DEFER(if (!reaped) waitpid(pid, nullptr, 0));
-  local = nullptr;
-  gate.disconnect();
-  auto check = writes.interrupted();
-  KJ_REQUIRE(check != nullptr && check->before == 1 && check->offer.alarmDueUnixMs == 1234);
-  std::string recovered;
-  using Outcome = WriterRecovery::Outcome;
-  WriterRestart restart;
-  restart.exit = [&](WriteCheck original) -> kj::Promise<WriterExit> {
-    int status;
-    KJ_SYSCALL(waitpid(pid, &status, 0));
-    reaped = true;
-    KJ_REQUIRE(original == check && WIFEXITED(status) && !WEXITSTATUS(status));
-    return WriterExit{original};
-  };
-  restart.current = [&](const WriteCheck& item) { return item == check && holder.owns(db, term); };
-  restart.inspect = [&](WriteCheck original) -> kj::Promise<WriterRecovery::Result> {
-    KJ_REQUIRE(reaped && original == check);
-    auto bytes = dir.openFile(path)->readAllBytes();
-    KJ_REQUIRE(bytes.asPtr() == input.asPtr());
-    ShippedCommitBatch record;
-    record.header.assign(bytes.asChars().begin(), 32);
-    auto salt = [&](size_t at) {
-      uint32_t value = 0;
-      for (unsigned i = 0; i < 4; ++i) value = (value << 8) | bytes[at + i];
-      return value;
-    };
-    record.salt1 = salt(16);
-    record.salt2 = salt(20);
-    record.pageSize = WIDTH;
-    record.firstFrame = 1;
-    record.frames = record.commits = 2;
-    record.frameBytes.assign(bytes.asChars().begin() + 32, 2 * STRIDE);
-    WalValidator verify;
-    std::string error;
-    KJ_REQUIRE(verify.apply(record, &error), error.c_str());
-    recovered = record.frameBytes.substr(STRIDE);
-    clock.ms = 30;
-    return WriterRecovery::Result{original, Outcome::ADOPTED};
-  };
-  KJ_REQUIRE(reconcileWriterAdmission(writes, check, std::move(restart)).wait(wait) == Outcome::ADOPTED);
+  clock.ms = 30;
+  KJ_REQUIRE(gate.answer(admission::Action::COMMITTED, {7, 2}, true) == admission::Answer::ACCEPT);
   clock.ms = 40;
-  publish(2, std::move(recovered));
+  publish(2, wal.substr(32 + STRIDE));
   for (int64_t at: {9, 20, 29, 30}) {
     auto result = lookupRestore(RestoreBucket::from(objects), dir, db, at,
         7ull * 24 * 60 * 60 * 1000, [] { return true; }).wait(wait);
     uint32_t n = at < 30 ? 1 : 2;
-    KJ_REQUIRE(result != nullptr && result->image.through == n, "wrong restore position after lost settlement", at, n);
+    KJ_REQUIRE(result != nullptr && result->image.through == n, "wrong restore position", at, n);
     auto page = result->read(1);
     KJ_REQUIRE(page == wal.substr(32 + n * STRIDE - WIDTH, WIDTH), "wrong restored SQL page", at, n);
     if (at == 20 || at == 30) {

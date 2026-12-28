@@ -807,7 +807,7 @@ void liveLinks(kj::WaitScope& wait) {
       ++now;
       sessions.changed();
     }
-    expect(f.worker.stops == 1 && terms.fenced(f.old), "idle owner did not fence synchronously");
+    expect(!f.worker.stops && !terms.fenced(f.old), "an increase stopped the term before its change");
     auto proposal = owner.propose(nonce, 12).value();
     auto gate = kj::newPromiseAndFulfiller<void>();
     f.store.queued = [&]() -> kj::Promise<void> {

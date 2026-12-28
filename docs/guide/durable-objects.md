@@ -369,10 +369,18 @@ partners without moving ownership.
 ### What a successful write means
 
 Each open term fixes the owner, its partners and the required number of confirmations. A
-partner flushes the record to disk before answering. The owner needs a live lease and a
-contiguous local flush through the commit. With partners it also needs enough partner
-answers or verified bucket coverage through the commit. A new facet first needs its exact
-parent and name registered in the bucket, even on one node.
+partner writes the record to a file and answers. The disk follows within moments. The owner needs
+a live lease, the record in a file of its own and enough partner answers or verified bucket
+coverage through the commit. Without partners it flushes the record to its disk before it
+confirms. A new facet first needs its exact parent and name registered in the bucket, even on one
+node.
+
+**A process or a machine that fails takes no confirmed write with it.** If all machines that hold
+a write lose their power at nearly the same time, the last moment of writing can be lost: a
+fraction of a second, longer when the disks are busy. A request that wrote to an object and its
+facets can then be there only in part, because each of them has a database of its own. The
+same holds if the partners that answered lose their power right after their answers and the owner
+is gone before it has uploaded the write, by default within 30 seconds, or sent it again.
 
 | Members | Default partners | Partner answers for a write | Answers for takeover after owner loss |
 | --- | ---: | ---: | ---: |
@@ -391,9 +399,11 @@ release, requests get `503 DO_SHARD_WAITING` before execution.
 **Two nodes.** Losing the partner can stall writes until the owner opens a term without
 partners. It can then confirm on its own disk. Losing that disk permanently before upload
 can lose confirmed data. Keep the original data directory with its node ID. A timeout cannot
-stand in for a release. Before declaring a node permanently lost, prevent it from running or
-restarting under that ID and wait for all its membership leases to expire. Keep it excluded
-through any uncertain result. Retirement can sacrifice the only remaining copy.
+stand in for a release. Before declaring a node permanently lost, switch its machine off, make
+sure that it cannot come back by itself under that ID, and wait for all its membership leases
+to expire. Keep it excluded through any uncertain result. Retirement can sacrifice the only
+remaining copy. A machine that only stands still can wake up and confirm writes that the new
+owner does not have. One such declaration can lose a confirmed write.
 
 **Three nodes with both partners unreachable.** Even if the object store
 still answers, the owner may start confirming writes on its own disk alone. In [three-machine tests on 0.7.3](https://github.com/coworkerd/coworkerd/issues/1005#issuecomment-8040936989),
@@ -413,12 +423,69 @@ that pause. A partial increase can leave the shard below the default.
 
 ### Reads after a machine resumes
 
-Until the first reply from the object store after a machine resumes, the old
-owner can return stale values over WebSockets opened before the pause.
+When a whole machine stands still for longer than about 25 seconds, another node takes its
+shards over. After it resumes, the former owner can answer reads with old values until it
+learns how long it stood still. This applies to objects and D1, over HTTP and over WebSockets.
+It confirms no write in that time.
+
+The node learns of the pause from the next reply of the object store. By default it sends a
+heartbeat every 5 seconds, so it normally stops answering with old values after the next one.
+Without a reply it goes on for what is left of its lease, which is 15 seconds by default.
+
 In the [0.7.3 tests](https://github.com/coworkerd/coworkerd/issues/1005#issuecomment-8040936989),
-this happened in 9 of 16 runs over existing WebSockets. The latest stale
-reply observed came 3.5 seconds after the machine resumed. The tests found
-no stale reads over HTTP or in D1 and no missing confirmed writes in any run.
+9 of 16 runs saw old values over WebSockets opened before the pause, the latest 3.5 seconds
+after the machine resumed. No confirmed write was missing in any run.
+
+### When the object store is away
+
+An owner works under a lease of 15 seconds, which its node renews in the store every 5 seconds. So
+objects and databases go on for 10 to 15 seconds without the store. After that the node refuses
+every request to them, reads too, with `503 DO_UNAVAILABLE`, and nothing is executed. A D1 call in a
+Worker throws `execution rejected before start`. The node cannot know any more whether another one
+has taken its place.
+
+When the store is back before the leases have ended, everything goes on within seconds. After a
+longer time each object and database has to be taken over again. In a test with 25 seconds without
+the store, they answered 22 to 23 seconds after its return.
+
+### How a partner checks a write
+
+A partner checks the first write that it receives from an owner in a term against the object
+store. It takes the following ones under that check, without a request to the store. When its
+information gets older than 15 seconds or the tenant changes, the writes go on and the partner
+repeats the check beside them. If the check is refused, the next write is checked in full. If
+the store does not answer for a minute, the next write waits for it.
+
+A partner refuses a write at once when it has not been able to read for 15 seconds whether it
+was itself declared lost. The other partner can confirm that write. When all partners of a
+shard have just started, the first write waits for their check. If the store does not answer
+in time, the request fails and the write may or may not have been kept, as with any write that
+is not confirmed.
+
+`durableObjects.partnerGrants: false` in the node's configuration makes this node check every
+write in full, and ask the store at every step of a first opening whether it still owns the
+object. Each node decides for itself. Look at `durableLog.partnerGrants` in the node's
+`GET /__coworkerd/state`:
+
+| Field | How to read it |
+| --- | --- |
+| `enabled` | False with the setting off. The other fields are then absent. |
+| `held` | Shards for which this node now takes writes without asking the store. Those not written any more can go on counting for a while. |
+| `hits` | Writes taken that way since the node started. |
+| `granted`, `ended` | How often such a permission was made and how often one ended. |
+| `renewals`, `renewalsFailed` | Checks beside a write, which did not wait for them, and those that were refused or got no answer. |
+| `retirementTooOld` | Writes refused because this node could not read for 15 seconds whether it was declared lost. |
+| `fullVerifications.total` | Writes that waited for a check in full. |
+| `fullVerifications.refused` | Those of them that were refused or could not be completed, for example a late write of a former owner or a store that did not answer. |
+| `fullVerifications.reasons` | Why they were checked in full. `noGrant` counts the first write of an owner in a term and the first after a permission ended. |
+| `ageMs` | Milliseconds since the last complete listing of the members, read of this node's own retirement record, marker check and change poll began. −1 means none yet. |
+
+| Reason that keeps growing | What to look at |
+| --- | --- |
+| `membersTooOld`, `catalogTooOld`, `unknownChange`, `tenantNotLoaded`, `tenantChanged` | The store has not answered the checks beside the writes for a minute. |
+| `ownerRetired` | The owner of the shard was declared lost. |
+| `termEnded` | The shard has moved on. |
+| `catalogStopped` | This node found another bucket or one of a later format and has stopped. |
 
 ### Inspect a shard without opening its databases
 
@@ -471,6 +538,17 @@ record the corresponding stock change. Check each outcome before retrying. Put c
 that must succeed together in one transaction in one database. Deleting and recreating
 a facet under the same name gives it a new database number.
 
+**A write that is not confirmed in time resets its whole object,** also if it was the write of one
+facet. The root and all facets close at once, and their running requests and background work end.
+Until the outcome of the write is known, requests to this object get `503 DO_UNAVAILABLE`, reads
+too. The outcome is known when a partner answers, when another partner has taken its place, or when
+the write has reached the store. The next request then opens the object again. Other objects are not
+touched.
+
+**A facet that breaks for another reason stops alone,** for example when a write was refused before
+its commit or when the facet called `ctx.abort()`. The next `ctx.facets.get()` with its name starts
+it again. A stub from before keeps failing. The root and the other facets go on.
+
 Opening a cold facet can take time while the node reads its database. The first call
 waits for up to three seconds or three fifths of `durableObjects.confirmTimeoutMs`,
 whichever is shorter. If that time runs out, the facet call throws `STORAGE_UNAVAILABLE`.
@@ -497,6 +575,11 @@ To finish the deletion, repeat `deleteAll()` on the same object or facet, even i
 database is empty. Wait for success before writing new data or recreating facets.
 A retry also removes new data and facets added between attempts.
 
+**The files stay in the bucket.** After `deleteAll()` or `ctx.facets.delete()` nothing can
+read the old data through coworkerd, but up to 0.7.10 its files stay in the bucket until the
+whole class is deleted ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)). If the data
+has to be gone from the bucket, delete the class.
+
 ### What recovery reads
 
 The owner uploads per-database LTX logs, normally every 30 seconds. A partner that misses
@@ -509,8 +592,10 @@ newest snapshot and the files after it. A database without a snapshot is replaye
 first commit. That includes a database with less than 4 MiB of logs and at most 128 logs, small and merged together, and
 it can include a very large database that is used only in short bursts
 ([#997](https://github.com/coworkerd/coworkerd/issues/997)).
-Allow for the cost of a cold open after a process restart, and after every idle time of about ten seconds. Local files can
-remain on disk without being reused ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
+Allow for the cost of a cold open after a restart of the node or of its durable process, and after a change of the shard's
+owner or partners. After an idle time an object opens its local file again, without the object store, and so does each of
+its facets. After a restart local files remain on disk without being used
+([#359](https://github.com/coworkerd/coworkerd/issues/359)).
 
 A new owner verifies the selected snapshot, if any, and the continuous log history that
 follows it. A cut marker fixes where its own history begins. Late files from the previous

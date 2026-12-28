@@ -88,6 +88,7 @@ struct PartnerActivity {
   uint64_t retainedAppends, retainedBytes, pendingScopes;
   // Lifetime queue insertions and transfers of a slot to a waiting publisher.
   uint64_t queuedUploads = 0, slotHandoffs = 0;
+  uint64_t termOver = 0;  // appends of a fenced term that were refused
 };
 struct RecoveryPage {
   std::vector<PartnerRecovery> positions;

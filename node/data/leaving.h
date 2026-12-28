@@ -85,6 +85,9 @@ public:
   virtual kj::Promise<void> excludeNewOwnershipDurablyAndSettleChanges();
   virtual bool ownershipExcludedDurably() const;
   virtual kj::Promise<OwnedTermPage> ownedTermsPage(std::string cursor, size_t maxTerms);
+  // optional: releases the owned terms that need only their mark. What it
+  // leaves is still in the pages above.
+  virtual kj::Promise<void> releaseSettledTerms() { return kj::READY_NOW; }
   virtual kj::Promise<OwnedTermPage> retainedOwnerLogsPage(std::string cursor, size_t maxTerms);
   virtual kj::Promise<OwnedTermPage> partnerTermsPage(std::string cursor, size_t maxTerms);
   virtual kj::Promise<void> publishPartnerHintsBeforeUpload(TermRecord term);

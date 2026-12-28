@@ -4173,6 +4173,17 @@ async function durablePeerAck(cluster) {
   const warm = await workerCall(cluster, ingress, tenant, worker, { method: 'POST', body: 'warm' });
   assert.equal(json(warm, 200, 'warm write'), 'warm');
   const peers = await waitForWalPeers(cluster, owner);
+  // A few writes in a row. Each partner checks one of them in full and takes the next ones under that check. Without
+  // this a grant that never holds would only make every write slow.
+  const hits = async () => Promise.all(peers.map(async peer => (await cluster.state(peer)).durableLog.partnerGrants.hits));
+  const unasked = await hits();
+  let row = 0;
+  await eventually('both partners take writes without asking the store', async () => {
+    const value = `row-${++row}`;
+    assert.equal(json(await workerCall(cluster, ingress, tenant, worker, { method: 'POST', body: value }), 200, value), value);
+    for (const [i, count] of (await hits()).entries())
+      assert.ok(count > unasked[i], `${peers[i]} took no write under a grant`);
+  });
   const earlyResponses = [];
   for (const [suffix, value] of [['', 'http'], ['/rpc', 'rpc']]) {
     const early = await heldPeerWrite(cluster, peers, cluster.urls[ingress] + path + suffix, value, async () => {
@@ -6081,6 +6092,7 @@ async function threadedSocketHibernation(cluster) {
         if (route.endsWith('/terminal')) {
           return Response.json(await this.ctx.storage.get('terminal') ?? null);
         }
+        if (route.endsWith('/break')) this.ctx.abort('test break');
         if (route.endsWith('/hold')) {
           return new Response(new ReadableStream({
             async start(controller) {
@@ -6305,6 +6317,12 @@ async function threadedSocketHibernation(cluster) {
     }
 
     assertStatus(await lookup(facetPath('too-large', 'status')), 200, 'large facet status');
+    // A facet that broke starts again at its next call. The object stays.
+    assert.equal(json(await lookup(facetPath('breaks', 'status')), 200, 'new facet').instance, 1);
+    const root = json(await lookup(''), 200, 'root before the break').instance;
+    assertStatus(await lookup(facetPath('breaks', 'break')), 422, 'broken facet');
+    assert.equal(json(await lookup(facetPath('breaks', 'status')), 200, 'facet after its break').instance, 2);
+    assert.equal(json(await lookup(''), 200, 'root after the break').instance, root);
     const rejected = await upgradeResponse('too-large');
     assert.equal(rejected.status, 422, JSON.stringify(rejected.body));
     assert.equal(rejected.body.name, 'NotSupportedError');

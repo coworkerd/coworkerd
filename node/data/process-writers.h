@@ -17,16 +17,13 @@ struct WriterRoute {
   bool operator==(const WriterRoute&) const = default;
 };
 
-// Only an ordered CLOSE of an open with no proposals permits a new
-// installation on a served stream. The selecting task owns this proof.
+// Only an ordered CLOSE permits another open on a served stream. The
+// selecting task owns this proof. The kernel starts an empty database from
+// no file at all. Any other one it opens as SQLite left it.
 struct IdleClose {
   std::shared_ptr<const ReplayResult> image;
-  bool tree = false;
+  bool empty = false;
 };
-
-// After process exit, the one skipped reply can settle its original
-// ticket without opening the files. Other uncertain writes stay charged.
-kj::Promise<void> settleWriterExit(OwnerWrites&, WriteCheck skipped, std::function<bool()> exclusive);
 
 struct WriterHome;
 
@@ -44,9 +41,6 @@ public:
     std::function<void(uint64_t)> alarm;
     std::shared_ptr<ConfirmedAlarm> observedAlarm;
     std::function<void(std::string_view)> reset;
-    // Only after actual exit and the last captured command. A started
-    // socket write has an unknown outcome even on a transport error.
-    std::function<void(WriteCheck)> skippedGrant;
     // The selected parent, never the child, supplies the durable identity.
     std::function<kj::Promise<void>(uint32_t local, std::string name)> openFacet;
     std::function<void()> retireSockets;
@@ -67,11 +61,8 @@ public:
     std::function<void()> recordLimitRefused;
     // The local gate decides this before any grant leaves LOG.
     std::function<void()> quotaRefused;
-    // An idle CLOSE can race an already reserved root dispatch. Only
-    // its owner can authorize another verification of the same image.
+    // Only its owner can authorize another open of the same file.
     std::function<kj::Promise<std::optional<NodeImage>>(std::weak_ptr<const IdleClose>)> reopen;
-    // A changed prefix requires a full drain and a new registration.
-    std::function<kj::Promise<bool>()> reinstall;
   };
   void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,
@@ -107,8 +98,12 @@ public:
   bool failed() const;
   std::optional<uint32_t> cutForTest();
   bool available(const WriterRoute&) const;
-  // True if a refused selection requires a new ledger for this tree.
-  kj::Promise<bool> reloadTree(WriterRoute route);
+  // An object that was closed while idle, and the next SELECT of each of
+  // its databases can open the same file.
+  bool canReopen(const WriterRoute&) const;
+  // Wait until an object that was asked to close has closed, with all its
+  // facets. False if it was not asked.
+  kj::Promise<bool> closed(WriterRoute route);
   // An actor reset or an accepted socket park starts retirement. Only the
   // ordered CLOSE can end it.
   kj::Maybe<kj::Promise<void>> pendingClose(const WriterRoute&, uint64_t parkedOpen);
@@ -120,7 +115,11 @@ public:
   // still has to settle its ledger and publish the unconfirmed tail.
   kj::Promise<void> retire(WriterRoute);
   kj::Promise<void> detachFacet(WriterRoute);
+  // A write of an open object ran out of time. Once closed, its log decides.
   bool unconfirmed(const WriterRoute&) const;
+  // A write of a closed object that the log can still confirm. The object
+  // opens its own files again when it has.
+  bool settling(const WriterRoute&) const;
   bool attached(const WriterRoute&, uint64_t openId) const;
   // Ask just this root to close. A broken channel needs process exit.
   // The code update notice can follow an ordinary close request on
@@ -134,7 +133,8 @@ public:
   // Called after reaping and an evalLast turn. Consume only the bytes
   // already in the socket and finish their outstanding file work.
   void reaped();
-  void reportExit();
+  // Then, with the reader gone, drop what never reached an owner's log.
+  void settleExit();
   uint64_t pendingBytes() const;
   size_t active() const { return bindings.size(); }
 
@@ -144,11 +144,15 @@ private:
   struct Reader;
   uint64_t nextPin = 0;
   bool canPin = false;
+  bool reusable(const Slot&) const;
+  void closeTree(const std::string& objectName);
+  void lose(Slot&);
+  static void settle(Slot&);
   kj::Promise<std::shared_ptr<bool>> reopenIdle(const std::string& key, uint64_t binding);
   Channel* running = nullptr;
   uint32_t pid;
   uint64_t generation;
-  bool negotiated = false, stopped = false, exited = false, readComplete = false;
+  bool negotiated = false, stopped = false, exited = false;
   std::map<std::string, std::unique_ptr<Slot>, std::less<>> routes;
   std::map<uint64_t, Slot*> bindings, opens;
 };

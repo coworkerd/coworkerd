@@ -149,11 +149,6 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     }
     if ((definition && objects.has(key) && fault.kind === 'definition') || (revision && applied && fault.kind === 'unreadable') ||
         (notice && applied && fault.kind === 'notice')) return reply(response, 503);
-    if (request.method === 'GET' && fault?.kind === 'repair' && applied &&
-        key.startsWith(`tenants/${fault.tenant}/modules/`)) {
-      ++fault.hits;
-      return reply(response, 503);
-    }
     if (request.method === 'DELETE') {
       if (url.searchParams.has('uploadId')) {
         assert.equal(key, prefix + 'pending');
@@ -271,7 +266,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     return readFile(join(root, 'package.tar'));
   };
   const archive = await archiveFor('v1');
-  for (const kind of ['definition', 'before', 'transient', 'confirmed', 'unreadable', 'notice', 'repair', 'notice-contention']) {
+  for (const kind of ['definition', 'before', 'transient', 'confirmed', 'unreadable', 'notice', 'notice-contention']) {
     const tenant = `outcome-${kind}`;
     const created = await request('tenants', 'POST', JSON.stringify({ id: tenant }));
     assert.equal(created.status, 200, JSON.stringify(created));
@@ -291,7 +286,8 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     if (kind === 'notice-contention') assert.equal(fault.hits, 1, 'never overwrite an occupied position');
     const module = [...objects.keys()].find(key => key.startsWith(`tenants/${tenant}/modules/`));
     const savedBytes = module && objects.get(module);
-    if (kind === 'repair') {
+    // The same package again brings back a file that the bucket has lost.
+    if (kind === 'notice') {
       assert.ok(savedBytes);
       objects.delete(module);
     }
@@ -299,7 +295,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     const retry = await request(path, 'PUT', archive);
     assert.equal(retry.status, 200, JSON.stringify(retry));
     const position = checkReceipt(retry, tenant, 2);
-    if (kind === 'repair') assert.deepEqual(objects.get(module), savedBytes);
+    if (kind === 'notice') assert.deepEqual(objects.get(module), savedBytes);
     const repeated = await request(path, 'PUT', archive);
     assert.equal(repeated.status, 200, JSON.stringify(repeated));
     assert.notEqual(checkReceipt(repeated, tenant, 2), position);

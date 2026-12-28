@@ -991,7 +991,8 @@ std::vector<CodeKey> ManifestContentGraph::references(const CodeObject& o) const
   return children;
 }
 
-std::optional<ManifestError> validateContent(const Manifest& m, ManifestLimits limits, const ReadContent& fetch) {
+std::optional<ManifestError> validateContent(const Manifest& m, ManifestLimits limits, const ReadContent& fetch,
+    const std::set<std::string>& inherited) {
   // Group the requirements first. A directory shared by many versions
   // needs one read, and a verified leaf supplies the size for all aliases.
   // Neither cache survives this validation of this tenant.
@@ -1001,6 +1002,7 @@ std::optional<ManifestError> validateContent(const Manifest& m, ManifestLimits l
   };
   std::map<std::string, Use> uses;
   auto error = validate(m, limits, [&](const CodeKey& root) {
+    if (inherited.contains(root.hash)) return true;
     auto def = fetch(root);
     if (!def || def->key != root) return false;
     return valid([&] {

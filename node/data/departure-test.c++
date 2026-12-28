@@ -354,8 +354,8 @@ void handover(kj::WaitScope& wait) {
   Term term{old.number};
   {
     auto disk = reopen();
-    RecoveryJournal(*disk, root, term).expose(2);
-    RecoveryJournal(*disk, facet, term).expose(1);
+    RecoveryJournal(*disk, root, term).endsAt(2);
+    RecoveryJournal(*disk, facet, term).endsAt(1);
   }
   using Page = Handover::Page;
   using Op = SoleHolder<Store>::Operation;
@@ -469,7 +469,7 @@ void handover(kj::WaitScope& wait) {
   reject(release);
   last.database = root;
   recreated = true;
-  RecoveryJournal(*reopen(), replacement, term).expose(1);
+  RecoveryJournal(*reopen(), replacement, term).endsAt(1);
   reject(beforeReopen);
   reject(release);
   RecoveryJournal(*reopen(), replacement, term).published({replacement, {File::SMALL_LOG, 1, 1, term}});

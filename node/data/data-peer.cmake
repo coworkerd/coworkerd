@@ -13,6 +13,9 @@ target_sources(coworkerd-durable-channel-test PRIVATE node/data/node-sessions.c+
   node/catalog/namespace-owner.c++ node/catalog/tenant-catalog.c++
   "${GENERATED_DIR}/peer-messages.capnp.c++" "${GENERATED_DIR}/peer-messages.capnp.h")
 add_test(NAME data-node-port COMMAND coworkerd-durable-channel-test data-port)
+target_sources(coworkerd-durable-channel-test PRIVATE node/data/partner-grant-test.c++)
+add_test(NAME data-partner-grant COMMAND coworkerd-durable-channel-test partner-grant)
+add_test(NAME data-partner-fence COMMAND coworkerd-durable-channel-test partner-fence)
 add_test(NAME data-startup-hooks COMMAND coworkerd-durable-channel-test startup-hooks)
 add_test(NAME data-startup-hooks-record COMMAND coworkerd-durable-channel-test startup-hooks-record)
 set_tests_properties(data-startup-hooks-record PROPERTIES ENVIRONMENT "COWORKERD_RECORD_CLEANUP_FOR_TEST=1")

@@ -545,17 +545,18 @@ void oversizedProbeDuringRefresh(kj::WaitScope& wait) {
     s.claim("a", "site.test", "first");
     f.start();
     auto held = expect(f.get("a"), "a");
+    s.put("a", 2);
     auto late = s.delay("code:a");
     s.now = standard.recheckMs;
     auto refresh = f.catalog.recheckDue();
     check(!refresh.poll(wait) && s.calls["code:a"] == 2, "ID refresh did not reach old content");
 
-    auto& next = s.put("a", 2);
+    auto& next = s.put("a", 3);
     next.hostnames["probe.test"] = {"second", 1};
     next.workers.at("worker").routes.push_back({"probe.test", "/"});
     s.claim("a", "probe.test", "second");
-    auto key2 = key(ManifestKey{"a", 2});
-    s.sizes[key2] = Fake::readBudget + 1;
+    auto key3 = key(ManifestKey{"a", 3});
+    s.sizes[key3] = Fake::readBudget + 1;
     s.deletionChecks.clear();
     if (proved) {
       auto reply = s.delay("read:a");
@@ -570,14 +571,15 @@ void oversizedProbeDuringRefresh(kj::WaitScope& wait) {
       s.errors.insert("last-list:a");
       error(f.route("probe.test", "/"), LookupError::STORAGE_UNAVAILABLE);
       check(expect(f.get("a"), "a") == held, "incomplete listing replaced the serving view");
-      check(s.bytesRead[key2] == Fake::readBudget && s.deletionChecks.empty(),
+      check(s.bytesRead[key3] == Fake::readBudget && s.deletionChecks.empty(),
           "failure did not occur at the terminal listing");
     }
 
+    uint64_t revision = 1;
     auto checkAccess = [&] {
       for (auto& answer : {f.get("a"), f.route("base.test", "/a"), f.route("site.test", "/")}) {
         if (proved) error(answer, LookupError::STORAGE_UNAVAILABLE);
-        else expect(answer, "a");
+        else expect(answer, "a", revision);
       }
       check(held->manifest.revision == 1 && held->verified.size() == 1, "changed a selected snapshot");
     };
@@ -585,11 +587,12 @@ void oversizedProbeDuringRefresh(kj::WaitScope& wait) {
     late->fulfill();
     if (proved) rejects(kj::mv(refresh), wait);
     else refresh.wait(wait);
+    revision = 2;
     checkAccess();
     s.errors.clear();
-    s.put("a", 3);
-    f.refresh(changed("a", 3));
-    expect(f.route("probe.test", "/"), "a", 3);
+    s.put("a", 4);
+    f.refresh(changed("a", 4));
+    expect(f.route("probe.test", "/"), "a", 4);
   }
 }
 
@@ -875,7 +878,8 @@ void misses(kj::WaitScope& wait) {
   check(s.total == initial + 1, "repeated miss inside TTL");
   s.now = 10;
   absent("a");
-  check(s.total == initial + 2, "negative did not expire at TTL");
+  wait.poll();
+  check(s.total == initial + 2, "an old miss was not looked up again");
   absent("b");
   absent("c");
   auto before = s.total;
@@ -1181,7 +1185,8 @@ void reconciliation(kj::WaitScope& wait) {
   s.put("a", 3);
   auto before = s.total;
   f.refresh({{{writer, 50}, {otherWriter, 8}}, {}, true});
-  check(s.total == before + 4 && s.calls["read:cold"] == 0, "gap did not recheck exactly the resident set");
+  // One manifest each, and content only for the edited tenant.
+  check(s.total == before + 3 && s.calls["read:cold"] == 0, "gap did not recheck exactly the resident set");
   check(f.catalog.applied() == Cursor{{writer, 50}, {otherWriter, 8}}, "lost a writer");
   expect(f.get("a"), "a", 3);
   expect(f.get("later"), "later");
@@ -1192,10 +1197,10 @@ void reconciliation(kj::WaitScope& wait) {
   s.put("a", 4);
   s.now = 200;
   f.catalog.recheckDue().wait(wait);
-  check(s.total == before + 6 && s.calls["read:cold"] == 0, "wrong periodic read set");
+  check(s.total == before + 4 && s.calls["read:cold"] == 0, "wrong periodic read set");
   expect(f.get("a"), "a", 4);
   f.catalog.recheckDue().wait(wait);
-  check(s.total == before + 6, "periodic check not rescheduled");
+  check(s.total == before + 4, "periodic check not rescheduled");
 }
 void failedBatch(kj::WaitScope& wait) {
   Fixture f(wait, {6, 8, 100, 100, 1000, 200});
@@ -1718,7 +1723,7 @@ void claimSchedules(kj::WaitScope& wait) {
       auto arrival = std::ranges::find(events, CLAIM);
       bool probing = warm && start < arrival && arrival < std::ranges::find(events, REPLY);
       check(s.total == calls && s.calls["read:app"] == 1u + 2u * warm + probing &&
-          s.calls["code:app"] == 1u + warm, "owner not installed exactly once");
+          s.calls["code:app"] == 1u, "owner not installed exactly once");
       ++tested;
     } while (std::next_permutation(events.begin(), events.end()));
     check(tested == 8, "incomplete claim schedules");
@@ -1774,7 +1779,102 @@ void coldBounds(kj::WaitScope& wait) {
   check(fifo.store.calls["claim:old.test"] == 2, "host miss expired early");
   fifo.store.now = 20;
   error(fifo.route("old.test", "/"), LookupError::NOT_FOUND);
+  wait.poll();
   check(fifo.store.calls["claim:old.test"] == 3, "host hit extended its TTL");
+}
+
+// A request never waits for a second look at a name that nobody owned. The
+// look runs beside it and covers the writer that stopped before announcing
+// its change. An announced change ends the miss at once.
+void oldMisses(kj::WaitScope& wait) {
+  for (bool host: {true, false}) {
+    // Four lookups for each window of 100 ms. A miss is old after 10 ms.
+    Fixture f(wait, {6, 8, 10, 4, 100, 1000});
+    auto& s = f.store;
+    f.start();
+    const auto read = std::string(host ? "claim:site.test" : "read:late");
+    auto request = [&] { return f.catalog.route(host ? "site.test" : "other", host ? "/" : "/late"); };
+    auto answered = [&](const char* what) {
+      auto next = request();
+      check(next.poll(wait), what);
+      error(next.wait(wait), LookupError::NOT_FOUND);
+    };
+    error(request().wait(wait), LookupError::NOT_FOUND);
+    check(s.calls[read] == 1, "wrong first lookup");
+
+    // The store does not answer. Every request does, and one look is under way at most.
+    s.now = 10;
+    auto gate = s.delay(read);
+    answered("waited for the store at an old miss");
+    s.now = 25;
+    answered("waited for a look under way");
+    check(s.calls[read] == 2, "started a second look beside the first");
+    gate->fulfill();
+    wait.poll();
+    answered("lost the miss that was confirmed");
+    check(s.calls[read] == 2, "a confirmed miss was looked up at once");
+
+    // The look fails. The miss stays, and the next look waits its turn.
+    s.now = 40;
+    s.errors.insert(read);
+    answered("waited for a failing store");
+    wait.poll();
+    answered("a failed look ended the miss");
+    check(s.calls[read] == 3, "a failed look was repeated at once");
+    s.errors.clear();
+
+    // A writer committed and stopped. One request still gets the old answer.
+    s.route("late", host ? "site.test" : "*", host ? "/" : "/late");
+    if (host) {
+      s.put("late").hostnames["site.test"] = {"new", 1};
+      s.claim("late", "site.test");
+    }
+    s.now = 60;
+    gate = s.delay(read);
+    answered("waited for an unannounced change");
+    gate->fulfill();
+    wait.poll();
+    expect(request().wait(wait), "late");
+    check(f.catalog.missRetryAfterMs() == 40, "a look beside a request was free");
+  }
+
+  // Without allowance no look starts, and the answer stays.
+  Fixture spent(wait, {6, 8, 10, 1, 1000, 1000});
+  spent.start();
+  error(spent.get("a"), LookupError::NOT_FOUND);
+  spent.store.now = 500;
+  error(spent.get("a"), LookupError::NOT_FOUND);
+  wait.poll();
+  check(spent.store.calls["read:a"] == 1, "a look exceeded the allowance");
+  spent.store.now = 1000;
+  error(spent.get("a"), LookupError::NOT_FOUND);
+  wait.poll();
+  check(spent.store.calls["read:a"] == 2, "no look after the window");
+
+  // Announced: the next request reads the change. So it does after a gap, which may have hidden any name.
+  for (auto notice: {claimed("site.test"), Changes{{{writer, 9}}, {}, true}}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    s.route("late", "site.test", "/");
+    f.start();
+    error(f.route("site.test", "/"), LookupError::NOT_FOUND);
+    s.put("late").hostnames["site.test"] = {"new", 1};
+    s.claim("late", "site.test");
+    f.refresh(std::move(notice));
+    expect(f.route("site.test", "/"), "late");
+  }
+
+  // The catalog goes while a look is under way.
+  {
+    Fixture f(wait, {6, 8, 10, 4, 100, 1000});
+    f.start();
+    error(f.get("a"), LookupError::NOT_FOUND);
+    f.store.now = 10;
+    auto gate = f.store.delay("read:a");
+    error(f.get("a"), LookupError::NOT_FOUND);
+    wait.poll();
+    check(f.store.calls["read:a"] == 2, "no look to cancel");
+  }
 }
 
 void pendingBounds(kj::WaitScope& wait) {
@@ -2809,21 +2909,49 @@ void brokenResident(kj::WaitScope& wait) {
       {{"a", CodeKey::MODULE, sha256Hex("module")}, "module"}};
   f.start();
   auto held = expect(f.route("site.test", "/"), "a");
+  // The bucket loses a module of a tenant in service. The periodic check
+  // reads no content, and the tenant keeps serving what it has verified.
   s.now = 200;
-  auto module = s.objects["a"].back();
   s.objects["a"].pop_back();
-  rejects(f.catalog.recheckDue(), wait);
-  check(errors.messages.find("a/worker@v") != std::string::npos, "missing active version was silent");
-  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
-  error(f.route("site.test", "/"), LookupError::STORAGE_UNAVAILABLE);
-  check(held->content->size() == 3, "active request lost immutable bytes");
-  s.objects["a"].push_back(module);
   f.catalog.recheckDue().wait(wait);
-  expect(f.route("site.test", "/"), "a");
-  s.objects["a"].back().bytes = "broken";
+  check(expect(f.route("site.test", "/"), "a") == held && s.calls["code:a"] == 1 && errors.messages.empty(),
+      "an unchanged tenant was read again");
+  // Nor does an edit that cannot be loaded take away the earlier view.
   s.put("a", 2);
   rejects(f.catalog.refresh(changed("a", 2)), wait);
-  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  check(errors.messages.find("a/worker@v") != std::string::npos, "missing active version was silent");
+  check(expect(f.get("a"), "a") == held && expect(f.route("site.test", "/"), "a") == held,
+      "an incomplete edit withdrew the serving view");
+  s.objects["a"].push_back({{"a", CodeKey::MODULE, sha256Hex("module")}, "module"});
+  f.refresh(changed("a", 2));
+  expect(f.route("site.test", "/"), "a", 2);
+}
+
+// A load can take longer than the interval of the periodic check. Only
+// evidence of a lost entry starts it again.
+void checkDuringLoad(kj::WaitScope& wait) {
+  for (bool host : {false, true}) {
+    for (bool gap : {false, true}) {
+      Fixture f(wait);
+      auto& s = f.store;
+      s.route("a", "site.test", "/");
+      s.put("a").hostnames["site.test"] = {"new", 1};
+      s.claim("a", "site.test");
+      f.start();
+      auto code = s.delay("code:a");
+      auto cold = host ? f.catalog.route("site.test", "/") : f.catalog.byId("a");
+      check(!cold.poll(wait) && s.calls["code:a"] == 1, "the load did not reach its content");
+      for (int round = 0; round < 3; ++round) {
+        auto changes = Changes{{{writer, 1}}, {}, true};
+        changes.routine = !gap;
+        f.refresh(std::move(changes));
+      }
+      check(cold.poll(wait) == gap, gap ? "a gap left a load on its old evidence" : "a check ended a running load");
+      code->fulfill();
+      expect(cold.wait(wait), "a");
+      check((s.calls["code:a"] == 1) != gap, gap ? "a gap did not start the load again" : "a check started it again");
+    }
+  }
 }
 
 void rejectedInputs(kj::WaitScope& wait) {
@@ -2943,6 +3071,7 @@ int main() {
   claimBeforeNotification(wait);
   invalidTrialManifest(wait);
   misses(wait);
+  oldMisses(wait);
   capacity(wait);
   publication(wait);
   missingVersion(wait);
@@ -2968,6 +3097,7 @@ int main() {
 
   invalidatedResources(wait);
   brokenResident(wait);
+  checkDuringLoad(wait);
   rejectedInputs(wait);
 
   delayedProofs(wait);

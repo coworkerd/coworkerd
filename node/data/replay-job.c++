@@ -125,46 +125,6 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
   auto live = [&] { KJ_REQUIRE(job.current() && held(), "cancelled database recovery"); };
   live();
   auto reply = std::make_shared<ReplayReply>();
-  KJ_REQUIRE(!job.storeCursor || job.position);
-  KJ_REQUIRE(!job.publishedCursor || (job.position && job.position->save && !job.storeCursor));
-  if (job.position) {
-    KJ_REQUIRE(!job.input && !job.seed && !job.prior && !job.staging);
-    auto& request = *job.position;
-    KJ_REQUIRE(!job.storeCursor || !request.save);
-    KJ_REQUIRE(request.owner.nodeId == job.owner.nodeId &&
-        (request.save || job.storeCursor ? request.owner == job.owner && request.serving == job.term :
-            request.owner.nodeEpoch < job.owner.nodeEpoch && request.serving < job.term),
-        "different checkpoint owner");
-    auto stack = kj::newDiskDirectory(KJ_SYSCALL_FD(open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
-    auto boot = CachedPosition::boot();
-    if (job.publishedCursor) {
-      // Only this final file needs a read. The local WAL position and
-      // the owner log's confirmed checksum are independent of its bytes.
-      const auto& cursor = *job.publishedCursor;
-      const auto& save = *request.save;
-      const auto& endpoint = save.endpoint.value();
-      const auto& file = endpoint.key.file;
-      KJ_REQUIRE(endpoint.key.database == job.db && file.term == job.term && file.kind != File::CUT);
-      if (request.cursor(*stack, job.db, boot, live) != cursor || cursor.tip.through != file.end ||
-          cursor.tip.pageSize != endpoint.pageSize || cursor.checksum != endpoint.checksum) return reply;
-      auto io = kj::setupAsyncIo();
-      ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
-      ListedObject item{key(endpoint.key), 0, endpoint.etag, endpoint.bytes};
-      auto meta = readSelected(objects, endpoint.key, item, ltx::codec(), [](auto, auto) {}, io.waitScope, live);
-      if (!meta || meta->header.first != file.start || meta->header.last != file.end ||
-          meta->header.pageSize != endpoint.pageSize || meta->header.pageCount != endpoint.pageCount ||
-          meta->trailer.postChecksum != endpoint.checksum) return reply;
-      live();
-      reply->candidate = request.run(*stack, job.db, boot, live, job.publishedCursor);
-    } else if (job.storeCursor) {
-      reply->cursor = request.cursor(*stack, job.db, boot, live, job.storeCursor);
-    } else {
-      reply->candidate = request.run(*stack, job.db, boot, live);
-      if (reply->candidate) reply->cursor = request.cursor(*stack, job.db, boot, live);
-    }
-    live();
-    return reply;
-  }
   if (job.prior) {
     KJ_REQUIRE(!job.input && !job.staging && validTerm(job.term));
     auto io = kj::setupAsyncIo();
@@ -223,18 +183,6 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
     auto file = stage(job.staging, directory);
     reply->staging = job.staging ? job.staging :
         std::make_shared<const kj::OwnFd>(KJ_SYSCALL_FD(fcntl(KJ_ASSERT_NONNULL(file->getFd()), F_DUPFD_CLOEXEC, 0)));
-    if (job.seed) {
-      auto& batch = *job.seed;
-      auto width = job.pageSize;
-      KJ_REQUIRE(!job.input && !job.prior && batch.first && batch.first <= job.pageCount &&
-          width >= 512 && width <= 65536 && std::has_single_bit(width) && !batch.bytes.empty() &&
-          batch.bytes.size() % width == 0 && batch.bytes.size() / width <= job.pageCount - batch.first + 1);
-      auto offset = uint64_t(batch.first - 1) * width;
-      KJ_REQUIRE(file->stat().size == offset, "noncontiguous recovered pages");
-      file->write(offset, kj::arrayPtr(batch.bytes.data(), batch.bytes.size()).asBytes());
-      live();
-      return reply;
-    }
     if (!job.input) {
       file->sync();
       const auto& p = job.point;

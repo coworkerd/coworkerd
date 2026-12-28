@@ -63,10 +63,12 @@ async function run(cluster) {
     const opened = await trace(cluster, cluster.nodes.filter(node => node !== owner));
     console.log('short bursts cold read', value.n, 'images', images);
     for (const [name, dir] of dirs) {
-      assert.ok(images[0][name] > 0, 'no snapshot after 15 s wakes for ' + name);
-      assert.ok(images[1][name] > 6, 'no new snapshot after 45 s wakes for ' + name);
+      // The upload that makes a snapshot due can come while the database is
+      // closed. The next wake takes it.
+      assert.ok(images[1][name] > 6, 'no snapshot after the wakes for ' + name);
       const opens = events.filter(e => e.database === dir && e.nodeId === owner).map(e => e.through);
-      assert.deepEqual(opens, Array.from({ length: 9 }, (_, i) => i), 'missing reopen for ' + name);
+      // Each wake after the first opens the local file again.
+      assert.deepEqual(opens, [0], 'read from the store again: ' + name);
       const entry = opened.find(e => e.database === dir && e.event === 'publication-open-snapshot');
       assert.ok(entry, 'no cold snapshot for ' + name);
       assert.equal(entry.snapshotThrough, images[1][name]);

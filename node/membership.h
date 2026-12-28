@@ -1,5 +1,6 @@
 #pragma once
 
+#include "control-rounds.h"
 #include "peer-capabilities.h"
 #include "execution-incarnation.h"
 #include "member-directory.h"
@@ -146,7 +147,15 @@ public:
     double atMs = 0;  // the reading it was judged by
   };
   Judgment judge(uint64_t epoch);
+  // Whether what this process has under `epoch` is still its own: held, or once held and only waiting for a heartbeat
+  // that decides. That wait ends one interval after the TTL at the latest. It is enough to go on: to write to the own
+  // disk and to keep a connection, a task or a timer. Whatever has an effect outside asks for HELD: a confirmation, an
+  // answer as a partner, a write to or delete from the bucket, a new term. So HELD stays the rule, and this one is for
+  // places where a refusal could not be made good when the same epoch goes on a moment later.
+  bool mine(uint64_t epoch);
   void close(uint64_t epoch, const char* reason);
+  // The lease clock now, judging nothing. Negative: it cannot be read.
+  double nowMs() const;
 
   void begin(uint64_t epoch);
   // A heartbeat goes out now, for the slot LeaseTracker::slotFor names. Its id, or 0: the epoch is closed.
@@ -357,6 +366,9 @@ public:
   virtual void setPeerCapabilities(PeerCapabilities capabilities) {}
   // The lease the durable log judges its confirmations by. The file membership has none: its epoch is always held.
   virtual std::shared_ptr<NodeLease> lease() { return nullptr; }
+  // objectStore: where each complete, dated and applied listing of the members notes its start, and each read of this
+  // node's own retirement record that succeeded. Call it before start().
+  virtual void noteRounds(std::shared_ptr<ControlRounds>) {}
   // The durable log found the lease of `epoch` ended, which closed it. Marks the epoch expired and calls onLease, as
   // the membership's own check does, and does nothing when the epoch is no longer the current one or is marked already.
   virtual void leaseEnded(uint64_t epoch) {}

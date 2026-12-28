@@ -66,6 +66,12 @@ public:
   ~DrainController() noexcept(false) { server.onDrainRequested({}); }
   kj::Promise<int> done() { return finished.addBranch(); }
   kj::Promise<void> started() { return start.addBranch(); }
+  // The shards are handed over, or the drain period is over. Until then the node goes by what its own
+  // rounds read of the bucket: it asks nothing more for a shard whose data is all there.
+  kj::Promise<void> shardsReleased() {
+    co_await started();
+    KJ_IF_SOME(release, shardRelease) co_await release.addBranch();
+  }
   // Resolves when the ingress listener is to close (new connections are refused from then on).
   kj::Promise<void> ingressClosed() { return ingress.addBranch(); }
 

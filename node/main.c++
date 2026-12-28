@@ -1,5 +1,6 @@
 #include "asset-layer.h"
 #include "caller-lease.h"
+#include "catalog/file-cache.h"
 #include "catalog/gateway-ingress.h"
 #include "catalog/node-admission.h"
 #include "catalog/node-deployment.h"
@@ -290,6 +291,12 @@ int run(Launch launch) {
   auto membership = coworkerd::newMembership(serverConfig.membership, serverConfig.serverId,
       serverConfig.peerListenAddress, serverConfig.peers,
       io.provider->getNetwork(), timer, *headerTable, serverConfig.desiredState.objectStore);
+  // How old this node's control information is, for the grants of a partner (node/data/partner-grant.h).
+  std::shared_ptr<coworkerd::ControlRounds> controlRounds;
+  if (auto lease = membership->lease()) {
+    controlRounds = std::make_shared<coworkerd::ControlRounds>([lease]() { return lease->nowMs(); });
+    membership->noteRounds(controlRounds);
+  }
   const auto stackDirectory = launch.stackDirectory;
   coworkerd::checkRootStorageFormat(stackDirectory, true);
   // The suspects ride the membership (its objects beside the heartbeat; adopted in its listing cycle).
@@ -378,6 +385,7 @@ int run(Launch launch) {
   std::optional<WriterFence> usageFence;
   std::unique_ptr<WriterFence::Ledger> writer;
   std::optional<catalog::UsageDriver> usage;
+  std::optional<catalog::FileCache> fileCache;
   kj::Own<coworkerd::DesiredState> desiredState;
   Deployment* deployment = nullptr;
   bool shuttingDown = false;
@@ -431,12 +439,13 @@ int run(Launch launch) {
     }
     auto& tenantUsage = *usage;
     if (settings.backend == "objectStore") {
+      fileCache.emplace(settings);
       auto state = kj::heap<Deployment>(*binding, settings, timer, catalog::defaultCatalogLimits(60000),
           "*", *revocations, notices, tenantUsage, [&](std::vector<catalog::RuntimeTicket>) {
         // The consumers installed the new immutable inputs synchronously.
         // Queue a summary write without calling back into the catalog.
         if (summaryPublisher) summaryPublisher->notify();
-      }, catalog::ConsoleQuotas{serverConfig.logs.totalBufferBytes, enqueueQuota});
+      }, catalog::ConsoleQuotas{serverConfig.logs.totalBufferBytes, enqueueQuota}, &*fileCache);
       deployment = state.get();
       desiredState = kj::mv(state);
     } else {
@@ -458,6 +467,7 @@ int run(Launch launch) {
       if (marker) rootGuard.emplace(*rootStore, timer, std::move(*marker));
     }
     if (shuttingDown) return 0;
+    if (deployment) deployment->catalog().noteRounds(controlRounds);
     membership->start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
     if (shuttingDown) {
       membership->stop().wait(waitScope);
@@ -943,7 +953,7 @@ int run(Launch launch) {
       // New calls have already stopped when the final shard checks run.
       .exclusiveJoin(desiredState->watchPackageOwner())
       .exclusiveJoin(deployment && shards.registeredOwners()
-          ? deployment->run(drain.started())
+          ? deployment->run(drain.shardsReleased())
           : desiredState->run().exclusiveJoin(drain.started())
               .then([]() -> kj::Promise<void> { return kj::NEVER_DONE; }))
       .exclusiveJoin(drain.signals(shutdown.addBranch(), *shutdownSignals, io.unixEventPort))

@@ -56,7 +56,7 @@ public:
   // original streams, without publishing a release or adopting a plan.
   void displaced() { ensureStopped(refresh.open); }
 
-  PartnerGrowth growth(TermStore& store) {
+  PartnerGrowth growth(const TermStore& store) const {
     return checkPartnerGrowth(store, *this, refresh.open, sample());
   }
 

@@ -1,8 +1,9 @@
 name: CI
 
 # A pull request is checked on request, not on a push: adding the `run-ci` label starts one run on the current head,
-# and the run takes the label off again. CONTRIBUTING.md says when to ask for one. `main` is checked after a merge;
-# when several merges land while one run is under way, the next run checks the newest of them.
+# and the run takes the label off again. CONTRIBUTING.md says when to ask for one. `main` is checked after a merge,
+# unless a pull request run has already tested exactly this tree in full; when several merges land while one run is
+# under way, the next run checks the newest of them. ThreadSanitizer and macOS run in nightly.yml.
 on:
   pull_request:
     types: [labeled]
@@ -42,7 +43,7 @@ jobs:
   changes:
     # A pull request that changes only documents skips the builds and the cluster and runs the document check.
     # A part of a larger pull request (its base is that pull request's branch, not main) runs the Linux build and the
-    # unit tests only. The cluster and the macOS build run for the pull request it belongs to, before that reaches main.
+    # unit tests only. The cluster runs for the pull request it belongs to, before that reaches main.
     # The result of a part is reported under a name of its own (see the last job), so it cannot count for main.
     name: Changed paths
     # Every other job needs this one, so a run that another label started does nothing.
@@ -51,15 +52,35 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
     outputs:
       code: ${{ steps.files.outputs.code }}
+      tested-run: ${{ steps.tested.outputs.run }}
     steps:
+      - name: Check out what was pushed
+        if: github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look for a full green run of the same tree
+        id: tested
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Without a record that holds, and after any error here, everything runs.
+          tree=$(git rev-parse 'HEAD^{tree}')
+          if run=$(python3 scripts/find-tested-run.py "$tree"); then
+            printf 'run=%s\n' "$run" >> "$GITHUB_OUTPUT"
+            echo "Tree $tree was tested in full by $run, so nothing is repeated here." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Check for changes outside documentation
         id: files
         env:
           GH_TOKEN: ${{ github.token }}
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
-          # The same expression decides the macOS job and the name of the last job.
+          TESTED_RUN: ${{ steps.tested.outputs.run }}
+          # The same expression decides the name of the last job.
           PART: ${{ github.event_name == 'pull_request' && github.base_ref != 'main' }}
           REQUESTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -89,20 +110,31 @@ jobs:
           if [[ "$PART" == true && "$code" == true ]]; then
             code=modules
           fi
+          if [[ -n "$TESTED_RUN" ]]; then
+            code=tested
+          fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
-  linux-build-and-unit-tests:
-    name: Linux build and unit tests
+  linux-unit:
+    name: Linux unit and component tests (part ${{ matrix.part }})
     needs: changes
-    if: needs.changes.outputs.code != 'false'
+    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.code == 'modules'
     runs-on: ubuntu-24.04
-    # The unit and component tests take 27 to 41 minutes and the routing check
-    # another 13; at 55 a slow runner was cut off inside the last step.
-    timeout-minutes: 100
-    env:
+    # Without a compiler cache a slow runner needs about 25 minutes.
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        # scripts/unit-tests.py divides the cases. In one part they run one after another, because some start servers.
+        part: [1, 2]
+    env: &compile-env
       CC: clang-19
       CXX: clang++-19
       CMAKE_BUILD_PARALLEL_LEVEL: 4
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_DIR: ${{ github.workspace }}/.cache/ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 2G
     steps:
       - &checkout
         name: Check out source
@@ -115,105 +147,104 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
-      - name: Install Ubuntu build dependencies
+      - &install-ubuntu
+        name: Install Ubuntu build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 llvm-19 libclang-rt-19-dev libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
+          options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20)
+          sudo apt-get "${options[@]}" update
+          sudo apt-get "${options[@]}" install -y --no-install-recommends \
+            clang-19 libstdc++-14-dev cmake ninja-build ccache libssl-dev git curl ca-certificates python3
       - &install-cli
         name: Install CLI dependencies
         run: npm ci --prefix cli --registry=https://registry.npmjs.org
       - name: Check cluster case and module reachability
+        if: matrix.part == 1
         run: node scripts/check-cluster-coverage.mjs
       - name: Test syscall trace parsing and cluster diagnostics
+        if: matrix.part == 1
         run: |
           python3 scripts/test-syscall-trace.py
           node --test tests/cluster/seccomp-audit.test.mjs tests/cluster/cowctl-deploy-diagnostics.test.mjs tests/cluster/image-cleanup.test.mjs tests/cluster/storage-restart.test.mjs tests/cluster/bucket-fill.test.mjs tests/cluster/storage/format-probe.test.mjs
       - name: Test kernel archive verification
+        if: matrix.part == 1
         run: python3 scripts/test-kernel-artifacts.py
-      - name: Verify workerd commit and tree against the fork
+      - &verify-pin
+        name: Verify workerd commit and tree against the fork
         run: python3 scripts/workerd-source.py verify-pin
-      - name: Read the Linux kernel pins
+      - &kernel-pin
+        name: Read the Linux kernel pins
         id: kernel-pin
         run: |
           digest=$(python3 scripts/fetch-kernel.py --arch linux-x86_64 --sha256)
           arm_digest=$(jq -r '.archives["linux-arm64"] // ""' kernel/artifacts.json)
           printf 'sha256=%s\narm_sha256=%s\n' "$digest" "$arm_digest" >> "$GITHUB_OUTPUT"
-      - name: Cache the Linux kernel archive
+      - &cache-kernel
+        name: Cache the Linux kernel archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/kernel/${{ steps.kernel-pin.outputs.sha256 }}
           key: kernel-linux-x86_64-${{ steps.kernel-pin.outputs.sha256 }}
       - name: Cache the Linux arm64 kernel archive
-        if: steps.kernel-pin.outputs.arm_sha256 != ''
+        if: matrix.part == 1 && steps.kernel-pin.outputs.arm_sha256 != ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/kernel/${{ steps.kernel-pin.outputs.arm_sha256 }}
           key: kernel-linux-arm64-${{ steps.kernel-pin.outputs.arm_sha256 }}
       - name: Verify the Linux arm64 archive pin
-        if: steps.kernel-pin.outputs.arm_sha256 != ''
+        if: matrix.part == 1 && steps.kernel-pin.outputs.arm_sha256 != ''
         run: python3 scripts/fetch-kernel.py --arch linux-arm64
-      - name: Fetch and verify the Linux kernel
+      - &fetch-kernel
+        name: Fetch and verify the Linux kernel
         run: |
           kernel=$(python3 scripts/fetch-kernel.py --arch linux-x86_64)
           printf 'TEST_WORKERD=%s/workerd\n' "$kernel" >> "$GITHUB_ENV"
-      - &build-daemons
-        name: Build daemons
-        run: bash scripts/build.sh -DCOWORKERD_TEST_WORKERD="${TEST_WORKERD:-}" -DCOWORKERD_TEST_JUNIT="$PWD/build/test-results.xml"
-      - &check-unit-tests
-        name: Run unit and component tests
-        run: cmake --build build --target check
-      - &report-unit-tests
-        name: Report executed tests
-        if: success() || (failure() && hashFiles('build/test-results.xml') != '')
+      - &configure
+        name: Configure the build
+        id: configure
+        env:
+          KERNEL_SHA256: ${{ steps.kernel-pin.outputs.sha256 }}
         run: |
-          python3 - <<'PY'
-          import os
-          import xml.etree.ElementTree as ET
-
-          root = ET.parse('build/test-results.xml').getroot()
-          cases = root.findall('.//testcase')
-          failed = [c for c in cases if c.find('failure') is not None or c.find('error') is not None]
-          skipped = [c for c in cases if c.find('skipped') is not None]
-          required = ({'node-log-redaction', 'node-child-memory',
-                       'node-threaded-durable-storage-lifecycle',
-                       'node-threaded-durable-process-memory', 'node-threaded-durable-process-heap',
-                       'node-threaded-durable-reset-progress',
-                       'node-threaded-durable-cpu-events', 'node-threaded-durable-rpc-cpu',
-                       'node-threaded-durable-rpc-events', 'node-threaded-durable-rpc-output-gate',
-                       'node-threaded-durable-launch', 'node-threaded-durable-home-reservation',
-                       'node-threaded-durable-warm-copies',
-                       'node-threaded-durable-load-cancel',
-                       'node-threaded-durable-http',
-                       'node-threaded-durable-http-isolation',
-                       'node-threaded-durable-http-output-gate',
-                       'node-threaded-durable-http-memory',
-                       'node-threaded-durable-group-refusal',
-                       'node-threaded-durable-http-overlap',
-                       'node-threaded-durable-placement', 'node-threaded-durable-queues',
-                       'node-threaded-durable-fd-limit', 'node-threaded-durable-memory-reservation'}
-                      if os.environ['RUNNER_OS'] == 'Linux' else set())
-          missing = required - {c.get('name') for c in cases}
-          summary = f'CTest: {len(cases)} tests, {len(failed)} failed, {len(skipped)} skipped.'
-          if missing:
-              summary += ' Missing kernel tests: ' + ', '.join(sorted(missing)) + '.'
-          print(summary)
-          guide = (os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY']
-                   + '/blob/' + os.environ['GITHUB_SHA'] + '/CONTRIBUTING.md#ci-and-local-unit-tests')
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
-              output.write(summary + '\n\nSee [CONTRIBUTING.md](' + guide + ') '
-                           'for kernel test prerequisites.\n')
-          if not cases or failed or skipped or missing:
-              raise SystemExit('Expected a nonempty test suite including all required tests, with no failures or skips')
-          PY
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCOWORKERD_TEST_WORKERD="${TEST_WORKERD:-}"
+          key=$(python3 scripts/compile-cache-key.py build "$KERNEL_SHA256")
+          printf 'cache-key=%s\n' "$key" >> "$GITHUB_OUTPUT"
+      - &restore-compiled
+        # Written by the job `compiler-cache` on main. ccache takes an object from it only for the same compiler,
+        # command and content of every file read, so a missing or old cache costs time and nothing else.
+        name: Restore the compiler cache of main
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/ccache
+          key: ${{ steps.configure.outputs.cache-key }}${{ github.run_id }}
+          restore-keys: ${{ steps.configure.outputs.cache-key }}
+      - name: Build the programs of this part
+        env:
+          PART: ${{ matrix.part }}/${{ strategy.job-total }}
+        run: |
+          ccache --zero-stats
+          python3 scripts/unit-tests.py programs build "$PART" > build/programs.txt
+          mapfile -t programs < build/programs.txt
+          # No case starts the node with test hooks. The cluster does, and it does not run for a part of a pull request.
+          if [[ "$PART" == 1/* ]]; then programs+=(coworkerd-platform-test); fi
+          cmake --build build --target "${programs[@]}"
+          ccache --show-stats
+      - name: Run the cases of this part
+        env:
+          PART: ${{ matrix.part }}/${{ strategy.job-total }}
+        run: python3 scripts/unit-tests.py run build "$PART" build/part
+      - name: Save the list and the results for the last job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-results-${{ matrix.part }}
+          path: build/part/
+          if-no-files-found: error
+          overwrite: true
       - name: Check native first-term creation and takeover on S3
-        timeout-minutes: 5
-        run: node tests/cluster/faults/native-bucket.mjs "$PWD/build"
-      - name: Check ingress routing with ThreadSanitizer
+        if: matrix.part == strategy.job-total
+        timeout-minutes: 10
         run: |
-          # The runtime controls in the script determine whether TSan works on this runner.
-          sudo -n sysctl -w vm.mmap_rnd_bits=28 || true
-          bash scripts/check-routing-tsan.sh build/routing-tsan
+          cmake --build build --target coworkerd-durable-channel-test coworkerd-data-ox-keys coworkerd-data-ox-open
+          node tests/cluster/faults/native-bucket.mjs "$PWD/build"
 
   linux-build:
     # The cluster shards need only the daemons, so they start from this job and do not wait for the unit tests.
@@ -221,49 +252,23 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      CC: clang-19
-      CXX: clang++-19
-      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    timeout-minutes: 30
+    env: *compile-env
     steps:
       - *checkout
-      - *setup-node
-      - name: Install Ubuntu build dependencies
+      - *install-ubuntu
+      - *verify-pin
+      - *kernel-pin
+      - *cache-kernel
+      - *fetch-kernel
+      - *configure
+      - *restore-compiled
+      - name: Build the daemons, the cluster's platform fixture and the key probe
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 llvm-19 libclang-rt-19-dev libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
-      - *install-cli
-      - name: Verify workerd commit and tree against the fork
-        run: python3 scripts/workerd-source.py verify-pin
-      - name: Read the Linux kernel pins
-        id: kernel-pin
-        run: |
-          digest=$(python3 scripts/fetch-kernel.py --arch linux-x86_64 --sha256)
-          arm_digest=$(jq -r '.archives["linux-arm64"] // ""' kernel/artifacts.json)
-          printf 'sha256=%s\narm_sha256=%s\n' "$digest" "$arm_digest" >> "$GITHUB_OUTPUT"
-      - name: Cache the Linux kernel archive
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .cache/kernel/${{ steps.kernel-pin.outputs.sha256 }}
-          key: kernel-linux-x86_64-${{ steps.kernel-pin.outputs.sha256 }}
-      - name: Cache the Linux arm64 kernel archive
-        if: steps.kernel-pin.outputs.arm_sha256 != ''
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .cache/kernel/${{ steps.kernel-pin.outputs.arm_sha256 }}
-          key: kernel-linux-arm64-${{ steps.kernel-pin.outputs.arm_sha256 }}
-      - name: Verify the Linux arm64 archive pin
-        if: steps.kernel-pin.outputs.arm_sha256 != ''
-        run: python3 scripts/fetch-kernel.py --arch linux-arm64
-      - name: Fetch and verify the Linux kernel
-        run: |
-          kernel=$(python3 scripts/fetch-kernel.py --arch linux-x86_64)
-          printf 'TEST_WORKERD=%s/workerd\n' "$kernel" >> "$GITHUB_ENV"
-      - *build-daemons
-      - name: Build the cluster's platform fixture and key probe
-        run: cmake --build build --target coworkerd-platform-test coworkerd-data-ox-keys
+          ccache --zero-stats
+          bash scripts/build.sh
+          cmake --build build --target coworkerd-platform-test coworkerd-data-ox-keys
+          ccache --show-stats
       - name: Pack cluster test inputs
         run: |
           tar -cf "$RUNNER_TEMP/cluster-inputs.tar" \
@@ -279,6 +284,40 @@ jobs:
           overwrite: true
           retention-days: 30
 
+  compiler-cache:
+    # GitHub lets a pull request read the caches of main, and what a pull request saves stays with it. So this job is
+    # the only one that saves, on every push to main, also when the tests are not repeated there.
+    name: Compiler cache of main
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env: *compile-env
+    steps:
+      - *checkout
+      - *install-ubuntu
+      - *kernel-pin
+      - *configure
+      - *restore-compiled
+      - name: Compile everything that the pull request jobs build
+        id: compile
+        run: |
+          ccache --zero-stats
+          python3 scripts/unit-tests.py programs build 1/1 > build/programs.txt
+          mapfile -t programs < build/programs.txt
+          cmake --build build --target coworkerd coworkerd-apiserver coworkerd-platform-test \
+            coworkerd-data-ox-keys coworkerd-data-ox-open "${programs[@]}"
+          # What the newest main no longer uses goes.
+          ccache --evict-older-than 1d
+          ccache --show-stats
+          misses=$(ccache --print-stats | awk '$1 == "cache_miss" { print $2 }')
+          printf 'misses=%s\n' "$misses" >> "$GITHUB_OUTPUT"
+      - name: Save the compiler cache
+        if: steps.compile.outputs.misses != '0'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/ccache
+          key: ${{ steps.configure.outputs.cache-key }}${{ github.run_id }}-${{ github.run_attempt }}
+
   docs-checks:
     name: Document checks
     needs: changes
@@ -291,40 +330,19 @@ jobs:
       - name: Test the error contract
         run: node --test node/error-contract.test.mjs
 
-  macos-build-and-unit-tests:
-    name: Build and unit tests (macos-arm64)
-    needs: changes
-    if: needs.changes.outputs.code != 'false' && (github.event_name != 'pull_request' || github.base_ref == 'main')
-    runs-on: macos-26
-    timeout-minutes: 55
-    env:
-      CC: /usr/bin/clang
-      CXX: /usr/bin/clang++
-      CMAKE_BUILD_PARALLEL_LEVEL: 4
-    steps:
-      - *checkout
-      - *setup-node
-      - name: Select OpenSSL on macOS
-        run: |
-          openssl_root="$(brew --prefix openssl@3)"
-          printf 'OPENSSL_ROOT_DIR=%s\n' "$openssl_root" >> "$GITHUB_ENV"
-      - *install-cli
-      - *build-daemons
-      - *check-unit-tests
-      - *report-unit-tests
-
   cluster:
     name: Cluster integration tests (shard ${{ matrix.shard }})
     needs: [changes, linux-build]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    # Ten shards reached the 30-minute test step limit when two cases were added for 0.7.3. Add a shard when one
-    # approaches it again.
-    timeout-minutes: 35
+    # The runner divides the projects by measured time, about 12 minutes for each shard. The account runs 20 jobs at a
+    # time: these, the two parts of the unit tests, and one to spare, which the compiler cache of main uses. When the
+    # shards grow, renew the times (scripts/measure-parts.py).
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     steps:
       - *checkout
       - *setup-node
@@ -340,10 +358,11 @@ jobs:
           tar -xf "$RUNNER_TEMP/cluster-inputs.tar" -C build
       - name: Run cluster integration tests
         id: cluster-tests
-        timeout-minutes: 30
+        timeout-minutes: 25
         env:
+          INDEX: ${{ matrix.shard }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-          COWORKERD_CLUSTER_CENSUS_FILE: build/census-${{ matrix.shard }}.json
+          COWORKERD_CLUSTER_CENSUS_FILE: build/part/census-${{ matrix.shard }}.json
         run: |
           uname -sm
           nproc
@@ -352,13 +371,17 @@ jobs:
           du -sh build
           docker version --format 'Docker Engine {{.Server.Version}}'
           docker compose version
-          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$PWD/build" --shard "$SHARD"
-      - name: Save bucket coverage by writer and case
+          mkdir -p build/part
+          node tests/cluster/run.mjs --list > "build/part/all-$INDEX.txt"
+          set -o pipefail
+          bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$PWD/build" --shard "$SHARD" | tee "$RUNNER_TEMP/cluster.log"
+          sed -nE 's/^PASS ([^ ]+) .*/\1/p' "$RUNNER_TEMP/cluster.log" > "build/part/ran-$INDEX.txt"
+      - name: Save the cases that ran and the bucket coverage by writer and case
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bucket-census-${{ matrix.shard }}
           overwrite: true
-          path: build/census-*.json
+          path: build/part/
           if-no-files-found: error
       - name: Upload cluster failure diagnostics
         if: failure() && steps.cluster-tests.outcome == 'failure' && hashFiles('build/cluster-diagnostics/**') != ''
@@ -378,58 +401,86 @@ jobs:
     # main and merge there with no further run. With its own name the required check is missing at that head until a
     # run is asked for against main.
     name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Not a requested run' || github.event_name == 'pull_request' && github.base_ref != 'main' && 'Build and unit tests of a part (linux-x86_64)' || 'Build and unit tests (linux-x86_64)' }}
-    needs: [changes, linux-build, linux-build-and-unit-tests, cluster, docs-checks]
+    needs: [changes, linux-build, linux-unit, cluster, docs-checks]
     if: always() && (github.event_name != 'pull_request' || github.event.label.name == 'run-ci')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
       issues: read
+    env:
+      CODE: ${{ needs.changes.outputs.code }}
     steps:
-      - name: Require successful change detection and the selected checks
+      - name: Require the right result of every job
         env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          CODE: ${{ needs.changes.outputs.code }}
-          BUILD_RESULT: ${{ needs.linux-build.result }}
-          DOCS_RESULT: ${{ needs.docs-checks.result }}
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          test "$CHANGES_RESULT" = success
+          # Every job is named with the result it must have. One that failed, was cancelled, was skipped when it had to
+          # run, or is missing in `needs` fails this step.
           case "$CODE" in
-            true) test "$BUILD_RESULT" = success ;;
-            modules) ;;
-            false) test "$DOCS_RESULT" = success ;;
-            *) exit 1 ;;
+            true) ran='changes linux-build linux-unit cluster' ;;
+            modules) ran='changes linux-unit' ;;
+            false) ran='changes docs-checks' ;;
+            tested) ran='changes' ;;
+            *) echo "Unknown kind of change: '$CODE'"; exit 1 ;;
           esac
-      - name: Require a successful Linux build and every cluster shard
-        if: needs.changes.outputs.code == 'true'
+          for job in changes linux-build linux-unit cluster docs-checks; do
+            expected=skipped
+            if [[ " $ran " == *" $job "* ]]; then expected=success; fi
+            result=$(jq -r --arg job "$job" '.[$job].result' <<< "$RESULTS")
+            echo "$job: $result, expected $expected"
+            [[ "$result" == "$expected" ]] || failed=true
+          done
+          [[ -z "${failed:-}" ]]
+      - name: Name the run that tested this tree
+        if: needs.changes.outputs.code == 'tested'
         env:
-          UNIT_RESULT: ${{ needs.linux-build-and-unit-tests.result }}
-          CLUSTER_RESULT: ${{ needs.cluster.result }}
+          TESTED_RUN: ${{ needs.changes.outputs.tested-run }}
         run: |
-          printf 'Linux build and unit tests: %s\nCluster integration tests: %s\n' "$UNIT_RESULT" "$CLUSTER_RESULT"
-          test "$UNIT_RESULT" = success && test "$CLUSTER_RESULT" = success
-      - name: Check out bucket layouts and census
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-        if: needs.changes.outputs.code == 'true'
+          [[ "$TESTED_RUN" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/"* ]]
+          printf 'This tree was tested in full by %s.\n' "$TESTED_RUN" | tee -a "$GITHUB_STEP_SUMMARY"
+      - *checkout
       - *setup-node
-      - name: Collect bucket reports
+      - name: Collect the unit test results
+        if: needs.changes.outputs.code == 'true' || needs.changes.outputs.code == 'modules'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unit-results-*
+          merge-multiple: true
+          path: unit-results
+      - name: Require every registered CTest case in exactly one part
+        if: needs.changes.outputs.code == 'true' || needs.changes.outputs.code == 'modules'
+        run: python3 scripts/check-parts.py unit unit-results
+      - name: Collect the cluster results and bucket reports
         if: needs.changes.outputs.code == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bucket-census-*
           merge-multiple: true
           path: census
+      - name: Require every cluster case in exactly one shard
+        if: needs.changes.outputs.code == 'true'
+        run: python3 scripts/check-parts.py cluster census
       - name: Require daemon writes for documented bucket patterns
         if: needs.changes.outputs.code == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: node tests/cluster/merge-census.mjs census
-      - name: Require a successful Linux build with unit tests where the cluster does not run
-        if: needs.changes.outputs.code == 'modules'
-        env:
-          UNIT_RESULT: ${{ needs.linux-build-and-unit-tests.result }}
+      - name: Record that this tree was tested in full
+        id: record
+        if: needs.changes.outputs.code == 'true'
         run: |
-          printf 'Linux build and unit tests: %s\n' "$UNIT_RESULT"
-          test "$UNIT_RESULT" = success
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          tree=$(git rev-parse 'HEAD^{tree}')
+          printf '{"tree": "%s", "commit": "%s"}\n' "$tree" "$GITHUB_SHA" > tested-tree.json
+          printf 'tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
+      - name: Save the record for the run on main
+        # scripts/find-tested-run.py looks for this name and checks the record against the run and the commit.
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-tree-${{ steps.record.outputs.tree }}
+          path: tested-tree.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90

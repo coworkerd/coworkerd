@@ -2,58 +2,43 @@
 
 #include "../asset-reader.h"
 #include "runtime-consumers.h"
-#include "state/manifest.h"
 #include "tenancy.h"
 
 namespace coworkerd::catalog {
 
-// The accepting loop needs only the selected directory and access to
-// its listed files. No event-loop state or storage client crosses over.
-// The immutable owner may include a peer's private, uninstalled objects.
+// One version's directory and its authority to read the files listed there,
+// on any loop. The bytes stay outside the tenant's view. The closure may
+// include a peer's private, uninstalled directory.
 class PackageAssets final: public AssetReader {
 public:
-  template <typename Content>
-  PackageAssets(std::shared_ptr<const Content> content, const VersionDefinition& version)
-      : tenant(tenantOf(version.workerId)), package(version.contentHash),
-        lookup([content = std::move(content)](const auto& key) { return content ? content->content(key) : nullptr; }) {
-    state::CodeKey key{tenant, state::CodeKey::PACKAGE, package};
-    auto object = lookup(key);
-    if (!object || object->key != key) return;
-    auto directory = state::readDirectory(*object);
-    auto result = std::make_shared<AssetIndex>();
-    result->bytes = directory.assetBytes;
-    for (auto& asset: directory.assets) {
-      sizes.emplace(asset.sha256, asset.bytes);
-      result->byPath.emplace(asset.path, std::move(asset));
-    }
-    index = std::move(result);
-  }
+  PackageAssets(const RuntimeClosure& closure, const VersionDefinition& version)
+      : PackageAssets(closure.directory({tenantOf(version.workerId), state::CodeKey::PACKAGE, version.contentHash}),
+            closure.revision->view()->files, version) {}
+  PackageAssets(SharedDirectory selected, StoredFiles* files, const VersionDefinition& version)
+      : tenant(tenantOf(version.workerId)), package(version.contentHash), files(files), directory(std::move(selected)) {}
 
   bool answers(const VersionDefinition& version, const std::string& path, bool navigate) const {
-    return index && routeAsset(version, *index, path, navigate).target != AssetRoute::Target::WORKER;
+    return directory && routeAsset(version, directory->assets, path, navigate).target != AssetRoute::Target::WORKER;
   }
 
   kj::Promise<AssetIndexRead> readAssetIndex(std::string hash, double) override {
     if (hash != package) co_return AssetIndexRead{nullptr, "unselected package"};
-    if (!index) co_return AssetIndexRead{nullptr, "missing selected package"};
-    co_return AssetIndexRead{index, {}};
+    if (!directory) co_return AssetIndexRead{nullptr, "missing selected package"};
+    co_return AssetIndexRead{SharedAssetIndex(directory, &directory->assets), {}};
   }
 
-  kj::Promise<AssetRead> readAssetBytes(std::string hash, double) override {
-    auto size = sizes.find(hash);
-    if (size == sizes.end()) co_return AssetRead{{}, "unlisted asset"};
-    state::CodeKey key{tenant, state::CodeKey::MODULE, std::move(hash)};
-    auto object = lookup(key);
-    if (!object || object->key != key || object->bytes.size() != size->second || !state::verifyContent(*object))
-      co_return AssetRead{{}, "unavailable asset"};
-    co_return AssetRead{object->bytes, {}};
+  kj::Promise<AssetRead> readAssetBytes(std::string hash, double deadline) override {
+    const auto* listed = directory ? &directory->sizes : nullptr;
+    if (!listed || !listed->contains(hash)) co_return AssetRead{{}, "unlisted asset"};
+    if (!files) co_return AssetRead{{}, "unavailable asset"};
+    const auto size = listed->at(hash);
+    co_return co_await files->read({tenant, std::move(hash), size}, StoredFiles::Use::STATIC, deadline);
   }
 
 private:
-  std::string tenant, package;
-  std::function<const state::CodeObject*(const state::CodeKey&)> lookup;
-  SharedAssetIndex index;
-  std::map<std::string, uint64_t> sizes;
+  const std::string tenant, package;
+  StoredFiles* const files;
+  const SharedDirectory directory;
 };
 
 }  // namespace coworkerd::catalog

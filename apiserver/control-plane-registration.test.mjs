@@ -300,7 +300,9 @@ test('control plane registers, prunes stale registrations, and removes its regis
     nodeProc.stdout.on('data', d => { nodeLog += d; });
     nodeProc.stderr.on('data', d => { nodeLog += d; });
 
-    await waitForOutput(nodeProc, /\[server\] ready http=/, () => nodeLog);
+    // The node is ready once the lease (10 s) and the grace period (3.5 s) of
+    // the lost member "ghost" are over.
+    await waitForOutput(nodeProc, /\[server\] ready http=/, () => nodeLog, 30000);
 
     const auth = { authorization: 'Bearer fixture-mgmt-token' };
     const fetchState = async () => {

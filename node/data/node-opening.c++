@@ -22,42 +22,13 @@
 
 namespace coworkerd::data {
 
-kj::Promise<void> recordWal(std::shared_ptr<CheckpointBinding> binding,
-    std::shared_ptr<const WalDelivery> delivered, std::function<bool()> current,
-    ReplayJob job, RunReplay run, WalCursor cursor) {
-  auto stream = binding->stream.lock();
-  auto& tip = cursor.tip;
-  KJ_REQUIRE(current() && stream && !binding->saving && delivered->last().has_value() &&
-      stream->checkpointable(tip.through, cursor.checksum), "inactive or unconfirmed checkpoint");
-  auto expected = *delivered->last();
-  if (tip.frames == 0) {
-    // FULL backfill may only replace the previously synced WAL receipt.
-    KJ_REQUIRE(binding->recorded.has_value() && binding->recorded->tip == expected &&
-        binding->recorded->checksum == cursor.checksum, "checkpoint without a synced WAL position");
-    expected.frames = 0;
-    expected.end = {};
-  } else {
-    KJ_REQUIRE(!binding->recorded || binding->recorded->tip.through < tip.through,
-        "stale WAL receipt");
-  }
-  KJ_REQUIRE(expected == tip, "different confirmed WAL");
-  binding->saving = true;
-  KJ_DEFER(binding->saving = false);
-  auto attempt = std::make_shared<const Database>(job.db);
-  job.attempt = attempt;
-  job.storeCursor = cursor;
-  auto answer = co_await run(std::make_shared<const ReplayJob>(std::move(job)));
-  KJ_REQUIRE(current() && answer->cursor == cursor && stream->checkpointable(tip.through, cursor.checksum),
-      "checkpoint lost authority or position");
-  binding->recorded = std::move(cursor);
-}
-
 namespace {
 using OpeningKey = std::pair<std::string, uint32_t>;
 
 // A single registration for the original slot. A missing stream after
 // serve means recovery is required, never that its tail was uploaded.
-struct Attachment: CheckpointBinding {
+struct Attachment {
+  std::weak_ptr<OwnerStream> stream;
   bool preparing = true, attempted = false;
   std::shared_ptr<NodeUploadBudget> budget;
 
@@ -204,7 +175,8 @@ void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const Te
     };
     KJ_REQUIRE(co_await publishLocator(*locators, *hints, source, clue, winner),
         "failed to confirm winning locator");
-    KJ_REQUIRE(co_await currentOwner(proposal) && current(), "lost candidate during locator publication");
+    KJ_REQUIRE(co_await currentOwner(proposal, Purpose::SERVE) && current(),
+        "lost candidate during locator publication");
     co_return clue;
   };
 }
@@ -222,9 +194,7 @@ struct ProcessPin {
   std::function<void()> forget;
   std::optional<uint64_t> result;
   // Root only. A sibling stops being cold before its first writer is installed.
-  using Measurements = std::map<uint32_t, std::pair<File, DatabaseSize>>;
-  Measurements cold;
-  uint32_t refusedFacet = 0;
+  std::map<uint32_t, std::pair<File, DatabaseSize>> cold;
   bool busy = false;
 
   kj::Promise<uint64_t> finish(bool continuing = false) {
@@ -243,8 +213,6 @@ struct ProcessPin {
 struct RootRoute {
   std::shared_ptr<const WriterDispatch> target;
   ServingOpens::Open opening;
-  ProcessPin::Measurements cold = {};
-  std::map<uint32_t, std::shared_ptr<ProcessPin>> reusable = {};
 };
 
 struct OpenedShard {
@@ -254,6 +222,10 @@ struct OpenedShard {
   kj::Canceler installs;
   RootInstallFailures failures;
   Term term;
+  // The term it was opened under: its objects' names and files on this node
+  // follow it. A change of partners moves `term` and never this, so whoever
+  // reads both in one turn has the pair that belongs together.
+  const Term home;
   NamespaceRevocations::Proof proof;
   ShardOpenings cuts;
   std::weak_ptr<NodePartners> partners;
@@ -261,7 +233,6 @@ struct OpenedShard {
   std::shared_ptr<RestoreDestination> destination;
   std::set<std::string> locatorReports;  // in progress or reported in this term
   bool draining = false;
-  std::optional<uint64_t> returningFrom;
   std::map<OpeningKey, std::weak_ptr<JoinedOpen>> pending;
   std::map<OpeningKey, std::weak_ptr<OwnerStream>> owners;
 
@@ -330,7 +301,7 @@ struct OpenedShard {
   }
 
   OpenedShard(const TermRecord& winner, const state::NamespaceRegistration& space)
-      : winner(winner), registration(space), term{winner.number},
+      : winner(winner), registration(space), term{winner.number}, home(term),
         cuts(winner.shard, space.shards, term) {}
 };
 
@@ -366,10 +337,6 @@ struct FirstRoot final: LocalDatabase {
     confirmed = cut;
   }
   std::optional<File> answeredCut() const override { return confirmed; }
-  std::optional<LocalCheckpoint> recorded() override { return saved; }
-  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition) override {
-    return std::optional<PinnedImage>{};
-  }
   void reset() override { KJ_UNREACHABLE; }
   void stagePage(uint32_t, std::string_view) override { KJ_UNREACHABLE; }
   void finishFile(uint32_t, uint32_t) override { KJ_UNREACHABLE; }
@@ -403,7 +370,7 @@ kj::Promise<void> installProcess(NodeGrant& grant, std::shared_ptr<OpenedShard> 
   auto slot = std::make_shared<FirstRoot>(held, db);
   auto binding = target->facet ? target->facet->binding : std::nullopt;
   NodeOpen open{db, term, 4096, slot, std::move(binding), [slot](NodeImage image, auto) -> kj::Promise<void> {
-    KJ_REQUIRE(!image.attachOwner && !image.writerCurrent() && !image.recordCursor &&
+    KJ_REQUIRE(!image.attachOwner && !image.writerCurrent() &&
         image.image->history.database() == slot->db, "expected an unbound database image");
     slot->selected = verifiedPosition(image.image->history);
     return kj::READY_NOW;
@@ -411,41 +378,6 @@ kj::Promise<void> installProcess(NodeGrant& grant, std::shared_ptr<OpenedShard> 
   open.process = std::move(target);
   co_await grant.openDatabase(std::move(open));
   KJ_REQUIRE(slot->served);
-}
-
-// Each bind walks the registry. Keep the refused path, then at most
-// 16 other selections. Earlier refused paths take priority over fast
-// siblings so two slow paths beyond the limit cannot evict each other.
-std::set<uint32_t> selectForReload(const OpenedShard& held, const WriterOpening& old,
-    uint32_t refused, WriterDispatch& next) {
-  auto& object = old.db().object.objectId;
-  std::set<uint32_t> selected;
-  while (refused) {
-    auto& facet = held.writers.at({object, refused})->opening->process.facet;
-    KJ_REQUIRE(bool(facet) && facet->binding && facet->binding->parent < refused);
-    selected.insert(refused);
-    next.restore.push_back(facet);
-    refused = facet->binding->parent;
-  }
-  std::reverse(next.restore.begin(), next.restore.end());
-  const size_t limit = selected.size() + 16;
-  auto add = [&](const FacetRef& facet) {
-    KJ_REQUIRE(bool(facet) && facet->binding && facet->binding->parent < facet->database.number);
-    if (facet->binding->parent && !selected.contains(facet->binding->parent)) return;
-    if (selected.insert(facet->database.number).second) next.restore.push_back(facet);
-  };
-  // Use the prior order only as a hint. A deleted or reattached facet
-  // can contribute only its current handle, with its parent present.
-  for (auto& prior: old.process.restore) {
-    if (selected.size() == limit) break;
-    auto it = held.writers.find({object, prior->database.number});
-    if (it != held.writers.end()) add(it->second->opening->process.facet);
-  }
-  // Durable numbers put parents before children.
-  for (auto it = held.writers.upper_bound({object, 0}); selected.size() < limit &&
-       it != held.writers.end() && it->first.first == object; ++it)
-    add(it->second->opening->process.facet);
-  return selected;
 }
 
 kj::Promise<void> installRoot(std::shared_ptr<NodeControl> node, std::shared_ptr<OpenedShard> held,
@@ -458,60 +390,27 @@ kj::Promise<void> installRoot(std::shared_ptr<NodeControl> node, std::shared_ptr
         held->cuts.owns(db, term) && grant->registration() == held->registration;
   };
   KJ_REQUIRE(current(), "lost root registration");
-  std::shared_ptr<WriterDispatch> replacement;
   if (previous) {
     // Close the original ledger first. Failed or cancelled drains leave
     // exactly this pin for a retry, including any interrupted write.
     KJ_REQUIRE(held->writers.at({db.object.objectId, 0}) == previous &&
         previous->opening->detached->load(std::memory_order_acquire));
-    auto& old = *previous->opening;
-    // Consume the plan before any drain. On interruption it cannot be
-    // tried again with missing ancestors or a partial set of writers.
-    auto refused = std::exchange(previous->refusedFacet, 0u);
-    std::set<uint32_t> selected;
-    if ((refused || !old.process.restore.empty()) && old.owns() &&
-        old.winner == held->winner && old.space == held->registration &&
-        old.process.processId == target->processId && old.process.generation == target->generation &&
-        old.process.dataEpoch == target->dataEpoch && held->cuts.answeredCut(db) == old.cut) {
-      // A failed replacement may still have verified cold sizes. They
-      // never authorize a writer and are checked against the cut again.
-      route.cold = std::move(previous->cold);
-      if (refused) {
-        replacement = std::make_shared<WriterDispatch>(*target);
-        selected = selectForReload(*held, old, refused, *replacement);
-      }
-    }
     // The old generation owns one stream per database. Keep the root
     // charged and pinned until every numbered stream has settled.
     for (;;) {
       auto it = held->writers.upper_bound({db.object.objectId, 0});
       if (it == held->writers.end() || it->first.first != db.object.objectId) break;
       auto child = it->second;
-      auto& input = *child->opening;
-      auto through = co_await grant->drainWriter(input.db(), term);
+      co_await grant->drainWriter(child->opening->db(), term);
       KJ_REQUIRE(current(), "lost facet during writer replacement");
-      if (!replacement) continue;
-      KJ_REQUIRE(input.winner == old.winner && input.space == old.space && input.detached->load() &&
-          input.process.processId == target->processId && input.process.generation == target->generation &&
-          input.process.dataEpoch == target->dataEpoch && input.process.facet &&
-          held->cuts.answeredCut(input.db()) == input.cut, "changed facet during reload");
-      auto number = input.db().number;
-      auto& base = input.image->recovered.database;
-      if (through == base.through && !input.image->physical) {
-        DatabaseSize size{input.db(), term, input.cut.start, through, base.pageSize, base.pageCount,
-            uint64_t(base.pageSize) * base.pageCount};
-        route.cold.emplace(number, std::make_pair(input.cut, size));
-        if (selected.contains(number)) route.reusable.emplace(number, std::move(child));
-      }
     }
     co_await grant->drainWriter(db, term);
     KJ_REQUIRE(current(), "lost root during writer replacement");
   }
-  if (replacement) target = replacement;
   co_await installProcess(*grant, held, db, term, std::move(target));
   // A continued home may have numbered SQLite slots. Keep the entire
   // LOG binding alive, including the publication of each selected handle.
-  if (held->mayHavePreserved || replacement) {
+  if (held->mayHavePreserved) {
     auto root = held->writers.at({db.object.objectId, 0})->opening;
     co_await node->restoreFacets(std::move(root));
   }
@@ -671,7 +570,7 @@ UploadPolicy writerPolicy(const state::NamespaceRegistration& space) {
 // A SELECT has a short waiter on LOG. Its installation has the same
 // lifetime and the same join point as a first root or a continued tree.
 kj::Promise<void> NodeControl::selectFacet(std::shared_ptr<const WriterOpening> parent, uint32_t slot,
-    kj::Promise<uint32_t> bind) {
+    kj::Promise<void> bind) {
   auto& db = parent->db();
   auto& shard = parent->winner.shard;
   auto held = openings.at({shard.namespaceId, shard.number});
@@ -684,9 +583,7 @@ kj::Promise<void> NodeControl::selectFacet(std::shared_ptr<const WriterOpening> 
   KJ_REQUIRE(weak.expired(), "another installation owns this tree");
   auto route = std::make_shared<RootRoute>(RootRoute{
       std::shared_ptr<const WriterDispatch>(parent, &parent->process), {}});
-  auto work = bind.then([root = held->writers.at(key)](uint32_t refused) {
-    root->refusedFacet = refused;
-  }).catch_([object = db.object.objectId](kj::Exception&& error) {
+  auto work = bind.catch_([object = db.object.objectId](kj::Exception&& error) {
     KJ_LOG(WARNING, "facet installation failed", object.c_str(), error);
     return kj::Promise<void>(kj::mv(error));
   });
@@ -732,10 +629,7 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
       if (!pin->second->opening->detached->load(std::memory_order_acquire)) {
         if (!matches(pin->second->opening->process)) co_return busy;
         auto child = std::next(pin);
-        // A cancelled registration can leave the replacement root
-        // served before LOG even begins the first pending selection.
-        if (!held->mayHavePreserved && pin->second->opening->process.restore.empty() &&
-            (child == held->writers.end() || child->first.first != target.objectId))
+        if (!held->mayHavePreserved && (child == held->writers.end() || child->first.first != target.objectId))
           co_return co_await checkRoot(node, target, epoch, true);
         continued = pin->second->opening;
       } else {
@@ -780,6 +674,23 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
   co_return co_await checkRoot(node, target, epoch, true);
 }
 
+bool NodeControl::informed(const Member& local) const {
+  return rounds && !rounds->stale(PartnerGrants::FRESH_MS) && peers.ready(local) && !retirements.seen(local.nodeId);
+}
+
+kj::Promise<bool> NodeControl::inform(Member local) const {
+  if (informed(local)) co_return true;
+  auto kept = rounds;
+  auto usable = [&] { return bool(kept) && peers.ready(local) && !retirements.seen(local.nodeId); };
+  KJ_REQUIRE(usable(), "inactive data registration");
+  auto marker = kept->begin(ControlRounds::MARKER), retirement = kept->begin(ControlRounds::RETIREMENT),
+       changes = kept->begin(ControlRounds::CHANGES);
+  co_await kept->renew();
+  KJ_REQUIRE(usable(), "expired data registration");
+  if (!kept->since(marker) || !kept->since(retirement)) failStorage("the node could not read the bucket marker");
+  co_return kept->since(changes);
+}
+
 uint64_t NodeControl::heldTerm(const Shard& shard) const {
   auto it = openings.find({shard.namespaceId, shard.number});
   if (it == openings.end()) return 0;
@@ -787,6 +698,10 @@ uint64_t NodeControl::heldTerm(const Shard& shard) const {
   if (held.draining || !revocations || revocations->isRevoked(shard, held.term) ||
       !peers.ready(held.winner.owner)) return 0;
   return held.term;
+}
+
+uint64_t NodeControl::homeTerm(const Shard& shard) const {
+  return heldTerm(shard) ? openings.at({shard.namespaceId, shard.number})->home : 0;
 }
 
 bool NodeControl::reportingLocator(const Shard& shard, uint64_t term, const std::string& name) const {
@@ -875,7 +790,23 @@ kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
   }
   auto result = co_await port.departureInventory(local);
   KJ_REQUIRE(openings == captured, "ownership changed during departure");
-  for (auto& [_, held]: captured) result.owned.push_back(held->winner);
+  // One read of the journals, after the last writer, for the whole stop.
+  std::map<std::string, uint32_t> shardCounts;
+  for (auto& [key, held]: captured) shardCounts.emplace(key.first, held->registration.shards);
+  std::set<OwnedPosition> unsettled;
+  for (auto& stream: result.retained.streams) {
+    auto& object = stream.evidence.database.object;
+    if (auto it = shardCounts.find(object.namespaceId); it != shardCounts.end())
+      unsettled.insert({{object.namespaceId, shardOf(object.objectId, it->second)}, stream.evidence.term});
+  }
+  for (auto& [key, held]: captured) {
+    auto& term = held->winner;
+    result.owned.push_back(term);
+    // A later term that was sent and never answered may have won.
+    auto sent = partnered.find(key);
+    if (sent != partnered.end() && sent->second->number > term.number) continue;
+    if (OwnedPosition where{term.shard, term.number}; !unsettled.contains(where)) result.settled.insert(where);
+  }
   for (const auto& [_, sent]: partnered) result.partnered.push_back(*sent);
   co_return std::move(result);
 }
@@ -916,12 +847,15 @@ DataState NodeControl::dataState() const {
       return revocations->isRevoked(row.shard, row.candidate);
     });
   }
+  state.partnerGrants = grants ? grants->json() : "{\"enabled\":false}";
   return state;
 }
 
 bool NodeControl::rotate(uint64_t epoch) {
   auto prior = peers.epoch();
   if (!peers.rotate(epoch)) return false;
+  // No grant outlives the registration it was verified under.
+  if (grants) grants->endNode();
   if (waits) {
     if (epoch) waits->beginLocalEpoch(epoch);
     else waits->expireLocalEpoch(prior);
@@ -937,6 +871,7 @@ bool NodeControl::rotate(uint64_t epoch) {
 
 void NodeControl::ended(uint64_t epoch) {
   if (peers.ended(epoch)) {
+    if (grants) grants->endNode();
     if (waits) waits->expireLocalEpoch(epoch);
     releaseOpenings();
   }
@@ -956,7 +891,7 @@ bool NodeGrant::stopped(const TermRecord& proposal, Purpose purpose) const {
   if (it == node->openings.end()) return false;
   const auto& held = *it->second;
   return proposal.number < held.term ||
-      (proposal.number == held.term && ((held.draining && purpose == Purpose::SERVE) || proposal != held.winner));
+      (proposal.number == held.term && ((held.draining && purpose != Purpose::PUBLISH) || proposal != held.winner));
 }
 
 std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers& members,
@@ -1027,18 +962,19 @@ NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
             auto terms = store();
             auto growth = transition.growth(terms);
             if (growth.state == PartnerGrowth::DRAINING) return PartnerBlocker::UPLOADING;
+            if (growth.state == PartnerGrowth::READY) return PartnerBlocker::CHECKING;
             if (growth.state == PartnerGrowth::INVALID_POLICY) return PartnerBlocker::POLICY;
             return PartnerBlocker::ELIGIBILITY;
           }) {}
 
 bool NodePartners::switching() const {
-  return (changing || held->draining || links.requiredStop() || links.growthImminent()) && active();
+  return (changing || held->draining || links.requiredStop()) && active();
 }
 
 bool NodePartners::active() const {
   auto& owners = grant->node->openings;
   auto it = owners.find({original.shard.namespaceId, original.shard.number});
-  return grant->live() && it != owners.end() && it->second == held && held->winner == original;
+  return grant->keeps() && it != owners.end() && it->second == held && held->winner == original;
 }
 
 BucketTerms<ObjectStore, TermCodecs> NodePartners::store() {
@@ -1140,7 +1076,6 @@ kj::Promise<Takeover> NodePartners::change() {
     held->routing.clear();
     held->failures = {};
     held->owners.clear();
-    held->returningFrom.reset();
     held->winner = std::move(next);
     held->term = term;
     held->locatorReports.clear();
@@ -1157,7 +1092,7 @@ kj::Promise<Takeover> NodePartners::change() {
   co_return result;
 }
 
-void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t> returningFrom) {
+void NodeGrant::rememberOpen(const TermRecord& proposal) {
   auto& held = node->openings[{shard.namespaceId, shard.number}];
   if (held) {
     KJ_REQUIRE(!held->draining && held->winner == proposal, "stale or competing OPEN");
@@ -1166,7 +1101,6 @@ void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t>
   held = std::make_shared<OpenedShard>(proposal, record);
   held->proof = node->revocations->hold(shard, held->term);
   held->restore = restore;
-  held->returningFrom = returningFrom;
   node->port.refreshDataPeers();
 }
 
@@ -1273,8 +1207,8 @@ ObjectSizeHooks NodeGrant::sizeHooks(const NodeImage& source, ObjectSizeHooks ho
   return hooks;
 }
 
-// LOG serializes the facet tree. CONTROL verifies the same immutable
-// registration against the installed parent before deciding the first cut.
+// LOG serializes the facet tree and has looked the name up. A registration
+// never changes, and this owner alone could have deleted it since.
 // The process supplied only a name and a local slot.
 kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> parent, FacetRef handle) {
   auto held = node->openings.at({shard.namespaceId, shard.number});
@@ -1293,14 +1227,11 @@ kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> pare
       record.kind == state::NamespaceRegistration::CLASS && current(), "inactive facet parent");
   if (auto route = held->routing.at({db.object.objectId, 0}).lock())
     route->opening.selecting(handle->database.number);
-  KJ_REQUIRE(co_await currentOwner(held->winner) && current(), "expired facet owner");
-  FacetRegistry<ObjectStore> registry(objects, db.object, node->peers.bucket(), current);
-  auto number = co_await registry.resolve(*handle->binding, FacetAccess::LOOKUP);
-  KJ_REQUIRE(number == handle->database && current(), "changed facet registration");
+  KJ_REQUIRE(co_await currentOwner(held->winner, Purpose::SERVE) && current(), "expired facet owner");
+  auto number = handle->database;
   auto target = std::make_shared<WriterDispatch>(parent->process);
-  target->restore.clear();
   target->facet = std::move(handle);
-  co_await held->installs.wrap(installProcess(*this, held, *number, term, std::move(target)));
+  co_await held->installs.wrap(installProcess(*this, held, number, term, std::move(target)));
   KJ_REQUIRE(current(), "lost facet parent during first open");
 }
 
@@ -1457,8 +1388,8 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     return alive() && owner && owner->registration == record &&
         node->dispatch.alarm(*owner, shard, term, db.object, record.tenantId);
   };
-  auto latest = [&](Term expected) -> kj::Promise<bool> {
-    if (expected != term || !alive() || !co_await currentOwner(held->winner)) co_return false;
+  auto checked = [&](Term expected, Purpose purpose) -> kj::Promise<bool> {
+    if (expected != term || !alive() || !co_await currentOwner(held->winner, purpose)) co_return false;
     if (restore) co_return co_await restore->confirm() && admitted();
     auto resolved = co_await node->dispatch.resolve(shard.namespaceId);
     auto current = std::get_if<catalog::NamespaceOwner>(&resolved);
@@ -1466,10 +1397,13 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     owner = std::move(*current);
     co_return admitted();
   };
+  auto latest = [&](Term expected) { return checked(expected, Purpose::WRITE); };
+  auto serves = [&](Term expected) { return checked(expected, Purpose::SERVE); };
   auto marker = [&]() -> kj::Promise<void> {
-    co_await termsStore.checkMarker();
-    KJ_REQUIRE(co_await latest(term), "inactive first open");
-    if (request.facet) {
+    if (!known(held->winner)) co_await termsStore.checkMarker();
+    KJ_REQUIRE(co_await serves(term), "inactive first open");
+    // The tree of a served object has just looked the name up.
+    if (request.facet && !request.process) {
       FacetRegistry<ObjectStore> registry(objects, db.object, node->peers.bucket(), admitted);
       auto found = co_await registry.resolve(*request.facet, FacetAccess::LOOKUP);
       KJ_REQUIRE(found == db && admitted(), "changed facet binding");
@@ -1485,8 +1419,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   auto attempt = std::make_shared<const Database>(db);
   OpeningImage privateImage(*request.slot, held->cuts, {db, term, local, node->peers.ticket(local), attempt},
       request.emptyPageSize, !request.prepare && !recoverEarlier, admitted,
-      [&](std::shared_ptr<const ReplayJob> job) { return node->port.stageDatabase(std::move(job)); },
-      std::move(request.reopen));
+      [&](std::shared_ptr<const ReplayJob> job) { return node->port.stageDatabase(std::move(job)); });
   std::vector<ReplayedFile> replay;
   RetainedListing listing;
   std::weak_ptr<RootRoute> route;
@@ -1533,6 +1466,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   inputs.planned = [route](size_t files) {
     if (auto active = route.lock()) active->opening.planned(files);
   };
+  inputs.serves = serves;
   if (observed) {
     inputs.cut = [&](FileKey file, bool after) {
       return boundary.emit({after ? "cut-after" : "cut-before", key(file), {}, 0, 0, file.file.start});
@@ -1548,38 +1482,10 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     KJ_REQUIRE(admitted() && held->cuts.answeredCut(db) == measured.cut, "lost cold measurement");
     co_return measured;
   }
-  auto handoff = Handoff::SAME_PROCESS;
-  if (held->returningFrom && !held->cuts.answeredCut(db) && !needsLocalSize(db)) {
-    auto prior = co_await termsStore.record(shard, *held->returningFrom);
-    KJ_REQUIRE(prior.owner.nodeId == local.nodeId && prior.owner.nodeEpoch < local.nodeEpoch &&
-        prior.number + 1 == held->winner.number);
-    co_await privateImage.restore({node->peers.bucket(), prior.owner, prior.number});
-    handoff = Handoff::PROCESS_RESTART;
-  }
-  std::optional<LocalPosition> reused;
-  if (auto active = route.lock(); active && request.facet && !recoverEarlier) {
-    auto entry = active->reusable.extract(db.number);
-    if (!entry.empty()) {
-      auto& pin = *entry.mapped();
-      auto& prior = *pin.opening;
-      auto check = pin.slot->recorded();
-      if (check && pin.result == prior.image->history.plan().through && prior.db() == db &&
-          prior.winner == held->winner && prior.space == record && held->cuts.answeredCut(db) == prior.cut &&
-          prior.route() == request.process->route(db, term) && prior.owner.expired() && prior.detached->load()) {
-        reused = check->position;
-        privateImage.reuse(prior.image, std::move(*check), prior.listing);
-      }
-    }
-  }
-  LocalPosition position;
-  if (reused) {
-    position = *reused;
-  } else {
-    position = co_await data::openDatabase(store, privateImage, db, term, handoff,
-        bucketReadRules(), ltx::codec(), [&](auto logs, const ReadPlan& plan) {
-      privateImage.install(logs, plan);
-    });
-  }
+  auto position = co_await data::openDatabase(store, privateImage, db, term, Handoff::SAME_PROCESS,
+      bucketReadRules(), ltx::codec(), [&](auto logs, const ReadPlan& plan) {
+    privateImage.install(logs, plan);
+  });
   auto staged = privateImage.result(position);
   auto cut = held->cuts.answeredCut(db);
   KJ_REQUIRE(cut.has_value() && admitted(), "missing opening cut");
@@ -1587,7 +1493,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     // finish can publish an old owner's log through a partner. Reconcile
     // the original publications before using the new size.
     auto inventory = retainedOwners();
-    KJ_REQUIRE(bool(inventory) && !staged->physical && co_await latest(term), "expired owner inventory");
+    KJ_REQUIRE(bool(inventory) && co_await latest(term), "expired owner inventory");
     auto prefix = databasePrefix(db);
     auto pending = node->pendingSizes.at(prefix);
     for (auto index: pending) {
@@ -1624,18 +1530,6 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   NodeImage image{staged, std::shared_ptr<ShardOpenings>(held, &held->cuts), *cut, held->winner,
       node->peers.bucket(), [current] { return current(true); }, [current] { return current(false); }};
   image.facet = request.facet;
-  image.checksumAt = [attachment](uint64_t through) {
-    auto owner = attachment->stream.lock();
-    KJ_REQUIRE(bool(owner));
-    return owner->checksumAt(through);
-  };
-  image.recordCursor = [node = node, attachment, delivered = image.delivered, current = image.writerCurrent,
-      db, term, local = local, ticket = node->peers.ticket(local)](WalCursor cursor) {
-    ReplayJob job{db, term, local, ticket, {}};
-    job.position = CachedPosition{node->peers.bucket(), local, term};
-    return recordWal(attachment, delivered, current, std::move(job),
-        [node](auto work) { return node->port.stageDatabase(std::move(work)); }, std::move(cursor));
-  };
   OpeningKey key{db.object.objectId, db.number};
   image.ownsWriter = [attachment](SizeHistory& history, OwnerLog& log) {
     auto stream = attachment->stream.lock();
@@ -1733,13 +1627,12 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     auto& handle = request.process->facet;
     KJ_REQUIRE((handle ? handle->database == db && handle->term == term && handle->binding == request.facet
                        : !request.facet) &&
-        !request.peer && (held->winner.partners.empty() || node->lookup) && !staged->physical &&
+        !request.peer && (held->winner.partners.empty() || node->lookup) &&
         node->revocations && !needsLocalSize(db), "process requires a settled database selection");
     // CONTROL installs the selected image. No callback in this view
     // may attach a second stream or bind a writer on the wrong loop.
     image.attachOwner = {};
     image.writerCurrent = [] { return false; };
-    image.recordCursor = {};
   }
   {
     KJ_DEFER(attachment->preparing = false);
@@ -1752,7 +1645,6 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     OwnerBase base{*cut, staged};
     co_await files(std::move(base));
     KJ_REQUIRE(admitted(), "owner expired while preparing the journal");
-    co_await privateImage.persist(node->peers.bucket());
   }
   std::shared_ptr<ProcessPin> pin;
   KJ_DEFER(if (pin && !pin->served->load()) {
@@ -1768,8 +1660,6 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
       // An unsuccessful replay has no writer and leaves the verified
       // size intact. Invalidate before installing any numbered writer.
       held->writers.at({db.object.objectId, 0})->cold.erase(db.number);
-    } else if (auto active = route.lock()) {
-      pin->cold = std::move(active->cold);
     }
     pin->slot = request.slot;
     pin->current = [heldSlot] { return heldSlot(true); };

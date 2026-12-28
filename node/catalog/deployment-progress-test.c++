@@ -452,6 +452,29 @@ void gapDuringOutage() {
       held->verified.size() == 2, "contrary evidence did not end ownership");
 }
 
+// The periodic check has no evidence against a read that is running. That
+// read keeps its ticket. An entry in the same delivery still replaces it.
+void checkDuringRead() {
+  for (bool named : {false, true}) {
+    FakeCatalog node({{A, 1}});
+    check(node.install("a", node.stage("a", 1)) && node.install("b", node.stage("b", 1)), "install before the check");
+    auto running = node.apply(node.batchVersion(), change(A, 2, "a", 2)).value().at(0);
+    auto next = node.stage("a", 2);
+    check(node.track(running, next->manifest), "refresh did not start");
+    auto periodic = named ? change(A, 3, "a", 3) : Changes{};
+    periodic.recheckLoaded = periodic.routine = true;
+    auto reads = node.apply(node.batchVersion(), periodic, {}, [](const Changes&) { return true; }).value();
+    check(reads.size() == (named ? 2u : 1u) && node.pending(running) != named, "wrong reads after the check");
+    check(node.finish(running, next) != named,
+        named ? "installed a revision below the named one" : "the check discarded a running read");
+    for (auto& read : reads) {
+      auto view = node.stage(read.tenant, read.tenant == "a" ? 3 : 1);
+      check(node.track(read, view->manifest) && node.finish(read, view), "the check's own read failed");
+    }
+    check(report(node).took({A, named ? 3u : 2u}, "a"), "the check left the deployment unconfirmed");
+  }
+}
+
 void overlappingGaps() {
   FakeCatalog node;
   check(node.deliver(node.begin("a"), 1), "warm for first gap");
@@ -881,6 +904,7 @@ int main() {
     reverify();
     independentLoads();
     gapDuringOutage();
+    checkDuringRead();
     overlappingGaps();
     stalledGap();
     transfer();

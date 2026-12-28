@@ -804,11 +804,19 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
   KJ_REQUIRE(!polling, "overlapping change polls");
   polling = true;
   KJ_DEFER(polling = false);
+  reached = {};
 
   auto window = known;
-  auto round = co_await follow(store, cursor, maxEntries, discover, window, lastWriter, outstanding,
-      [this](const Change* change) { invalidate(change); });
+  Round round;
+  try {
+    round = co_await follow(store, cursor, maxEntries, discover, window, lastWriter, outstanding,
+        [this](const Change* change) { invalidate(change); });
+  } catch (...) {
+    reached.missed = true;  // an entry that cannot be read, not a request that failed
+    throw;
+  }
   if (round.listFailed) {
+    reached.ended = true;  // a failed page discards the whole walk
     // Never commit a partial walk or use it to retire a writer. An
     // independent timer can still reconcile the existing residents.
     if (recheck) {
@@ -822,6 +830,9 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
   auto& batch = round.changes;
   auto& gaps = round.gaps;
   auto& failure = round.failure;
+  // Without a result the walk continues in the next poll.
+  reached.ended = batch.observedHeads.has_value();
+  reached.missed = !gaps.empty();
   std::set<std::string> ready;
   if (batch.observedHeads && recheckPending) {
     // Two complete discoveries without a writer are enough to forget
@@ -907,6 +918,11 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
     std::erase_if(outstanding, [](auto& item) { return item.second.recheckLoaded; });
     recheckPending = recheckHasDiscovery = false;
   }
+  reached.complete = reached.ended && !failure && gaps.empty() && outstanding.empty() && !recheckPending &&
+      std::ranges::all_of(known.heads, [this](const auto& head) {
+    auto it = cursor.find(head.first);
+    return it != cursor.end() && it->second >= head.second;
+  });
   if (failure) std::rethrow_exception(failure);
 }
 

@@ -58,7 +58,10 @@ public:
   FacetTree(Objects& objects, Object object, Term term, const state::Bucket& bucket,
       ShardOpenings& holder, ObjectSize& sizes, FacetHooks hooks)
       : objects(objects), object(std::move(object)), term(term), holder(holder), sizes(sizes),
-        hooks(std::move(hooks)), registry(objects, this->object, bucket, [this] { return live(); }),
+        hooks(std::move(hooks)), registry(objects, this->object, bucket, [this] { return live(); },
+            [this]() -> kj::Promise<void> {
+              KJ_REQUIRE(co_await this->hooks.latest(this->term), "facet owner superseded before a new name");
+            }),
         body(state::formatOnlyBody(bucket.format)) {
     this->hooks.requireComplete();
     KJ_REQUIRE(live());
@@ -71,8 +74,12 @@ public:
 
   FacetRef root() const { return handles.at(0); }
 
-  bool current(const FacetRef& handle) const {
-    if (!handle || !live()) return false;
+  bool current(const FacetRef& handle) const { return live() && attached(handle); }
+
+  // Whether the handle is still in this opening's tree, whatever the lease
+  // says. Enough for its writer's messages, not to change the registry.
+  bool attached(const FacetRef& handle) const {
+    if (!handle || !holder.owns({object, 0}, term)) return false;
     auto it = handles.find(handle->local);
     if (it == handles.end() || it->second != handle) return false;
     while (it->first) {
@@ -272,6 +279,8 @@ private:
     auto selected = parent->database;
     if (name) {
       FacetName wanted{selected.number, *name};
+      // A name that an earlier owner sent can land after the first read.
+      registry.refresh();
       auto found = co_await registry.resolve(wanted, FacetAccess::LOOKUP);
       check();
       if (!found) {
@@ -362,6 +371,7 @@ private:
       co_await hooks.settle(db);
       check();
       sizes.deleted(db, true, true);
+      registry.deleted(db);
       batch->remaining.pop_back();
     }
   }

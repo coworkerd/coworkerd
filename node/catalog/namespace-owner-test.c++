@@ -177,6 +177,101 @@ void cold(kj::WaitScope& wait) {
   check(error(f.dispatch.resolve(id).wait(wait), LookupError::NOT_FOUND), "deleting tenant");
 }
 
+// A node without a shard of the namespace sends requests to its owner. It
+// reads the registration once. Afterwards only the manifest in memory, a
+// deletion or a lost notice changes the answer, and no lookup waits for the
+// store while it does not answer.
+void kept(kj::WaitScope& wait) {
+  Fixture f;
+  auto& d = f.dispatch;
+  owner(d.resolve(id).wait(wait));
+  auto reads = [&] { return f.reader.records.calls + f.reader.marks.calls; };
+  auto before = reads();
+  f.reader.unavailable = f.reader.markUnavailable = true;
+  auto again = d.resolve(id);
+  check(again.poll(wait), "a kept registration waited");
+  check(owner(again.wait(wait)).registration == *f.reader.record && reads() == before, "a kept registration read the store");
+  // The binding is never kept: a rename and a deletion in the manifest count at once, without the store.
+  f.catalog.current = view("Next", 2);
+  check(owner(d.resolve(id).wait(wait)).classOrDatabase == "Next" && reads() == before, "kept a binding");
+  auto deleting = view("Next", 3);
+  deleting->manifest.workers.at("work").namespaces.at("Next").status = "deleting";
+  f.catalog.current = deleting;
+  check(error(d.resolve(id).wait(wait), LookupError::NOT_FOUND) && reads() == before, "used a namespace that is being deleted");
+  // What the manifest no longer lists is not kept either.
+  check(error(d.resolve(id).wait(wait), LookupError::STORAGE_UNAVAILABLE), "kept an unlisted registration");
+  f.reader.unavailable = f.reader.markUnavailable = false;
+  f.catalog.current = view("Next", 4);
+
+  // The check of an owner or a partner never uses it.
+  owner(d.resolve(id).wait(wait));
+  before = reads();
+  owner(namespaceOwner(d.checkedReader(), f.catalog, id).wait(wait));
+  check(reads() > before, "an ownership check used the kept registration");
+
+  // A lost notice may have named a deletion.
+  owner(d.resolve(id).wait(wait));
+  f.reader.marked = true;
+  before = reads();
+  owner(d.resolve(id).wait(wait));
+  check(reads() == before, "read before the notice was lost");
+  f.revoked.watch(id);
+  d.forgetKept();
+  check(std::holds_alternative<NamespaceDeleted>(d.resolve(id).wait(wait)) && reads() > before,
+      "a lost notice left a deleted namespace usable");
+
+  // A notice ends it in the same turn, also under a lookup that has begun, and it does not come back.
+  Fixture g;
+  owner(g.dispatch.resolve(id).wait(wait));
+  g.catalog.loads.pauseAt = g.catalog.loads.calls + 1;
+  auto pending = g.dispatch.resolve(id);
+  check(!pending.poll(wait), "pause a lookup of a kept registration");
+  g.reader.marked = true;
+  g.dispatch.noticeDeletion(id);
+  g.catalog.loads.resume();
+  check(std::holds_alternative<NamespaceDeleted>(pending.wait(wait)) &&
+      std::holds_alternative<NamespaceDeleted>(g.dispatch.resolve(id).wait(wait)), "a deleted namespace came back");
+  g.observation = nullptr;
+  check(std::holds_alternative<NamespaceDeleted>(g.dispatch.resolve(id).wait(wait)), "forgot the deletion with its watcher");
+
+  // It outlives the shards of this node.
+  Fixture h;
+  owner(adopt(h.dispatch, shard, term, yes).wait(wait));
+  h.dispatch.release(shard, term);
+  check(!h.catalog.pins, "a kept registration pinned the tenant");
+  h.reader.unavailable = true;
+  owner(h.dispatch.resolve(id).wait(wait));
+}
+
+// The table has a limit, and the one that was used least recently goes first.
+void keptLimit(kj::WaitScope& wait) {
+  struct Any final: state::NamespaceReader {
+    unsigned calls = 0;
+    kj::Promise<std::optional<Registration>> registration(std::string key) override {
+      ++calls;
+      co_return Registration{key, "blue", Registration::CLASS, 1024, 10};
+    }
+    kj::Promise<bool> deleted(std::string) override { co_return false; }
+  } reader;
+  Catalog catalog;
+  data::NamespaceRevocations revoked;
+  NamespaceDispatch d(reader, catalog, revoked);
+  auto name = [](unsigned i) {
+    auto digits = std::to_string(i);
+    return std::string(64 - digits.size(), '0') + digits;
+  };
+  auto use = [&](unsigned i) {
+    catalog.current = view("Count", 1, name(i));
+    auto before = reader.calls;
+    owner(d.resolve(name(i)).wait(wait));
+    return reader.calls != before;
+  };
+  constexpr unsigned LIMIT = 16384;
+  for (unsigned i = 0; i < LIMIT; ++i) check(use(i), "never read");
+  check(!use(0) && !use(LIMIT - 1), "evicted below the limit");
+  check(use(LIMIT) && !use(0) && use(1), "did not evict the least recently used");
+}
+
 void malformed(kj::WaitScope& wait) {
   for (auto bad : {Registration{other, "blue", Registration::CLASS, 1024, 10},
                    Registration{id, "../", Registration::CLASS, 1024, 10},
@@ -237,6 +332,7 @@ void unavailable(kj::WaitScope& wait) {
     f.catalog.failure.reset();
     check(data::resolveAlarmTenant(f.dispatch, id).wait(wait) == "blue", "retry discovery");
   }
+  f.dispatch.forgetKept();
   f.reader.record.reset();
   check(error(f.dispatch.resolve(id).wait(wait), LookupError::NOT_FOUND), "cold miss is unresolved");
   f.reader.marked = true;
@@ -1156,6 +1252,8 @@ int main() {
   using namespace coworkerd::catalog;
   try {
     cold(wait);
+    kept(wait);
+    keptLimit(wait);
     malformed(wait);
     unavailable(wait);
     admissions(wait);

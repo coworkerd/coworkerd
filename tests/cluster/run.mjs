@@ -11,6 +11,7 @@ import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAd
   threadedAlarmRetry, threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { bucketCensus } from './bucket-census.mjs';
+import projectSeconds from './project-seconds.mjs';
 import { addFaultCases } from './faults/register.mjs';
 import { firstSmokeOptions, runFirstSmoke } from './faults/first-smoke.mjs';
 import { partitionOptions, runPartition } from './faults/partition.mjs';
@@ -100,6 +101,19 @@ async function checkNativeDurableEvents(cluster, kind, minimum, test) {
   console.log(`Verified ${receipts.length} prepared native ${kind} events.`);
 }
 
+// Give whole projects to shards, the longest first, each to the shard with the least so far. Returns the shard of
+// each project, numbered from 1 by the first project in each.
+export function divideProjects(seconds, count) {
+  const shards = Array.from({ length: count }, () => ({ load: 0 }));
+  const assigned = [];
+  for (const i of [...seconds.keys()].sort((a, b) => seconds[b] - seconds[a])) {
+    assigned[i] = shards.reduce((least, shard) => shard.load < least.load ? shard : least);
+    assigned[i].load += seconds[i];
+  }
+  const order = [...new Set(assigned)];
+  return assigned.map(shard => order.indexOf(shard) + 1);
+}
+
 export async function runSuite(selected, kernel, signal, options, freshAfterFailure = false, census) {
   let failed = 0;
   let next = 0;
@@ -132,6 +146,7 @@ export async function runSuite(selected, kernel, signal, options, freshAfterFail
       if (census) {
         await cluster.compose(['stop', '--timeout', '5', ...cluster.nodes, 'apiserver']);
         census.record(JSON.parse(await cluster.census('finish')), selected.slice(first, next).map(([name]) => name));
+        cluster.bucketRead = true;
       }
     } catch (error) {
       await cluster.diagnostics('suite', error);
@@ -896,15 +911,10 @@ export async function main(args, executeSuite = runSuite) {
     const index = Number(match[1]);
     const count = Number(match[2]);
     if (index > count || count > suites.length) return invalid();
-    // Assign whole projects in registration order. One unit is about 55 s including
-    // setup and cleanup. In CI run 50623399137 rolling first calls took 170 s
-    // and the alarm fence 120 s. Allow two units for five partner restarts.
-    const loads = Array(count).fill(0);
-    suites = suites.filter(({ weight = 1 }) => {
-      const shardIndex = loads.indexOf(Math.min(...loads));
-      loads[shardIndex] += weight;
-      return shardIndex === index - 1;
-    });
+    // A project without a measurement counts 55 s for each unit of its weight.
+    const shards = divideProjects(suites.map(({ selected: [[name]], weight = 1 }) =>
+      projectSeconds[name] ?? 55 * weight), count);
+    suites = suites.filter((_, i) => shards[i] === index);
   } else if (args.length === 2 && !list && names.includes(selection)) {
     const suite = suites.find(({ selected }) => selected.some(([name]) => name === selection));
     suites = [{ ...suite, selected: suite.selected.filter(([name]) => name === selection) }];

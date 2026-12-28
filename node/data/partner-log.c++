@@ -277,7 +277,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   UploadSlots recoveryUploads{limits.recoveryUploads}, finishUploads{limits.finishUploads};
   std::optional<kj::ForkedPromise<void>> scanning;
   Queue queue;
-  uint64_t queuedUploads = 0, slotHandoffs = 0;
+  uint64_t queuedUploads = 0, slotHandoffs = 0, termOver = 0;
   using Checks = std::list<kj::ForkedPromise<void>>;
   Checks checking;
   struct Window;
@@ -683,8 +683,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     auto key = identify(p);
     if (!validTerm(key.term) || !placed(key.database, key.shard)) return invalid;
     auto shard = key.scope();
-    if (closing.contains(fence(shard, key.term)) || io.fenced(shard, key.term))
+    if (closing.contains(fence(shard, key.term)) || io.fenced(shard, key.term)) {
+      ++termOver;
       return PartnerReply{PartnerReply::TERM_OVER, {}};
+    }
 
     if (io.diskFull()) {
       relievePressure();
@@ -1459,6 +1461,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     auto& pos = entry.durable;
     auto& ns = pos.database.object.namespaceId;
     KJ_REQUIRE(validId(ns), "invalid namespace");
+    // Nothing is left to upload here, so nobody asked about the namespace this time.
+    if (!entry.firstRetained && !scoped && !stopping && !force &&
+        io.namespaceState(ns).status == PartnerNamespace::UNVERIFIED) co_return;
     auto state = checkedNamespace(ns);
     if (state.status != PartnerNamespace::REGISTERED) {
       // A page of deleted rows must not consume the upload window.
@@ -1973,7 +1978,7 @@ PartnerLog::~PartnerLog() = default;
 PartnerActivity PartnerLog::activity() const {
   return {state->streams.size(), state->closing.size(), state->settlementVisits,
       state->retained.count, state->retained.bytes, state->unfinished.size(),
-      state->queuedUploads, state->slotHandoffs};
+      state->queuedUploads, state->slotHandoffs, state->termOver};
 }
 
 kj::Promise<PartnerReply> PartnerLog::append(Append part, uint64_t nowMs, PartnerAttempt* attempt) {

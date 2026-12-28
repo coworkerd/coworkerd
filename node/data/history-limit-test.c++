@@ -88,8 +88,6 @@ struct History final: OpenStore, LocalDatabase {
   void rememberCut(File file) override { intent = file; }
   void acknowledgeCut(File file) override { KJ_REQUIRE(intent == file && creates); answered = file; }
   std::optional<File> answeredCut() const override { return answered; }
-  std::optional<LocalCheckpoint> recorded() override { return {}; }
-  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition) override { KJ_UNREACHABLE; }
   void reset() override { image.clear(); }
   void stagePage(uint32_t n, std::string_view bytes) override {
     KJ_REQUIRE(n == reads && image.size() == (n - 1) * width);

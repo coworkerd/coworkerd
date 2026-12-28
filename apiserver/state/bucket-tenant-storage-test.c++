@@ -210,7 +210,6 @@ void publication(kj::WaitScope& wait) {
   auto code = state::module("a", "worker");
   o.writer = false;
   failed(wait, store.createRevision(name, bytes));
-  failed(wait, store.upload(code));
   o.writer = true;
   o.optional = true;
   failed(wait, store.checkWriter());

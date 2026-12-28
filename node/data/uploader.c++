@@ -1817,6 +1817,12 @@ void Uploader::firstOpen(std::span<const ListedObject> logs, const ReadPlan& pla
   checkSmallLogs();
 }
 
+void Uploader::reopened() {
+  auto& s = *state;
+  s.retryImageAt = 0;
+  s.mergeFirst = s.failedCopy(false);
+}
+
 uint64_t Uploader::smallLogs() const { return state->smallLogs; }
 bool Uploader::takeOpeningRetry() { return std::exchange(state->retryOpening, false); }
 

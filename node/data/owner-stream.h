@@ -84,10 +84,6 @@ public:
   }
   bool accepting() const { return !stopped; }
   uint64_t checksumAt(uint64_t through) const { return registered.checksumAt(through); }
-  bool checkpointable(uint64_t through, uint64_t checksum) const {
-    return accepting() && !history.writesPending() && history.current().through == through &&
-        registered.matches(through, checksum);
-  }
 
   OwnerMaintenance& startMaintenance(kj::Timer& timer, OwnerMaintenance::Report report) {
     return maintenance.start(timer, std::move(report));

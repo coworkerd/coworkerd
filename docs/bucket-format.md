@@ -5,7 +5,7 @@ object holds, and the rules for reading and writing them. Object data (everythin
 [durable-data-format.md](durable-data-format.md). The two documents together are the format of 0.7: a name or a
 field that is not in them is not part of the format.
 
-Status: the format of 0.7.2 to 0.7.4. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
+Status: the format of 0.7.2 to 0.7.10. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
 `definitions/`, `packages/` and `modules/`); a 0.6 bucket is not read and not converted.
 
 ## 1. Scope
@@ -383,6 +383,7 @@ refusal with a correctly configured read budget.
    minimum sweep age and a fresh check that the exact namespace has no registration may it remove
    that key or abort that key and upload id. Uncertain evidence defers the operation. Subsequent
    sweeps catch late initiations and completions even after the final purge in section 9.
+   No release up to 0.7.10 starts this sweep ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)).
    Once the registration is gone this scan works without a tenant manifest or a namespace mark.
 
 ## 6. Writing
@@ -392,12 +393,12 @@ refusal with a correctly configured read budget.
 The control plane reads the tenant when a request needs it; it keeps no copy of all tenants. A change is one new
 manifest revision:
 
-1. Before: upload the code and the version definitions the revision refers to; create the registrations of new
-   namespaces (created once). Confirm that every hash the revision refers to exists below this tenant's own
-   directory; an object that the revision the change is computed from does not refer to, and that is older than
-   half the sweep's age by the store's clock, is uploaded again first, and a registration the writer created
-   that long ago is left alone and another one is created. Repeat preparation if half that age elapses before
-   the first create request. A new namespace id belongs to one proposed revision. Read the base before
+1. Before: list this tenant's content and upload the definitions, directories, modules and files of the new
+   versions that are missing or have another length. What the revision the change is computed from refers to
+   is there: nothing deletes content objects (see below), so it is not read again. Create the registrations
+   of new namespaces (created once). A registration the writer created longer than half the sweep's age ago by
+   the store's clock is left alone and another one is created. Repeat preparation if half that age elapses
+   before the first create request. A new namespace id belongs to one proposed revision. Read the base before
    registering it and allocate a new id if a different base requires a new introduction.
 2. Commit: create revision "last plus one" only if absent. The create of the next revision commits the
    entire change. Each computation carries the writer's value of section 7.1 and a fresh random 128-bit
@@ -418,9 +419,8 @@ manifest revision:
    change nor proceeds to step 3. With at most one successor, a successful create or matching bytes confirm
    the change. Only in that retained range do different bytes prove another writer won. On a proven conflict
    the writer reads the latest revision and computes again.
-3. After: look again for every object and registration that the revision the change was computed from does not
-   refer to. An object that is missing is uploaded again. Require a matching live registration for each new
-   namespace. A missing, mismatched or marked registration fails the request. In a corrective revision,
+3. After: look again for every registration that the revision the change was computed from does not refer to.
+   Require a matching live registration for each new namespace. A missing, mismatched or marked registration fails the request. In a corrective revision,
    remove only the mapping that still names that id. Recheck the id and deletion state on every attempt.
    If deletion is underway, the writer can report failure immediately and leaves the entry to section 9.
    Only step 5 there releases the name and quota after the purge. An uncertain read cannot prove absence
@@ -728,9 +728,9 @@ Do not install the missing Worker in the manifest. Refuse an incomplete
 lock table, a conflicting label or an unavailable required secret before
 dispatch.
 
-For a locked Worker the node needs the definition, the package directory
-and the modules before dispatch. Asset bytes are fetched at their first
-request, as for any other Worker ([cluster state §6](cluster-state.md#6-code-distribution)).
+For a locked Worker the node needs the definition and the package directory
+before dispatch. Modules are fetched when an isolate loads them and asset
+bytes at their first request, as for any other Worker ([cluster state §6](cluster-state.md#6-code-distribution)).
 
 For a locked Worker missing from the receiving manifest, use the receiving
 tenant's CPU and memory limits, falling back to the node for each unset
@@ -764,8 +764,13 @@ Only the internal tool changes the system tenant's manifest.
 - Finding the tenant of a request: the request's hostname is first put into the form of section 4 (lowercase,
   without a port or a trailing dot), and one that does not fit has no owner. On the default hostname the first
   path segment is the tenant id; on any other hostname the claim decides (section 5). Then the node reads that
-  tenant's manifest, definitions and code. The result is cached; so is "not found", with an expiry. The cache is
-  bounded.
+  tenant's manifest, definitions and code. The result is cached; so is "not found". The cache is
+  bounded. A cached "not found" ends when a change-list entry names the hostname or the tenant,
+  or when an entry was lost. A use of one that is older than a second starts one lookup beside the
+  request, which does not wait for it. This covers a writer that stopped before its entry.
+- A verified namespace registration (section 5) is kept as well, also on a node without a shard of the
+  namespace. It ends with the entry that names the deletion, when the tenant's manifest no longer lists
+  the namespace, and when an entry was lost. At every use the current manifest decides about the binding.
 - Pin a tenant in the cache while the node owns any of its shards.
   For a live class namespace, treat the class as paused unless the
   Worker's active version has code and declares the class. An assets-only
@@ -999,7 +1004,8 @@ Deleting a class, a database or a tenant uses one flow:
    exact lookup before removing the mark. Even a successful registration
    delete needs this lookup. If it finds the registration or the answer
    is uncertain, keep the mark. After a restart between the deletes, the
-   same exact check applies.
+   same exact check applies. No release up to 0.7.10 starts this step, so both
+   records stay ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)).
 
 Restoring a database to a point in time writes into a new namespace. Never
 derive a namespace id from the requested destination name. The control plane
@@ -1199,7 +1205,8 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
   capabilities holds the same exclusion from a fresh marker and feature check through publication
   of its membership. An earlier startup check cannot authorize admission. Refuse either operation
   without this guarantee.
-- For the first write of a new field, one checking round means one configured marker check interval.
+- For the first write of a new field, one checking round means 15 s plus one configured marker check interval.
+  A node that creates a term may go by a check of its own that is up to 15 s old.
   The writer starts its own timer only after it verifies the marker and finishes reading
   every feature page, including the exact registration in this bucket. It waits strictly
   longer than that interval on the same monotonic clock. A different writer cannot use
@@ -1216,7 +1223,7 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
-Both objects are JSON. Coworkerd 0.7.2 to 0.7.4 use **format 2** for the shared marker
+Both objects are JSON. Coworkerd 0.7.2 to 0.7.10 use **format 2** for the shared marker
 and every record carrying a format. Versions 0.7.0 and 0.7.1 require format 1.
 Each refuses the other's bucket. Start with a fresh bucket and fresh node
 directories. A node refuses a directory whose `cluster-id` differs from the

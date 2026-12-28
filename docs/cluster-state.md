@@ -252,14 +252,24 @@ Resolving versions lazily, the first time each Worker is called, would not work:
 
 **Object storage** keeps each tenant’s code under `tenants/<tenant id>/`. The full keys are `tenants/<tenant id>/definitions/<definitionHash>` for definitions, `tenants/<tenant id>/packages/<hash>` for package directories and `tenants/<tenant id>/modules/<hash>` for modules and static assets. A reader uses the tenant and hash to fetch an object directly. In 0.7.0 the sweep reports old content that the latest revision no longer references and leaves it in the bucket.
 
-**The node's cache** lives in `storage.cacheDirectory` (by default `cache/` in the stack directory):
+**What a node holds of a tenant it serves:** in memory the manifest, and of the active versions the definitions and the package directories, each checked against its hash. No code module and no static file is among them.
 
-1. Only verified content enters it: a fetched object is written to a temporary file, checked against its hash and renamed. **Unverified bytes are never executed**; the bytes handed to workerd are checked again.
-2. The cache bounds its contents and evicts least recently used entries. Bucket reads always use the selected tenant’s keys.
-3. A miss is fetched once however many requests wait for it; each waiter is bounded by its call's deadline, and the fetch goes on for later requests.
-4. After a deployment takes effect, the node prefetches the code of the versions it serves that it does not have, retrying with a backoff, so it is usually ready before the first call. Asset bytes are fetched on their first request.
-5. A failed fetch, a missing object or a wrong hash refuses the call before it executes (`VERSION_UNAVAILABLE`, or `ASSET_UNAVAILABLE` for an asset); content already cached keeps serving.
-6. At startup the cache checks every file it holds and drops bad ones.
+1. The first request for a tenant loads this set. Until it is complete the request waits.
+2. A name is the hash of its bytes, so nothing that was checked is ever read again: the periodic check of a loaded tenant reads its manifest and its hostname claims, and nothing else while the manifest is the same. After an edit the node reads what the edit brought and takes the rest from memory.
+3. The versions that an edit replaces stay until the next edit: for some seconds other nodes send calls that are locked to them. For an older version the node fetches the definition and the directory with the call.
+4. A tenant in service keeps what it has, whatever becomes of the bucket's copy. An edit whose new content is missing or damaged is not installed, and the earlier revision goes on.
+
+**Code modules and static files** are on the local disk, in `storage.cacheDirectory` (by default `cache/` in the stack directory), as `files/<tenant id>.<hash>`. The node looks a file up by this name and fetches it when it is not there.
+
+1. Code is read when an isolate loads the version, and only then: at the load check before a version's first call in a process. If it cannot be had, the call is refused before it executes, and the next candidate is tried. When an edit activates a package, its code is fetched before the edit is installed.
+2. A static file is read when it is requested. If it cannot be fetched, that request ends with `ASSET_UNAVAILABLE`, and nothing else.
+3. The cache has one bound for the whole node, `storage.cacheMaxBytes` (5 GiB), counted in blocks of 4 KiB and with the space of the directory. When a new file would pass it, the least recently used files go, down to nine tenths. Nothing expires, and the files of a deleted tenant stay until their space is needed. The node keeps no list of the files.
+4. A file is fetched once however many requests wait for it. Each request waits until its own deadline, and the download goes on for later requests. At most 32 downloads run at once.
+5. Every file is checked against its hash when it comes from the bucket, and code again at every read. A static file from the disk is not hashed again, only its length is checked: bytes that something else changes in this directory without a change of the length are served. A copy that is missing or fails its check is fetched again.
+6. A file that cannot be kept -- the disk is full or read-only, or the file is larger than the bound -- is fetched each time and still used.
+7. The cache outlives the process. A bucket path always names the tenant, and one tenant's request never reads another tenant's copy.
+
+One thread does all of this, so that no event loop waits for a disk. `bundles.files` of the node's state counts the bytes, hits, misses, downloads and evictions.
 
 When object storage is down, the deployment state a node has and its cached versions run as usual, uncached ones are refused explicitly, and a desired-state change whose storage request cannot be sent fails with `503 STORAGE_UNAVAILABLE`. Failure after a write was sent does not prove that nothing changed: uploads, activations and route changes answer `503 DEPLOYMENT_OUTCOME_UNKNOWN` when their manifest or publication outcome cannot be confirmed.
 
@@ -387,7 +397,17 @@ owner releases it or drops out of membership, the first surviving successor in t
 starts takeover even when no request is waiting. An unreachable peer can still have a live
 lease. Loss of a connection alone never authorizes another owner.
 
-A node checks the bucket identity, live namespace, local membership lease and latest term.
+A node that does not hold the shard sends the request to its owner and names the term it
+expects there. It keeps the owner that took its last request for a shard and sends the next
+one there without a look at the store. The owner decides. It runs a request only while it
+holds the shard and refuses it before anything ran, and then the sender looks in the store
+once more. A kept owner goes when it answers that it does not hold the shard, when it cannot
+be reached, when the sender's member table no longer lists it as active under the same
+epoch, when the sender takes the shard itself or loses its own registration, and when the
+table of 65,536 owners is full and it was used least recently. Only the first request of a
+node for a shard, or the one after such an event, reads the store.
+
+To look up an owner or take a shard, a node checks the bucket identity, live namespace, local membership lease and latest term.
 For a new proposal it checks the ordered membership and epochs again when sending the
 conditional create. The winning term fixes the owner, its membership epoch, the partners
 and the number of confirmations required. A lost reply requires reading back that proposal.
@@ -416,11 +436,10 @@ draining without an end mark, requests get `503 DO_SHARD_WAITING`.
 If membership changes before a successor sends its create after a release,
 it may select again up to twice. During a local change of partners, new
 requests wait up to five seconds for the new term before dispatch. An
-unfinished change returns `503 DO_SHARD_WAITING`. A forward matching the
-held term on arrival can cross that wait only if the same node epoch
-and the same open databases continue. A forward arriving with an obsolete
-epoch gets `409 DO_SHARD_EPOCH_MISMATCH`. Neither wait repeats a dispatched
-request.
+unfinished change returns `503 DO_SHARD_WAITING`. A change of partners under the
+same node epoch keeps the databases open. A forward may name any term since they were
+opened. One that names an earlier or a later term gets `409 DO_SHARD_EPOCH_MISMATCH`.
+Neither wait repeats a dispatched request.
 
 For `taken`, use the partners and confirmation count from that term. Joining or
 leaving the live member list does not change that term's confirmation count.
@@ -431,7 +450,9 @@ leaving the live member list does not change that term's confirmation count.
 - With P partners, Q confirmations and R permanently retired partners, the successor needs
   `min(P − Q + 1, P − R)` distinct answers from partners without a retirement record. With two partners
   and one confirmation it needs both answers. Either partner could hold the only copy of
-  the acknowledged write besides the owner.
+  the acknowledged write besides the owner. Once it has enough answers it waits for the other
+  partners for up to `durableObjects.confirmTimeoutMs` more: one that lost its power right after an
+  answer can lack a write that a slower one still has.
 - A term with no partners has only its owner. Preserve the original directory and bring
   that holder back to settle and release the term. A timeout or a stopped process cannot
   replace a permanent retirement record. Retirement can discard the only surviving copy.
@@ -491,10 +512,11 @@ The durable child negotiates its WAL protocol revision on startup. Requests and
 replies identify the exact open and commit. Before commit, the node checks authority,
 size and the ability to encode the whole commit in a single conditional small-log
 request. A transaction refused at admission leaves no commit. After admission,
-the owner tracks the contiguous prefix flushed to its local log. Partners flush to
-disk before acknowledging. The owner confirms only with a live lease, the local
-flush and either the required partner answers or verified bucket coverage. With
-zero partners the local flush suffices under the same registration and lease checks.
+the owner tracks the contiguous prefix in its local log. Partners acknowledge a record
+that is in a file, and the disk follows behind
+([what a loss of power can take](durable-data-format.md#41-the-path-of-a-commit)). The owner confirms only with a live lease, its own
+record and either the required partner answers or verified bucket coverage. With
+zero partners it flushes the record to its disk first.
 
 **A timeout can leave the outcome unknown.** An acknowledgement can arrive after the
 caller stopped waiting. A retry can otherwise charge a customer twice. Store an operation
@@ -513,8 +535,8 @@ log to hide a checksum failure could return the wrong state.
 
 On first access the owner establishes the history it can recover. It confirms a cut
 marking the first commit of its term before serving that database. Late files from a
-previous term cannot extend the selected prefix past that boundary. A local image can
-be reused only at a verified position. Plan for a cold open after a node restart even when the database files
+previous term cannot extend the selected prefix past that boundary. An object that
+was closed while idle opens its local file again. Plan for a cold open after a node restart even when the database files
 remain on disk ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
 Keep all owner and partner logs until the node settles their obligations.
 
@@ -563,7 +585,7 @@ input. The node remembers up to 256 such file names across reopens. The
 skipped files still count for replay. Closing an owner stops the merge
 before the next input and discards the unfinished output.
 
-**0.7.3 and 0.7.4 remove no replaced file.** By default the owner neither checks nor logs which files it could remove
+**0.7.3 to 0.7.10 remove no replaced file.** By default the owner neither checks nor logs which files it could remove
 ([#1022](https://github.com/coworkerd/coworkerd/pull/1022)). After an open and after a publication it still
 lists the directory and plans the replay again. Allow space for the inputs, the merged logs and the snapshots
 ([#987](https://github.com/coworkerd/coworkerd/issues/987)). Tests that need records of the candidates set

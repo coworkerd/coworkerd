@@ -2,6 +2,7 @@
 
 #include "owner-stream.h"
 #include "replay-job.h"
+#include "wal-tip.h"
 
 #include <algorithm>
 #include <map>
@@ -68,17 +69,15 @@ struct NodeImage {
   // The frame validator supplies the physical tip after confirmation.
   // A checkpoint request must match it before recycling the WAL.
   std::shared_ptr<WalDelivery> delivered = std::make_shared<WalDelivery>();
-  std::function<kj::Promise<void>(WalCursor)> recordCursor = {};
-  std::function<uint64_t(uint64_t)> checksumAt = {};
+  // An idle object opens its own file again. SQLite closed it here and
+  // nothing has touched it since, so it ends where this owner's log does.
+  struct LocalEnd {
+    uint64_t through;
+    uint32_t pageSize, pageCount;
+    std::optional<WalTip> wal;
+  };
+  std::optional<LocalEnd> local = {};
 };
-
-struct CheckpointBinding {
-  std::weak_ptr<OwnerStream> stream;
-  bool saving = false;
-  std::optional<WalCursor> recorded;
-};
-kj::Promise<void> recordWal(std::shared_ptr<CheckpointBinding>,
-    std::shared_ptr<const WalDelivery>, std::function<bool()>, ReplayJob, RunReplay, WalCursor);
 
 struct WriterDispatch;
 
@@ -97,7 +96,6 @@ struct NodeOpen {
   // Must outlive this slot and resolve the current authenticated
   // registration on each attempt for a term with partners.
   OwnerDelivery::Resolve peer = {};
-  ReopenKernel reopen = {};
   std::shared_ptr<const WriterDispatch> process = {};
 };
 

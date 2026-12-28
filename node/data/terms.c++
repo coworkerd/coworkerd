@@ -416,7 +416,7 @@ PartnerPlan planPartners(const TermRecord& term, const PartnerView& view, const 
   return plan(term, view.members, view.links, view.writesPending, view.membershipLossMs, view.policy, fence);
 }
 
-PartnerGrowth checkPartnerGrowth(TermStore& store, OwnerDrain& owner, const TermRecord& open,
+PartnerGrowth checkPartnerGrowth(const TermStore& store, const OwnerDrain& owner, const TermRecord& open,
     const PartnerView& view) {
   validate(open);
   auto recorded = static_cast<uint32_t>(open.partners.size());
@@ -445,11 +445,9 @@ PartnerGrowth checkPartnerGrowth(TermStore& store, OwnerDrain& owner, const Term
     return result;
   }
 
-  // Do not yield to a confirmation between detecting a valid increase
-  // and fencing the old term. Even an idle shard starts the drain now.
-  fencePartners(store, owner, open, *result.increase);
-  result.state = PartnerGrowth::DRAINING;
-  result.localOnly = false;
+  // The open term goes on until it is the shard's turn. The change itself
+  // stops confirmations, right before it uploads what is left.
+  result.state = PartnerGrowth::READY;
   return result;
 }
 
@@ -506,6 +504,7 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
   Ids pending(old.partners.begin(), old.partners.end());
   Ids peers = pending, lookups = pending;
   auto done = kj::newPromiseAndFulfiller<void>();
+  auto everybody = kj::newPromiseAndFulfiller<void>();
   auto resolve = [&](const std::string& id, bool retired) {
     if (retired) {
       if (id == next.owner.nodeId) result.status = Takeover::SUPERSEDED;
@@ -536,6 +535,7 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
       refresh();
       if (finished()) done.fulfiller->fulfill();
     }
+    if (peers.empty() && everybody.fulfiller->isWaiting()) everybody.fulfiller->fulfill();
   };
   refresh();
   if (finished()) co_return;
@@ -549,7 +549,12 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
   requests.add(partners.finish(old, next, std::move(markDue), answer).then([&] {
     for (auto& id : old.partners) answer(id, false);
   }));
-  co_await kj::joinPromisesFailFast(requests.releaseAsArray()).exclusiveJoin(kj::mv(done.promise));
+  // One that lost its power right after an answer can lack a write that a
+  // slower one still has. So the others get a moment too.
+  co_await kj::joinPromisesFailFast(requests.releaseAsArray()).exclusiveJoin(done.promise.then([&] {
+    if (result.status == Takeover::SUPERSEDED) return kj::Promise<void>(kj::READY_NOW);
+    return everybody.promise.exclusiveJoin(partners.rest());
+  }));
   if (result.status == Takeover::SUPERSEDED) co_return;
   for (auto& id : old.partners) if (pending.contains(id)) result.waitingFor.push_back(id);
 }

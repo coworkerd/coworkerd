@@ -8,26 +8,34 @@ const reader = 'node-3';
 
 // The original owner ranks first again after rejoining. Falling back to
 // rendezvous order must now give a different answer from reading the term.
-export function checkOwnerLookup(root, before, after) {
+// The node that found the owner keeps it, so it reads nothing between `found`
+// and `kept`. After its restart, between `before` and `after`, it has to read.
+export function checkOwnerLookup(root, { found, kept, before, after }) {
   const [first, next] = root.order;
   assert.notEqual(first, next);
-  const current = termName(root, 2);
-  for (const snap of [before, after]) {
+  const winners = new Set();
+  for (const snap of [found, kept, before, after]) {
     assert.equal(snap.traffic.overflow, false);
     const chain = historyOf(readChains(snap.entries), root);
-    assert.equal(chain.length, 2, 'S2: unexpected change of term');
+    assert.ok(chain.length >= 2, 'S2: no successor');
     assert.equal(chain[0].record.nodeId, first, 'S2: wrong first owner');
     assert.equal(chain[0].end?.kind, 'released', 'E1: maintenance must release');
-    assert.equal(chain[1].record.nodeId, next, 'S2: wrong successor');
-    assert.equal(chain[1].end, undefined, 'S3: incumbent must stay current');
+    // The successor can take the original owner back as a partner. That is another term of the same owner.
+    for (const [i, { record, end }] of chain.entries()) if (i > 0) {
+      assert.equal(record.nodeId, next, 'S2: wrong successor');
+      if (end || i + 1 < chain.length) assert.equal(end?.kind, 'continued', 'S3: incumbent must stay current');
+      winners.add(termName(root, i + 1));
+    }
   }
   const events = after.traffic.events.filter(e => e.node === reader);
   for (const event of events) {
     assert.doesNotMatch(event.key, /\/shards\/\d+\/(?:epochs\/|owner$)/, 'legacy epoch lookup');
     assert.ok(['GET', 'LIST', 'HEAD'].includes(event.method), 'non-hosting node wrote ' + event.key);
   }
-  assert.ok(events.some(e => e.start > before.traffic.seq && e.method === 'GET' &&
-    e.key === current && e.status === 200), 'non-hosting node never read the winning term');
+  const reads = events.filter(e => e.method === 'GET' && winners.has(e.key) && e.status === 200);
+  assert.ok(!reads.some(e => e.start > found.traffic.seq && e.start <= kept.traffic.seq),
+    'non-hosting node looked for an owner that it had found');
+  assert.ok(reads.some(e => e.start > before.traffic.seq), 'non-hosting node never read the winning term');
 }
 
 async function run(cluster, barriers) {
@@ -67,6 +75,14 @@ async function run(cluster, barriers) {
   await cluster.refreshUrl(first);
   await agree({ [first]: '2', [next]: '1', [reader]: '1' });
   await call(next, 'incumbent after rejoin');
+  const found = await snapshot();
+  await call(reader, 'kept owner after rejoin');
+  const kept = await snapshot();
+  // Only now, with the original owner back, does a lookup have to tell the two apart.
+  await cluster.compose(['stop', '--timeout', '45', reader], { timeout: 70000 });
+  await cluster.compose(['start', reader]);
+  await cluster.refreshUrl(reader);
+  await agree({ [first]: '2', [next]: '1', [reader]: '2' });
   const before = await snapshot();
   const response = await request(cluster.urls[reader], root.route, { timeout: 20000 });
   barriers.clientResult(barriers.step(reader, 'client', 'lookup after rejoin', 1), response);
@@ -74,7 +90,7 @@ async function run(cluster, barriers) {
   barriers.observe(barriers.step(reader, 'bucket', 'lookup', 1),
     after.traffic.events.filter(e => e.node === reader));
   assert.deepEqual(json(response, 200, 'lookup after rejoin'), { id: root.object, value: root.value });
-  checkOwnerLookup(root, before, after);
+  checkOwnerLookup(root, { found, kept, before, after });
 }
 
 export default {

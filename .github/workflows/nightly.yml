@@ -1,0 +1,81 @@
+name: Nightly
+
+# The checks that are too long for a pull request, on `main`: the routing check under ThreadSanitizer, and the build and
+# the unit tests on macOS. Before a release it is started by hand on the commit of the release. A red night is the
+# first work of the next day (CONTRIBUTING.md).
+on:
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+env:
+  WRANGLER_SEND_METRICS: 'false'
+
+jobs:
+  linux-routing-tsan:
+    name: Ingress routing with ThreadSanitizer (linux-x86_64)
+    if: github.repository == 'coworkerd/coworkerd'
+    runs-on: ubuntu-24.04
+    # It took 15 to 23 minutes at the end of the former unit test job.
+    timeout-minutes: 50
+    env:
+      CC: clang-19
+      CXX: clang++-19
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - &checkout
+        name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &setup-node
+        name: Install Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install Ubuntu build dependencies
+        run: |
+          options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20)
+          sudo apt-get "${options[@]}" update
+          sudo apt-get "${options[@]}" install -y --no-install-recommends \
+            clang-19 llvm-19 libclang-rt-19-dev libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
+      - name: Check ingress routing with ThreadSanitizer
+        run: |
+          # The runtime controls in the script determine whether TSan works on this runner.
+          sudo -n sysctl -w vm.mmap_rnd_bits=28 || true
+          bash scripts/check-routing-tsan.sh build/routing-tsan
+
+  macos-build-and-unit-tests:
+    name: Build and unit tests (macos-arm64)
+    if: github.repository == 'coworkerd/coworkerd'
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      CC: /usr/bin/clang
+      CXX: /usr/bin/clang++
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - *checkout
+      - *setup-node
+      - name: Select OpenSSL on macOS
+        run: |
+          openssl_root="$(brew --prefix openssl@3)"
+          printf 'OPENSSL_ROOT_DIR=%s\n' "$openssl_root" >> "$GITHUB_ENV"
+      - name: Install CLI dependencies
+        run: npm ci --prefix cli --registry=https://registry.npmjs.org
+      - name: Build daemons
+        run: bash scripts/build.sh -DCOWORKERD_TEST_WORKERD= -DCOWORKERD_TEST_JUNIT="$PWD/build/part/unit-1.xml"
+      - name: Run unit and component tests
+        run: |
+          mkdir -p build/part
+          ctest --test-dir build --show-only=json-v1 | jq -r '.tests[].name' > build/part/all-1.txt
+          cmake --build build --target check
+      - name: Require every registered CTest case
+        run: python3 scripts/check-parts.py unit build/part

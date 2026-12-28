@@ -12,6 +12,7 @@
 namespace kj { class LowLevelAsyncIoProvider; }
 
 namespace coworkerd {
+class ControlRounds;
 class DurableShards;
 class DurableLogPort;
 class AlarmSchedule;
@@ -24,6 +25,7 @@ class RestoreGrant;
 class RestoreWorkers;
 class NodeFinishReceiver;
 class NamespaceRevocations;
+class PartnerGrants;
 class LocalPartner;
 struct LocalFinish;
 struct PartnerAuthority;
@@ -66,9 +68,13 @@ struct DataHooks {
   // optional: a standalone log without registered routes cannot call peers.
   PeerLookup lookup = {};
   std::shared_ptr<const RouteInputs> routes = {};
+  // optional: without both, or with durableObjects.partnerGrants off, a
+  // partner verifies every append in full.
+  std::shared_ptr<ControlRounds> rounds = {};
+  std::function<bool()> catalogRunning = {};
 
   void requireComplete() const {
-    KJ_REQUIRE(bool(checkMarker) && lookup && routes, "incomplete writer channel hooks");
+    KJ_REQUIRE(bool(checkMarker) && lookup && routes && rounds && catalogRunning, "incomplete writer channel hooks");
   }
 };
 
@@ -97,6 +103,8 @@ struct NodeControl {
   std::shared_ptr<ShardWaitTracker> waits = {};
   std::shared_ptr<WriterQuotas> quotas = {};
   std::shared_ptr<ServingOpens> serving = {};
+  std::shared_ptr<PartnerGrants> grants = {};  // null: switched off
+  std::shared_ptr<ControlRounds> rounds = {};
   // Survives rotation of the registration and all short-lived grants.
   std::map<std::pair<std::string, uint32_t>, EndDispatch> ending = {};
   // Keep the last partnered PUT per shard across cancellation, OPEN
@@ -108,9 +116,20 @@ struct NodeControl {
   void ended(uint64_t epoch);
   void releaseOpenings();
   kj::Promise<void> selectFacet(std::shared_ptr<const WriterOpening> parent, uint32_t slot,
-      kj::Promise<uint32_t> bind);
+      kj::Promise<void> bind);
   kj::Promise<void> restoreFacets(std::shared_ptr<const WriterOpening> root);
   uint64_t heldTerm(const Shard&) const;
+  uint64_t homeTerm(const Shard&) const;  // the term under which the held shard was opened
+  // The lease holds beyond doubt, and what the node's own rounds read of the
+  // members, its own retirement, the bucket marker and the change notices is
+  // fresh. Then none of it is asked again for each shard (§6.2).
+  bool informed(const Member& local) const;
+  // Returns with that known: from fresh rounds, or from a renewal that began
+  // after this question. One renewal serves the whole node, whoever and
+  // however many ask. Rejects without the marker and the own retirement.
+  // False: a change notice is missing or unreadable, so the caller has to
+  // read the namespace itself.
+  kj::Promise<bool> inform(Member local) const;
   bool reportingLocator(const Shard&, uint64_t, const std::string& name) const;
   std::set<std::string> missingPeers(const Member& local, const MemberTable&) const;
   void fenceOpening(const Shard&, uint64_t through);
