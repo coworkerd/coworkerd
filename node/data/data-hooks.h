@@ -138,8 +138,10 @@ struct NodeControl {
   void stopOwners();
   void stopConfirming(const TermRecord&);
   kj::Promise<DepartureInventory> freezeOwners(Member);
-  // For an upload of a stopping node. `confirms`: a write waits for the answer.
-  kj::Promise<void> authorizeDeparture(const std::shared_ptr<const WriterOpening>&, bool confirms);
+  kj::Promise<void> authorizeDeparture(const std::shared_ptr<const WriterOpening>&);
+  // Whether this node is stopping, drains this writer and knows by itself that
+  // nobody has a later term of the shard. If not, the full question stands.
+  kj::Promise<bool> settles(std::shared_ptr<const WriterOpening>);
 };
 
 void bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, DataHooks);

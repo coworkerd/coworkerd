@@ -752,7 +752,7 @@ void NodeControl::stopConfirming(const TermRecord& term) {
   if (found != openings.end() && found->second->winner == term) found->second->stopOwners();
 }
 
-kj::Promise<void> NodeControl::authorizeDeparture(const std::shared_ptr<const WriterOpening>& opening, bool confirms) {
+kj::Promise<void> NodeControl::authorizeDeparture(const std::shared_ptr<const WriterOpening>& opening) {
   const auto& term = opening->winner;
   auto session = departure.lock();
   auto current = [&] {
@@ -765,20 +765,27 @@ kj::Promise<void> NodeControl::authorizeDeparture(const std::shared_ptr<const Wr
         opening->owns() && peers.owns(opening->start) && peers.ready(opening->start.local);
   };
   KJ_REQUIRE(current(), "unrelated departure writer");
-  // Nobody opens a later term of the shard while the lease holds beyond doubt
-  // and this node has not ended the present one.
-  auto ours = [&] {
-    auto sent = ending.find({term.shard.namespaceId, term.shard.number});
-    return sent == ending.end() || !sent->second.pending;
-  };
-  if (!confirms && ours() && co_await session->undisputed(term) && ours()) {
-    KJ_REQUIRE(current(), "expired departure writer");
-    co_return;
-  }
   KJ_REQUIRE(co_await dispatch.checkedReader().registration(term.shard.namespaceId) == opening->space &&
       current(), "departure registration changed");
   co_await session->authorizePublication(term);
   KJ_REQUIRE(current(), "expired departure writer");
+}
+
+kj::Promise<bool> NodeControl::settles(std::shared_ptr<const WriterOpening> opening) {
+  const auto& term = opening->winner;
+  const std::pair where{term.shard.namespaceId, term.shard.number};
+  auto session = departure.lock();
+  // Nobody opens a later term of the shard while the lease holds beyond doubt
+  // and this node has not ended the present one.
+  auto ours = [&] {
+    auto held = openings.find(where);
+    auto sent = ending.find(where);
+    return session && session == departure.lock() && held != openings.end() && held->second->draining &&
+        held->second->winner == term && (sent == ending.end() || !sent->second.pending) &&
+        opening->admission.expired() && opening->owns() && peers.owns(opening->start) &&
+        peers.ready(opening->start.local);
+  };
+  co_return ours() && co_await session->undisputed(term) && ours();
 }
 
 kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {

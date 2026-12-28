@@ -275,11 +275,15 @@ struct WriterHost::Writer final: OwnerIO {
   }
   kj::Promise<bool> latest(Term term, OwnerCheck why = OwnerCheck::WRITE) {
     KJ_REQUIRE(term == opening->term() && leased());
-    // Without a stop, host.latest() reads the same record for a SETTLE.
-    if (why != OwnerCheck::SERVE && why != OwnerCheck::SETTLE &&
+    if (why != OwnerCheck::SERVE &&
         co_await readRetirement(objects(), opening->start.local.nodeId, opening->start.expected.format))
       co_return false;
     co_return leased() && co_await host.latest(opening, why);
+  }
+  kj::Promise<bool> settles(Term term) {
+    KJ_REQUIRE(term == opening->term() && leased());
+    if (co_await host.settles(opening) && leased()) co_return true;
+    co_return co_await latest(term, OwnerCheck::PUBLISH);
   }
   FacetHooks facetHooks() {
     FacetHooks h;
@@ -668,7 +672,7 @@ struct WriterHost::Writer final: OwnerIO {
       };
     }
     hooks.latest = [this](Term term) { return latest(term, OwnerCheck::PUBLISH); };
-    hooks.settling = [this](Term term) { return latest(term, OwnerCheck::SETTLE); };
+    hooks.settling = [this](Term term) { return settles(term); };
     hooks.removal = {[this](Term term) { return latest(term, OwnerCheck::SERVE); }, [this](const FileKey& file) {
       return host.remove({opening->start.local.nodeEpoch, databasePrefix(file.database), key(file)});
     }, [this] { return host.obsolete.size() > OBSOLETE_BATCH; },
@@ -809,11 +813,11 @@ CacheInventory WriterHost::idleImages() const {
   return result;
 }
 
-WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Measure measure,
+WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Settles settles, Measure measure,
     SelectFacet selectFacet, OpenFacet openFacet, StopFacet stopFacet, Hinted hinted, OwnerDelivery::Lookup lookup,
     OwnerDelivery::Submit submit, std::function<void(Opening)> reconsider,
     std::function<void(Opening)> resetHome)
-    : log(log), timer(timer), latest(std::move(latest)), measure(std::move(measure)),
+    : log(log), timer(timer), latest(std::move(latest)), settles(std::move(settles)), measure(std::move(measure)),
       selectFacet(std::move(selectFacet)), openFacet(std::move(openFacet)),
       stopFacet(std::move(stopFacet)), hinted(std::move(hinted)),
       lookup(std::move(lookup)), submit(std::move(submit)),
@@ -822,7 +826,7 @@ WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Measure
 WriterHost::~WriterHost() noexcept = default;
 
 void WriterHost::requireComplete() {
-  KJ_REQUIRE(bool(latest) && measure && selectFacet && openFacet && stopFacet && hinted &&
+  KJ_REQUIRE(bool(latest) && settles && measure && selectFacet && openFacet && stopFacet && hinted &&
       reconsider && resetHome, "incomplete writer host");
   Writer writer(*this);
   writer.publicationHooks().requireComplete(testRecordCleanup());
@@ -1861,14 +1865,17 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
         if (!current()) co_return false;
         auto& term = opening->winner;
         if (!control.departure.expired()) {
-          co_await control.authorizeDeparture(opening, why != data::OwnerCheck::SETTLE);
+          co_await control.authorizeDeparture(opening);
           co_return current() && !control.departure.expired();
         }
-        if (why == data::OwnerCheck::SETTLE) why = data::OwnerCheck::PUBLISH;
         auto grant = co_await control.shards.dataGrant(term.shard, term.number);
         if (!current() || grant->registration() != opening->space) co_return false;
         co_return co_await grant->currentOwner(term, why) && current();
       }, std::move(input), why);
+    }, [this](data::WriterHost::Opening input) {
+      return end.ask<bool>(shared.toControl, [](DurableLogPort& port, data::WriterHost::Opening opening) {
+        return port.dataControl->settles(std::move(opening));
+      }, std::move(input));
     }, [this](data::WriterHost::Opening input, data::Database db) {
       return end.ask<data::DatabaseSize>(shared.toControl,
           [](DurableLogPort& port, data::WriterHost::Opening root, uint32_t number)

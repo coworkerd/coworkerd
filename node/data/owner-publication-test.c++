@@ -3439,6 +3439,9 @@ void drainAuthority(kj::WaitScope& wait) {
       expect(settled == 1 && !asked && late.writer.uploads == 1, "a drain asked as if it could confirm");
     } else {
       expect(error != kj::none && !settled && asked && !late.writer.uploads, "a confirming upload did not ask");
+      asked = 0;
+      reject([&] { source.drain(late.writer, 1).wait(wait); });
+      expect(!settled && asked && !late.writer.uploads, "a drain before the end of confirmations did not ask");
     }
   }
 }
