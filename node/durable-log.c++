@@ -227,6 +227,8 @@ public:
     return kj::mv(pair.promise);
   }
 
+  data::OwnerReceiptNames receiptNames;  // only its jobs use them
+
   // Install both inventories before any peer can use this worker.
   // A cancelled caller cannot let a second scan overtake disk writes.
   auto restoreJournals(std::filesystem::path stack) {
@@ -1026,10 +1028,11 @@ kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> DurableLog::ownerIndex
   KJ_REQUIRE(bool(job) && !job->registration.expired() && job->owner.nodeId == settings.nodeId &&
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled() &&
       !stopped && logWorker, "unregistered owner inventory");
-  return logWorker->submit([job = std::move(job), lease = lease, root = settings.stackDirectory]() {
+  return logWorker->submit([job = std::move(job), lease = lease, root = settings.stackDirectory,
+                               &names = logWorker->receiptNames]() {
     KJ_REQUIRE(lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
         "lost owner before inventory dispatch");
-    return std::make_shared<const data::OwnerIndexReply>(data::OwnerIndexReply::run(root, *job));
+    return std::make_shared<const data::OwnerIndexReply>(data::OwnerIndexReply::run(root, *job, names));
   });
 }
 
@@ -1058,10 +1061,11 @@ kj::Promise<void> DurableLog::reclaimOwners(data::SessionStart start, std::strin
   KJ_REQUIRE(start.current() && start.local.nodeId == settings.nodeId && start.local.nodeEpoch == nodeEpoch &&
       registeredAt(nodeEpoch) && lease && enabled() && !stopped && logWorker, "inactive departure");
   auto settled = co_await logWorker->submit([start, lease = lease, stack = settings.stackDirectory,
-      id = std::move(id), basis, live = bool(uploads)] {
+      id = std::move(id), basis, live = bool(uploads), &names = logWorker->receiptNames] {
     KJ_REQUIRE(start.current() && lease->judge(start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
         "expired namespace reclamation");
     std::vector<data::OwnerEvidence> receipts;
+    names.forget();
     data::OwnerInventory::reclaimNamespace(stack, id, basis, live ? &receipts : nullptr);
     return receipts;
   });

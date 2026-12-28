@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.12 (2026-12-28)
+
+Upgrade from 0.7.4 to 0.7.11, one node at a time. The bucket does not change. You can go back to 0.7.11. See the
+[0.7.12 release notes](docs/releases/0.7.12.md).
+
+- When a node comes back, writes no longer wait while shards change their owner or partners. Since 0.7.2 this could take 10 to
+  20 seconds on a cluster that had been in use for some time. [#1184](https://github.com/coworkerd/coworkerd/pull/1184)
+- A cluster that nobody uses asks the object store only for the heartbeats and the listings of its members. A node learns of a
+  deployment from the listing, which now runs every 5 seconds. [#1183](https://github.com/coworkerd/coworkerd/pull/1183)
+
 ## 0.7.11 (2026-12-28)
 
 Upgrade from 0.7.4 to 0.7.10, one node at a time. The bucket does not change. You can go back to 0.7.10. See the

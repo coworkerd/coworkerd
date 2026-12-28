@@ -240,6 +240,7 @@ public:
   // Periodic rechecks cover a lost entry without loading unrelated tenants.
   kj::Promise<void> refresh(state::Changes);
   kj::Promise<void> recheckDue();
+  bool unavailable() const;  // whether recheckDue() has a tenant that could not be verified
   state::Cursor applied() const;
   // For MISS_LIMIT. Zero if the node can already admit another miss.
   uint64_t missRetryAfterMs() const;

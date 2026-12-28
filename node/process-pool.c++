@@ -1495,6 +1495,7 @@ public:
   std::vector<Slot> slots;
   std::deque<std::string> kills;
   std::deque<std::string> memoryCrashes;
+  std::map<int, uint64_t> summaryResidentBytes;  // by pid, as the node summary last said it
   std::deque<std::string> fatalExits;
   // The limit event channel of the last exited generations: what the Server read, to the end.
   std::deque<std::string> channelExits;
@@ -4575,16 +4576,28 @@ kj::Promise<ProcessPool::SummarySnapshot> ProcessPool::summarySnapshot() const {
   }
   std::map<int, uint64_t> rss;
   if (!pids.empty()) {
-    rss = co_await backgroundValue([pids = std::move(pids)]() {
+    rss = co_await backgroundValue([pids]() {
       std::map<int, uint64_t> sampled;
       for (int pid : pids) sampled.emplace(pid, MemoryWatermark::residentBytes(pid));
       return sampled;
     });
   }
+  // An idle process moves by a few pages all the time. The summary keeps what it said until the difference is worth a
+  // write.
+  constexpr uint64_t WORTH_REPORTING = 16u << 20;
+  std::map<int, uint64_t> reported;
+  for (int pid : pids) {
+    auto found = rss.find(pid);
+    const uint64_t now = found != rss.end() ? found->second : MemoryWatermark::residentBytes(pid);
+    auto before = impl->summaryResidentBytes.find(pid);
+    const bool same = before != impl->summaryResidentBytes.end() &&
+        std::max(now, before->second) - std::min(now, before->second) < WORTH_REPORTING;
+    reported.emplace(pid, same ? before->second : now);
+  }
+  impl->summaryResidentBytes = reported;
   auto residentBytes = [&](int pid) -> uint64_t {
-    if (pid <= 0) return 0;
-    if (auto found = rss.find(pid); found != rss.end()) return found->second;
-    return MemoryWatermark::residentBytes(pid);
+    auto found = reported.find(pid);
+    return found == reported.end() ? 0 : found->second;
   };
 
   SummarySnapshot snapshot;

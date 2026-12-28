@@ -5,7 +5,7 @@ object holds, and the rules for reading and writing them. Object data (everythin
 [durable-data-format.md](durable-data-format.md). The two documents together are the format of 0.7: a name or a
 field that is not in them is not part of the format.
 
-Status: the format of 0.7.2 to 0.7.11. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
+Status: the format of 0.7.2 to 0.7.12. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
 `definitions/`, `packages/` and `modules/`); a 0.6 bucket is not read and not converted.
 
 ## 1. Scope
@@ -383,7 +383,7 @@ refusal with a correctly configured read budget.
    minimum sweep age and a fresh check that the exact namespace has no registration may it remove
    that key or abort that key and upload id. Uncertain evidence defers the operation. Subsequent
    sweeps catch late initiations and completions even after the final purge in section 9.
-   No release up to 0.7.11 starts this sweep ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)).
+   No release up to 0.7.12 starts this sweep ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)).
    Once the registration is gone this scan works without a tenant manifest or a namespace mark.
 
 ## 6. Writing
@@ -679,7 +679,19 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   not certify or wait for completion of shard release. On observing deletion,
   stop serving and relinquish the shards under section 9. No separate applied
   position is needed.
-- Every loaded tenant is rechecked periodically, so a lost entry delays a change and never keeps it away.
+- Nodes do not look for entries by the clock. Each control plane counts its entries in its registration
+  (`changes` in `members/control-plane-<id>`) and writes that again after each of them. Every node lists `members/`
+  every 5 s anyway, reads a registration that has changed, and looks for entries when a count is another one than
+  before its last complete poll. A poll that failed, or left something out, is repeated until one succeeds.
+- A change can be in effect without its entry: the control plane ended between the two, or it gave the entry up. It
+  counts the edits that ended without one (`abandoned`). When this count changes, or a control plane has come, gone or
+  not renewed its registration for 35 s, every node verifies its loaded tenants once, at most once a minute. So a lost
+  entry delays a change and never keeps it away.
+- The commands that write to the bucket themselves (`tool init`, `upsert`, `apply` and the like) share the
+  registration `members/control-plane-tool`. It names no address. They write it when they begin to change something
+  and after each entry, with a new number each time, and leave it behind.
+- While a registered control plane does not count (0.7.11 and before), nodes poll every `desiredState.pollIntervalMs`
+  and verify their loaded tenants every minute, as they did then.
 - A node reports the position processed for each writer and any pending tenant
   refreshes. Deployment confirmation uses both.
 
@@ -1004,7 +1016,7 @@ Deleting a class, a database or a tenant uses one flow:
    exact lookup before removing the mark. Even a successful registration
    delete needs this lookup. If it finds the registration or the answer
    is uncertain, keep the mark. After a restart between the deletes, the
-   same exact check applies. No release up to 0.7.11 starts this step, so both
+   same exact check applies. No release up to 0.7.12 starts this step, so both
    records stay ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)).
 
 Restoring a database to a point in time writes into a new namespace. Never
@@ -1182,10 +1194,15 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
   first, there is no peer until 4 beats. The late registration of 2 changes
   neither result. The next registration cleans up the old key. After
   retirement readers ignore the id even if a key returns (section 12).
-- Every program checks the marker at start and periodically while it runs, and stops when the marker is absent,
+- Every program checks the marker at start, and stops when the marker is absent,
   changed, of a format it does not know, or when one of the markers of 0.6 (`cluster/format/1`,
-  `cluster/format/do-root-1`) appears. In the same rounds it reads the registered features and stops on a
-  must-understand feature it does not know. For a valid marker compare the format number and cluster id.
+  `cluster/format/do-root-1`) appears. With it, it reads the registered features and stops on a
+  must-understand feature it does not know. A node checks again for each new registration of its membership, and a
+  control plane before each change it makes. Nobody checks by the clock: the marker of a bucket in use never changes,
+  and a feature is registered only when every member knows it. So stop every node and control plane before you clear
+  a bucket, put another one in its place or change its marker. If the bucket itself is gone, no heartbeat succeeds and
+  the nodes stop with their leases. Nodes that run while a bucket is emptied do not notice, and write their heartbeats
+  into it. They refuse it at their next start. For a valid marker compare the format number and cluster id.
   Changes to unknown fields alone leave the identity unchanged.
 - A feature is one object `cluster/features/<feature>`, created once, of one of two kinds: may-ignore or
   must-understand. Members list the features they know in their membership records.
@@ -1205,25 +1222,20 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
   capabilities holds the same exclusion from a fresh marker and feature check through publication
   of its membership. An earlier startup check cannot authorize admission. Refuse either operation
   without this guarantee.
-- For the first write of a new field, one checking round means 15 s plus one configured marker check interval.
-  A node that creates a term may go by a check of its own that is up to 15 s old.
-  The writer starts its own timer only after it verifies the marker and finishes reading
-  every feature page, including the exact registration in this bucket. It waits strictly
-  longer than that interval on the same monotonic clock. A different writer cannot use
-  this observation even on the same clock. Losing the evidence starts the wait again
-  from a fresh complete check. Recheck the marker and registration before writing.
+- The first write of a new field relies on the members, not on a waiting time. Running programs do not read the
+  features again, so no interval makes them notice a registration. Each member declares the features it knows, and
+  the registration of a feature requires that every member knows it. The writer verifies the marker and reads
+  every feature page, including the exact registration in this bucket, before that write.
 - A successful check requires the marker and the complete feature listing from the same bucket.
   An object under `cluster/features/` whose name does not fit section 4 fails the check,
-  as an unknown must-understand feature does. It is neither skipped nor deleted.
-  A stalled poll supplies no such evidence and does not extend another writer’s interval. A feature
+  as an unknown must-understand feature does. It is neither skipped nor deleted. A feature
   requiring all members to have observed the registration states that condition in its definition.
-  For such a feature the writer must also obtain this evidence. Otherwise the timed check
-  requires no acknowledgements. All members must support the feature before registration
-  in either case.
+  The evidence is a registration of each member that began after that of the feature.
+  All members must support the feature before registration in either case.
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
-Both objects are JSON. Coworkerd 0.7.2 to 0.7.11 use **format 2** for the shared marker
+Both objects are JSON. Coworkerd 0.7.2 to 0.7.12 use **format 2** for the shared marker
 and every record carrying a format. Versions 0.7.0 and 0.7.1 require format 1.
 Each refuses the other's bucket. Start with a fresh bucket and fresh node
 directories. A node refuses a directory whose `cluster-id` differs from the

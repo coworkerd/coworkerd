@@ -66,6 +66,8 @@ public:
   }
   virtual kj::Promise<bool> createOnce(ChangeKey, Change) = 0;
   virtual kj::Promise<std::optional<Change>> read(ChangeKey) = 0;
+  // Runs once a notice is confirmed in the bucket.
+  std::function<kj::Promise<void>()> published = {};
   // Typed fakes can use read(). A bucket supplies the original bytes
   // for exact read-back. Unknown versions and sizes outside the local
   // policy need gap recovery, independently of missing or failed GETs.

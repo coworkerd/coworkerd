@@ -157,8 +157,22 @@ void periodic(kj::WaitScope& wait) {
       "live tenant visit did not stop after reporting");
   jobs.tick().wait(wait);
   check(!w.o.data.contains(late), "next tenant did not resume permanent cleanup");
+  // Nothing is due any more. That costs no request, however often it is asked.
+  auto pass = [&] { for (unsigned step = 0; step < 10; ++step) jobs.tick().wait(wait); };
   w.o.data[late] = "arrived after purge";
-  for (unsigned step = 0; step < 5; ++step) jobs.tick().wait(wait);
+  pass();
+  w.o.events.clear();
+  pass();
+  check(w.o.events.empty() && w.o.data.contains(late), "went on visiting without a reason");
+  jobs.observe("a");
+  pass();
+  check(w.o.count("list " + manifestsPrefix("a")) && w.o.data.contains(late), "a request brought no visit of its tenant, or another one");
+  w.timer.advanceTo(w.timer.now() + 9 * kj::SECONDS);
+  w.o.events.clear();
+  pass();
+  check(w.o.events.empty(), "visited before the rest was over");
+  w.timer.advanceTo(w.timer.now() + 1 * kj::SECONDS);
+  pass();
   check(!w.o.data.contains(late), "permanent mark was not revisited");
   for (auto prefix: {tenantIdsPrefix(), tenantsPrefix(), namespacesPrefix(), std::string("credentials/"),
            std::string("hostnames/"), std::string("do/")})
@@ -172,6 +186,30 @@ void periodic(kj::WaitScope& wait) {
   bounded.tick().wait(wait);
   check(w.o.count("list " + manifestsPrefix("a")) && !w.o.count("list " + tenantPrefix("b")),
       "new admission did not replace the oldest id");
+}
+
+// A deletion that is under way does not wait for the rest to be over.
+void unfinished(kj::WaitScope& wait) {
+  World w(wait);
+  PeriodicMaintenance<Objects, Reports> jobs(w.api, w.reports, w.timer, 2 * kj::SECONDS, 10000);
+  auto m = w.seed("a");
+  auto visits = [&] {
+    w.o.events.clear();
+    jobs.observe("a");
+    for (unsigned step = 0; step < 20; ++step) {
+      try {
+        jobs.tick().wait(wait);
+      } catch (const kj::Exception&) {}  // an interrupted visit starts again
+    }
+    return w.o.count("list " + manifestsPrefix("a"));
+  };
+  const auto one = visits();
+  m.databases["db"] = {{db, 1, "deleting", 1024}, {}};
+  w.o.seed(m);
+  check(one && visits() > one, "a deletion under way was left alone for the rest");
+  m.databases.clear();
+  w.o.seed(m);
+  check(visits() == one, "went on after the deletion");
 }
 
 void reports(kj::WaitScope& wait) {
@@ -973,6 +1011,7 @@ int main(int argc, char** argv) {
   kj::WaitScope wait(loop);
   if (argc == 2 && std::string_view(argv[1]) == "--periodic") {
     periodic(wait);
+    unfinished(wait);
     return 0;
   }
   if (argc == 2 && std::string_view(argv[1]) == "--graphs") {

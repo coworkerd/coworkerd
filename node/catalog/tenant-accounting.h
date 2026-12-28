@@ -175,7 +175,11 @@ public:
   // current pass, however many new identities arrive. Concurrent charges
   // remain dirty. Retry false or failed calls on a later pass. Empty when
   // nothing is dirty.
-  std::vector<UsageId> flushBatch(size_t limit);
+  // A loaded Worker that nobody calls adds nothing but its time in memory.
+  // With `openHour` such rows wait until something else is charged to them,
+  // the hour is over, or the node drains (all rows, without `openHour`).
+  std::vector<UsageId> flushBatch(size_t limit, const std::string& openHour = {});
+  size_t dueCount(const std::string& openHour) const;
   kj::Promise<bool> flush(UsageId id);
 
 private:
@@ -186,6 +190,7 @@ private:
     uint64_t arrival = 0;  // a pass covers rows that arrived before it started
     bool busy = false;
   };
+  static bool waits(const UsageId&, const Pending&, const std::string& openHour);
   void drop(std::map<UsageId, Pending>::iterator);
   AccountingSource& source;
   std::string node;

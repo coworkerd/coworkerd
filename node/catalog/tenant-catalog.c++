@@ -1120,6 +1120,10 @@ kj::Promise<void> TenantCatalog::refresh(state::Changes changes) {
   return state->refresh(std::move(changes));
 }
 
+bool TenantCatalog::unavailable() const {
+  return std::ranges::any_of(state->residents, [](const auto& entry) { return entry.second.unavailable; });
+}
+
 kj::Promise<void> TenantCatalog::recheckDue() {
   auto now = state->source.monotonicMs();
   std::map<std::string, uint64_t> targets;

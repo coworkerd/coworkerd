@@ -88,13 +88,11 @@ public:
     return installed && local && *local == member && mine(member.nodeEpoch);
   }
 
-  // Each acquisition checks the marker again, including a retry of the
-  // same proposal. Lease loss during the read defeats that attempt.
+  // The marker was read when this registration began. It does not change
+  // under a node that runs (bucket-format.md §11).
   kj::Promise<void> check(Member member) const {
     KJ_REQUIRE(ready(member), "inactive data registration");
-    std::weak_ptr<const Member> original = local;
-    co_await marker();
-    KJ_REQUIRE(!original.expired() && ready(member), "expired data registration");
+    co_return;
   }
 
   std::weak_ptr<const Member> ticket(const Member& member) const {

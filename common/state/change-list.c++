@@ -519,6 +519,7 @@ kj::Promise<void> ChangeStore::dispatch(ChangeKey at, Change change, std::string
     try {
       if (co_await createOnce(at, change)) {
         writer.confirm(at.sequence);
+        if (published) co_await published();
         co_return;
       }
     } catch (kj::Exception& error) {
@@ -546,6 +547,7 @@ kj::Promise<void> ChangeStore::dispatch(ChangeKey at, Change change, std::string
   KJ_REQUIRE(found.change == change && (!found.bytes || *found.bytes == bytes),
       "change position has different content");
   writer.confirm(at.sequence);
+  if (published) co_await published();
 }
 
 ChangeWriter::ChangeWriter(ChangeStore& store): store(store), next(newChangeWriter()) {}

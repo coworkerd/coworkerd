@@ -41,6 +41,12 @@
 namespace coworkerd::data {
 void cancelServingOpen(DurableLogPort&, const std::string&);
 namespace {
+
+// As a file worker that has just started.
+OwnerIndexReply runIndex(const std::filesystem::path& stack, const OwnerIndexJob& job) {
+  OwnerReceiptNames names;
+  return OwnerIndexReply::run(stack, job, names);
+}
 namespace xs = state::integration;
 const Shard scope{std::string(64, 'a'), 3};
 const Member self{"owner", 1};
@@ -2629,7 +2635,8 @@ void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
 void selectFixtureGeneration(DurableLogPort&);
 void setPublicationFault(DurableLogPort&, test::PublicationFault);
 bool discoveryRequested(AlarmSchedule&);
-kj::Promise<void> discoverOnce(AlarmSchedule&);
+// Whether the pass left something for the next one.
+kj::Promise<bool> discoverOnce(AlarmSchedule&);
 void coldChain(DurableLogPort&, const Shard&);
 bool idleJournal(DurableLogPort&, uint64_t uploaded);
 ControlPeers::StopWatch watchStops(DurableLogPort&, Member, ControlPeers::Stop);
@@ -2760,15 +2767,15 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
       KJ_REQUIRE(++markers == 1 || allow, "unknown bucket marker");
       co_return;
     };
-    // Old rounds. Every pass asks once for all its namespaces, and none of them goes on without the marker.
+    // Old rounds. Every pass asks once for all its namespaces, and none of them goes on without a listing of the members.
     auto rounds = std::make_shared<ControlRounds>([] { return 0.0; });
     rounds->renewMembers = [&]() -> kj::Promise<void> {
+      co_await marker();
       for (auto kind: {ControlRounds::MEMBERS, ControlRounds::RETIREMENT}) rounds->applied(rounds->begin(kind));
-      co_return;
     };
     rounds->renewCatalog = [&]() -> kj::Promise<void> {
-      co_await marker();
-      for (auto kind: {ControlRounds::MARKER, ControlRounds::CHANGES}) rounds->applied(rounds->begin(kind));
+      rounds->applied(rounds->begin(ControlRounds::CHANGES));
+      return kj::READY_NOW;
     };
     bindFixture(shards, port, alarms, {bucket, marker, dispatch, catalog, recovery, {}, {}, rounds});
     port.start(1).wait(io.waitScope);
@@ -3155,10 +3162,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
       for (auto kind: {ControlRounds::MEMBERS, ControlRounds::RETIREMENT}) rounds->applied(rounds->begin(kind));
       return kj::READY_NOW;
     };
-    rounds->renewCatalog = [marker, rounds = rounds.get()]() -> kj::Promise<void> {
-      co_await marker();
-      rounds->applied(rounds->begin(ControlRounds::MARKER));
-    };
+    rounds->renewCatalog = [marker]() -> kj::Promise<void> { return marker(); };
   }
   bindFixture(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
       [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; },
@@ -3585,14 +3589,14 @@ void nodePortTest(std::string_view mode) {
   auto& rounds = *hooks.rounds;
   rounds.renewCatalog = [&]() -> kj::Promise<void> {
     ++renewals;
-    auto checked = rounds.begin(ControlRounds::MARKER), polled = rounds.begin(ControlRounds::CHANGES);
+    auto polled = rounds.begin(ControlRounds::CHANGES);
     roundsClock += renewalTakesMs;
     co_await marker();
-    rounds.applied(checked);
     KJ_REQUIRE(noticesReadable, "unreadable change notice");
     rounds.applied(polled);
   };
   rounds.renewMembers = [&]() -> kj::Promise<void> {
+    co_await marker();  // the store answers
     if (rounds.readOwnRetirement && retired) co_await rounds.readOwnRetirement();
     for (auto kind: {ControlRounds::MEMBERS, ControlRounds::RETIREMENT}) rounds.applied(rounds.begin(kind));
   };
@@ -3784,7 +3788,7 @@ void nodePortTest(std::string_view mode) {
     deleted.endsAt(2);
     deleted.settle(2, DeletionBasis::FACET);
     auto ticket = std::make_shared<const Member>(self);
-    OwnerIndexReply::run(root, {self, ticket, namespaces.record, emptyTerm, {}, expected.format, OwnerIndexJob::PROPOSE});
+    runIndex(root, {self, ticket, namespaces.record, emptyTerm, {}, expected.format, OwnerIndexJob::PROPOSE});
   }
   if (remote) {
     KJ_REQUIRE(std::filesystem::create_directory(holderRoot));
@@ -3897,7 +3901,7 @@ void nodePortTest(std::string_view mode) {
       timer.timeoutAfter(5 * kj::SECONDS, gate->read(kj::arrayPtr(&signal, 1).asBytes())).wait(wait);
     };
     if (scenario == "unused-shards") {
-      auto discover = [&] { timer.timeoutAfter(3 * kj::SECONDS, discoverOnce(alarms)).wait(wait); };
+      auto discover = [&] { return timer.timeoutAfter(3 * kj::SECONDS, discoverOnce(alarms)).wait(wait); };
       auto put = [&](const std::string& name, std::string bytes) {
         KJ_REQUIRE(objects.createOnce(name, bytes).wait(wait).created);
       };
@@ -3927,11 +3931,12 @@ void nodePortTest(std::string_view mode) {
       auto alarm = term(7, 1), lost = term(8, 1, {self.nodeId});
       put(alarmsPrefix(alarm.shard) + std::string(64, '7') + "/00000001-0000000000000001-0000000000000009", "");
       end(alarm, EndMark::RELEASED);
-      discover();
+      KJ_REQUIRE(discover(), "a pass that gave two shards an owner was the last one");
       KJ_REQUIRE(!held(5) && !held(6) && held(7) == 2 && held(8) == 2 && shards.heldCount() == 2,
           shards.heldCount(), held(5), held(6), held(7), held(8));
       for (auto& record: unused) KJ_REQUIRE(!clue(record), "a clue of an unused shard stayed", record.number);
       KJ_REQUIRE(clue(alarm) && clue(lost));
+      KJ_REQUIRE(!discover(), "searched on although nothing is left");
       // Its terms stay, and the next request finds it.
       auto route = shards.route(scope.namespaceId, 5).wait(wait);
       KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 4, route.code.c_str(), route.reason.c_str());
@@ -3946,7 +3951,7 @@ void nodePortTest(std::string_view mode) {
       bool continued = scenario == "selection-continued-2" || progress;
       bool renewed = scenario == "selection-registration-1";
       Member owner = self;
-      auto discover = [&] { timer.timeoutAfter(3 * kj::SECONDS, discoverOnce(alarms)).wait(wait); };
+      auto discover = [&] { return timer.timeoutAfter(3 * kj::SECONDS, discoverOnce(alarms)).wait(wait); };
       if (idleSelection || continued) {
         discover();
         KJ_REQUIRE(!discoveryRequested(alarms) && !shards.heldCount());
@@ -3988,7 +3993,7 @@ void nodePortTest(std::string_view mode) {
           Shard unused{scope.namespaceId, scope.number + 2};
           auto absent = [&] { return shards.accept(unused.namespaceId, unused.number, 1).wait(wait); };
           KJ_REQUIRE(absent().status == 409);
-          discover();
+          KJ_REQUIRE(discover(), "a pass that took a shard over was the last one");
           timer.timeoutAfter(2 * kj::SECONDS, kj::mv(hold.entered.promise)).wait(wait);
           KJ_REQUIRE(shards.heldCount() == 1 && shards.heldShardEpoch(other.namespaceId, other.number) == 2);
           auto reader = shards.dataGrant(other).wait(wait);
@@ -4007,7 +4012,7 @@ void nodePortTest(std::string_view mode) {
         } else {
           // A transient lookup leaves the key for the next regular pass.
           namespaces.probe.fault = FinishProbe::UNKNOWN;
-          discover();
+          KJ_REQUIRE(discover(), "a pass that failed was the last one");
           KJ_REQUIRE(!shards.heldCount() && !discoveryRequested(alarms));
           KJ_REQUIRE(accept(1).wait(wait).status == 409 && !discoveryRequested(alarms));
           discover();
@@ -4133,6 +4138,7 @@ void nodePortTest(std::string_view mode) {
       KJ_REQUIRE(!tip.damaged && !tip.end && tip.term && tip.term->number == number &&
           tip.term->owner == owner && tip.term->instance == membership.instance &&
           objects.exists(key(termLocator(*tip.term))).wait(wait));
+      if (continued) KJ_REQUIRE(!discover(), "searched on although every shard has its owner");
       if (number == 2) {
         auto prior = objects.get(key(TermKey{scope, 1, TermKey::END})).wait(wait);
         auto kind = continued ? EndMark::CONTINUED : EndMark::TAKEN;
@@ -4441,7 +4447,7 @@ void nodePortTest(std::string_view mode) {
   refused(shards.dataGrant({scope.namespaceId, 1024}), wait);
   auto grant = shards.dataGrant(scope).wait(wait);
   KJ_REQUIRE(grant->registration().tenantId == "blue" && grant->registration().shards == 1024);
-  // Fresh rounds answer for the marker, also while it cannot be read.
+  // Fresh rounds answer, also while the store does not.
   fail = true;
   grant->terms({}).checkMarker().wait(wait);
   roundsClock = 15001;
@@ -4474,10 +4480,8 @@ void nodePortTest(std::string_view mode) {
   full.ask = true;
   auto terms = grant->terms(std::move(full));
   terms.checkMarker().wait(wait);
-  fail = true;
-  refused(terms.checkMarker(), wait);
-  fail = false;
-  KJ_REQUIRE(reads == 4 && terms.active(scope).wait(wait));
+  KJ_REQUIRE(reads == 2, "read the marker of an unchanged registration");
+  KJ_REQUIRE(terms.active(scope).wait(wait));
   TermChecks denied;
   denied.live = [] { return false; };
   auto withdrawn = grant->terms(std::move(denied));
@@ -5306,7 +5310,7 @@ void nodePortTest(std::string_view mode) {
   refused(terms.checkMarker(), wait);
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(next.promise)).wait(wait);
   auto fresh = shards.dataGrant(scope).wait(wait);
-  KJ_REQUIRE(fresh->live() && reads == (bucket ? 3u : 5u), reads);
+  KJ_REQUIRE(fresh->live() && reads == 3, reads);
   if (!bucket) {
     KJ_REQUIRE(fresh->terms({}).retirementSeen("retired"), "rotation forgot retirement");
   }

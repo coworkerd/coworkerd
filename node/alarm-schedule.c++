@@ -51,21 +51,28 @@ void AlarmSchedule::useRegisteredAlarms(Discover discover, Scan scan) {
 }
 
 kj::Promise<void> AlarmSchedule::discoverAlarms() {
+  // An owner is lost only with a change of the members, which requests a
+  // search. A request of the lost owner can still reach the store after it. One
+  // interval later it has arrived or ended, so the search is repeated once, and
+  // as long as it left something. Then it rests until the next request. Nobody
+  // asks the store meanwhile.
   uint64_t lastEpoch = 0;
-  double next = 0;
+  auto next = timer.now();
+  uint32_t passes = 0;  // still to come
   while (!stopped) {
     if (nodeEpoch && membership.epoch == std::to_string(nodeEpoch) && membership.durableProcesses &&
         !membership.selfExpired && !membership.identityTaken && !membership.draining &&
         membership.conditionalPutAtomic == "true" &&
-        (discoveryRequested || lastEpoch != nodeEpoch || alarmMonotonicMs() >= next)) {
-      discoveryRequested = false;
+        (discoveryRequested || lastEpoch != nodeEpoch || (passes && timer.now() >= next))) {
+      if (std::exchange(discoveryRequested, false) || lastEpoch != nodeEpoch) passes = 2;
       lastEpoch = nodeEpoch;
       try {
-        co_await discover(settings.config.alarmTakeoverConcurrency);
-        next = alarmMonotonicMs() + settings.config.alarmDiscoveryIntervalMs;
+        const bool left = co_await discover(settings.config.alarmTakeoverConcurrency);
+        if (!left) --passes;
+        next = timer.now() + settings.config.alarmDiscoveryIntervalMs * kj::MILLISECONDS;
       } catch (kj::Exception& error) {
         taskFailed(kj::mv(error));
-        next = alarmMonotonicMs() + 1000;
+        next = timer.now() + 1 * kj::SECONDS;
       }
     }
     co_await timer.afterDelay(200 * kj::MILLISECONDS);

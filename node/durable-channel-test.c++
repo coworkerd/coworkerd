@@ -84,7 +84,7 @@ template <> inline constexpr bool crossesLoops<data::ReplayReply> = plainStruct<
 
 struct DurableLogChannelTest {
   static bool discoveryRequested(AlarmSchedule& alarms) { return alarms.discoveryRequested; }
-  static kj::Promise<void> discoverOnce(AlarmSchedule& alarms) {
+  static kj::Promise<bool> discoverOnce(AlarmSchedule& alarms) {
     alarms.discoveryRequested = false;
     return alarms.discover(1);
   }
@@ -496,9 +496,12 @@ struct DurableLogChannelTest {
       AlarmSchedule pending({.config = {}, .objectStore = false},
           {}, io.provider->getNetwork(), clock, starting, {});
       pending.setNodeEpoch(1);
-      pending.discover = [&](uint32_t) -> kj::Promise<void> {
+      // What the next searches answer: something left, or a failure.
+      bool left = false, fails = false;
+      pending.discover = [&](uint32_t) -> kj::Promise<bool> {
         ++discoveries;
-        co_return;
+        KJ_REQUIRE(!fails, "no answer");
+        co_return left;
       };
       pending.requestDiscovery();
       auto run = pending.discoverAlarms();
@@ -507,6 +510,28 @@ struct DurableLogChannelTest {
       starting.conditionalPutAtomic = "true";
       clock.advanceTo(clock.now() + 200 * kj::MILLISECONDS);
       KJ_REQUIRE(!run.poll(io.waitScope) && discoveries == 1 && !pending.discoveryRequested);
+      // One more search, an interval later. After that nothing asks the store
+      // until the members have changed.
+      auto pass = [&](unsigned intervals) {
+        const auto before = discoveries;
+        for (unsigned i = 0; i < intervals * 300; ++i) {
+          clock.advanceTo(clock.now() + 200 * kj::MILLISECONDS);
+          KJ_REQUIRE(!run.poll(io.waitScope));
+        }
+        return discoveries - before;
+      };
+      KJ_REQUIRE(pass(1) == 1 && pass(60) == 0, "searched by the clock", discoveries);
+      // As long as one leaves something, or fails, it is not over.
+      left = true;
+      pending.requestDiscovery();
+      KJ_REQUIRE(pass(10) >= 10);
+      left = false;
+      fails = true;
+      KJ_REQUIRE(pass(3) >= 3, "gave up after a failure");
+      fails = false;
+      const auto last = pass(20);
+      KJ_REQUIRE(last >= 1 && last <= 2, last);
+      discoveries = 1;
       starting.draining = true;
       pending.requestDiscovery();
       clock.advanceTo(clock.now() + 200 * kj::MILLISECONDS);
@@ -3466,7 +3491,7 @@ void setPublicationFault(DurableLogPort& port, test::PublicationFault fault) {
   DurableLogChannelTest::onLog(port, [fault](DurableLog&) { test::publicationFault = fault; });
 }
 bool discoveryRequested(AlarmSchedule& alarms) { return DurableLogChannelTest::discoveryRequested(alarms); }
-kj::Promise<void> discoverOnce(AlarmSchedule& alarms) { return DurableLogChannelTest::discoverOnce(alarms); }
+kj::Promise<bool> discoverOnce(AlarmSchedule& alarms) { return DurableLogChannelTest::discoverOnce(alarms); }
 bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
   return DurableLogChannelTest::idleJournal(port, uploaded);
 }
