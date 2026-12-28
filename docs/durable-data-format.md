@@ -707,6 +707,12 @@ peer requests and replication. For a socket open it checks the home
 against the held shard, the process generation and the live WAL open,
 then checks the same term again before accepting the reply.
 
+When a change of partners or a stop begins, no vote confirms anything more in
+the old term. A write that is already inside waits for its answer, and its
+request keeps the shard busy meanwhile. So upload the tail of every database of
+the shard first. From then on only a record that is in the bucket answers a
+write: the shard keeps it whoever opens the next term.
+
 Fence the old ledger and finish publication before
 rebinding an idle root on the same process connection. Check the owner,
 instance, bucket, database, cut, final position and image checksum again.

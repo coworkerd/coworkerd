@@ -90,9 +90,23 @@ public:
   }
 
   void stop() {
+    close();
+    log.stopConfirming();
+  }
+  // No more commits and no more maintenance. Writes that wait for their
+  // answer still get it, from publish().
+  void close() {
     stopped = true;
     maintenance.stop();
-    log.stopConfirming();
+  }
+  // Uploads what has landed. Every write in it is confirmed by that.
+  kj::Promise<void> publish() {
+    KJ_REQUIRE(stopped && !publishing, "owner upload still active");
+    publishing = true;
+    KJ_DEFER(publishing = false);
+    co_await maintenance.join();
+    co_await source.saveCoverage();
+    co_await source.publish(writer);
   }
 
   // An expired owner cannot run a final upload. Wait for the existing

@@ -241,6 +241,7 @@ private:
   kj::Promise<void> installWriter(std::shared_ptr<const data::WriterOpening>);
   kj::Promise<void> writerAttached(std::shared_ptr<const data::WriterOpening>);
   kj::Promise<void> quiesceWriters(std::shared_ptr<const data::TermRecord>, std::string partner = {});
+  kj::Promise<void> answerWaiting(std::shared_ptr<const data::TermRecord>);
   kj::Promise<uint64_t> drainWriter(std::shared_ptr<const data::WriterOpening>, bool continuing = false);
   void closePreserved(std::shared_ptr<const data::TermRecord>);
   void forgetWriter(std::shared_ptr<const data::WriterOpening>);

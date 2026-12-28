@@ -408,9 +408,8 @@ struct WriterHost::Writer final: OwnerIO {
       co_await sizes->prepare();
     });
   }
-  // `held`: under a lease beyond doubt.
-  bool accepting(bool held = true) const {
-    if (closing || (parent && !parent->accepting(held))) return false;
+  bool serves() const {
+    if (closing) return false;
     auto& owners = host.log.catalog.namespaces;
     if (owners) {
       auto it = owners->find(opening->space.namespaceId);
@@ -419,9 +418,16 @@ struct WriterHost::Writer final: OwnerIO {
           it->second.isDatabase() != (opening->space.kind == state::NamespaceRegistration::DATABASE))
         return false;
     }
-    return !opening->admission.expired() && (held ? leased() : keeps()) && !draining && !retired &&
-        (installing || opening->served->load(std::memory_order_acquire));
+    return keeps() && !retired && (installing || opening->served->load(std::memory_order_acquire));
   }
+  // `held`: under a lease beyond doubt.
+  bool accepting(bool held = true) const {
+    return !opening->admission.expired() && !draining && (!held || leased()) &&
+        (!parent || parent->accepting(held)) && serves();
+  }
+  // A confirmed write may tell its caller, also after the shard has stopped
+  // taking new ones for a change of partners or a stop.
+  bool answers() const { return (!parent || parent->answers()) && serves(); }
   void quota() {
     auto& tenant = opening->space.tenantId;
     auto limit = opening->tenantQuota->load();
@@ -748,6 +754,7 @@ struct WriterHost::Writer final: OwnerIO {
         },
         [this] { return keeps(); }};
     if (first.process.facet) result.facet = first.process.facet->binding;
+    result.mayAnswer = [this] { return answers(); };
     result.ownsWriter = [this](SizeHistory& history, OwnerLog& log) {
       return &history == &stream->sizes() && &log == &stream->owner();
     };
@@ -1284,6 +1291,36 @@ kj::Promise<void> WriterHost::quiesce(std::shared_ptr<const TermRecord> term, st
     if (!busy) co_return;
     co_await timer.afterDelay(5 * kj::MILLISECONDS);
   }
+}
+
+// The shard takes no more writes and counts no more votes for this term. A
+// write that is inside already keeps its request open until it has an answer,
+// and that request may belong to another database than the one that drains
+// first. So upload every tail before waiting for any request: what is in the
+// bucket is confirmed (§6.1). A write that finds the store silent runs into its
+// own deadline.
+kj::Promise<void> WriterHost::answerWaiting(std::shared_ptr<const TermRecord> term) {
+  const auto until = timer.now() + log.settings.config.confirmTimeoutMs * kj::MILLISECONDS;
+  auto finish = [this, until](std::shared_ptr<Writer> writer) -> kj::Promise<void> {
+    auto& stream = *writer->stream;
+    auto waiting = [&] {
+      auto& log = stream.owner();
+      return log.answering() || (log.granted() && writer->root().holds->count);
+    };
+    stream.close();
+    while (waiting() && !writer->retired && timer.now() < until && writer->leased()) {
+      co_await stream.publish();
+      if (waiting()) co_await timer.afterDelay(5 * kj::MILLISECONDS);
+    }
+  };
+  kj::Vector<kj::Promise<void>> tails;
+  for (auto& [_, writer]: streams) {
+    if (!writer->stream || writer->installing || writer->draining || writer->retired ||
+        writer->opening->winner != *term || !writer->opening->admission.expired()) continue;
+    // The drain reports a failed upload and tries it again.
+    tails.add(finish(writer).catch_([](kj::Exception&&) {}));
+  }
+  co_await kj::joinPromises(tails.releaseAsArray());
 }
 
 kj::Promise<uint64_t> WriterHost::drain(Opening expected, bool continuing,
@@ -1879,6 +1916,12 @@ kj::Promise<void> DurableLogPort::quiesceWriters(
     if (!side.writers) return kj::Promise<void>(kj::READY_NOW);
     return side.writers->quiesce(std::move(term), std::move(partner));
   }, std::move(term), std::move(partner));
+}
+
+kj::Promise<void> DurableLogPort::answerWaiting(std::shared_ptr<const data::TermRecord> term) {
+  return end.ask<void>(shared.toLog, [](LogSide& side, std::shared_ptr<const data::TermRecord> term) {
+    return side.writers ? side.writers->answerWaiting(std::move(term)) : kj::Promise<void>(kj::READY_NOW);
+  }, std::move(term));
 }
 
 kj::Promise<uint64_t> DurableLogPort::drainWriter(std::shared_ptr<const data::WriterOpening> opening,
