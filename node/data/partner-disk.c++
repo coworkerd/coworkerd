@@ -3,8 +3,9 @@
 namespace coworkerd::data {
 
 PartnerWorker::PartnerWorker(kj::Own<const kj::Directory> stack, kj::Own<const kj::Directory> directory,
-    std::shared_ptr<PartnerFileIndex> view)
-    : stack(kj::mv(stack)), directory(kj::mv(directory)), files(*this->directory), view(std::move(view)) {
+    std::shared_ptr<PartnerFileIndex> view, LateDisk late)
+    : stack(kj::mv(stack)), directory(kj::mv(directory)), files(*this->directory, std::move(late)),
+      view(std::move(view)) {
   this->view->install(files);
   usable = true;
 }

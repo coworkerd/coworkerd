@@ -17,8 +17,17 @@ public:
       : source(source), writer(writer), policy(policy) {}
   KJ_DISALLOW_COPY_AND_MOVE(OwnerMaintenance);
 
+  // Again for each open of the database on the same stream. A snapshot
+  // needs it open in its process, and that can end before the next tick.
   OwnerMaintenance& start(kj::Timer& timer, Report report) {
-    KJ_REQUIRE(!stopped && !clock && report && policy.intervalMs &&
+    if (clock) {
+      if (!stopped) writer.reopened();
+      if (!stopped && !opening) opened.emplace(open(timer).eagerlyEvaluate([this](kj::Exception&& e) {
+        this->report(kj::mv(e));
+      }));
+      return *this;
+    }
+    KJ_REQUIRE(!stopped && report && policy.intervalMs &&
         policy.intervalMs <= INT64_MAX / 1000000, "invalid owner maintenance start");
     this->report = std::move(report);
     cleaned = source.monotonicMs();
@@ -63,10 +72,12 @@ private:
   UploadPolicy policy;
   Report report;
   uint64_t cleaned = 0;
-  bool stopped = false, maintaining = false, uploading = false;
+  bool stopped = false, maintaining = false, uploading = false, opening = false;
+  kj::TimePoint next = kj::origin<kj::TimePoint>();
   kj::Own<kj::PromiseFulfiller<void>> cancel;
   std::optional<kj::ForkedPromise<void>> clock, explicitDone, waiting;
   kj::TaskSet jobs{*this};
+  std::optional<kj::Promise<void>> opened;
 
   void taskFailed(kj::Exception&& error) override { report(kj::mv(error)); }
 
@@ -76,25 +87,31 @@ private:
     return waiting->addBranch();
   }
 
+  // A short-lived SQLite open can close before the next upload tick.
+  // Use only the verified opening index and keep that tick's deadline.
+  kj::Promise<void> open(kj::Timer& timer) {
+    opening = true;
+    KJ_DEFER(opening = false);
+    const auto until = next;
+    auto state = source.publication();
+    if (policy.intervalMs <= 1000 ||
+        !writer.due(state.databaseBytes, state.released, state.lastWriteMs, Uploader::Trigger::COMPACTION_ONLY)) co_return;
+    while (!stopped && timer.now() < until) {
+      co_await timer.atTime(std::min(until, timer.now() + kj::SECONDS));
+      if (stopped || timer.now() >= until) break;
+      if (explicitDone || !jobs.isEmpty()) continue;
+      waiting.reset();
+      jobs.add(pass(Pass::COMPACTION_ONLY));
+      // Let the ordinary tick upload even if the opening pass is still busy.
+      co_await idle().exclusiveJoin(timer.atTime(until));
+      if (maintaining || !writer.takeOpeningRetry()) break;
+    }
+  }
+
   kj::Promise<void> run(kj::Timer& timer) {
     auto interval = int64_t(policy.intervalMs) * kj::MILLISECONDS;
-    auto next = timer.now() + interval;
-    // A short-lived SQLite open can close before its first upload tick.
-    // Use only the verified opening index and keep that tick's deadline.
-    auto state = source.publication();
-    if (interval > kj::SECONDS &&
-        writer.due(state.databaseBytes, state.released, state.lastWriteMs, Uploader::Trigger::COMPACTION_ONLY)) {
-      while (!stopped && timer.now() < next) {
-        co_await timer.atTime(std::min(next, timer.now() + kj::SECONDS));
-        if (stopped || timer.now() >= next) break;
-        if (explicitDone) continue;
-        waiting.reset();
-        jobs.add(pass(Pass::COMPACTION_ONLY));
-        // Let the ordinary tick upload even if the opening pass is still busy.
-        co_await idle().exclusiveJoin(timer.atTime(next));
-        if (maintaining || !writer.takeOpeningRetry()) break;
-      }
-    }
+    next = timer.now() + interval;
+    co_await open(timer);
     while (!stopped) {
       if (timer.now() < next) co_await timer.atTime(next);
       next = timer.now() + interval;

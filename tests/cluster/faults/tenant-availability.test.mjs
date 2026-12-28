@@ -236,17 +236,17 @@ test('confirmed tenant objects keep their keys and bytes through cold readback',
   const put = (key, body, start) => ({
     client: 'api', method: 'PUT', key, start, end: start + 1, status: 200, conditional: true, digest: hash(body),
   });
-  const cold = put('tenants/cold/modules/' + hash('cold'), 'cold', 1);
+  const cold = put('tenants/cold/packages/' + hash('cold'), 'cold', 1);
   const manifest = put('tenants/cold/manifest/0000000003', 'cold manifest', 3);
   const position = put('cluster/changes/0123456789abcdef/0000000007',
     '{"format":2,"revisions":{"cold":"3"},"deletedNamespaces":[],"claimedHostnames":[]}', 7);
   const confirm = object => publication([object, manifest, position],
-    { tenant: 'cold', revision: '3', change, code: { modules: hash('cold') } });
+    { tenant: 'cold', revision: '3', change, code: { packages: hash('cold') } });
   const result = confirm(cold);
   assert.throws(() => confirm({ ...cold, digest: hash('warm') }), /wrong bytes/);
-  assert.throws(() => confirm({ ...cold, key: 'tenants/warm/modules/' + cold.digest }), /expected one write/);
+  assert.throws(() => confirm({ ...cold, key: 'tenants/warm/packages/' + cold.digest }), /expected one write/);
 
-  const warm = put('tenants/warm/modules/' + hash('warm'), 'warm', 9);
+  const warm = put('tenants/warm/packages/' + hash('warm'), 'warm', 9);
   const read = (object, start) => ({ ...object, client: 'node', method: 'GET', start, end: start + 1 });
   function verify(...last) {
     checkLoads([read(warm, 11), read(manifest, 14), ...last], [warm], [result.manifest, ...result.objects], 13);

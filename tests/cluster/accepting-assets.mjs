@@ -97,6 +97,7 @@ export async function acceptingAssets(cluster) {
     assert.equal(stats.notModified, 1);
     assert.equal(stats.toWorker, 3);
     assert.equal(stats.bytes, Buffer.byteLength(publicBytes) + 2 * Buffer.byteLength(bindingBytes));
+    assert.ok(state.bundles.files.fetchSucceeded > 0 && state.bundles.files.hits > 0);
     for (const [source, wanted] of [['ingress', [5, 3, 2]], ['binding', [2, 1, 1]], ['assetsBinding', [1, 1, 0]]]) {
       const counters = stats.sources[source];
       assert.deepEqual([counters.requests, counters.hits, counters.toWorker], wanted);

@@ -195,9 +195,7 @@ struct Fixture: OpenStore, LocalDatabase {
   explicit Fixture(Bucket* shared = nullptr): bucket(shared ? *shared : ownBucket) {}
   std::vector<Database> touched;
   std::string etag = "etag";
-  unsigned batches = 0;
   bool wrongRange = false;
-  std::function<kj::Promise<void>()> batch = [] { return kj::READY_NOW; };
   std::optional<File> pending, answer;
   std::vector<File> creates, reads;
   unsigned lists = 0, scans = 0, resets = 0, installs = 0, serves = 0;
@@ -206,11 +204,11 @@ struct Fixture: OpenStore, LocalDatabase {
   std::optional<LocalCheckpoint> position;
   ltx::Sidecar installed{};
   std::string stable;
-  uint32_t width = 0, missing = 0;
-  unsigned lookups = 0, repairs = 0, checkpoints = 0, evictions = 0;
-  bool flushed = false, cannotRepair = false, excluded = false;
+  uint32_t width = 0;
+  unsigned checkpoints = 0, evictions = 0;
+  bool flushed = false;
   std::function<kj::Promise<void>()> flush = [] { return kj::READY_NOW; };
-  std::function<void()> afterPin, afterRead;
+  std::function<void()> afterRead;
   std::function<void(ObjectListingPage&)> onList;
   unsigned status = 200;
   bool invalidFile = false;
@@ -276,25 +274,6 @@ struct Fixture: OpenStore, LocalDatabase {
     pending.reset();
   }
   std::optional<File> answeredCut() const override { return answer; }
-  std::optional<LocalCheckpoint> recorded() override {
-    ++lookups;
-    return excluded ? std::nullopt : position;
-  }
-  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition at) override {
-    ++repairs;
-    expect(position && at == position->position, "wrong repair position");
-    if (cannotRepair) co_return std::nullopt;
-    image = stable;
-    co_return PinnedImage{width, uint32_t(stable.size()), [this, pinned = stable](
-        uint32_t first, uint32_t count, ltx::Page page) -> kj::Promise<void> {
-      ++batches;
-      co_await batch();
-      if (afterPin) afterPin();
-      for (size_t n = first - 1; n < first - 1 + count; ++n) {
-        if (n + 1 != missing) page(n + 1, std::string(width, pinned.at(n)));
-      }
-    }};
-  }
   void reset() override { ++resets; image.clear(); width = 0; }
   void stagePage(uint32_t n, std::string_view bytes) override {
     if (image.size() < n) image.resize(n);
@@ -324,7 +303,7 @@ struct Fixture: OpenStore, LocalDatabase {
     answer.reset();
     term = next;
     reads.clear();
-    resets = lookups = repairs = lists = scans = 0;
+    resets = lists = scans = 0;
     creates.clear();
     image = stable;
   }
@@ -803,66 +782,6 @@ void permanentDuringOpen(kj::WaitScope& wait) {
   }
 }
 
-void restartImages(kj::WaitScope& wait) {
-  const File second{File::SMALL_LOG, 2, 2, t2};
-  for (bool suffix : {false, true}) {
-    Fixture f;
-    f.cached();
-    f.image = "unrecorded tail";
-    if (suffix) f.put(second, {512, 2, fake.sum("ab"), fake.sum("cb"), {{1, 'c'}}});
-    auto result = f.open(Handoff::PROCESS_RESTART).wait(wait);
-    expect(f.repairs == 1 && !f.resets && f.image == (suffix ? "cb" : "ab") &&
-        f.reads == (suffix ? std::vector{second} : std::vector<File>{}) &&
-        f.window.size() == 1 + suffix && result.checksum == fake.sum(f.image),
-        "lost verified prefix, kept WAL tail or downloaded extra bytes");
-    Fixture full;
-    full.bucket = f.bucket;
-    auto expected = full.open().wait(wait);
-    expect(full.image == f.image && result == expected, "suffix differs from full replay");
-  }
-}
-
-void damagedCache(kj::WaitScope& wait) {
-  enum Fault { TERM, COMMIT, CHECKSUM, CORRUPTION, LOST_POSITION, NO_PROOF, VALIDATOR, LENGTH,
-    OTHER_DB, OTHER_FILE, BAD_SIZE, BAD_COUNT, LOST_PAGE, REPAIR, EXCLUSION, POWER_LOSS };
-  for (auto fault : {TERM, COMMIT, CHECKSUM, CORRUPTION, LOST_POSITION, NO_PROOF, VALIDATOR,
-           LENGTH, OTHER_DB, OTHER_FILE, BAD_SIZE, BAD_COUNT, LOST_PAGE, REPAIR, EXCLUSION, POWER_LOSS}) {
-    Fixture f;
-    f.cached();
-    auto& saved = f.position->position;
-    auto& evidence = *f.position->endpoint;
-    switch (fault) {
-      case TERM: saved.term = t2; break;
-      case COMMIT: ++saved.through; break;
-      case CHECKSUM: saved.checksum = fake.sum("ax"); f.stable = "ax"; break;
-      case CORRUPTION: f.stable = "xb"; break;
-      case LOST_POSITION: f.position.reset(); break;
-      case NO_PROOF: f.position->endpoint.reset(); break;
-      case VALIDATOR: evidence.etag = "different"; break;
-      case LENGTH: ++evidence.bytes; break;
-      case OTHER_DB: ++evidence.key.database.number; break;
-      case OTHER_FILE:
-        // Same database, term, number and bytes. Even the other name
-        // exists in the listing, but it is not on the selected chain.
-        f.put({File::MERGED_LOG, 1, 1, t1}, f.bucket.at(key(FileKey{f.db, first})));
-        break;
-      case BAD_SIZE: evidence.pageSize = 1024; break;
-      case BAD_COUNT: ++evidence.pageCount; break;
-      case LOST_PAGE: f.missing = 2; break;
-      case REPAIR: f.cannotRepair = true; break;
-      case EXCLUSION: f.excluded = true; break;
-      case POWER_LOSS: break;
-    }
-    auto how = fault == POWER_LOSS ? Handoff::MACHINE_RESTART : Handoff::PROCESS_RESTART;
-    f.open(how).wait(wait);
-    auto selected = first;
-    if (fault == OTHER_FILE) selected.kind = File::MERGED_LOG;
-    expect(f.resets == 1 && f.image == "ab" && f.reads == std::vector{selected},
-        "reused an unproved local image");
-    if (fault == POWER_LOSS) expect(!f.lookups && !f.repairs, "consulted cache after power loss");
-  }
-}
-
 void endpointTerm(kj::WaitScope& wait) {
   Fixture f;
   f.term = t2;
@@ -874,9 +793,9 @@ void endpointTerm(kj::WaitScope& wait) {
   f.bucket.clear();
   const File replacement{File::SNAPSHOT, 1, 1, t2};
   f.put(replacement, {512, 2, 0, fake.sum("ab"), {{1, 'a'}, {2, 'b'}}});
-  auto next = f.open(Handoff::PROCESS_RESTART).wait(wait);
-  expect(next.term == t2 && f.position->position == next && !f.repairs && f.resets == 1 &&
-      f.reads == std::vector{replacement}, "different-term snapshot reused old proof");
+  auto next = f.open(Handoff::RELEASED).wait(wait);
+  expect(next.term == t2 && f.position->position == next && f.resets == 1 &&
+      f.reads == std::vector{replacement}, "saved another term than the snapshot's");
 }
 
 void pendingPartnerChange(kj::WaitScope& wait) {
@@ -910,7 +829,7 @@ void pendingPartnerChange(kj::WaitScope& wait) {
     }
   }
 
-  for (auto how : {Handoff::PROCESS_RESTART, Handoff::RELEASED}) {
+  for (auto how : {Handoff::MACHINE_RESTART, Handoff::RELEASED}) {
     for (bool landed : {false, true}) {
       Facets f;
       f.term = f.acquired = t2;
@@ -943,45 +862,13 @@ void emptyPositions(kj::WaitScope& wait) {
       "nonzero position before the first commit");
   f.restart(4);
   f.position->position.checksum = empty;
-  expect(!f.open(Handoff::PROCESS_RESTART).wait(wait).checksum && f.resets == 1,
+  expect(!f.open(Handoff::RELEASED).wait(wait).checksum && f.resets == 1,
       "accepted committed-empty sum at zero");
-  f.restart(5);
-  f.open(Handoff::PROCESS_RESTART).wait(wait);
-  expect(!f.repairs && f.resets == 1, "reused position zero without a proving file");
   Fixture g;
   g.seed();
   g.put({File::SMALL_LOG, 2, 2, t1}, {512, 0, fake.sum("ab"), empty, {}});
   auto pos = g.open().wait(wait);
   expect(pos.checksum == empty && pos.through == 2 && g.image.empty(), "lost truncation position");
-  g.restart(4);
-  g.open(Handoff::PROCESS_RESTART).wait(wait);
-  expect(!g.resets && g.reads.empty() && g.width == 512, "lost cleared image size");
-  g.restart(5);
-  g.position->position.checksum = g.position->endpoint->checksum = 0;
-  expect(g.open(Handoff::PROCESS_RESTART).wait(wait).checksum == empty && g.resets == 1,
-      "accepted initial checksum after truncation");
-}
-
-void staleSlots(kj::WaitScope& wait) {
-  for (bool before : {false, true}) {
-    Fixture f;
-    f.cached();
-    f.stable = "ba";
-    expect(fake.sum("ab") == fake.sum("ba"), "fixture must collide");
-    auto delayed = [&] {
-      f.installed = {512, {fake.pageChecksum(1, "a"), fake.pageChecksum(2, "b")}};
-    };
-    if (before) delayed();
-    else f.afterPin = delayed;
-    f.bucket.at(key(FileKey{f.db, first})).pages = {{1, 'b'}, {2, 'a'}};
-    f.put({File::SMALL_LOG, 2, 2, t2}, {512, 2, fake.sum("ba"), fake.sum("ca"), {{1, 'c'}}});
-    f.open(Handoff::PROCESS_RESTART).wait(wait);
-    Fixture full;
-    full.bucket = f.bucket;
-    full.open().wait(wait);
-    expect(f.image == "ca" && f.image == full.image && f.reads.size() == 1 &&
-        f.installed.checksums == full.installed.checksums, "reused stale checksum slots");
-  }
 }
 
 void checkpointOrder(kj::WaitScope& wait) {
@@ -991,7 +878,7 @@ void checkpointOrder(kj::WaitScope& wait) {
     f.put({File::SMALL_LOG, 2, 2, t2}, {512, 1, fake.sum("ab"), fake.sum("a"), {}});
     auto hold = kj::newPromiseAndFulfiller<void>();
     f.flush = [&] { return kj::mv(hold.promise); };
-    auto open = f.open(Handoff::PROCESS_RESTART);
+    auto open = f.open(Handoff::RELEASED);
     expect(!open.poll(wait) && f.checkpoints == 1 && f.stable == "ab" &&
         f.position->position.through == 1 && !f.serves, "published position too soon");
     f.live = !stop;
@@ -1002,8 +889,8 @@ void checkpointOrder(kj::WaitScope& wait) {
     f.flush = [] { return kj::READY_NOW; };
     f.live = true;
     f.restart(4);
-    f.open(Handoff::PROCESS_RESTART).wait(wait);
-    expect(f.image == "a" && f.reads.size() == unsigned(stop), "wrong checkpoint restored");
+    f.open(Handoff::RELEASED).wait(wait);
+    expect(f.image == "a" && f.reads.size() == 2, "wrong checkpoint restored");
   }
 }
 
@@ -1103,7 +990,7 @@ void changedPages(kj::WaitScope& wait) {
         for (bool complete : {false, true}) {
           Fixture f;
           f.cached();
-          File second{File::SMALL_LOG, 2, 2, t2};
+          File base = first, second{File::SMALL_LOG, 2, 2, t2};
           if (overlap) {
             // The next log starts at 2, overlapping an image through 2.
             // Its declared input is not the image being advanced.
@@ -1113,6 +1000,7 @@ void changedPages(kj::WaitScope& wait) {
             f.position->position = {t2, 2, fake.sum("ab")};
             f.position->endpoint->key.file = prefix;
             second = {File::MERGED_LOG, 2, 3, t2};
+            base = prefix;
           }
           Input data{width, 2, overlap ? 999 : fake.sum("ab"), fake.sum("cb"), {{1, 'c'}}};
           auto expected = complete ? "cd" : "cb";
@@ -1128,12 +1016,12 @@ void changedPages(kj::WaitScope& wait) {
               expect(result.pageSize == width && result.pageCount == 2 &&
                   result.position.checksum == fake.sum(expected), "wrong cold shape");
             } else rejected(f.measure(), wait);
-            expect(!f.resets && !f.lookups && !f.serves && !f.installs && f.reads.size() == 2,
+            expect(!f.resets && !f.serves && !f.installs && f.reads.size() == 2,
                 "measured from listing or started SQLite");
           } else {
             auto held = kj::newPromiseAndFulfiller<void>();
             f.reply = [&] { return kj::mv(held.promise); };
-            auto request = f.open(Handoff::PROCESS_RESTART), alarm = f.open(Handoff::PROCESS_RESTART);
+            auto request = f.open(Handoff::RELEASED), alarm = f.open(Handoff::RELEASED);
             expect(!request.poll(wait), "early page replacement");
             auto next = second.end + 1;
             f.put({File::SMALL_LOG, next, next, t1});  // arrives beyond the line
@@ -1141,11 +1029,11 @@ void changedPages(kj::WaitScope& wait) {
             if (valid) {
               auto pos = request.wait(wait);
               expect(alarm.wait(wait) == pos && f.image == expected && f.width == width &&
-                  f.serves == 1 && f.installs == 1 && f.reads == std::vector{second}, "bad replacement");
+                  f.serves == 1 && f.installs == 1 && f.reads == std::vector{base, second}, "bad replacement");
             } else {
               rejected(kj::mv(request), wait);
               rejected(kj::mv(alarm), wait);
-              expect(!f.serves && !f.installs && f.reads == std::vector{second}, "inherited missing page");
+              expect(!f.serves && !f.installs && f.reads == std::vector{base, second}, "inherited missing page");
             }
           }
         }
@@ -1370,8 +1258,7 @@ void badInput(kj::WaitScope& wait) {
 }
 
 void handoffs(kj::WaitScope& wait) {
-  for (auto how : {Handoff::RELEASED, Handoff::PROCESS_RESTART, Handoff::SAME_PROCESS,
-                   Handoff::MACHINE_RESTART, Handoff::TAKEOVER}) {
+  for (auto how : {Handoff::RELEASED, Handoff::SAME_PROCESS, Handoff::MACHINE_RESTART, Handoff::TAKEOVER}) {
     Fixture f;
     f.seed();
     f.answer = File{File::CUT, 1, 1, t1};
@@ -1435,37 +1322,6 @@ void delayedAuthority(kj::WaitScope& wait) {
     expect(!f.serves && !f.installs && !f.position && (when >= 2 || f.creates.empty()) &&
         (when != 2 || !f.answer) && (when != 5 || !f.lists), "stale grant served or wrote");
   }
-}
-
-void slowPin(kj::WaitScope& wait) {
-  Fixture f, other;
-  f.cached();
-  other.db.object.namespaceId[0] = 'f';
-  other.seed();
-  f.stable.assign(1025, 'a');
-  f.position->position.checksum = f.position->endpoint->checksum = fake.sum(f.stable);
-  f.position->endpoint->pageCount = f.stable.size();
-  auto hold = kj::newPromiseAndFulfiller<void>();
-  bool renewed = false;
-  kj::Promise<void> renewal = nullptr;
-  f.batch = [&]() -> kj::Promise<void> {
-    if (f.batches == 1) co_await kj::mv(hold.promise);
-    if (f.batches == 2) expect(renewed, "starved lease renewal between batches");
-  };
-  f.afterPin = [&] {
-    if (f.batches == 1) renewal = kj::evalLater([&] { renewed = true; }).eagerlyEvaluate(nullptr);
-  };
-  auto restart = f.open(Handoff::PROCESS_RESTART);
-  expect(!restart.poll(wait) && f.batches == 1, "did not hold the first pin read");
-  expect(other.open().wait(wait).through == 1 && other.serves && !f.serves, "blocked another tenant");
-  hold.fulfiller->fulfill();
-  expect(restart.wait(wait).through == 1 && renewed && f.batches == 3 && f.reads.empty() &&
-      f.installed.checksums.size() == 1025, "did not verify in bounded batches");
-  f.restart(4);
-  f.batch = [] { return kj::READY_NOW; };
-  f.afterPin = [&] { f.live = false; };
-  rejected(f.open(Handoff::PROCESS_RESTART), wait);
-  expect(f.batches == 4 && f.serves == 1, "continued checking after losing the grant");
 }
 
 void selection(kj::WaitScope& wait) {
@@ -1650,7 +1506,7 @@ void handover(kj::WaitScope& wait) {
   auto request = next.open(), alarm = next.open();
   expect(request.wait(wait) == alarm.wait(wait) && next.serves == 1 &&
       next.creates.size() == 1 && next.creates.front().term == t3 &&
-      !next.lookups && next.image == "ab", "wrong holder after transfer");
+      next.image == "ab", "wrong holder after transfer");
   gate.fulfiller->fulfill();
   rejected(kj::mv(firstOpen), wait);
   expect(!old.installs && !old.serves && !old.position && next.serves == 1,
@@ -1711,7 +1567,7 @@ void schedules(kj::WaitScope& wait) {
     Fixture::Bucket bucket;
     bool flushed = false, uploaded = false;
     std::optional<bool> includesSecond;
-    auto active = std::make_unique<Process>(bucket, t3, Handoff::PROCESS_RESTART, false);
+    auto active = std::make_unique<Process>(bucket, t3, Handoff::RELEASED, false);
     active->local.cached();
     std::unique_ptr<Process> retired;
     auto start = [&] {
@@ -1732,7 +1588,7 @@ void schedules(kj::WaitScope& wait) {
           for (auto& waiter : active->waiters) expect(waiter.poll(wait), "waiter stalled");
           break;
         case STOP: {
-          auto restart = std::make_unique<Process>(bucket, next, Handoff::PROCESS_RESTART, flushed);
+          auto restart = std::make_unique<Process>(bucket, next, Handoff::RELEASED, flushed);
           restart->local.position = f.position;
           restart->local.stable = f.stable;
           restart->local.width = f.width;
@@ -1764,9 +1620,7 @@ void schedules(kj::WaitScope& wait) {
       expect(p.through == (*includesSecond ? 2 : 1) && p.checksum == fake.sum(expected) &&
           f.image == expected, "late upload crossed a settled cut");
     }
-    bool restarted = std::ranges::find(order, STOP) > std::ranges::find(order, TRANSFER);
-    expect(f.creates.size() == 1 && bool(f.lookups) == restarted,
-        "competing names or wrong local reuse after handoff");
+    expect(f.creates.size() == 1, "competing names after handoff");
     Fixture full;
     full.bucket = bucket;
     full.term = f.term;
@@ -1789,7 +1643,6 @@ int main(int argc, char** argv) {
     idleInventory();
     return 0;
   }
-  slowPin(wait);
   selection(wait);
   changedValidator(wait);
   shortPages(wait);
@@ -1804,12 +1657,9 @@ int main(int argc, char** argv) {
   cutFirst(wait);
   reacquisition(wait);
   permanentDuringOpen(wait);
-  restartImages(wait);
-  damagedCache(wait);
   emptyPositions(wait);
   endpointTerm(wait);
   pendingPartnerChange(wait);
-  staleSlots(wait);
   checkpointOrder(wait);
   evictionPreview();
   eviction(wait);

@@ -1,6 +1,88 @@
 # Changelog
 
-## Unreleased
+## 0.7.10 (2026-12-27)
+
+Upgrade from 0.7.4 to 0.7.9, one node at a time. The bucket does not change. You can go back to 0.7.9, not further. See the
+[0.7.10 release notes](docs/releases/0.7.10.md).
+
+- A write that is not confirmed in time closes its whole object at once, root and facets, and the next request opens it again
+  from its own files. The process with the other objects is no longer replaced for it.
+  [#1001](https://github.com/coworkerd/coworkerd/issues/1001), [#1138](https://github.com/coworkerd/coworkerd/issues/1138),
+  [#1162](https://github.com/coworkerd/coworkerd/pull/1162), [coworkerd/workerd#101](https://github.com/coworkerd/workerd/pull/101)
+- A facet that did not start or that broke is stopped, and the next call starts it again. The kernel is
+  `kernel-cb406f35dd31-run-52076253573-1`. [#1138](https://github.com/coworkerd/coworkerd/issues/1138),
+  [coworkerd/workerd#102](https://github.com/coworkerd/workerd/pull/102)
+- A growing write is no longer refused with `DO_OBJECT_TOO_LARGE` after a moment in which the node was in doubt about its
+  lease. [#1162](https://github.com/coworkerd/coworkerd/pull/1162)
+
+## 0.7.9 (2026-12-27)
+
+Upgrade from 0.7.4 to 0.7.8, one node at a time. The bucket does not change. There is no way back to an older version. See the
+[0.7.9 release notes](docs/releases/0.7.9.md).
+
+- A write waits for no disk when its shard has partners: the owner and the partners answer when the record is in a file, and
+  one thread writes the files back behind the answers. [#1153](https://github.com/coworkerd/coworkerd/pull/1153)
+- A node starts after a loss of power that has cut its last records.
+  [#1153](https://github.com/coworkerd/coworkerd/pull/1153)
+- A partner that comes back with fewer records than it had confirmed gets the rest from the owner at once.
+  [#1153](https://github.com/coworkerd/coworkerd/pull/1153)
+
+## 0.7.8 (2026-12-27)
+
+Upgrade from 0.7.4 to 0.7.7, one node at a time. The bucket does not change. See the
+[0.7.8 release notes](docs/releases/0.7.8.md).
+
+- An object or a D1 database that was closed for being idle opens its own local file again, without the object store.
+  [#1150](https://github.com/coworkerd/coworkerd/pull/1150)
+- The same for an object with facets: each facet opens its own file when it is used. The names of the facets are read from the
+  bucket once in an owner's term. [#1151](https://github.com/coworkerd/coworkerd/pull/1151)
+- A local file that is not as the object left it is read from the store again.
+  [#1150](https://github.com/coworkerd/coworkerd/pull/1150), [#1151](https://github.com/coworkerd/coworkerd/pull/1151)
+
+## 0.7.7 (2026-12-26)
+
+Upgrade from 0.7.4, 0.7.5 or 0.7.6, one node at a time. A node now uses up to 5 GiB of its disk for code and static files.
+See the [0.7.7 release notes](docs/releases/0.7.7.md).
+
+- Static files are fetched at their first request and kept on the disk, no longer all of them in memory. A site with many
+  files can be deployed. [#1147](https://github.com/coworkerd/coworkerd/pull/1147)
+- The code of Workers is on the disk and is read when an isolate starts. A deployment uploads only what the bucket lacks.
+  [#1149](https://github.com/coworkerd/coworkerd/pull/1149)
+- The file list of a package is decoded once for each version. [#1148](https://github.com/coworkerd/coworkerd/pull/1148)
+- An object whose durable process ended in the middle of a commit or of `deleteAll()` opens again, with every confirmed
+  write. [#1143](https://github.com/coworkerd/coworkerd/issues/1143)
+
+## 0.7.6 (2026-12-26)
+
+One repair. Upgrade from 0.7.5 or 0.7.4, one node at a time. See the [0.7.6 release notes](docs/releases/0.7.6.md).
+
+- A facet no longer fails call after call when a request comes about 10 seconds after the last one, just as its object is
+  closed for being idle. It hit objects that write nothing themselves and keep their data in facets only.
+  [#1138](https://github.com/coworkerd/coworkerd/issues/1138)
+
+## 0.7.5 (2026-12-26)
+
+A request no longer waits for the object store when its Worker is loaded and its object or database is open. The bucket
+does not change. Upgrade from 0.7.4, one node at a time. See the [0.7.5 release notes](docs/releases/0.7.5.md).
+
+- A node keeps the owner of a shard that took its request and looks it up again only when that owner does not hold the shard
+  any more, cannot be reached or is no longer a member.
+  [#1067](https://github.com/coworkerd/coworkerd/issues/1067), [#1135](https://github.com/coworkerd/coworkerd/pull/1135)
+- What a node knows about namespaces, claimed host names and names that nobody claimed stays in memory until a change notice
+  names it. The routine check once a minute no longer empties it.
+  [#1135](https://github.com/coworkerd/coworkerd/pull/1135)
+- A partner checks the first write of an owner in a term against the object store and takes the next ones under that check.
+  In doubt it checks again beside the write. `durableObjects.partnerGrants: false` makes it check every write before it
+  takes it; 0.7.4 does not start with this setting in its configuration file.
+  [#1134](https://github.com/coworkerd/coworkerd/pull/1134), [#1135](https://github.com/coworkerd/coworkerd/pull/1135)
+- A store that is away for about 11 to 19 seconds, or a machine that stands still that long, no longer stops the writes of
+  some objects and databases until their node restarts. A flush to the own disk, the channel of a durable process and the
+  task that keeps the partners of a shard go on while a heartbeat has no answer yet; confirmations wait for it.
+  [#1136](https://github.com/coworkerd/coworkerd/issues/1136), [#1135](https://github.com/coworkerd/coworkerd/pull/1135)
+- A node that reads its own retirement record stops taking, sending and confirming writes. [#1134](https://github.com/coworkerd/coworkerd/pull/1134)
+- `node/main.c++` is split into files under `node/serving/`. Log lines can name these files now.
+  [#485](https://github.com/coworkerd/coworkerd/issues/485), [#1132](https://github.com/coworkerd/coworkerd/pull/1132)
+- CI: the hosted run of a pull request takes about 20 minutes. [#1133](https://github.com/coworkerd/coworkerd/pull/1133)
 
 ## 0.7.4 (2026-12-25)
 

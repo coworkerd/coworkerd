@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../asset-reader.h"
 #include "bucket-reader.h"
 #include "namespace-owner.h"
 #include "routed-source.h"
@@ -20,19 +21,40 @@ struct CatalogStartup {
   uint64_t metadataReads = 0;
 };
 
+// What a view holds in memory: the definitions and directories of the active
+// versions. The control plane's graph names every stored version and file,
+// for they must stay in the bucket.
+class LoadedContentGraph final: public state::ContentGraph {
+public:
+  std::vector<state::CodeKey> references(const state::Manifest& manifest) const override {
+    std::set<std::string> active;
+    for (const auto& [name, worker]: manifest.workers) if (worker.active) active.insert(worker.active->definitionHash);
+    std::vector<state::CodeKey> result;
+    for (const auto& hash: active) result.push_back({manifest.tenantId, state::CodeKey::DEFINITION, hash});
+    return result;
+  }
+  std::vector<state::CodeKey> references(const state::CodeObject& object) const override {
+    return object.key.kind == state::CodeKey::DEFINITION ? stored.references(object) : std::vector<state::CodeKey>();
+  }
+
+private:
+  state::ManifestContentGraph stored;
+};
+
 // Construct the source, then the catalog, then the namespace binding.
 // Drain calls before destroying them in reverse order on this event loop.
 template <typename Objects>
 class BucketSource: public RoutedSource {
 public:
   BucketSource(std::string defaultHost, Objects& objects, uint64_t readBudget,
-      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock())
+      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock(), StoredFiles* storedFiles = nullptr)
       : RoutedSource(std::move(defaultHost)), objects(objects), clock(clock), readBudget(readBudget),
-        metadata{objects, clock}, reader(metadata, readBudget), claims(metadata), records(metadata) {}
+        storedFiles(storedFiles), metadata{objects, clock}, reader(metadata, readBudget), claims(metadata), records(metadata) {}
   KJ_DISALLOW_COPY_AND_MOVE(BucketSource);
 
   uint64_t manifestReadBudget() const { return readBudget; }
   const state::ContentGraph& contentGraph() const { return graph; }
+  StoredFiles* files() const final { return storedFiles; }
   void trackStartup(CatalogStartup* progress) { metadata.startup = progress; }
   class NamespaceBinding {
   public:
@@ -126,8 +148,7 @@ public:
       }
       KJ_REQUIRE(versionPin(*version) == pin, "inconsistent pinned definition");
       if (fetched && packages.insert(pin.contentHash).second) {
-        auto package = co_await get({tenant, state::CodeKey::PACKAGE, pin.contentHash});
-        for (auto& leaf: graph.references(*package)) co_await get(std::move(leaf));
+        co_await get({tenant, state::CodeKey::PACKAGE, pin.contentHash});
       }
       for (const auto& binding: version->bindings)
         if (!binding.assets) pending.push_back(binding.workerId);
@@ -152,6 +173,43 @@ public:
     return inventory(manifest, {}, {});
   }
 
+  kj::Promise<std::vector<state::CodeObject>> contentAfter(const state::Manifest& next, const LoadedTenant& old) final {
+    std::map<std::pair<state::CodeKey::Kind, std::string_view>, const state::CodeObject*> index;
+    for (const auto& object: *old.content)
+      index.emplace(std::pair{object.key.kind, std::string_view(object.key.hash)}, &object);
+    std::vector<state::CodeKey> replaced;
+    for (const auto& [name, worker]: old.manifest.workers) {
+      auto now = next.workers.find(name);
+      if (!worker.active || now == next.workers.end()) continue;
+      auto label = now->second.versions.find(worker.active->versionId);
+      const auto& hash = worker.active->definitionHash;
+      if (label != now->second.versions.end() && label->second.definitionHash == hash)
+        replaced.push_back({next.tenantId, state::CodeKey::DEFINITION, hash});
+    }
+    co_return co_await inventory(next, {}, {}, nullptr, [&](const state::CodeKey& key) {
+      auto it = index.find({key.kind, key.hash});
+      return it == index.end() || it->second->key != key ? nullptr : it->second;
+    }, std::move(replaced));
+  }
+
+  kj::Promise<void> fetchCode(const LoadedTenant& next, const LoadedTenant& old) final {
+    if (!storedFiles) co_return;
+    std::set<std::string> before;
+    for (const auto& object: *old.content) if (object.key.kind == state::CodeKey::PACKAGE) before.insert(object.key.hash);
+    std::map<std::string, uint64_t> modules;
+    for (const auto& object: *next.content) {
+      if (object.key.kind != state::CodeKey::PACKAGE || before.contains(object.key.hash)) continue;
+      for (const auto& module: state::readDirectory(object).modules) modules.emplace(module.sha256, module.bytes);
+    }
+    kj::Vector<kj::Promise<std::string>> files;
+    const auto deadline = monotonicTimeMs() + 30000;
+    for (const auto& [hash, bytes]: modules) files.add(storedFiles->ensure({next.manifest.tenantId, hash, bytes}, deadline));
+    for (auto& file: files) {
+      auto reason = co_await file;
+      requireStorage(reason.empty(), "cannot fetch the code of a new version: " + reason);
+    }
+  }
+
   // A writer's edit still bears the base revision and computation. New
   // versions and namespaces already name the revision that would commit.
   // Check that prospective shape before following any uploaded references.
@@ -170,12 +228,13 @@ public:
     if (objects.empty()) co_return nullptr;
     --edit.revision;
     co_return std::make_shared<const LoadedTenant>(LoadedTenant{std::move(edit), {},
-        std::make_shared<const std::vector<state::CodeObject>>(std::move(objects))});
+        std::make_shared<const std::vector<state::CodeObject>>(std::move(objects)), storedFiles});
   }
 
 private:
   kj::Promise<std::vector<state::CodeObject>> inventory(const state::Manifest& manifest,
-      Revision base, std::function<bool()> current, const VersionPin* target = nullptr) {
+      Revision base, std::function<bool()> current, const VersionPin* target = nullptr,
+      std::function<const state::CodeObject*(const state::CodeKey&)> known = {}, std::vector<state::CodeKey> more = {}) {
     // Group uses within this one snapshot only. Two tenants can use the
     // same bytes, and two versions can share a directory or a missing leaf.
     struct Use {
@@ -190,7 +249,12 @@ private:
     // A trial can reuse verified bytes from this exact tenant. It has
     // no publication step, so reject omissions and corruption here.
     auto read = [&](const state::CodeKey& key) -> kj::Promise<bool> {
-      if (!base) return append(result, key);
+      if (!base) {
+        auto object = known ? known(key) : nullptr;
+        if (!object) return append(result, key);
+        result.push_back(*object);
+        return true;
+      }
       KJ_REQUIRE(current(), "trial superseded");
       if (auto object = base->content(key)) {
         result.push_back(*object);
@@ -205,7 +269,9 @@ private:
     // Keep the exact bytes of a corrupt object for the catalog to reject
     // and withdraw affected views. Never follow references from it. Only
     // confirmed absence may omit an object from the returned inventory.
-    for (auto& root: graph.references(manifest)) {
+    auto roots = graph.references(manifest);
+    for (auto& root: more) if (std::ranges::find(roots, root) == roots.end()) roots.push_back(std::move(root));
+    for (auto& root: roots) {
       if (!(co_await read(root))) continue;
       if (!matchesDefinition(manifest, result.back())) {
         KJ_REQUIRE(!base, "wrong trial definition");
@@ -237,14 +303,6 @@ private:
       for (const auto& entry: directory.assets) leaf(entry);
     }
 
-    for (const auto& [hash, size]: sizes) {
-      state::CodeKey name{id, state::CodeKey::MODULE, hash};
-      if (!(co_await read(name))) continue;
-      // A digest mismatch must reach the catalog even when the length
-      // also changed. A valid digest cannot excuse a false declaration.
-      if (result.back().bytes.size() != size && state::verifyContent(result.back()))
-        failStorage("wrong tenant file length");
-    }
     co_return result;
   }
 
@@ -316,12 +374,13 @@ private:
   Objects& objects;
   const kj::MonotonicClock& clock;
   const uint64_t readBudget;
+  StoredFiles* const storedFiles;
   MetadataReads metadata;
   BucketReader<MetadataReads> reader;
   state::BucketClaimDirectory<MetadataReads> claims;
   NamespaceRecords<MetadataReads> records;
   state::NamespaceReader* checked = nullptr;
-  state::ManifestContentGraph graph;
+  LoadedContentGraph graph;
 
   kj::Promise<bool> append(std::vector<state::CodeObject>& result, state::CodeKey name) {
     auto response = co_await objects.get(state::key(name));

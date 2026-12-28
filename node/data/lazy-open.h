@@ -16,7 +16,7 @@
 
 namespace coworkerd::data {
 
-enum class Handoff { RELEASED, SAME_PROCESS, PROCESS_RESTART, MACHINE_RESTART, TAKEOVER };
+enum class Handoff { RELEASED, SAME_PROCESS, MACHINE_RESTART, TAKEOVER };
 // The term of the selected file ending at through, independent of the
 // serving grant. At commit zero all fields are zero and nothing is reused.
 struct LocalPosition {
@@ -43,14 +43,6 @@ struct LocalCheckpoint {
   LocalPosition position;
   std::optional<VerifiedEndpoint> endpoint;
 };
-struct PinnedImage {
-  uint32_t pageSize, pageCount;
-  // Fetch count page numbers starting at first (one-based) from a
-  // stable view, in order, omitting the lock page. Do blocking I/O
-  // on the recovery worker. Return callbacks to the holder's loop.
-  std::function<kj::Promise<void>(uint32_t first, uint32_t count, ltx::Page)> pages;
-};
-
 // One pool per node. Configure its capacity from space reserved on the
 // scratch volume, and a per-tenant limit for all namespaces combined.
 // The factory returns a fresh anonymous file on a worker. Keep the pool
@@ -86,6 +78,8 @@ public:
   // #582 resolveFacetBeforeCut with this holder's facetOwnership slot.
   virtual kj::Promise<FacetOpening> beforeFirstCut() = 0;
   virtual kj::Promise<bool> latest(Term) = 0;
+  // Enough to go on reading and serving. latest() stands before a write.
+  virtual kj::Promise<bool> serves(Term term) { return latest(term); }
   // A retry can carry an earlier term. Require the holder's exact pending
   // name under the current live grant, including across partner changes.
   virtual kj::Promise<CreateResult> createCutOnce(FileKey) = 0;
@@ -111,11 +105,6 @@ public:
   virtual void rememberCut(File) = 0;
   virtual void acknowledgeCut(File) = 0;
   virtual std::optional<File> answeredCut() const = 0;
-  // Apply durable exclusions before returning a candidate. No evidence,
-  // an unsafe tail or a failed exclusive reopen returns nullopt. Pin the
-  // *recovered* image through the last page callback, never a sidecar.
-  virtual std::optional<LocalCheckpoint> recorded() = 0;
-  virtual kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition) = 0;
   // Only stage unpublished bytes. Discard them on cancellation or failure.
   // A full replacement supplies all non-lock pages. Clear the lock page
   // and truncate the image to the exact length in finishFile().

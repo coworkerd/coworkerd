@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <set>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -159,6 +160,9 @@ public:
 };
 
 using ReadContent = std::function<std::optional<CodeObject>(const CodeKey&)>;
-std::optional<ManifestError> validateContent(const Manifest&, ManifestLimits, const ReadContent&);
+// Without the versions in `inherited`: an earlier revision has them under the
+// same Worker and label, so their content was validated then.
+std::optional<ManifestError> validateContent(const Manifest&, ManifestLimits, const ReadContent&,
+    const std::set<std::string>& inherited = {});
 
 }  // namespace coworkerd::state

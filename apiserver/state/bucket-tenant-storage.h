@@ -118,9 +118,22 @@ public:
 
   kj::Promise<void> upload(state::CodeObject object) override {
     KJ_REQUIRE(state::verifyContent(object), "invalid tenant content");
-    co_await checkWriter();
-    // Refresh an old reference by putting the same verified bytes again.
     co_await objects.put(state::key(object.key), std::move(object.bytes));
+  }
+
+  kj::Promise<std::map<std::string, uint64_t>> contentLengths(std::string id) override {
+    std::map<std::string, uint64_t> result;
+    for (auto kind: {state::CodeKey::DEFINITION, state::CodeKey::PACKAGE, state::CodeKey::MODULE}) {
+      ListingProgress progress;
+      std::string token;
+      do {
+        auto found = co_await page(state::codePrefix(id, kind), 1000, std::move(token), {});
+        progress.advance(found.nextToken);
+        for (auto& entry: found.objects) result.emplace(std::move(entry.key), entry.size);
+        token = std::move(found.nextToken);
+      } while (!token.empty());
+    }
+    co_return result;
   }
 
   kj::Promise<std::optional<StoredCode>> fetch(state::CodeKey name) override {

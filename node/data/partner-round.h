@@ -49,6 +49,7 @@ public:
   // independently, even when a database hint is still being persisted.
   kj::Promise<std::optional<PartnerPage>> finishPage(
       std::string nodeId, Shard, Term previous, Term next, std::string cursor) override;
+  kj::Promise<void> rest() override { return timer.afterDelay(peerTimeout); }
 
 private:
   struct Continuation {

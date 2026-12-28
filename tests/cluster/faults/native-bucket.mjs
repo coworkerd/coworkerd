@@ -100,6 +100,14 @@ try {
     }, { signal: options.signal });
   }
 
+  // Shards through the node's own routes: dropped terms, a release, and a change of partners with calls waiting.
+  async function changePartners(options) {
+    const child = spawn(channel, ['data-port-dropped'], { signal: options.signal, stdio: ['pipe', 'ignore', 'pipe'] });
+    child.stdin.end([options.port, options.bucket, options.accessKey, options.secretKey, ''].join('\n'));
+    const [errors, [code]] = await Promise.all([text(child.stderr), once(child, 'close')]);
+    assert.equal(code, 0, errors);
+  }
+
   async function remoteAndRetire(options) {
     // oxTakeover joins the prior and partner processes before returning.
     await oxTakeover(channel, keys, { ...options, remote: true });
@@ -283,7 +291,7 @@ try {
           const owner = { ...open, caseName: open.case, sequence: barriers.events.at(-1).sequence };
           const pages = new Map();
           await oxOpen(binary('coworkerd-data-ox-open'), barriers, {
-            ...open, ...work, directory, bucket, shards, persist: true, onListing: page => pages.set(page.pageId, page),
+            ...open, ...work, directory, bucket, shards, onListing: page => pages.set(page.pageId, page),
           });
           assert.ok(wire.lists.length && wire.ranges.length, 'cold open did not reach the observed store');
           const events = barriers.events.map(event => {
@@ -311,16 +319,6 @@ try {
             return event;
           });
           checkBucketRecovery(events, open, { prefix, files, cut: { key: cut.key, start: 3n }, through: 2n });
-          const saved = events.find(event => event.action === 'reach' && event.step.operation === 'position-saved');
-          assert.equal(saved?.detail.through, 2n, 'the persisted position must include the old term');
-          const endpoint = files.get(saved.detail.key);
-          assert.ok(endpoint, 'persisted endpoint was not an independently listed file');
-          // The retained LIST validator may be unquoted; HTTP HEAD quotes it.
-          const tag = saved.detail.etag;
-          assert.ok(tag === endpoint.etag || `"${tag}"` === endpoint.etag, 'changed persisted validator');
-          assert.equal(saved.detail.bytes, endpoint.bytes);
-          checkPersistedReads(events.filter(event => event.sequence <= saved.sequence), owner,
-            open.position, [...files.values()], 0n);
         }, { signal: options.signal }));
         const databaseImage = new DatabaseSync(join(directory, 'opened.sqlite'), { readOnly: true });
         try {
@@ -435,6 +433,7 @@ try {
     ['takeover-remote', remoteAndRetire],
     ['takeover-autonomous', options => oxTakeover(channel, keys, { ...options, autonomous: true })],
     ['covered-prune', pruneCoveredRoot],
+    ['partner-change', changePartners],
   ];
   const failures = [];
   for (const [scenario, run] of scenarios) {

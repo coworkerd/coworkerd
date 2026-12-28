@@ -32,7 +32,7 @@ The node's working state is its stack directory (`stackDirectory`, default `/var
 
 - `logs/` holds `workerd.log` and its rotations, the private `workerd.log.history/` directory for attributed Worker lines, and the workerd processes' pid files (`<slot>.pid`, and `workerd.pid` for the first); the node's own log is not there, it goes to standard output and error.
 - `run/` (mode 0700) holds the Unix sockets the workerd processes call back on and each process's own socket; ordinary and quarantine processes can write it; durable processes also have a writable `do/` mount.
-- `cache/` is the verified cache of code from object storage.
+- `cache/` holds the code and the static files that were used on this node, up to `storage.cacheMaxBytes` in all. It can be removed while the node is stopped.
 - `sandbox/` (mode 0700) is the launcher's root, created on Linux when the sandbox is not `off` and the launcher is an executable file.
 
 The stack also holds `do/` for SQLite databases and facets, and `do/log/` for the append log and recovery metadata. The latest confirmed tail may exist only on the owner and its confirming peers before upload; an empty stack recovers uploaded history and any surviving peer tail, not necessarily every acknowledged write. See [cluster state](cluster-state.md), section 12, for trusted-file reuse and the remaining recovery boundaries. A second node started on the same stack directory finds the first one's sockets live and refuses to start, changing nothing.
@@ -100,7 +100,7 @@ Durable objects run in a separate category of workerd processes, `d0`, `d1`, …
 
 | Directory | Contents |
 | --- | --- |
-| `node/` | The node daemon: the ingress, placement and peers (`main.c++`), the process pool, the asynchronous logs, membership on the object store, following the desired state, the code cache, tenants, usage, suspects, the memory watermark, egress, peer authentication and the storage check |
+| `node/` | The node daemon: the ingress, placement and peers (`serving/`, one translation unit with `main.c++`, which starts the node), the process pool, the asynchronous logs, membership on the object store, following the desired state, the code cache, tenants, usage, suspects, the memory watermark, egress, peer authentication and the storage check |
 | `apiserver/` | The control plane: `/v1`, tenants and credentials, the mirror of the desired state and its write protocol, the deployment tool, the rotation tool |
 | `common/` | Shared by both: the object storage client and the state on it (revision sequences, the membership's objects, the tenant manifests and indexes, sealed secrets), the deployment state, code packages, tenancy, configuration, log cleaning and the log writer, JSON helpers and the Cap'n Proto schema |
 | `launcher/` | `coworkerd-launcher` and the description of its protocol with the node |
@@ -111,6 +111,8 @@ Durable objects run in a separate category of workerd processes, `d0`, `d1`, …
 | `docker/`, `examples/` | The image, the compose files and the example projects of the release package |
 | `scripts/` | Build, release, patch, allowlist and compatibility-flag tools, and the Linux toolchain image |
 | `docs/` | The user guide and these design documents |
+
+Since 0.7.5, log lines with a source file name can name a file under `node/serving/` where they named `node/main.c++` before.
 
 - **Building.** CMake (3.24 or newer) builds the static library `common` and the executables `coworkerd` and `coworkerd-apiserver`, plus two libraries from Cap'n Proto's own sources: `capnp-http-over`, which `common` links, and `kj-tls-local`, KJ's TLS layer against the system OpenSSL, which only `coworkerd` links, for egress. On Linux it also builds `coworkerd-launcher`, which `coworkerd` depends on. `scripts/build.sh` builds the two daemons, and through that dependency the launcher.
 - **Cap'n Proto** is fetched by CMake from GitHub at a pinned commit, which needs network access and Git.
@@ -124,5 +126,5 @@ Each architecture (`linux/amd64`, `linux/arm64`) has a package and an image; the
 - The package's `bin/` holds `coworkerd`, `coworkerd-apiserver`, `coworkerd-launcher`, `workerd`, the startup and steady-state system call tables of this workerd with `coworkerd-syscalls.json`, the record of how they were made, and the `cowctl` wrapper, which runs it with the `node` on `PATH`; the wrangler `cowctl` pins declares Node.js 22 or newer.
 - `lib/cowctl/` holds `cowctl` and the adapter with their dependencies; `docker/`, `examples/`, six packaged guide pages in `docs/` (`quickstart`, `install`, `compat`, `errors`, `databases`, `durable-objects`), `INSTALL.md`, `VERSION` (the `--version` output) and `SHA256SUMS` of every file complete it. The tarball is reproducible: sorted entries, the source commit's time, no owners, normalised modes.
 - The image is built from the unpacked package, compiles nothing, and holds the four executables and the two tables, without `cowctl`, which needs Node.js.
-- The release workflow (`.github/workflows/product-release.yml`) saves each architecture's image as an image archive, runs the cluster suite against the image loaded from it, and assembles the multi-architecture index from the two tested archives. It keeps the index's OCI layout as the artifact `image-layout` of its run, and publishing the release pushes that layout as it is (`.github/workflows/publish-image.yml`), so the image pushed is the image tested. The archives are workflow artifacts, not release files; users pull the image from the registry.
+- The release workflow (`.github/workflows/product-release.yml`) saves each architecture's image as an image archive, tries the image loaded from it with a few cluster cases, and assembles the multi-architecture index from the two archives. It keeps the index's OCI layout as the artifact `image-layout` of its run, and publishing the release pushes that layout as it is (`.github/workflows/publish-image.yml`), so the image pushed is the image tried. The archives are workflow artifacts, not release files; users pull the image from the registry.
 - A release record per architecture lists the version, the source, the workerd build with its fork commit, the allowlist, the hashes of the package and the image archive, and the digest of the published image index. Its `image` fields describe the tested archive (`file`, `bytes`, `sha256`) and the image built (`tag`, `id`, `base`), and name the index digest (`index`) and the release workflow run that keeps the layout (`run`).

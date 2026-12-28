@@ -106,8 +106,22 @@ public:
     return largest->bytes - uint64_t{size.pageSize} * size.pageCount;
   }
 
+  // The writer's process is gone and its commits past this position never
+  // reached the owner's log. Return to the size that the log ends with. A
+  // larger size before it that such a commit had replaced stays forgotten:
+  // nothing grows here again until the whole log is in the bucket.
+  void dropAfter(uint64_t through, uint32_t pageCount) {
+    KJ_REQUIRE(!staged && floor <= through && through < size.through, "dropped a commit of the owner's log");
+    auto bytes = uint64_t{size.pageSize} * pageCount;
+    while (!maxima.empty() && (maxima.back().through > through || maxima.back().bytes <= bytes)) maxima.pop_back();
+    maxima.push_back({through, bytes});
+    size.through = through;
+    size.pageCount = pageCount;
+    size.recoverableBytes = maxima.front().bytes;
+  }
+
   // Allocate alongside the WAL reservation. The stream outlives this
-  // ticket. Retain it on an uncertain WAL outcome until reconciliation.
+  // ticket. Retain it on an uncertain WAL outcome until the process ends.
   // Destruction before commit rolls back just this staged observation.
   class Change {
   public:
@@ -211,6 +225,11 @@ public:
     });
   }
 
+  // For a write that found no total. Nobody else counts it again while the
+  // database stays open. `flight` keeps the scan going without a waiter,
+  // and a failed one starts afresh at the next write.
+  void prepareAgain() { auto started = prepare(); }
+
   // A deleting facet blocks growth on a stale inventory. It need not
   // prevent a different database from committing without growing.
   bool current(const Database& db, Term term) const {
@@ -257,7 +276,9 @@ public:
     accountingChanged();
     if (state->installed.empty()) return;
     auto charge = size.charge();
-    if (!charge || !state->current() || !state->installed.contains(size.database.number) ||
+    // This is the node's own ledger. A lease in doubt stops new writes
+    // by itself and says nothing about sizes that are already settled.
+    if (!charge || !state->installed.contains(size.database.number) ||
         !state->hooks.update || !state->hooks.update(size.database, *charge)) {
       invalidate();
       return;

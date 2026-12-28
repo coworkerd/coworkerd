@@ -53,14 +53,18 @@ bool failed(const Lookup& result, LookupError error) {
   return failure && *failure == error;
 }
 
-// One FIFO for both kinds of miss. Reads do not extend the lifetime, even
-// when the same unpublished address is retried throughout the window.
+// One FIFO for both kinds of miss. A miss ends with the change that names
+// it, with a gap in the changes or by its place in the FIFO. Its age ends
+// nothing: no request waits for a second look at a name nobody owns. A use
+// after negativeTtlMs starts that look beside the request (recheckMiss()),
+// for a writer can stop between its commit and its announcement.
 class Misses {
   struct Entry {
     Name name;
     uint64_t at;
     uint64_t slot;  // highest claim checked for an unowned host, zero if none
     std::shared_ptr<const void> lifetime;
+    uint64_t tried;  // the start of the last look, whatever came of it
   };
   std::list<Entry> fifo;
   std::map<Name, std::list<Entry>::iterator> entries;
@@ -75,11 +79,18 @@ public:
     return TenantCatalog::PathProof{entry.lifetime, entry.at, limits.negativeTtlMs};
   }
 
-  std::optional<uint64_t> find(const Name& name, uint64_t now, const CatalogLimits& limits) {
-    while (!fifo.empty() && now - fifo.front().at >= limits.negativeTtlMs) erase(fifo.front().name);
+  std::optional<uint64_t> find(const Name& name) const {
     auto it = entries.find(name);
     if (it == entries.end()) return {};
     return it->second->slot;
+  }
+
+  // Once for each negativeTtlMs in which the miss is used.
+  bool due(const Name& name, uint64_t now, const CatalogLimits& limits) {
+    auto it = entries.find(name);
+    if (it == entries.end() || now - it->second->tried < limits.negativeTtlMs) return false;
+    it->second->tried = now;
+    return true;
   }
 
   void erase(const Name& name, std::optional<uint64_t> beforeSlot = {}) {
@@ -99,7 +110,7 @@ public:
     if (!limits.maxNegativeEntries || !limits.negativeTtlMs) return;
     erase(name);
     if (entries.size() == limits.maxNegativeEntries) erase(fifo.front().name);
-    entries.emplace(name, fifo.insert(fifo.end(), {name, now, slot, {}}));
+    entries.emplace(name, fifo.insert(fifo.end(), {name, now, slot, {}, now}));
   }
 
   uint64_t remainingMs(uint64_t now, const CatalogLimits& limits) const {
@@ -156,6 +167,7 @@ struct TenantCatalog::State {
     uint64_t checked, pins;
     std::list<std::string>::iterator position;
     bool unavailable = false;
+    bool gap = false;  // a notice was lost, and no full read has succeeded since
   };
   std::list<std::string> lru;
   std::map<std::string, Resident> residents;
@@ -266,7 +278,7 @@ struct TenantCatalog::State {
       if (old != owners.end() && old->second.sequence > claim.sequence) continue;
       owners[claim.hostname] = claim;
     }
-    it->second.unavailable = false;
+    it->second.unavailable = it->second.gap = false;
     it->second.tenant = std::move(tenant);
     it->second.checked = checkedAt;
     if (replacing) catalog.notifyReplacement(it->second.tenant->manifest);
@@ -284,6 +296,7 @@ struct TenantCatalog::State {
     uint64_t minimum = 0, revision = 0, minimumSlot = 0;
     unsigned waiters = 0;
     bool retry = false, refreshOnly = false;
+    bool routine = false;  // nothing says that this tenant has changed
     std::optional<Claim> claim;
     std::optional<Manifest> prefetched;
     std::map<std::string, uint64_t> checking;
@@ -294,6 +307,7 @@ struct TenantCatalog::State {
     void invalidate(uint64_t revision) {
       minimum = std::max(minimum, revision);
       retry = true;
+      routine = false;
       claim.reset();
       prefetched.reset();
       if (changed && changed->isWaiting()) changed->fulfill();
@@ -317,7 +331,7 @@ struct TenantCatalog::State {
 
   kj::Promise<Lookup> lookup(Name name, bool refresh = false, uint64_t minimum = 0,
       std::optional<Claim> claim = {}, Demand* demand = nullptr,
-      std::optional<Manifest> prefetched = {}, TrialDiagnostic* diagnostic = nullptr) {
+      std::optional<Manifest> prefetched = {}, bool routine = false, TrialDiagnostic* diagnostic = nullptr) {
     auto now = source.monotonicMs();
     if (!refresh) {
       if (name.kind == Name::ID) {
@@ -331,8 +345,9 @@ struct TenantCatalog::State {
         co_return view(residents.at(it->second.tenantId));
       }
       if (!claim) {
-        if (auto slot = misses.find(name, now, limits)) {
+        if (auto slot = misses.find(name)) {
           if (demand && name.kind == Name::HOST) demand->checkedSlot = *slot;
+          recheckMiss(name, now);
           co_return LookupError::NOT_FOUND;
         }
       }
@@ -359,6 +374,7 @@ struct TenantCatalog::State {
       load = std::make_shared<Load>();
       load->minimum = minimum;
       load->refreshOnly = refresh && residents.contains(name.value);
+      load->routine = routine;
       load->claim = std::move(claim);
       load->prefetched = std::move(prefetched);
       pending.emplace(name, load);
@@ -384,6 +400,16 @@ struct TenantCatalog::State {
     if (diagnostic && load->failure.kind) *diagnostic = load->failure;
     if (demand && name.kind == Name::HOST) demand->checkedSlot = load->minimumSlot;
     co_return result;
+  }
+
+  // Beside the request that used an old miss. It draws on the same allowance
+  // as a cold lookup. Without allowance or an answer the miss stays, and the
+  // next use after another negativeTtlMs tries again. What it finds takes the
+  // place of the miss as in any other load, with the same fences.
+  void recheckMiss(const Name& name, uint64_t now) {
+    if (pending.contains(name) || (name.kind == Name::ID && activeIds >= limits.maxTenants)) return;
+    if (!misses.due(name, now, limits) || !misses.admit(now, limits)) return;
+    rechecks.add(lookup(name, true).ignoreResult());
   }
 
   // Claims are immutable. A later slot disproves an older proof as soon
@@ -574,18 +600,12 @@ struct TenantCatalog::State {
     }
   }
 
-  // The graph decodes the direct references of each verified object. Walk
-  // only tenant-local keys, including every leaf and shared static asset.
+  // The graph names the active versions and decodes the direct references of
+  // each verified object. Walk only tenant-local keys. An earlier view keeps
+  // serving what it holds, whatever has become of the bucket's copies.
   bool complete(const LoadedTenant& next) {
     auto& id = next.manifest.tenantId;
     using ObjectId = std::pair<CodeKey::Kind, std::string_view>;
-    // If an already selected definition or one of its descendants is
-    // missing, an earlier view referencing the same key is unsafe too.
-    auto unavailable = [&](const CodeKey& key) {
-      auto it = residents.find(id);
-      if (it != residents.end() && std::ranges::any_of(*it->second.tenant->content,
-              [&](auto& object) { return object.key == key; })) withdraw(it->second);
-    };
     for (auto& [name, worker] : next.manifest.workers) {
       if (!worker.active) continue;
       auto it = worker.versions.find(worker.active->versionId);
@@ -604,17 +624,11 @@ struct TenantCatalog::State {
     auto verify = [&](auto& self, const CodeKey& key) -> Check {
       if (key.tenantId != id) return Check::INVALID;
       auto it = objects.find({key.kind, key.hash});
-      if (it == objects.end()) {
-        unavailable(key);
-        return Check::MISSING;
-      }
+      if (it == objects.end()) return Check::MISSING;
       auto [entry, first] = checked.try_emplace(it->first, Check::INVALID);
       if (!first) return entry->second;
       auto& object = *it->second;
-      if (object.key.tenantId != id || sha256Hex(object.bytes) != key.hash) {
-        unavailable(key);
-        return Check::INVALID;
-      }
+      if (object.key.tenantId != id || sha256Hex(object.bytes) != key.hash) return Check::INVALID;
       // A bad local object invalidates this branch. Keep checking other
       // roots for known missing keys. Source I/O failures never reach here.
       std::vector<CodeKey> children;
@@ -638,7 +652,11 @@ struct TenantCatalog::State {
 
     bool valid = true;
     std::set<std::string> missing;
-    for (auto& root : graph.references(next.manifest)) {
+    auto roots = graph.references(next.manifest);
+    // The versions that the last edit replaced are here without a reference.
+    for (auto& object : *next.content)
+      if (object.key.kind == CodeKey::DEFINITION) roots.push_back(object.key);
+    for (auto& root : roots) {
       auto result = verify(verify, root);
       if (result != Check::VALID) valid = false;
       if (result == Check::MISSING) missing.insert(root.hash);
@@ -718,8 +736,15 @@ struct TenantCatalog::State {
       if (events) load.serial = events->loading(id);
     }
     next->manifest = std::move(*manifest);
+    // The namespaces of a loaded tenant were verified with this manifest, and
+    // a deletion changes the manifest first. So the periodic check of a node
+    // that has missed no notice does not ask about each of them again.
+    auto loaded = residents.find(id);
+    const bool unchanged = load.routine && loaded != residents.end() && !loaded->second.unavailable &&
+        !loaded->second.gap && loaded->second.tenant->manifest == next->manifest;
     for (auto [entry, kind] : activeNamespaces(next->manifest)) {
       load.namespaces.insert(entry.id);
+      if (unchanged) continue;
       auto live = co_await source.registration(entry.id);
       if (!live || live->namespaceId != entry.id || live->tenantId != id || live->kind != kind ||
           live->shards != entry.shards) {
@@ -727,9 +752,18 @@ struct TenantCatalog::State {
         co_return LookupError::STORAGE_UNAVAILABLE;
       }
     }
-    auto objects = co_await source.content(next->manifest);
+    next->files = source.files();
+    // Another load can replace the resident during the read.
+    auto it = residents.find(id);
+    const auto old = it == residents.end() ? nullptr : it->second.tenant;
+    if (old && old->manifest == next->manifest) {
+      next->content = old->content;
+      co_return Tenant(std::move(next));
+    }
+    auto objects = co_await (old ? source.contentAfter(next->manifest, *old) : source.content(next->manifest));
     next->content = std::make_shared<const std::vector<CodeObject>>(std::move(objects));
     if (!complete(*next)) co_return LookupError::STORAGE_UNAVAILABLE;
+    if (old) co_await source.fetchCode(*next, *old);
     co_return Tenant(std::move(next));
   }
 
@@ -857,12 +891,12 @@ struct TenantCatalog::State {
 
   // Start all affected reads before yielding. Each read is already fenced
   // when a different writer's batch arrives, including during a gap recheck.
-  kj::Promise<void> reload(const Revisions& targets) {
+  kj::Promise<void> reload(const Revisions& targets, bool routine = false) {
     std::vector<kj::Promise<Lookup>> reads;
     for (auto [id, revision] : targets) {
       if (auto it = residents.find(id); it != residents.end())
         revision = std::max(revision, it->second.tenant->manifest.revision);
-      reads.push_back(lookup({Name::ID, id}, true, revision));
+      reads.push_back(lookup({Name::ID, id}, true, revision, {}, nullptr, {}, routine));
     }
     bool ok = true;
     for (auto& read : reads) {
@@ -920,13 +954,23 @@ struct TenantCatalog::State {
   kj::Promise<void> apply(Changes changes, uint64_t batch) {
     std::map<std::string, uint64_t> targets;
     std::set<std::string> claims, deleted;
+    // A lost entry can concern a load that is still running, so a gap starts
+    // it again. The periodic check has no such evidence. A load that takes
+    // longer than its interval must be able to end: the next one checks it.
+    const bool gap = changes.recheckLoaded && !changes.routine;
     if (changes.recheckLoaded) {
       // Lost or unknown entries can also have named a claimed host.
       // Invalidate both answers before the first recheck can suspend.
-      misses.clear();
-      owners.clear();
-      for (auto& [host, decision] : deciding) ++decision.generation;
-      for (auto& [id, item] : residents) targets[id] = 0;
+      // The periodic one reads the latest claim of every hostname of a
+      // resident, which takes a name from an owner that has lost it.
+      if (gap) {
+        misses.clear();
+        owners.clear();
+        for (auto& [host, decision] : deciding) ++decision.generation;
+        for (auto& [id, item] : residents) item.gap = true;
+      }
+      for (auto& [id, item] : residents)
+        if (gap || !pending.contains({Name::ID, id})) targets[id] = 0;
     }
     for (auto& entry : changes.entries) {
       deleted.insert(entry.deletedNamespaces.begin(), entry.deletedNamespaces.end());
@@ -947,11 +991,11 @@ struct TenantCatalog::State {
     }
     for (auto& [name, load] : pending) {
       if (name.kind == Name::HOST) {
-        if (changes.recheckLoaded || claims.contains(name.value) ||
+        if (gap || claims.contains(name.value) ||
             (load->claim && std::ranges::any_of(changes.entries, [&](auto& entry) {
               return entry.revisions.contains(load->claim->tenantId);
             }))) load->invalidate(0);
-      } else if (changes.recheckLoaded || (load->claim && claims.contains(load->claim->hostname)) ||
+      } else if (gap || (load->claim && claims.contains(load->claim->hostname)) ||
           std::ranges::any_of(claims, [&](auto& host) { return load->checking.contains(host); }) ||
           std::ranges::any_of(deleted, [&](auto& id) { return load->namespaces.contains(id); })) {
         targets.try_emplace(name.value, 0);
@@ -1019,7 +1063,7 @@ struct TenantCatalog::State {
         }
       }
     });
-    co_await reload(targets);
+    co_await reload(targets, changes.routine && changes.entries.empty());
     // §7.1. The listing supplies membership only. A new position in
     // this delivery or a later one wins over absence. A copied cursor
     // was filtered out above and supplies no such evidence.
@@ -1028,6 +1072,12 @@ struct TenantCatalog::State {
     }
     applied = true;
   }
+
+  struct Failures final: kj::TaskSet::ErrorHandler {
+    void taskFailed(kj::Exception&& error) override { KJ_LOG(WARNING, "catalog miss recheck failed", error); }
+  } failures;
+  // Last: they use everything above.
+  kj::TaskSet rechecks{failures};
 };
 
 TenantCatalog::TenantCatalog(CatalogSource& source, CatalogLimits limits, std::string defaultHost,
@@ -1061,7 +1111,7 @@ kj::Promise<Lookup> TenantCatalog::trialBase(std::string id, uint64_t minimum, T
   // Only a resident can use refresh admission. Cold trials still share
   // ordinary miss and capacity limits.
   bool behind = it != state->residents.end() && it->second.tenant->manifest.revision < minimum;
-  return state->lookup({Name::ID, std::move(id)}, behind, minimum, {}, nullptr, {}, diagnostic);
+  return state->lookup({Name::ID, std::move(id)}, behind, minimum, {}, nullptr, {}, false, diagnostic);
 }
 
 std::optional<TenantCatalog::PathProof> TenantCatalog::pathProof(const std::string& host) const {
@@ -1110,6 +1160,14 @@ Tenant TenantCatalog::resident(const std::string& id) const {
 
 bool TenantCatalog::isCurrent(const Tenant& tenant) const {
   return tenant && resident(tenant->manifest.tenantId) == tenant;
+}
+
+std::optional<TenantAccess::Identity> TenantCatalog::identity(const std::string& id) const {
+  auto it = state->residents.find(id);
+  if (it == state->residents.end()) return std::nullopt;
+  if (it->second.unavailable) return Identity{};
+  const auto& manifest = it->second.tenant->manifest;
+  return Identity{manifest.revision, manifest.computation};
 }
 
 void TenantCatalog::pin(const Tenant& tenant) {

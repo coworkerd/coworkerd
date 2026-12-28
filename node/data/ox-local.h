@@ -26,12 +26,7 @@ struct ProbeSlot final: LocalDatabase {
   }
   std::optional<File> answeredCut() const override { return answered; }
   std::optional<LocalCheckpoint> checkpointed;
-  std::optional<LocalCheckpoint> recorded() override { return checkpointed; }
-  std::function<kj::Promise<std::optional<PinnedImage>>(LocalPosition)> reopen = {};
-  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition point) override {
-    if (reopen) return reopen(point);
-    return std::optional<PinnedImage>{};
-  }
+  std::optional<LocalCheckpoint> recorded() const { return checkpointed; }
   void reset() override { KJ_FAIL_REQUIRE("worker stages the private image"); }
   void stagePage(uint32_t, std::string_view) override { KJ_FAIL_REQUIRE("worker stages pages"); }
   void finishFile(uint32_t, uint32_t) override { KJ_FAIL_REQUIRE("worker finishes files"); }
@@ -60,6 +55,7 @@ struct ProbeSlot final: LocalDatabase {
 };
 
 struct FinishProbe {
+  std::function<kj::Promise<void>()> beforeRegistration;  // of a namespace, at every read
   enum Fault { NONE, CHANGED, UNKNOWN };
   Fault fault = NONE;
   std::function<kj::Promise<void>()> beforeMarker;

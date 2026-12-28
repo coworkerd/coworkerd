@@ -9,6 +9,7 @@ namespace {
 OwnedPosition position(const TermRecord& term) { return {term.shard, term.number}; }
 
 constexpr std::string_view OBLIGATION = "departure-term/";
+constexpr size_t RELEASE_LANES = 16;
 
 std::string obligation(const OwnedPosition& position) {
   return std::string(OBLIGATION) + key(TermKey{position.shard, position.number, TermKey::TERM});
@@ -68,9 +69,10 @@ private:
 
 DepartureAuthority::DepartureAuthority(state::NodeDirectory& directory, RetirementStore& retirement,
     state::NodeRegistration registration, RetirementView view, std::function<bool()> leased,
-    std::function<void()> stopForGood)
+    std::function<void()> stopForGood, std::function<bool()> informed, std::function<kj::Promise<bool>()> inform)
     : directory(directory), retirement(retirement), registration(std::move(registration)),
-      view(std::move(view)), leased(std::move(leased)), stopForGood(std::move(stopForGood)) {
+      view(std::move(view)), leased(std::move(leased)), stopForGood(std::move(stopForGood)),
+      informed(std::move(informed)), inform(std::move(inform)) {
   KJ_REQUIRE(!this->registration.nodeId.empty() && this->registration.epoch &&
       !this->registration.instance.empty() && this->leased && this->stopForGood,
       "incomplete departure authority");
@@ -91,15 +93,22 @@ bool DepartureAuthority::recorded(const TermRecord& term) const {
       directory.recorded({term.owner.nodeId, term.instance, term.owner.nodeEpoch});
 }
 
-kj::Promise<bool> DepartureAuthority::retired() const {
+kj::Promise<bool> DepartureAuthority::known() const {
+  const bool known = inform ? co_await inform() : informed();
+  co_return known && live();
+}
+
+kj::Promise<bool> DepartureAuthority::retired(bool ask) const {
+  if (!ask && co_await known()) co_return observe(false);
   if (observe(false) || observe(co_await directory.retired(registration.nodeId))) co_return true;
   co_return observe(co_await retirement.retired(registration.nodeId));
 }
 
-kj::Promise<void> DepartureAuthority::check() const {
+kj::Promise<void> DepartureAuthority::check(bool ask) const {
   KJ_REQUIRE(live(), "departure lease lost");
+  if (!ask && co_await known()) co_return;
   KJ_REQUIRE(co_await directory.newest(registration.nodeId) == registration, "departure registration replaced");
-  KJ_REQUIRE(!(co_await retired()) && live(), "departure no longer authorized");
+  KJ_REQUIRE(!(co_await retired(ask)) && live(), "departure no longer authorized");
 }
 
 NodeDeparture::NodeDeparture(VoluntaryDepartureController& local,
@@ -141,7 +150,6 @@ kj::Promise<void> NodeDeparture::run(StopPlan plan) {
   publication.reset();
   partnersSettled = false;
   co_await leave(*this, std::move(plan));
-  if (reason == StopReason::MAINTENANCE) co_await finishEarlierTerms();
   if (firstFailure) std::rethrow_exception(firstFailure);
 }
 
@@ -194,6 +202,16 @@ void NodeDeparture::ownerFailed(const Shard& shard, std::exception_ptr error) {
   if (!authority.live()) std::rethrow_exception(error);
   failed.emplace(shard.namespaceId, shard.number);
   if (!firstFailure) firstFailure = std::move(error);
+}
+
+// An open term of this registration that owes the bucket nothing. While the
+// lease holds beyond doubt nobody can have written a later one, so only its
+// mark is left to write. In doubt it goes the way of every other term.
+bool NodeDeparture::settled(const TermRecord& term, const DepartureInventory& captured) const {
+  auto where = position(term);
+  auto it = owned.find(where);
+  return authority.live() && it != owned.end() && it->second == term && term.owner == authority.member() &&
+      captured.settled.contains(where) && !superseded.contains(where) && !proposals.contains(where);
 }
 
 void NodeDeparture::closeOwners() {
@@ -284,11 +302,24 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
     KJ_REQUIRE(authority.recorded(term), "foreign owned term at departure");
     insert(owned, term);
   }
+  // The file worker verifies the exact shard on every surviving suffix.
+  // Fully settled rows with no bytes are evidence, not pending uploads.
+  std::set<OwnedPosition> debt;
+  for (const auto& stream: captured.retained.streams) {
+    if (stream.bytes.empty()) continue;
+    KJ_REQUIRE(stream.shard.has_value() && validTerm(stream.evidence.term), "unidentified retained owner suffix");
+    debt.insert({{stream.evidence.database.object.namespaceId, *stream.shard}, stream.evidence.term});
+  }
   std::map<OwnedPosition, TermRecord> rosters;
   for (const auto& receipt: captured.rosters) try {
     if (skipped(receipt.term.shard)) continue;
     const auto& term = receipt.term;
     KJ_REQUIRE(authority.recorded(term), "foreign departure roster");
+    // The receipt of a term without partners stays after a later term took
+    // its place. With no record left to upload an ordinary stop owes it
+    // nothing, and asking about each would keep every mark waiting. Should the
+    // term still be open, this node ends it on its return.
+    if (!receipt.proposed && reason == StopReason::MAINTENANCE && !debt.contains(position(term))) continue;
     if (receipt.proposed) {
       // R2. A disappearing request can leave a receipt even before the
       // first PUT. Settle it before deciding which terms need publication.
@@ -307,14 +338,6 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
     insert(rosters, term);
   } catch (const kj::Exception&) {
     ownerFailed(receipt.term.shard, std::current_exception());
-  }
-  // The file worker verifies the exact shard on every surviving suffix.
-  // Fully settled rows with no bytes are evidence, not pending uploads.
-  std::set<OwnedPosition> debt;
-  for (const auto& stream: captured.retained.streams) {
-    if (stream.bytes.empty()) continue;
-    KJ_REQUIRE(stream.shard.has_value() && validTerm(stream.evidence.term), "unidentified retained owner suffix");
-    debt.insert({{stream.evidence.database.object.namespaceId, *stream.shard}, stream.evidence.term});
   }
   // A partnered PUT has no receipt. Its issuer may have been cancelled
   // before installing an OPEN. Resolve it before reading the highest
@@ -375,6 +398,7 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
   }
   for (const auto& where: worklist) try {
     if (skipped(where.shard)) continue;
+    if (auto it = owned.find(where); it != owned.end() && settled(it->second, captured)) continue;
     if (!(co_await namespaceActive(where.shard.namespaceId))) {
       co_await reclaimDeletedNamespace(where.shard.namespaceId);
       owned.erase(where);
@@ -453,6 +477,44 @@ kj::Promise<OwnedTermPage> NodeDeparture::ownedTermsPage(std::string cursor, siz
   co_return page(owned, cursor, limit);
 }
 
+// Nothing of one of these terms rests on another one, so their marks go side
+// by side, those of the shards used last in front. A term that is not released
+// here for whatever reason goes the way of every other term afterwards.
+kj::Promise<void> NodeDeparture::releaseSettledTerms() {
+  KJ_REQUIRE(inventory.has_value() && authority.live(), "unavailable owned term inventory");
+  std::vector<std::pair<uint64_t, TermRecord>> terms;
+  for (auto& [_, term]: owned)
+    if (settled(term, *inventory)) terms.emplace_back(work.lastUsed ? work.lastUsed(term.shard) : 0, term);
+  std::ranges::stable_sort(terms, std::greater{}, [](auto& entry) { return entry.first; });
+  std::vector<OwnedPosition> done;
+  auto next = terms.begin();
+  auto lane = [&]() -> kj::Promise<void> {
+    while (next != terms.end()) {
+      auto& term = (next++)->second;
+      try {
+        if (!(co_await namespaceActive(term.shard.namespaceId)) || !(co_await authority.known()) ||
+            !settled(term, *inventory)) continue;
+        work.stopConfirming(term);
+        auto store = work.terms(term.shard);
+        KJ_REQUIRE(store != nullptr, "missing departure release authority");
+        if (!(co_await store->release(term))) continue;
+        KJ_REQUIRE(authority.live(), "expired departure release reply");
+        if (work.released) work.released(term);
+        owned.erase(position(term));
+        done.push_back(position(term));
+      } catch (const kj::Exception&) {
+        ownerFailed(term.shard, std::current_exception());
+      }
+    }
+  };
+  kj::Vector<kj::Promise<void>> lanes;
+  for (size_t i = 0; i < std::min<size_t>(RELEASE_LANES, terms.size()); ++i) lanes.add(lane());
+  co_await kj::joinPromises(lanes.releaseAsArray());
+  if (reason != StopReason::PERMANENT) co_return;
+  for (auto& where: done)
+    if (local.state().pendingLiveUploads.contains(obligation(where))) co_await clear(where);
+}
+
 kj::Promise<OwnedTermPage> NodeDeparture::retainedOwnerLogsPage(std::string cursor, size_t limit) {
   KJ_REQUIRE(inventory.has_value() && authority.live(), "unavailable retained term inventory");
   co_return page(retained, cursor, limit);
@@ -464,10 +526,10 @@ void NodeDeparture::stopConfirming(const TermRecord& term) {
   work.stopConfirming(term);
 }
 
-kj::Promise<void> NodeDeparture::authorizeUpload(const TermRecord& term, bool requireHighest) {
-  co_await authority.check();
+kj::Promise<void> NodeDeparture::authorizeUpload(const TermRecord& term, bool requireHighest, bool ask) {
+  co_await authority.check(ask);
   KJ_REQUIRE(authority.recorded(term), "unrecorded departure owner");
-  auto store = work.terms(term.shard);
+  auto store = ask && work.asking ? work.asking(term.shard) : work.terms(term.shard);
   KJ_REQUIRE(store != nullptr, "missing departure publication authority");
   co_await store->checkMarker();
   KJ_REQUIRE(co_await store->active(term.shard), "inactive departure shard");
@@ -490,7 +552,7 @@ kj::Promise<void> NodeDeparture::authorizePublication(TermRecord term) {
   KJ_REQUIRE(running && ownersStopped && !local.state().retirementDispatched &&
       (reason == StopReason::MAINTENANCE || ownershipExcludedDurably()),
       "departure publication outside drain");
-  co_await authorizeUpload(term, true);
+  co_await authorizeUpload(term, true, true);
 }
 
 DepartureWork::Send NodeDeparture::sender(const TermRecord& term, std::weak_ptr<const bool> stage) {
@@ -643,7 +705,7 @@ kj::Promise<void> NodeDeparture::completeRetirement() {
     failed = std::current_exception();
   }
   // An immutable marker can be visible even if cleanup or its reply failed.
-  if (failed && !(co_await authority.retired())) std::rethrow_exception(failed);
+  if (failed && !(co_await authority.retired(true))) std::rethrow_exception(failed);
   authority.observe(true);
 }
 

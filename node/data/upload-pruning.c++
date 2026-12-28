@@ -348,7 +348,7 @@ kj::Promise<FacetOpening> resolveFacetBeforeCut(FacetOpenStore& store, Database 
       co_return FacetOpening::DELETED;
     }
   }
-  bool current = co_await store.latest(term);
+  bool current = co_await store.serves(term);
   check();
   KJ_REQUIRE(current, "facet owner is no longer current");
   co_return FacetOpening::MAY_CHOOSE_CUT;

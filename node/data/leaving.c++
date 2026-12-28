@@ -277,6 +277,7 @@ kj::Promise<void> drainPartnerRecordsForDeparture(LeavingIO& io, const Member& s
 // pages with O(1)-memory cursor cycle detection (never replaying stale plan.owned
 // that may have been superseded by an uninterrupted partner switch per §6.1).
 kj::Promise<void> drainOwnedForDeparture(LeavingIO& io, const Member& self) {
+  co_await io.releaseSettledTerms();
   std::string cursor;
   CursorCycleGuard guard("owned terms pagination");
   while (true) {

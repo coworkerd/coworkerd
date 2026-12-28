@@ -201,6 +201,13 @@ struct Takeover {
 
 // Only the validated tip authorizes the next transition. A separate
 // existence check suffices to fence service and authorize finish.
+// Why an owner's place is checked. SERVE goes by what the node's own rounds
+// have read, while they are fresh and its lease holds beyond doubt. The other
+// two always ask the bucket. They stand before what changes it: a cut, a new
+// facet's name, an upload, a permanent mark, a removal. Only the request to
+// delete a facet may go first (docs/durable-data-format.md §2.1).
+enum class OwnerCheck { SERVE, WRITE, PUBLISH };
+
 class TermStore {
 public:
   virtual ~TermStore() = default;
@@ -209,6 +216,10 @@ public:
   virtual kj::Promise<TermTip> tip(Shard) = 0;
   virtual kj::Promise<bool> ended(Shard, uint64_t number) = 0;
   virtual kj::Promise<TermTip> end(TermRecord, EndMark::Kind, bool published) = 0;
+  // For the owner of the shard's open term, with all of it in the bucket: one
+  // create of its released mark. Without that mark there can be no later term,
+  // so there is nothing to list first. False: not created, end() finds out why.
+  virtual kj::Promise<bool> release(TermRecord) { return false; }
   virtual kj::Promise<bool> confirm(TermRecord) = 0;
   virtual bool dispatched(const TermRecord&) const = 0;
   virtual kj::Promise<std::optional<TermRecord>> latest(Shard) = 0;
@@ -264,6 +275,8 @@ public:
   using Answer = std::function<void(const std::string&, bool complete)>;
   virtual kj::Promise<void> finish(TermRecord old, TermRecord successor,
       DatabaseSink markDue, Answer answer) = 0;
+  // How long to wait for the rest once enough have answered.
+  virtual kj::Promise<void> rest() { return kj::READY_NOW; }
 };
 // An adapter for a paged partner log or peer. A transport that cannot
 // obtain a page this round returns nullopt so other partners can answer.
@@ -314,18 +327,18 @@ public:
 };
 
 struct PartnerGrowth {
-  enum State { FULL, NO_INCREASE, INVALID_POLICY, FENCED, DRAINING };
+  enum State { FULL, NO_INCREASE, INVALID_POLICY, FENCED, READY, DRAINING };
   State state;
   uint32_t recorded, defaultPartners;
   bool localOnly;  // a local flush alone can still confirm
   std::optional<PartnerPlan> increase;
 };
 // On adopting a verified OPEN and on every complete refresh or eligibility
-// change, call synchronously with the latest view before allowing a write
-// confirmation. A valid increase fences the old term here. Immediately
-// use changePartners to finish it. If short, report these fields alongside
-// the open shard and term until a sufficient OPEN or lower default (§6.3).
-PartnerGrowth checkPartnerGrowth(TermStore&, OwnerDrain&, const TermRecord& open, const PartnerView&);
+// change, call with the latest view. A valid increase is only reported.
+// changePartners makes it and fences the old term. If short, report these
+// fields alongside the open shard and term until a sufficient OPEN or lower
+// default (§6.3).
+PartnerGrowth checkPartnerGrowth(const TermStore&, const OwnerDrain&, const TermRecord& open, const PartnerView&);
 
 // The caller selects an able candidate and supplies the same complete
 // membership view used to choose its partners. Only an authenticated

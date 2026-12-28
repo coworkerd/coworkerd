@@ -274,11 +274,6 @@ async function exercise(t, fault) {
       }
       if (fault !== 'lost') await api(second, manifest('2'));
       await confirm(api, '2');
-      if (fault === 'restore') objects.delete(code[2]);
-      for (const [key, bytes] of content) {
-        await api(key);
-        if (!objects.has(key)) await api(key, bytes);
-      }
       const entry = { format: 2, revisions: { smoke: '2' }, deletedNamespaces: [], claimedHostnames: [] };
       if (fault === 'wrong-change') entry.revisions.smoke = '1';
       if (fault === 'no-deletions') delete entry.deletedNamespaces;
@@ -579,20 +574,6 @@ test('a lost setup or change reply requires a matching read-back before success'
     assert.throws(() => check(events.map(e => e === read ? { ...e, digest: hash('other') } : e)),
       /unconfirmed read-back/, put.key);
     assert.throws(() => check(events.filter(e => e.key !== put.key || e.method !== 'GET')), /missing .* GET/, put.key);
-  }
-});
-
-test('every new code object needs a post-commit recheck and a missing module must be restored', async t => {
-  const { run, snapshot } = await exercise(t, 'restore');
-  const { receipt } = await run();
-  const { events } = snapshot();
-  const check = trace => checkPublication(trace, keyId, receipt);
-  for (const key of code) {
-    const read = events.find(e => e.client === 'api' && e.method === 'GET' && e.key === key);
-    assert.throws(() => check(events.filter(e => e !== read)), /missing api GET/, key);
-    if (read.status === 404) {
-      assert.throws(() => check(events.filter(e => e.key !== key || e.start <= read.end)), /missing api PUT/);
-    }
   }
 });
 

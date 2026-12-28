@@ -41,10 +41,9 @@ public:
         "unbound Worker source");
     const auto& version = this->closure->definition(selected.workerId);
     KJ_REQUIRE(versionPin(version) == selected && !version.mainModule.empty(), "invalid Worker entry");
-    auto contents = state::readDirectory(object(state::CodeKey::PACKAGE, selected.contentHash));
-    manifest = packageJson(contents);
-    loader.contentHash = deploymentSha256(manifest);
-    modules = std::move(contents.modules);
+    directory = this->closure->directory({tenant()->manifest.tenantId, state::CodeKey::PACKAGE, selected.contentHash});
+    KJ_REQUIRE(directory != nullptr, "missing tenant code object");
+    loader.contentHash = directory->loaderHash;
     const auto& caller = tenant()->manifest;
     if (caller.outbound && this->policy) {
       const auto& config = *caller.outbound;
@@ -128,7 +127,7 @@ public:
     if (versionPin(target) != pin || (!target.assets && (assetsOnly || !target.hasCode()))) return {};
     BoundTarget result;
     result.version = std::shared_ptr<const VersionDefinition>(closure, &target);
-    if (target.assets) result.assets = std::make_shared<PackageAssets>(closure, target);
+    if (target.assets) result.assets = std::make_shared<PackageAssets>(*closure, target);
     if (!assetsOnly && target.hasCode()) result.source = std::make_shared<const WorkerSource>(closure, pin, policy);
     return result;
   }
@@ -180,18 +179,27 @@ public:
         namespaceId, objectId, dataEpoch, alarmAtUnixMs, alarmFacetId);
   }
 
-  // Invoke only after matching the requesting process and generation to
-  // the execution. Keep module encoding off the warm dispatch path.
-  std::string sourceJson(const VersionPin& requested) const {
+  // What an isolate compiles, read from the disk for it alone. Invoke only
+  // after matching the requesting process and generation to the execution.
+  // The caller keeps this source until the answer.
+  kj::Promise<std::string> sourceJson(VersionPin requested, double deadline) const {
     KJ_REQUIRE(requested == loader, "Worker loader pin mismatch");
+    auto* files = closure->revision->view()->files;
+    KJ_REQUIRE(files != nullptr, "missing file cache");
+    std::map<std::string, uint64_t> wanted;
+    for (const auto& module: directory->modules) wanted.emplace(module.sha256, module.bytes);
+    std::map<std::string, kj::Promise<AssetRead>> reads;
+    for (const auto& [hash, size]: wanted)
+      reads.emplace(hash, files->read({tenant()->manifest.tenantId, hash, size}, StoredFiles::Use::CODE, deadline));
     std::map<std::string, std::string> bytes;
-    for (const auto& module: modules) {
-      const auto& leaf = object(state::CodeKey::MODULE, module.sha256);
-      KJ_REQUIRE(leaf.bytes.size() == module.bytes && state::verifyContent(leaf), "invalid Worker module");
-      bytes.try_emplace(module.sha256, leaf.bytes);
+    for (auto& [hash, read]: reads) {
+      auto module = co_await read;
+      KJ_REQUIRE(module.reason.empty(), "unavailable Worker module", module.reason.c_str());
+      bytes.emplace(hash, std::move(module.bytes));
     }
+    const auto manifest = packageJson(state::readDirectory(object(state::CodeKey::PACKAGE, bound().pin.contentHash)));
     using json::quote;
-    return "{\"workerId\":" + quote(loader.workerId) + ",\"versionId\":" + quote(loader.versionId) +
+    co_return "{\"workerId\":" + quote(loader.workerId) + ",\"versionId\":" + quote(loader.versionId) +
         ",\"contentHash\":" + quote(loader.contentHash) + ",\"source\":" +
         quote(packageSource(manifest, bytes)) + '}';
   }
@@ -200,8 +208,7 @@ private:
   std::shared_ptr<const RuntimeClosure> closure, policy;
   std::shared_ptr<const OutboundPolicyAttachment> attachment;
   VersionPin loader;
-  std::string manifest;
-  CodePackage modules;
+  SharedDirectory directory;
 
   const state::CodeObject& object(state::CodeKey::Kind kind, const std::string& hash) const {
     state::CodeKey key{closure->revision->view()->manifest.tenantId, kind, hash};

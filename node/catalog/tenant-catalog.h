@@ -16,6 +16,8 @@
 #include <variant>
 #include <vector>
 
+namespace coworkerd { class StoredFiles; }
+
 // docs/bucket-format.md §§5, 6.1–6.2, 7.1–7.2, 13. Load by claim or the first path
 // segment. For an unclaimed hostname consult only the path tenant and
 // default. Keep default resident and pin tenants while owning their objects.
@@ -24,14 +26,19 @@ namespace coworkerd::catalog {
 struct LoadedTenant {
   state::Manifest manifest;
   std::vector<state::Claim> verified;
-  // Non-null in every published view, including an empty closure. A
-  // withdrawn hostname proof does not require copying code or assets.
+  // The definitions and package directories in use. Non-null in every
+  // published view, including an empty closure. A withdrawn hostname proof
+  // does not require copying them.
   std::shared_ptr<const std::vector<state::CodeObject>> content;
+  // Where the bytes of modules and static files are read. Outlives every view.
+  StoredFiles* files = nullptr;
 };
 using Tenant = std::shared_ptr<const LoadedTenant>;
 enum class LookupError { NOT_FOUND, MISS_LIMIT, CACHE_FULL, STORAGE_UNAVAILABLE };
 using Lookup = std::variant<Tenant, LookupError>;
 struct CatalogLimits {
+  // The age from which the use of a miss has it looked up again, beside the
+  // request. Zero for this or the number of entries: no misses are kept.
   uint64_t maxTenants, maxNegativeEntries, negativeTtlMs;
   uint64_t missesPerWindow, windowMs, recheckMs;
 };
@@ -67,7 +74,8 @@ public:
   // publication. Return nullopt for an absent or deleted registration.
   // Never open a term there or serve a restoring or deleting entry.
   virtual kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string namespaceId) = 0;
-  // Only this tenant's definition, package, module and asset closure.
+  // Only the definitions and directories of this tenant's active versions.
+  // The bytes of modules and static files stay out (cluster-state.md §6).
   // Omit only confirmed absent objects. Continue across independent roots
   // and branches. Trace each missing key (including a missing ancestor) to
   // every affected tenant/Worker/version and report each by name (§6.1).
@@ -76,6 +84,15 @@ public:
   // publication and execution. Return STORAGE_UNAVAILABLE without caching
   // a miss. Dependencies::resolve pairs outbound versions per request.
   virtual kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest&) = 0;
+  // The same after an edit. Take what is known already, it was verified and
+  // a name never gets other bytes. Read only the rest. Keep the versions
+  // that this edit replaces: for some seconds other nodes send calls that
+  // are locked to them.
+  virtual kj::Promise<std::vector<state::CodeObject>> contentAfter(const state::Manifest& next,
+      const LoadedTenant& old) { return content(next); }
+  // Have the code of the packages that this edit activates on the disk.
+  virtual kj::Promise<void> fetchCode(const LoadedTenant& next, const LoadedTenant& old) { return kj::READY_NOW; }
+  virtual StoredFiles* files() const { return nullptr; }
   // Bind the decoded definition to its tenant, Worker and version label.
   // The storage adapter uses state::matchesDefinition for this check.
   virtual bool matchesDefinition(const state::Manifest&, const state::CodeObject&) const = 0;
@@ -101,6 +118,15 @@ public:
   // resident across replacements and cannot prove this view is current.
   // Adapters without that proof must decline. Do not load or touch the LRU.
   virtual bool isCurrent(const Tenant&) const { return false; }
+  // The state of a tenant's manifest. Revision 0: a loaded tenant that a
+  // failed check has withdrawn.
+  struct Identity {
+    uint64_t revision = 0;
+    state::ComputationId computation{};
+    bool operator==(const Identity&) const = default;
+  };
+  // What is loaded, if anything. Neither loads nor touches the LRU.
+  virtual std::optional<Identity> identity(const std::string&) const { return std::nullopt; }
   virtual void pin(const Tenant&) = 0;
   virtual void unpin(std::string tenantId) = 0;
 
@@ -222,6 +248,7 @@ public:
   // Synchronous admission without a load or a change to the eviction order.
   Tenant resident(const std::string& id) const;
   bool isCurrent(const Tenant&) const override;
+  std::optional<Identity> identity(const std::string&) const override;
   // Pin per owned shard until the last release. If all slots are pinned,
   // report CACHE_FULL rather than evicting a pinned tenant.
   void pin(const Tenant&) override;

@@ -738,6 +738,10 @@ struct ServerConfig {
     socketFrameBytesPerNode @28 :UInt64 = 134217728;
     # Hard ceiling for lazy home creation. 0 derives it from the per-process memory budget.
     maxHomes @29 :UInt32 = 0;
+    # A partner checks the first record of an owner in a term against the object store in full. The next ones it takes
+    # under that proof until something about it changes or can no longer be known to be fresh
+    # (docs/durable-data-format.md, section 6.3). false: every record is checked in full.
+    partnerGrants @30 :Bool = true;
   }
 
   struct IngressConfig {
@@ -925,9 +929,9 @@ struct ServerConfig {
     credentialsFile @3 :Text;
     # The longest a prefetch waits for one object.
     timeoutMs @4 :UInt32 = 30000;
-    # The local package cache; default <stackDirectory>/cache.
+    # The local cache of code and static files, one for the whole node; default <stackDirectory>/cache.
     cacheDirectory @5 :Text;
-    cacheMaxBytes @6 :UInt64 = 67108864;
+    cacheMaxBytes @6 :UInt64 = 5368709120;
     # Every request: its connection (the name resolved and connected) within connectTimeoutMs; its answer, and every
     # read or write after the one before, within readTimeoutMs; a create-if-absent's answer within createTimeoutMs
     # (SeaweedFS 4.48 queues the later writers of one key, about 1 s each). GET, HEAD and listing pages can
@@ -1139,8 +1143,8 @@ struct ObjectStoreConfig {
 
 struct BundleCacheConfig {
   directory @0 :Text;
-  maxBytes @1 :UInt64 = 67108864;
-  prefetchConcurrency @2 :UInt32 = 2;
+  maxBytes @1 :UInt64 = 5368709120;
+  prefetchConcurrency @2 :UInt32 = 2;  # No effect.
 }
 
 struct VersionPin {

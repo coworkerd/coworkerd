@@ -300,8 +300,8 @@ void interrupt(kj::WaitScope& wait, Disk& disk, const std::filesystem::path& dir
   auto row = disk.lookup(at(0));
   KJ_REQUIRE(row.has_value() && !row->firstReceiptMs && !row->lastNoticeMs &&
       disk.fenced(shard, term) && !disk.admissionClosed() && !disk.lookup(at(1, 1)));
-  // Lose the last file under a valid head. No mutation or re-open can
-  // silently shorten the prefix. Restore the same file, then retry.
+  // A file that cannot be read now is not a lost one. No mutation or
+  // re-open can shorten the prefix for it. Restore the file, then retry.
   std::filesystem::path path;
   for (auto& item: std::filesystem::directory_iterator(directory)) {
     if (item.path().extension() == ".record") path = item.path();
@@ -309,6 +309,7 @@ void interrupt(kj::WaitScope& wait, Disk& disk, const std::filesystem::path& dir
   KJ_REQUIRE(!path.empty());
   auto held = directory.parent_path() / "held";
   std::filesystem::rename(path, held);
+  std::filesystem::create_directory(path);
   reject([&] { disk.readCommit(at(4)); });
   reject([&] { disk.trim(at(4), false, 15).wait(wait); });
   reject([&] { disk.lookup(at(0)); });
@@ -316,12 +317,16 @@ void interrupt(kj::WaitScope& wait, Disk& disk, const std::filesystem::path& dir
   reject([&] { disk.admissionClosed(); });
   reject([&] { disk.recover({}, "", 4); });
   reject([&] { disk.settleFailedAppend(at(4)).wait(wait); });
+  std::filesystem::remove(path);
   std::filesystem::rename(held, path);
   disk.settleFailedAppend(at(4)).wait(wait);
   KJ_REQUIRE(disk.readCommit(at(4)).number == 4);
   { auto lost = disk.trim(at(4), false, 16); }
   auto page = disk.uploadedFor(shard, term, "", 1).wait(wait);
-  KJ_REQUIRE(page.databases == std::vector{db} && page.next.empty() && !std::filesystem::exists(path));
+  KJ_REQUIRE(page.databases == std::vector{db} && page.next.empty());
+  // The file goes after the round that took its position to the disk.
+  for (int i = 0; i < 1000 && std::filesystem::exists(path); ++i) ::usleep(5000);
+  KJ_REQUIRE(!std::filesystem::exists(path));
   auto saved = disk.lookup(at(0));
   KJ_REQUIRE(saved->uploadedThrough == 4 && saved->notifiedThrough == 3 &&
       saved->uploadedChecksum == bit + 4 && !saved->firstRetained);
@@ -747,16 +752,18 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     // Only the first attempt creates the end. Each attempt then
     // consults CONTROL for the partner page. A matching namespace id alone is
     // insufficient. A failed deletion read cannot authorize the page.
-    KJ_DEFER(probe.beforeMarker = {});
+    KJ_DEFER(probe.beforeRegistration = {});
     for (auto fault: {FinishProbe::CHANGED, FinishProbe::UNKNOWN}) {
-      const unsigned admission = terms.ended(shard, previous).wait(wait) ? 1 : 2;
+      // The owner's own steps come before the question for the partner page. Without the notices they
+      // read the namespace 6 times, and 24 times more while they end the term.
+      const unsigned admission = terms.ended(shard, previous).wait(wait) ? 7 : 31;
       unsigned checks = 0;
-      probe.beforeMarker = [&]() -> kj::Promise<void> {
+      probe.beforeRegistration = [&]() -> kj::Promise<void> {
         if (++checks == admission) probe.fault = fault;
         return kj::READY_NOW;
       };
       auto denied = grant.acquire(members, claim, finish, next).wait(wait);
-      probe.beforeMarker = {};
+      probe.beforeRegistration = {};
       KJ_REQUIRE(denied.status == Takeover::WAITING && denied.received == 0 && checks == admission &&
           probe.fault == FinishProbe::NONE && !page && !pins && !locators, checks, admission);
       for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
@@ -764,17 +771,17 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
 
     // Hold both hint checks on CONTROL after LOG has persisted the
     // fence. Cancel the caller. Both uploads must independently reach
-    // their own marker checks without a retry to drive them.
+    // their own checks without a retry to drive them.
     auto entered = kj::newPromiseAndFulfiller<void>();
     auto release = kj::newPromiseAndFulfiller<void>();
     auto held = release.promise.fork();
     auto publishing = kj::newPromiseAndFulfiller<void>();
     unsigned checks = 0;
-    probe.beforeMarker = [&]() -> kj::Promise<void> {
+    probe.beforeRegistration = [&]() -> kj::Promise<void> {
       ++checks;
-      if (checks == 3) entered.fulfiller->fulfill();
-      if (checks == 5) publishing.fulfiller->fulfill();
-      if (checks == 2 || checks == 3) return held.addBranch();
+      if (checks == 9) entered.fulfiller->fulfill();
+      if (checks == 11) publishing.fulfiller->fulfill();
+      if (checks == 8 || checks == 9) return held.addBranch();
       return kj::READY_NOW;
     };
     {
@@ -783,13 +790,13 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
           entered.promise.exclusiveJoin(pending.addBranch().then([](Takeover) {
         KJ_FAIL_REQUIRE("finish completed before both hint checks");
       }))).wait(wait);
-      KJ_REQUIRE(!pending.addBranch().poll(wait) && checks == 3 && !page);
+      KJ_REQUIRE(!pending.addBranch().poll(wait) && checks == 9 && !page);
     }
     for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     release.fulfiller->fulfill();
     finish.timer.timeoutAfter(10 * kj::SECONDS, kj::mv(publishing.promise)).wait(wait);
-    KJ_REQUIRE(checks == 5 && !page && !pins && !locators && terms.latest(shard).wait(wait) != next);
-    probe.beforeMarker = {};
+    KJ_REQUIRE(checks == 11 && !page && !pins && !locators && terms.latest(shard).wait(wait) != next);
+    probe.beforeRegistration = {};
     for (size_t i = 0; i < records.size(); ++i) {
       checkHint(i, previous, 2, true).wait(wait);
       checkHint(i, nextTerm, 0, false).wait(wait);

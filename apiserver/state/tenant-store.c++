@@ -345,84 +345,69 @@ kj::Promise<void> registerNew(TenantStorage& storage, NamespaceStore& store, con
   }
 }
 
-// Only the base of this computation protects content against a sweep.
-// A different retained version can also reach a shared module or asset.
-kj::Promise<std::set<std::string>> baseReferences(TenantStorage& storage, const ContentGraph& graph,
-    const Manifest& base) {
-  std::set<std::string> names;
-  auto pending = graph.references(base);
-  while (!pending.empty()) {
-    auto ref = std::move(pending.back());
-    pending.pop_back();
-    KJ_REQUIRE(ref.tenantId == base.tenantId, "foreign base reference");
-    if (!names.insert(key(ref)).second || ref.kind == CodeKey::MODULE) continue;
-    auto object = co_await storage.fetch(ref);
-    // A new deployment can replace a version whose bytes were lost.
-    if (!object) continue;
-    KJ_REQUIRE(object->content.key == ref && verifyContent(object->content), "corrupt base reference");
-    for (auto& child: graph.references(object->content)) pending.push_back(std::move(child));
-  }
-  co_return names;
-}
-
-kj::Promise<std::vector<CodeObject>> stage(TenantStorage& storage, const ContentGraph& graph,
+// Have the content of this edit in the bucket. Nothing deletes content
+// objects (§6.1), so what the base refers to is there, and so is what an
+// earlier attempt uploaded. Only the versions that this edit adds are
+// checked, and only what the bucket lacks is sent.
+kj::Promise<void> stage(TenantStorage& storage, const ContentGraph& graph,
     const Manifest& base, const Revision& edit, ManifestLimits limits) {
   const auto& id = edit.manifest.tenantId;
+  std::map<std::string, const CodeObject*> sent;
   for (auto& object: edit.content) {
     KJ_REQUIRE(object.key.tenantId == id && verifyContent(object), "invalid tenant upload");
-    key(object.key);
+    sent.emplace(key(object.key), &object);
   }
-  for (auto& object: edit.content) co_await storage.upload(object);
+  std::set<std::string> inherited, added;
+  for (auto& [name, worker]: edit.manifest.workers) {
+    auto before = base.workers.find(name);
+    for (auto& [label, version]: worker.versions) {
+      bool same = false;
+      if (before != base.workers.end()) {
+        auto it = before->second.versions.find(label);
+        same = it != before->second.versions.end() && it->second.definitionHash == version.definitionHash;
+      }
+      (same ? inherited : added).insert(version.definitionHash);
+    }
+  }
+  std::erase_if(inherited, [&](const auto& hash) { return added.contains(hash); });
 
-  // Start from the actual manifest, including inherited versions. An
-  // upload list alone cannot establish reachability or tenant locality.
-  auto prior = co_await baseReferences(storage, graph, base);
-  std::map<std::string, CodeObject> verified;
-  auto pending = graph.references(edit.manifest);
+  // An edit can name content that an earlier upload left in the bucket.
+  std::map<std::string, CodeObject> stored;
+  std::set<std::string> seen;
+  std::vector<CodeKey> pending;
+  for (auto& root: graph.references(edit.manifest)) if (!inherited.contains(root.hash)) pending.push_back(std::move(root));
   while (!pending.empty()) {
     auto ref = std::move(pending.back());
     pending.pop_back();
+    auto name = key(ref);
     KJ_REQUIRE(ref.tenantId == id, "foreign content reference");
-    if (verified.contains(key(ref))) continue;
-    auto object = co_await storage.fetch(ref);
-    KJ_REQUIRE(object.has_value() && object->content.key == ref && verifyContent(object->content),
-        "missing or corrupt tenant content");
-    for (auto& child: graph.references(object->content)) pending.push_back(std::move(child));
-    if (!prior.contains(key(ref)) && object->ageMs > storage.sweepAgeMs() / 2) {
-      co_await storage.upload(object->content);
+    if (!seen.insert(name).second) continue;
+    auto it = sent.find(name);
+    const CodeObject* object = it == sent.end() ? nullptr : it->second;
+    if (!object) {
+      auto found = co_await storage.fetch(ref);
+      KJ_REQUIRE(found.has_value() && found->content.key == ref && verifyContent(found->content),
+          "missing or corrupt tenant content");
+      object = &stored.emplace(name, std::move(found->content)).first->second;
     }
-    verified.emplace(key(ref), std::move(object->content));
+    for (auto& child: graph.references(*object)) pending.push_back(std::move(child));
   }
 
   // Checking each hash does not establish consistency between objects.
   // Validate lengths (including aliases), main modules, asset flags and
-  // definition identities against the same bytes, without another GET.
+  // definition identities against the same bytes.
   auto fetch = [&](const CodeKey& ref) -> std::optional<CodeObject> {
-    auto it = verified.find(key(ref));
-    if (it == verified.end()) return std::nullopt;
-    return it->second;
+    auto name = key(ref);
+    if (auto it = sent.find(name); it != sent.end()) return *it->second;
+    if (auto it = stored.find(name); it != stored.end()) return it->second;
+    return std::nullopt;
   };
-  if (auto error = validateContent(edit.manifest, limits, fetch)) {
+  if (auto error = validateContent(edit.manifest, limits, fetch, inherited)) {
     reportTenantLimit(*error, edit.manifest, limits);
     KJ_FAIL_REQUIRE("invalid tenant content graph or manifest");
   }
   checkDeletionSize(edit.manifest, limits);
-  std::vector<CodeObject> introduced;
-  for (auto& [name, object]: verified) {
-    if (!prior.contains(name)) introduced.push_back(std::move(object));
-  }
-  co_return introduced;
-}
-
-kj::Promise<void> recheckContent(TenantStorage& storage, const Publication& proposal) {
-  for (auto& expected: proposal.addedContent) {
-    auto found = co_await storage.fetch(expected.key);
-    if (!found) {
-      co_await storage.upload(expected);
-    } else {
-      KJ_REQUIRE(found->content.key == expected.key && verifyContent(found->content), "corrupt committed content");
-    }
-  }
+  co_await uploadMissing(storage, id, edit.content);
 }
 
 kj::Promise<std::set<std::string>> invalidRegistrations(NamespaceStore& store, const Publication& proposal) {
@@ -563,6 +548,28 @@ kj::Promise<bool> finishClaim(ClaimStore& store, const Claim& claim) {
   co_return true;
 }
 }  // namespace
+
+kj::Promise<void> uploadMissing(TenantStorage& storage, const std::string& id, const std::vector<CodeObject>& content) {
+  if (content.empty()) co_return;
+  // Before the first one is sent.
+  for (auto& object: content)
+    KJ_REQUIRE(object.key.tenantId == id && verifyContent(object), "invalid deployment content");
+  co_await storage.checkWriter();
+  auto present = co_await storage.contentLengths(id);
+  std::vector<const CodeObject*> missing;
+  for (auto& object: content) {
+    auto it = present.find(key(object.key));
+    if (it == present.end() || it->second != object.bytes.size()) missing.push_back(&object);
+  }
+  // Many small requests at once, each as soon as an earlier one is done.
+  size_t next = 0;
+  auto lane = [&]() -> kj::Promise<void> {
+    while (next < missing.size()) co_await storage.upload(*missing[next++]);
+  };
+  kj::Vector<kj::Promise<void>> lanes;
+  for (size_t i = 0; i < std::min<size_t>(missing.size(), 32); ++i) lanes.add(lane());
+  co_await kj::joinPromisesFailFast(lanes.releaseAsArray());
+}
 
 // An interrupted correction is itself a conditional publication. Its
 // identity and change position live exactly as long as the failed edit.
@@ -778,10 +785,9 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
       auto attemptLimits = std::holds_alternative<Registration>(operation)
           ? state::ManifestLimits{readBudget}
           : tenantWriteLimits(base, proposal.manifest, s.limits, readBudget);
-      auto added = co_await stage(s.storage, s.graph, base, proposal, attemptLimits);
+      co_await stage(s.storage, s.graph, base, proposal, attemptLimits);
       co_await registerNew(s.storage, s.namespaces, base, proposal, mode);
       if (!retry) {
-        pending.addedContent = std::move(added);
         pending.addedRegistrations = proposal.registrations;
         pending.bytes = s.storage.encode(proposal.manifest, attemptLimits);
       }
@@ -816,7 +822,6 @@ kj::Promise<CommitResult> TenantStore::commit(std::string id, ConditionalEdit ed
   if (!position.sequence) {
     auto& correction = attempt->correction;
     if (!correction) {
-      co_await recheckContent(s.storage, *attempt);
       auto invalid = co_await invalidRegistrations(s.namespaces, *attempt);
       if (!invalid.empty()) {
         correction = std::make_shared<Publication::Correction>();

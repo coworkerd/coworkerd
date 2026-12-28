@@ -151,6 +151,17 @@ public:
   }
 
   std::shared_ptr<NodeLease> lease() override { return nodeLease; }
+  void noteRounds(std::shared_ptr<ControlRounds> value) override {
+    rounds = std::move(value);
+    rounds->renewMembers = [this] { return renewals.wrap(renewRounds()); };
+  }
+  kj::Promise<void> renewRounds() {
+    auto listed = refreshMembers();
+    // One read of the own retirement at a time. The next one has to begin after this question.
+    while (readingRetirement) co_await timer.afterDelay(5 * kj::MILLISECONDS);
+    co_await readOwnRetirement();
+    co_await listed;
+  }
 
   void leaseEnded(uint64_t number) override {
     if (number != epoch || state.stopping || state.selfExpired || state.identityTaken || !nodeLease->summary(number).closed)
@@ -259,9 +270,9 @@ public:
     KJ_IF_SOME(running, cadence) {
       auto loop = kj::mv(running);
       cadence = kj::none;
-      return loop.exclusiveJoin(listings()).exclusiveJoin(watchExpiry());
+      return loop.exclusiveJoin(listings()).exclusiveJoin(ownRetirement()).exclusiveJoin(watchExpiry());
     }
-    return heartbeats().exclusiveJoin(listings()).exclusiveJoin(watchExpiry());
+    return heartbeats().exclusiveJoin(listings()).exclusiveJoin(ownRetirement()).exclusiveJoin(watchExpiry());
   }
 
   kj::Promise<void> stop() override {
@@ -341,7 +352,7 @@ public:
 
 private:
   static constexpr uint32_t MAX_REGISTRATION_ATTEMPTS = 8;
-  static constexpr uint32_t IDENTITY_POLL_MS = 500, EXPIRY_CHECK_MS = 100, CLOCK_RECHECK_MS = 60000;
+  static constexpr uint32_t IDENTITY_POLL_MS = 500, EXPIRY_CHECK_MS = 100, CLOCK_RECHECK_MS = 60000, OWN_RETIREMENT_MS = 5000;
   MembershipConfig config;
   std::string serverId;
   ObjectStore store;
@@ -390,12 +401,14 @@ private:
   // (node, epoch) -> its heartbeat's record, read once for its address.
   std::map<std::pair<std::string, uint64_t>, MemberRecord> addresses;
   std::shared_ptr<NodeLease> nodeLease;
+  std::shared_ptr<ControlRounds> rounds;
   std::function<void(uint64_t epoch, bool lost)> leaseCallback;
   struct NeededLoop {
     std::string name;
     std::function<double()> silentMs;
   } neededLoop;
   kj::TaskSet tasks{*this};
+  kj::Canceler renewals;  // the rounds can outlive this
 
   void taskFailed(kj::Exception&& error) override { failed("background", error); }
 
@@ -903,6 +916,7 @@ private:
   // and (after publishing the new member table) control-plane address registrations.
   kj::Promise<void> listMembers(bool starting = false) {
     const auto began = leaseClockMs();
+    const auto round = rounds ? std::optional(rounds->begin(ControlRounds::MEMBERS)) : std::nullopt;
     const auto listedEpoch = epoch;
     auto [listing, sample] = co_await timedList(MEMBERS_PREFIX);
     // The recovery anchor: once this node could not list the store for longer than the TTL, the staleness that
@@ -1026,6 +1040,9 @@ private:
     for (const auto& [id, member] : state.members) state.rememberForRecovery(member);
     publishMemberDirectory(state);
     if (membersCallback) membersCallback();
+    // Applied above in this turn. By the same rule as compactionListMs, a listing that is undated, skipped an
+    // unreadable live member or ran across an epoch of this node says nothing.
+    if (round && state.compactionListMs >= 0) rounds->applied(*round);
     // Control-plane address registrations ride the same members/ listing, read after the new member table is in place
     // so slow registration GETs never delay placement or takeover updates. During startup, a failed registration GET
     // (other than 404 or a malformed body) fails the start attempt so start() retries within its timeout.
@@ -1126,8 +1143,35 @@ private:
     }
   }
 
-  kj::Promise<void> listings() {
+  // One key in each background round, whatever the node holds. It runs beside the listing. One that takes longer than a
+  // round is the only one until it ends. Nothing else of the membership depends on the answer.
+  bool readingRetirement = false;
+  kj::Promise<void> readOwnRetirement() {
+    if (readingRetirement || !rounds || !rounds->readOwnRetirement) co_return;
+    readingRetirement = true;
+    KJ_DEFER(readingRetirement = false);
+    const auto round = rounds->begin(ControlRounds::RETIREMENT);
+    try {
+      co_await bounded(rounds->readOwnRetirement());
+      rounds->applied(round);
+    } catch (const kj::Exception& error) {
+      failed("read of the own retirement", error);
+    }
+  }
+
+  // Also between two listings. A partner takes no append once the last read is older than the lease
+  // (data/partner-grant.h), so a store that stands still for a while must not find it old already.
+  kj::Promise<void> ownRetirement() {
     while (true) {
+      co_await timer.afterDelay(OWN_RETIREMENT_MS * kj::MILLISECONDS);
+      if (!state.stopping) co_await readOwnRetirement();
+    }
+  }
+
+  kj::Promise<void> listings() {
+    kj::TaskSet reads(*this);  // ends with this loop, before what the read asks
+    while (true) {
+      reads.add(readOwnRetirement());
       if (!requested) {
         auto wake = kj::newPromiseAndFulfiller<void>();
         wakeListing = kj::mv(wake.fulfiller);
@@ -1337,6 +1381,21 @@ NodeLease::Judgment NodeLease::judge(uint64_t epoch) {
   double ahead = 0;
   const auto now = read(ahead);
   return {tracker.judge(epoch, now), now};
+}
+
+bool NodeLease::mine(uint64_t epoch) {
+  std::lock_guard lock(mutex);
+  double aheadMs = 0;
+  const auto now = read(aheadMs);
+  const auto verdict = tracker.judge(epoch, now).verdict;
+  // An epoch whose first heartbeat is on its way is waited for as well. Nothing was ever held under it.
+  return verdict == LeaseTracker::Verdict::HELD || (verdict == LeaseTracker::Verdict::WAIT && tracker.renewed());
+}
+
+double NodeLease::nowMs() const {
+  std::lock_guard lock(mutex);
+  double ahead = 0;
+  return read(ahead);
 }
 
 void NodeLease::close(uint64_t epoch, const char* reason) {

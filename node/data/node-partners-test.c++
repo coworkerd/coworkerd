@@ -565,10 +565,6 @@ void peers(kj::WaitScope& wait) {
   s.connection(1, false);
   check(!run.poll(wait) && s.binding->plans == 3 && s.links->nextCheckMs() == 510,
       "late disconnect or incorrect timer");
-  s.time = 1610;
-  check(!s.links->growthImminent(), "disconnect kept the previous growth deadline");
-  s.time = 1660;
-  check(s.links->growthImminent(), "missing rejoin barrier");
   s.time = 1910;
   s.timer->fulfill();
   check(!run.poll(wait) && s.binding->plans == 4 && !s.timer->isWaiting(), "stability required traffic");
@@ -582,25 +578,19 @@ void peers(kj::WaitScope& wait) {
 
 void suspendedRefresh(kj::WaitScope& wait) {
   Service s(wait);
-  bool fenced = false;
+  bool offered = false;
   auto view = s.links->bind(4, [](const auto&) {});
-  PartnerCoverage coverage(shard, 4, local, [&](const TermRecord&) { return fenced; },
+  PartnerCoverage coverage(shard, 4, local, [](const TermRecord&) { return false; },
       [&](const TermRecord& term) {
-    auto plan = planPartners(term, view.sample());
-    if (plan.partners.size() > term.partners.size()) fenced = true;
-    return fenced ? PartnerBlocker::UPLOADING : PartnerBlocker::ELIGIBILITY;
+    offered = planPartners(term, view.sample()).partners.size() > term.partners.size();
+    return offered ? PartnerBlocker::CHECKING : PartnerBlocker::ELIGIBILITY;
   });
   coverage.adopted(owned);
   s.links->monitor([&](auto members) { coverage.membership(members); });
   auto run = s.drive.run();
   check(!run.poll(wait), "owner stopped");
   s.connection(1, true);
-  check(!run.poll(wait) && !fenced && s.deadline == 1010, "return fenced too early");
-  s.time = 759;
-  check(!s.links->growthImminent(), "growth blocked too early");
-  ++s.time;
-  check(s.links->growthImminent() && !fenced && coverage.report()->localFlushAlone,
-      "stop new events before fencing existing writes");
+  check(!run.poll(wait) && !offered && s.deadline == 1010, "a return qualified too early");
   auto gate = kj::newPromiseAndFulfiller<void>();
   s.binding->deliver = [&]() -> kj::Promise<void> {
     co_await gate.promise;
@@ -608,15 +598,13 @@ void suspendedRefresh(kj::WaitScope& wait) {
   };
   s.time = 1000;
   s.drive.wake();
-  check(!run.poll(wait) && !fenced && s.deadline == 10 && s.timer->isWaiting(),
+  check(!run.poll(wait) && !offered && s.deadline == 10 && s.timer->isWaiting(),
       "membership read cancelled peer deadline");
   s.time = 1010;
-  check(s.links->growthImminent(), "admission gap before the timer fires");
   s.timer->fulfill();
-  check(!run.poll(wait) && fenced && coverage.report() && !s.links->growthImminent(),
-      "missed fence during membership read");
-  s.time = 1100;
-  check(!coverage.report()->localFlushAlone, "late local flush could confirm");
+  check(!run.poll(wait) && offered && coverage.report(), "missed the deadline during a membership read");
+  // The open term goes on until the change begins.
+  check(coverage.report()->localFlushAlone, "stopped confirming before the change");
   s.time = 2000;
   gate.fulfiller->fulfill();
   check(!run.poll(wait) && !s.errors, "failed late membership");
@@ -671,30 +659,23 @@ void secondLookup(kj::WaitScope& wait) {
 struct Growth final: OwnerDrain {
   Recovery store{false};
   PartnerLinks::Refresh view;
-  std::optional<PartnerFence> fence;
+  bool offered = false;  // a partner can be added, and the open term goes on
   PartnerCoverage coverage;
   explicit Growth(Service& s): view(s.links->bind(4, [](const auto&) {})),
       coverage(shard, 4, local, [&](const TermRecord& t) { return store.fenced(t); },
           [&](const TermRecord& t) {
-    auto result = checkPartnerGrowth(store, *this, t, view.sample());
-    return result.state == PartnerGrowth::DRAINING ? PartnerBlocker::UPLOADING : PartnerBlocker::ELIGIBILITY;
+    offered = checkPartnerGrowth(store, *this, t, view.sample()).state == PartnerGrowth::READY;
+    return offered ? PartnerBlocker::CHECKING : PartnerBlocker::ELIGIBILITY;
   }) {
     coverage.adopted(owned);
     s.links->monitor([this](auto members) { coverage.membership(members); });
   }
-  std::optional<PartnerFence> partnerFence(const TermRecord&) const override { return fence; }
-  void beginPartnerDrain(const TermRecord& term, PartnerFence decision) override {
-    check(!fence, "duplicate growth fence");
-    stopConfirming(term);
-    fence = std::move(decision);
-  }
+  std::optional<PartnerFence> partnerFence(const TermRecord&) const override { return {}; }
+  void beginPartnerDrain(const TermRecord&, PartnerFence) override { check(false, "stopped before the change"); }
   PartnerView refreshPartners(const TermRecord& term, const PartnerView& decision) const override {
     return view.refreshPartners(term, decision);
   }
-  void stopConfirming(const TermRecord& term) override {
-    check(term == owned, "fenced an unrelated owner");
-    store.stopped = true;
-  }
+  void stopConfirming(const TermRecord&) override { check(false, "stopped before the change"); }
   kj::Promise<void> uploadAll(TermRecord) override { KJ_UNREACHABLE; }
   bool confirms() const { return coverage.report()->localFlushAlone; }
 };
@@ -716,9 +697,8 @@ void adoptDuringLookup(kj::WaitScope& wait) {
   check(!run.poll(wait) && s.deadline == 10 && growth.confirms(), "adoption did not start deadline");
   s.time = 1010;
   s.timer->fulfill();
-  check(!run.poll(wait) && growth.fence && !s.binding->reads, "adoption missed pending flush fence");
-  s.time = 1100;
-  check(!growth.confirms(), "confirmed during suspended lookup");
+  check(!run.poll(wait) && growth.offered && growth.confirms() && !s.binding->reads,
+      "adoption missed the deadline or stopped the term");
   gate.fulfiller->fulfill();
   check(!run.poll(wait) && !s.takes && !s.errors, "late lookup replaced ownership");
 }
@@ -739,12 +719,12 @@ void ownerWakes(kj::WaitScope& wait) {
     auto pending = kj::newPromiseAndFulfiller<void>();
     s.binding->selecting = [&] {
       if (boundary) {
-        check(!growth.fence, "grew before the stable interval");
+        check(!growth.offered, "grew before the stable interval");
         s.time = 1010;
       }
       auto plan = planPartners(owned, growth.view.sample());
       if (plan.partners != std::vector<std::string>{peer.nodeId}) return;
-      check(growth.fence && !growth.confirms(), "sample consumed deadline without fence");
+      check(growth.offered && growth.confirms(), "sample consumed the deadline without a report");
       s.binding->send = [&]() -> kj::Promise<Takeover> {
         co_await pending.promise;
         s.binding->live = false;
@@ -755,7 +735,6 @@ void ownerWakes(kj::WaitScope& wait) {
     check(!run.poll(wait) && s.binding->reads == 1 && s.binding->changes == 1 && !s.errors,
         "continuous wakes starved eligible growth");
     s.time += 100;
-    check(!growth.confirms(), "late flush confirmed during change");
     pending.fulfiller->fulfill();
     check(!run.poll(wait) && !s.errors && s.reports == 1, "partner change failed");
   }
@@ -1059,6 +1038,51 @@ void validators(kj::WaitScope& wait) {
 }
 }  // namespace
 
+// A few changes at a time, the shards used last in front.
+void turns(kj::WaitScope& wait) {
+  PartnerTurns queue;
+  auto at = [](uint32_t n) { return PartnerTurns::Key{shard.namespaceId, n}; };
+  std::vector<uint32_t> began;
+  std::map<uint32_t, kj::Own<void>> places;
+  std::map<uint32_t, kj::Promise<void>> asking;
+  auto ask = [&](uint32_t n, uint64_t lastUsed) {
+    asking.emplace(n, queue.next(at(n), lastUsed).then([&, n](kj::Own<void> place) {
+      began.push_back(n);
+      places.emplace(n, kj::mv(place));
+    }).eagerlyEvaluate(nullptr));
+  };
+  auto settled = [&] {
+    kj::Promise<void> never = kj::NEVER_DONE;
+    never.poll(wait);  // runs the loop until nothing is left to do
+  };
+  // All ask in one moment. The order of asking does not matter.
+  for (uint32_t n = 0; n < 40; ++n) ask(n, n == 33 ? 900 : n == 21 ? 800 : 1);
+  settled();
+  // Who gets a place in the same moment may start in any order.
+  check(began.size() == PartnerTurns::PLACES && places.contains(33) && places.contains(21),
+      "wrong first changes");
+  // A write on a waiting shard moves it to the front. One that gave up takes no place.
+  uint32_t next = 39;
+  while (places.contains(next)) --next;
+  queue.used(at(next), 950);
+  uint32_t gone = next - 1;
+  while (places.contains(gone)) --gone;
+  asking.erase(gone);
+  places.erase(33);
+  settled();
+  check(began.size() == PartnerTurns::PLACES + 1 && began.back() == next, "a shard with a write had to wait");
+  while (!places.empty()) {
+    places.erase(places.begin());
+    settled();
+    check(places.size() <= PartnerTurns::PLACES, "too many changes at once");
+  }
+  check(began.size() == 39 && std::ranges::count(began, gone) == 0, "lost a change");
+  // The queue is as good as new.
+  ask(100, 1);
+  settled();
+  check(began.back() == 100, "a place was lost");
+}
+
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
@@ -1083,4 +1107,5 @@ int main() {
   cancelled(wait);
   adoption(wait);
   ownerGuards(wait);
+  turns(wait);
 }

@@ -1,0 +1,36 @@
+# One listener per node, and one for the control plane, in front of the
+# project's store. The case reads the requests and stops the answers through the control port on the host.
+services:
+  frozen-store:
+    image: node:22-trixie
+    user: "10001:10001"
+    networks: [frontend, backend]
+    ports: ["127.0.0.1:0:8765"]
+    command: ["node", "/frozen-store.mjs"]
+    volumes:
+      - type: bind
+        source: ../tests/cluster/faults/frozen-store.mjs
+        target: /frozen-store.mjs
+        read_only: true
+        bind: {create_host_path: false}
+    depends_on:
+      init:
+        condition: service_completed_successfully
+  node-1:
+    depends_on:
+      frozen-store:
+        condition: service_started
+  node-2:
+    depends_on:
+      frozen-store:
+        condition: service_started
+  node-3:
+    depends_on:
+      frozen-store:
+        condition: service_started
+  apiserver:
+    environment:
+      COWORKERD_STORAGE_ENDPOINT: http://frozen-store:8338
+    depends_on:
+      frozen-store:
+        condition: service_started

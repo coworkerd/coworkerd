@@ -96,6 +96,11 @@ struct DurableShards::Registered final: Routes {
     return fence == service.ownerFenceThrough.end() || number > fence->second ? number : 0;
   }
 
+  uint64_t home(const Key& key) const override {
+    auto control = service.dataControl.lock();
+    return current(key) ? control->homeTerm({key.first, key.second}) : 0;
+  }
+
   bool switching(const Key& key) const override {
     auto it = serving.find(key);
     return it != serving.end() && it->second->binding->switching();
@@ -109,13 +114,15 @@ struct DurableShards::Registered final: Routes {
     for (auto& [id, member]: service.membership.members)
       if (member.state == "active" && member.durableProcesses) active.emplace(id, member.epoch);
     if (active == observed) return;
-    // A registration can disappear before its term gets a locator.
+    // A registration that ended can have left shards that need an owner. Its
+    // locators lead there. A term that ended before it had one confirmed
+    // nothing. The clue of the term before it is still there, unless that one
+    // was released without an alarm. Then nothing needs an owner either.
     // A peer disconnect or a new address alone cannot trigger takeover.
     if (std::any_of(observed.begin(), observed.end(), [&](auto& prior) {
       auto member = active.find(prior.first);
       return member == active.end() || member->second != prior.second;
     })) {
-      scanShards = true;
       if (auto control = service.dataControl.lock()) control->alarms.requestDiscovery();
     }
     observed = std::move(active);
@@ -128,6 +135,8 @@ struct DurableShards::Registered final: Routes {
       it->second->schedule.peerChanged();
   }
 
+  void used(const Key& key, uint64_t nowMs) override { turns.used(key, nowMs); }
+
   void fence(const Key& key, uint64_t through) override {
     auto it = serving.find(key);
     if (it != serving.end() && it->second->binding->winner().number <= through) serving.erase(it);
@@ -138,7 +147,6 @@ struct DurableShards::Registered final: Routes {
   void drop() override {
     session = std::make_shared<const uint8_t>();
     observed.clear();
-    scanShards = true;
     serving.clear();
     pending.clear();
     returning.clear();
@@ -160,10 +168,11 @@ struct DurableShards::Registered final: Routes {
       return !ticket.expired() && node->peers.ready(self) && !view.selfExpired && !view.identityTaken &&
           service.ownEpoch() == self.nodeEpoch && view.instance == instance && monotonicTimeMs() < deadline;
     };
+    auto informed = [node, self] { return node->informed(self); };
     auto retirement = data::makeRetirementStore(objects, format);
     data::DepartureAuthority authority(*node->routes->directory, *retirement,
         {self.nodeId, instance, self.nodeEpoch}, node->retirements, leased,
-        [node, self] { node->ended(self.nodeEpoch); });
+        [node, self] { node->ended(self.nodeEpoch); }, informed, [node, self] { return node->inform(self); });
     auto departure = std::make_shared<data::DepartureSession>(
         *node->routes->departure, *retirement);
     data::StopPlan plan{self, data::StopReason::MAINTENANCE, {}, {}};
@@ -179,8 +188,14 @@ struct DurableShards::Registered final: Routes {
     node->stopOwners();
     node->departure = departure;
     KJ_DEFER(node->departure.reset());
-    auto active = [&](std::string id) -> kj::Promise<bool> {
+    auto active = [&](std::string id, bool ask) -> kj::Promise<bool> {
       auto watch = node->revocations->watch(id);
+      if (!ask && co_await node->inform(self)) {
+        // A registration that the node keeps hears of the deletion by itself.
+        auto found = co_await node->dispatch.resolve(id);
+        if (std::holds_alternative<catalog::NamespaceOwner>(found) && authority.live() &&
+            !node->revocations->isNamespaceDeleted(id)) co_return true;
+      }
       auto& reader = node->dispatch.checkedReader();
       auto record = co_await reader.registration(id);
       KJ_REQUIRE(authority.live() && (!record || record->namespaceId == id),
@@ -192,6 +207,44 @@ struct DurableShards::Registered final: Routes {
     auto grant = [&](data::Shard shard) {
       return data::NodeGrant::resolve(node, std::move(shard), self, objects, leased);
     };
+    auto terms = [&](const data::Shard& shard, bool ask) -> std::unique_ptr<data::TermStore> {
+      data::TermChecks checks;
+      checks.live = leased;
+      checks.marker = [&, ask]() -> kj::Promise<void> {
+        return ask ? node->peers.check(self) : node->inform(self).ignoreResult();
+      };
+      checks.active = [&, shard, ask]() -> kj::Promise<bool> {
+        if (!co_await active(shard.namespaceId, ask)) co_return false;
+        auto held = co_await grant(shard);
+        co_return held->live();
+      };
+      checks.retirements = node->retirements;
+      checks.ending = &node->ending[{shard.namespaceId, shard.number}];
+      checks.fenced = [](const auto&) { return false; }; // replay only, never a serving grant
+      checks.dispatched = [&](const data::TermRecord& term) {
+        auto it = node->partnered.find({term.shard.namespaceId, term.shard.number});
+        return it != node->partnered.end() && *it->second == term;
+      };
+      checks.retired = [&, ask](std::string id) -> kj::Promise<bool> {
+        if (id == self.nodeId && !ask) {
+          co_await node->inform(self);
+          co_return false;
+        }
+        co_return (co_await data::readRetirement(objects, std::move(id), format)).has_value();
+      };
+      checks.grant = [&, shard, ask](data::TermChecks::Attempt attempt) -> kj::Promise<bool> {
+        auto held = co_await grant(shard);
+        const bool known = !ask && co_await node->inform(self);
+        co_return co_await node->dispatch.createTerm(shard, held->registration().tenantId, std::move(attempt), known);
+      };
+      checks.receipt = [&, shard](const data::TermRecord& term, bool install) -> kj::Promise<void> {
+        KJ_REQUIRE(!install, "new proposal while leaving");
+        auto held = co_await grant(shard);
+        co_await held->receipt(term, false);
+      };
+      return std::make_unique<data::BucketTerms<ObjectStore, data::TermCodecs>>(
+          objects, data::TermCodecs{format}, shard, self, std::move(checks));
+    };
     std::set<Key> confirmed;
     data::DepartureWork work{
       .stopOwners = [&] { node->stopOwners(); },
@@ -200,7 +253,7 @@ struct DurableShards::Registered final: Routes {
       .closePartner = [&] { return node->port.departPartner(self, data::PartnerDeparture::CLOSE); },
       .settlePartner = [&] { return node->port.departPartner(self, data::PartnerDeparture::SETTLE); },
       .drainPartner = [&] { return node->port.departPartner(self, data::PartnerDeparture::UPLOAD); },
-      .active = active,
+      .active = [&](std::string id) { return active(std::move(id), false); },
       .reclaim = [&](std::string id) -> kj::Promise<void> {
         auto watch = node->revocations->watch(id);
         node->dispatch.noticeDeletion(id);
@@ -220,37 +273,8 @@ struct DurableShards::Registered final: Routes {
       .notify = [&](data::Member owner, std::optional<uint64_t> by) {
         return node->port.notifyOwner(self, std::move(owner), by);
       },
-      .terms = [&](const data::Shard& shard) {
-        data::TermChecks checks;
-        checks.live = leased;
-        checks.marker = [&] { return node->peers.check(self); };
-        checks.active = [&, shard]() -> kj::Promise<bool> {
-          if (!co_await active(shard.namespaceId)) co_return false;
-          auto held = co_await grant(shard);
-          co_return held->live();
-        };
-        checks.retirements = node->retirements;
-        checks.ending = &node->ending[{shard.namespaceId, shard.number}];
-        checks.fenced = [](const auto&) { return false; }; // replay only, never a serving grant
-        checks.dispatched = [&](const data::TermRecord& term) {
-          auto it = node->partnered.find({term.shard.namespaceId, term.shard.number});
-          return it != node->partnered.end() && *it->second == term;
-        };
-        checks.retired = [&](std::string id) -> kj::Promise<bool> {
-          co_return (co_await data::readRetirement(objects, std::move(id), format)).has_value();
-        };
-        checks.grant = [&, shard](data::TermChecks::Attempt attempt) -> kj::Promise<bool> {
-          auto held = co_await grant(shard);
-          co_return co_await node->dispatch.createTerm(shard, held->registration().tenantId, std::move(attempt));
-        };
-        checks.receipt = [&, shard](const data::TermRecord& term, bool install) -> kj::Promise<void> {
-          KJ_REQUIRE(!install, "new proposal while leaving");
-          auto held = co_await grant(shard);
-          co_await held->receipt(term, false);
-        };
-        return std::make_unique<data::BucketTerms<ObjectStore, data::TermCodecs>>(
-            objects, data::TermCodecs{format}, shard, self, std::move(checks));
-      },
+      .terms = [&](const data::Shard& shard) { return terms(shard, false); },
+      .asking = [&](const data::Shard& shard) { return terms(shard, true); },
       .clock = [] { return realClockUnixMs(); },
       .released = [&](const data::TermRecord& term) {
         Key key{term.shard.namespaceId, term.shard.number};
@@ -259,6 +283,10 @@ struct DurableShards::Registered final: Routes {
         // the held route to its new number. Count that shard only once.
         if (entry != service.held.end() && term.owner == self && entry->second.epoch <= term.number &&
             confirmed.insert(key).second) ++result.written;
+      },
+      .lastUsed = [&](const data::Shard& shard) -> uint64_t {
+        auto entry = service.held.find({shard.namespaceId, shard.number});
+        return entry == service.held.end() ? 0 : entry->second.lastUsedMs;
       },
       .discover = [&](data::DepartureWork::Visit visit) -> kj::Promise<void> {
         co_await data::visitShardGroups(objects, leased,
@@ -337,7 +365,10 @@ struct DurableShards::Registered final: Routes {
     return waiter;
   }
 
-  void stopSelections() override { selections.clear(); }
+  void stopSelections() override {
+    selections.clear();
+    if (reader) reader->stopReads();
+  }
 
 private:
   // Only the first insertion wakes discovery. A failed pass leaves the
@@ -374,6 +405,10 @@ private:
     if (!original.expired() && unresolved.contains(key) && !current(key)) revisit(key);
   }
 
+  uint64_t nowMs() const { return (service.timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS; }
+
+  data::PartnerTurns turns;
+
   DurableShards& service;
   std::map<Key, kj::ForkedPromise<ShardRoute>> pending;
   std::shared_ptr<const uint8_t> session = std::make_shared<const uint8_t>();
@@ -383,7 +418,7 @@ private:
     Registered& routes;
     Key key;
     std::unique_ptr<data::NodeGrant> grant;
-    std::unique_ptr<data::BucketMembers> members;
+    std::shared_ptr<data::BucketMembers> members;
     std::function<bool()> live;
     data::NodeClaim claim;
     data::NamespaceRevocations::Proof servingProof;
@@ -398,7 +433,7 @@ private:
           members(r.readMembers(*node, open.owner)),
           live([this, original = std::weak_ptr(r.session), ticket = node->peers.ticket(open.owner),
               instance = open.instance, departure = node->routes->departure] {
-            return !original.expired() && !ticket.expired() && grant->live() &&
+            return !original.expired() && !ticket.expired() && grant->keeps() &&
                 routes.service.membership.instance == instance && (!departure || departure->mayOpenOrOwnShard()) &&
                 !claim.revocations->isNamespaceDeleted(key.first);
           }),
@@ -446,7 +481,12 @@ private:
         return service.timer.afterDelay(ms.value_or(1000) * kj::MILLISECONDS);
       },
       [] { return termNonce(); }, [] { return realClockUnixMs(); },
-      [this](const kj::Exception& failure) { service.taskFailed(failure.clone()); }
+      [this](const kj::Exception& failure) { service.taskFailed(failure.clone()); },
+      [this, active] {
+        auto& key = KJ_REQUIRE_NONNULL(active).key;
+        auto it = service.held.find(key);
+        return turns.next(key, it == service.held.end() ? 0 : it->second.lastUsedMs);
+      }
     };
   }
   std::map<Key, std::unique_ptr<Serving>> serving;
@@ -477,10 +517,10 @@ private:
   struct Return {
     data::TermRecord proposal;
     std::unique_ptr<data::NodeGrant> grant;
-    std::unique_ptr<data::BucketMembers> members;
+    std::shared_ptr<data::BucketMembers> members;
     std::optional<data::OwnerRestart> restart;
     Return(data::TermRecord proposal, std::unique_ptr<data::NodeGrant> grant,
-        std::unique_ptr<data::BucketMembers> members)
+        std::shared_ptr<data::BucketMembers> members)
         : proposal(std::move(proposal)), grant(std::move(grant)), members(std::move(members)) {}
   };
   std::map<Key, std::shared_ptr<Return>> returning;
@@ -498,7 +538,17 @@ private:
     return state;
   }
 
-  std::unique_ptr<data::BucketMembers> readMembers(data::NodeControl& control, const data::Member& self) {
+  // One reader for a registration and its settings, so that all shards share its reads.
+  struct Readers {
+    data::Member self;
+    std::string instance;
+    uint32_t ttl = 0, grace = 0;
+    bool operator==(const Readers&) const = default;
+  };
+  Readers readers;
+  std::shared_ptr<data::BucketMembers> reader;
+
+  std::shared_ptr<data::BucketMembers> readMembers(data::NodeControl& control, const data::Member& self) {
     const auto& view = service.membership;
     data::BucketMembers::Observe observe;
 #ifdef COWORKERD_DURABLE_CHANNEL_TEST
@@ -506,10 +556,14 @@ private:
 #endif
     auto ttl = view.grantedTtlSeconds ? view.grantedTtlSeconds : service.settings.ttlSeconds;
     auto grace = view.grantedTtlSeconds ? view.livenessGraceMs : service.settings.livenessGraceMs;
-    return std::make_unique<data::BucketMembers>(
-        *service.store, control.peers.bucket().format, self, ttl, grace,
-        [this] { return anchor(); },
-        std::move(observe), view.instance, control.retirements);
+    if (Readers wanted{self, view.instance, ttl, grace}; !reader || readers != wanted) {
+      reader = std::make_shared<data::BucketMembers>(
+          *service.store, control.peers.bucket().format, self, ttl, grace,
+          [this] { return anchor(); },
+          std::move(observe), view.instance, control.retirements);
+      readers = std::move(wanted);
+    }
+    return reader;
   }
 
   data::RecordRemoval recordLocator(data::Shard shard, uint64_t epoch) {
@@ -536,21 +590,39 @@ private:
     }
   }
 
-  kj::Promise<void> follow(data::AlarmLocator clue, data::Member self, data::LocatorStore& locators) {
+  // The last term of a shard that nobody uses: released, and no alarm waits
+  // under it. Everything of it was in the bucket before the mark, the hints
+  // too. The next request finds the shard by its key, so no clue up to this
+  // term leads anywhere any more (§11).
+  kj::Promise<std::optional<uint64_t>> follow(data::AlarmLocator clue, data::Member self,
+      data::LocatorStore& locators) {
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->routes);
     if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) {
-      if (!data::testAlarmCleanup() || control->reportingLocator(clue.shard, epoch, data::key(clue))) co_return;
+      if (!data::testAlarmCleanup() || control->reportingLocator(clue.shard, epoch, data::key(clue))) co_return {};
     }
     auto grant = co_await service.dataGrant(clue.shard);
     if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) {
       if (data::testAlarmCleanup()) co_await grant->retireLocator(epoch, clue, recordLocator(clue.shard, epoch));
-      co_return;
+      co_return {};
     }
     data::TermChecks checks;
     checks.live = [&] { return service.ownEpoch() == self.nodeEpoch; };
     auto terms = grant->terms(std::move(checks));
     co_await terms.checkMarker();
+    if (!co_await terms.active(clue.shard)) co_return {};
+    auto tip = co_await terms.tip(clue.shard);
+    KJ_REQUIRE(!tip.damaged && tip.term && tip.term->number >= clue.shardEpoch, "missing locator history");
+    if (tip.end) {
+      if (tip.end->kind == data::EndMark::RELEASED && !co_await alarmWaits(clue.shard)) {
+        KJ_REQUIRE(service.ownEpoch() == self.nodeEpoch, "obsolete look at a released shard");
+        co_return tip.term->number;
+      }
+    } else if (auto it = observed.find(tip.term->owner.nodeId); it != observed.end() &&
+        tip.term->owner.nodeId != self.nodeId && it->second == std::to_string(tip.term->owner.nodeEpoch)) {
+      // This node's own list shows the owner alive. Its loss starts a new pass.
+      co_return {};
+    }
     auto members = readMembers(*control, self);
     auto ordered = co_await members->read(clue.shard);
     data::LocatorRecovery<decltype(terms)> recovery(terms, {
@@ -558,25 +630,37 @@ private:
       [&](data::TermRecord latest) -> kj::Promise<void> {
         // The clue confers no rights. Use the normal route, including
         // directory receipts, predecessor finish and OPEN verification.
-        if (grant->live()) co_await service.route(latest.shard.namespaceId, latest.shard.number);
+        if (grant->live()) co_await service.lookUp(latest.shard.namespaceId, latest.shard.number);
       },
       [&](data::AlarmLocator name) { return locators.locatorPresent(std::move(name)); }
     });
     co_await recovery.follow(std::move(clue), self);
+    co_return {};
   }
 
-  bool scanShards = true;
+  kj::Promise<bool> alarmWaits(const data::Shard& shard) {
+    auto prefix = data::alarmsPrefix(shard);
+    ListingProgress listing;
+    std::string token;
+    do {
+      auto page = co_await service.store->listPage(prefix, 1, std::move(token));
+      if (!page.objects.empty()) co_return true;
+      listing.advance(page.nextToken);
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+    co_return false;
+  }
 
-  kj::Promise<void> considerIdle(data::Shard shard, data::Member self, bool targeted) {
+  kj::Promise<void> considerIdle(data::Shard shard, data::Member self) {
     Key key{shard.namespaceId, shard.number};
-    if (switching(key) || (targeted && pending.contains(key))) co_return;
+    if (switching(key) || pending.contains(key)) co_return;
     auto grant = co_await service.dataGrant(shard);
     auto terms = grant->terms({});
     co_await terms.checkMarker();
     auto tip = co_await terms.tip(shard);
     auto& latest = tip.term;
     if (tip.damaged || tip.exhausted() || !grant->live() || service.ownEpoch() != self.nodeEpoch) co_return;
-    if (targeted && pending.contains(key)) co_return;
+    if (pending.contains(key)) co_return;
     if (latest) {
       auto owner = observed.find(latest->owner.nodeId);
       if (latest->owner != self && owner != observed.end() &&
@@ -590,15 +674,9 @@ private:
       co_return;
     }
     if (switching(key) || current(key)) co_return;
-    if (targeted) {
-      // The node owns settlement. Drop only our waiter so a slow selection
-      // cannot hold up this pass or the next locator search.
-      (void)resolve(key, 0);
-      co_return;
-    }
-    // The full sweep still waits for the ordinary foreground route.
-    auto route = co_await service.route(shard.namespaceId, shard.number);
-    if (route.kind == ShardRoute::Kind::REFUSE && !revisits.contains(key)) scanShards = true;
+    // The node owns settlement. Drop only our waiter so a slow selection
+    // cannot hold up this pass or the next locator search.
+    (void)resolve(key, 0);
   }
 
   kj::Promise<void> discover(uint32_t concurrency) {
@@ -608,14 +686,13 @@ private:
     auto live = [&] { return !original.expired() && service.eligible() && service.ownEpoch() == self.nodeEpoch; };
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->revocations);
-    auto visit = [&](std::vector<data::Shard> page, bool targeted = false) -> kj::Promise<void> {
+    auto visit = [&](std::vector<data::Shard> page) -> kj::Promise<void> {
       auto work = [&]() -> kj::Promise<void> {
         while (!page.empty() && live()) {
           auto shard = std::move(page.back());
           page.pop_back();
           Key key{shard.namespaceId, shard.number};
-          // The full sweep must not retry a failed targeted visit in the same pass.
-          if (targeted != revisits.contains(key)) continue;
+          if (!revisits.contains(key)) continue;
           if (current(key)) {
             revisits.erase(key);
             continue;
@@ -623,13 +700,10 @@ private:
           // Keep a positive deletion visible after the grant lookup unwinds.
           auto watch = control->revocations->watch(key.first);
           try {
-            co_await considerIdle(std::move(shard), self, targeted);
+            co_await considerIdle(std::move(shard), self);
           } catch (kj::Exception& error) {
             if (!live()) co_return;
-            if (!control->revocations->isNamespaceDeleted(key.first)) {
-              if (!revisits.contains(key)) scanShards = true;
-              service.taskFailed(kj::mv(error));
-            }
+            if (!control->revocations->isNamespaceDeleted(key.first)) service.taskFailed(kj::mv(error));
           }
           if (live() && control->revocations->isNamespaceDeleted(key.first)) revisits.erase(key);
         }
@@ -640,9 +714,23 @@ private:
       co_await kj::joinPromises(readers.releaseAsArray());
     };
     auto locators = data::makeLocatorStore(*service.store, live);
-    std::set<Key> seen;
-    size_t read = 0;
+    // The first clue of a shard decides for all of them in this pass.
+    struct Clues {
+      std::vector<data::AlarmLocator> names;
+      std::optional<uint64_t> unusedSince;
+      bool decided = false;
+    };
+    std::map<Key, Clues> seen;
+    size_t read = 0, unused = 0;
     std::deque<data::AlarmLocator> queue;
+    // Exact names, no later term's. Failed or cut off, the rest waits for the next pass.
+    auto forget = [&](Clues& clues) -> kj::Promise<void> {
+      while (clues.unusedSince && !clues.names.empty() && live()) {
+        auto name = std::move(clues.names.back());
+        clues.names.pop_back();
+        if (name.shardEpoch <= *clues.unusedSince) co_await locators->removeLocator(std::move(name));
+      }
+    };
     uint32_t active = 0;
     auto drain = [&]() -> kj::Promise<void> {
       ++active;
@@ -651,7 +739,21 @@ private:
         auto clue = std::move(queue.front());
         queue.pop_front();
         try {
-          co_await follow(std::move(clue), self, *locators);
+          Key key{clue.shard.namespaceId, clue.shard.number};
+          auto name = clue;
+          auto since = co_await follow(std::move(clue), self, *locators);
+          if (auto it = seen.find(key); it != seen.end()) {
+            auto& clues = it->second;
+            clues.decided = true;
+            if (since) {
+              ++unused;
+              clues.unusedSince = since;
+              clues.names.push_back(std::move(name));
+              co_await forget(clues);
+            } else {
+              clues.names.clear();
+            }
+          }
         } catch (kj::Exception& error) {
           service.taskFailed(kj::mv(error));
         }
@@ -668,23 +770,26 @@ private:
       ++read;
       // A takeover is per shard. Each obsolete clue has its own name,
       // including late PUTs after the predecessor check on OPEN.
-      auto held = current(key);
-      if (held ? clue.shardEpoch >= held : !seen.insert(key).second) return;
+      if (auto held = current(key)) {
+        if (clue.shardEpoch >= held) return;
+      } else if (auto [it, first] = seen.try_emplace(key); !first) {
+        if (!it->second.decided || it->second.unusedSince) it->second.names.push_back(std::move(clue));
+        return;
+      }
       queue.push_back(std::move(clue));
       if (active < concurrency) jobs.add(drain());
     });
     if (!jobs.isEmpty()) co_await jobs.onEmpty();
+    for (auto& [_, clues]: seen) co_await forget(clues);
     if (!live()) co_return;
-    service.log("alarm-discovery", "", 0, "\"locators\":" + std::to_string(read));
+    service.log("alarm-discovery", "", 0, "\"locators\":" + std::to_string(read) +
+        ",\"unused\":" + std::to_string(unused));
     // Snapshot before yielding. OPEN and new requests can modify the set.
     if (!revisits.empty()) {
       std::vector<data::Shard> batch;
       for (auto& [ns, number]: revisits) batch.push_back({ns, number});
-      co_await visit(std::move(batch), true);
+      co_await visit(std::move(batch));
     }
-    if (!live() || !std::exchange(scanShards, false)) co_return;
-    KJ_ON_SCOPE_FAILURE(scanShards = true);
-    co_await data::visitShardGroups(*service.store, live, visit);
   }
 
   ShardRoute opened(const Key& key, const data::TermRecord& proposal, data::Takeover::Status status,
@@ -699,13 +804,14 @@ private:
     const std::string reason = proposal.number == 1 ? "first" : "takeover";
     // The kernel name and SQLite path follow the original opening.
     // Only O2 can carry them forward. Authority always uses the new term.
-    auto dataEpoch = proposal.number;
+    auto dataEpoch = home(key);
+    auto lastUsed = nowMs();
     if (continuedFrom) {
       auto& prior = service.held.at(key);
-      KJ_REQUIRE(prior.epoch == continuedFrom && prior.nodeEpoch == self.nodeEpoch);
-      dataEpoch = prior.dataEpoch;
+      lastUsed = prior.lastUsedMs;
+      KJ_REQUIRE(prior.epoch == continuedFrom && prior.nodeEpoch == self.nodeEpoch && prior.dataEpoch == dataEpoch);
     }
-    service.held[key] = {proposal.number, dataEpoch, self.nodeEpoch, realClockUnixMs(), reason};
+    service.held[key] = {proposal.number, dataEpoch, self.nodeEpoch, realClockUnixMs(), reason, lastUsed};
     ++service.takeovers[reason];
     if (service.shardTaken) service.shardTaken(key.first, key.second, proposal.number, continuedFrom, dataEpoch);
     ShardRoute route;

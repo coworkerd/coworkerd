@@ -642,7 +642,13 @@ export class Cluster {
 
   async close() {
     try {
-      if (this.started) await this.compose(['down', '--volumes', '--remove-orphans', '--timeout', '5'], { cleanup: true });
+      if (this.started) {
+        // Once the nodes and the API server have ended and the bucket is read, only the recorder and the store still
+        // run. The recorder ignores the stop signal and the store needs more than five seconds, so `down` would wait
+        // for the time limit of each and kill them then. It still does that when this fails.
+        if (this.bucketRead) await this.compose(['kill', 'census', 'storage'], { cleanup: true }).catch(() => {});
+        await this.compose(['down', '--volumes', '--remove-orphans', '--timeout', '5'], { cleanup: true });
+      }
     } finally {
       try {
         if (this.built) await removeFixtureImage(this.command.bind(this), this.image, this.project);

@@ -8,9 +8,9 @@
 
 namespace coworkerd::data {
 
-LocalPartner::LocalPartner(DurableLog& log, kj::TaskSet& commands, Check check)
+LocalPartner::LocalPartner(DurableLog& log, kj::TaskSet& commands, Check check, Closed closed)
     : PartnerDisk(log.partnerQueue(), GrowthLimits{}.recordLimit), log(log), commands(commands),
-      check(std::move(check)),
+      check(std::move(check)), closed(std::move(closed)),
       marks(log.store.value()), partner(log.settings.nodeId, *this, log.settings.config.segmentIntervalMs,
           GrowthLimits{}.encodedSmallLogLimit, ltx::codec()) {}
 
@@ -32,6 +32,10 @@ kj::Promise<void> LocalPartner::inventory(const SessionStart& start, const Looku
     KJ_DEFER(scanning = false);
     // This cursor is local and ordered by namespace. Include fully trimmed
     // rows so that a deletion found after a crash also retires the roster.
+    // Once is enough for them in a registration: a later deletion comes with
+    // a notice. Only records that are left to upload need the answer anew.
+    if (liveIn.owner_before(start.epoch) || start.epoch.owner_before(liveIn)) live.clear();
+    liveIn = start.epoch;
     std::string cursor;
     do {
       KJ_REQUIRE(start.current() && log.holdsDataEpoch(start.local.nodeEpoch));
@@ -39,6 +43,7 @@ kj::Promise<void> LocalPartner::inventory(const SessionStart& start, const Looku
       KJ_REQUIRE(page.next.empty() || page.next > cursor, "stalled partner inventory");
       for (auto& row: page.positions) {
         auto& id = row.durable.database.object.namespaceId;
+        if (!draining && !row.firstRetained && live.contains(id)) continue;
         if (names.empty() || names.back() != id) names.push_back(std::move(id));
       }
       cursor = std::move(page.next);
@@ -70,6 +75,7 @@ kj::Promise<void> LocalPartner::inventory(const SessionStart& start, const Looku
         KJ_REQUIRE(registered.record.has_value() && registered.record->namespaceId == id,
             "missing partner registration");
         scopes.push_back(hold({start, std::move(*registered.record), revocations}));
+        live.insert(id);
       } catch (...) {
         if (!failure) failure = std::current_exception();
       }
@@ -183,6 +189,11 @@ kj::Promise<PartnerListingPage> LocalPartner::listDatabase(Database db, std::str
 void LocalPartner::reportSettlement(const PartnerPosition& end, uint64_t first, const char* proof,
     bool conflict, const std::string& directory) {
   log.reportPartnerSettlement(end, first, proof, conflict, directory);
+}
+
+kj::Promise<void> LocalPartner::fenceAndFlush(Shard shard, Term term) {
+  if (closed) closed(shard, term);
+  return PartnerDisk::fenceAndFlush(std::move(shard), term);
 }
 
 bool LocalPartner::diskFull() const {

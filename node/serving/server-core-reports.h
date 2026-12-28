@@ -313,11 +313,12 @@ kj::Promise<std::string> ServerCore::sourceJson(
     }
   };
   if (workerLoads) {
-    auto reply = workerLoads->fetch(invocationId, {workerId, versionId, expectedHash, definitionHash},
-        processId, generation, monotonicTimeMs());
+    const VersionPin requested{workerId, versionId, expectedHash, definitionHash};
+    auto reply = workerLoads->fetch(invocationId, requested, processId, generation, monotonicTimeMs());
+    auto body = co_await reply.source->sourceJson(requested, monotonicTimeMs() + 30000);
     coldStart(reply.invocationId);
     ++sourceFetches;
-    co_return std::move(reply.body);
+    co_return body;
   }
   // Identity is the definition hash; the label alone may name several.
   auto version = exact(workerId + "@" + versionId, validSha256(definitionHash) ? definitionHash : std::string());

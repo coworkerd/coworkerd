@@ -3,6 +3,9 @@
 #include "node-grant.h"
 #include "partner-switch.h"
 
+#include <functional>
+#include <map>
+
 namespace coworkerd::data {
 
 // One CONTROL binding per verified OPEN. The service retains the binding,
@@ -70,9 +73,76 @@ struct IdleAcquisition {
   std::optional<TermRecord> lastOpen;
 };
 
+// When partners are lost or come back, every shard that this node holds may
+// want a change in the same moment. All at once they keep the control loop
+// busy for minutes, and the node answers nobody. So a few go at a time, the
+// shards used last first. The others go on under their open terms.
+class PartnerTurns {
+public:
+  static constexpr size_t PLACES = 8;
+  using Key = std::pair<std::string, uint32_t>;  // namespace and number of a shard
+
+  kj::Promise<kj::Own<void>> next(const Key& shard, uint64_t lastUsed) {
+    auto pair = kj::newPromiseAndFulfiller<kj::Own<void>>();
+    forget(shard);
+    byShard.emplace(shard, waiting.emplace(lastUsed, Waiting{shard, kj::mv(pair.fulfiller)}));
+    settle();
+    return kj::mv(pair.promise);
+  }
+  // A call came for this shard. It does not wait behind unused ones. Every
+  // call passes here, nearly always with nobody waiting.
+  void used(const Key& shard, uint64_t now) {
+    if (byShard.empty()) return;
+    auto it = byShard.find(shard);
+    if (it == byShard.end()) return;
+    auto row = waiting.extract(it->second);
+    row.key() = now;
+    it->second = waiting.insert(kj::mv(row));
+  }
+
+private:
+  struct Waiting {
+    Key shard;
+    kj::Own<kj::PromiseFulfiller<kj::Own<void>>> go;
+  };
+  struct Place {
+    PartnerTurns& turns;
+    ~Place() noexcept(false) {
+      --turns.taken;
+      turns.settle();
+    }
+  };
+  using Order = std::multimap<uint64_t, Waiting, std::greater<>>;
+  Order waiting;
+  std::map<Key, Order::iterator> byShard;
+  size_t taken = 0;
+  kj::Maybe<kj::Promise<void>> settling;
+  bool scheduled = false;
+
+  void forget(const Key& shard) {
+    auto it = byShard.find(shard);
+    if (it == byShard.end()) return;
+    waiting.erase(it->second);
+    byShard.erase(it);
+  }
+  // After everybody who asks in the same moment has asked.
+  void settle() {
+    if (std::exchange(scheduled, true)) return;
+    settling = kj::evalLast([this] {
+      while (taken < PLACES && !waiting.empty()) {
+        auto row = waiting.extract(waiting.begin());
+        byShard.erase(row.mapped().shard);
+        if (!row.mapped().go->isWaiting()) continue;
+        ++taken;
+        row.mapped().go->fulfill(kj::heap<Place>(*this));
+      }
+      scheduled = false;
+    }).eagerlyEvaluate(nullptr);
+  }
+};
+
 // One CONTROL task per shard and local registration. The service owns
-// the task, links and grant inputs until cancellation. A streaming scan
-// of registered shards calls wake() even without a locator or traffic.
+// the task, links and grant inputs until cancellation.
 // Peer notices already update coverage synchronously in PartnerLinks.
 template <class Binding = NodePartners>
 class PartnerSchedule {
@@ -90,6 +160,9 @@ public:
     std::function<std::string()> nonce;
     std::function<uint64_t()> now;
     std::function<void(const kj::Exception&)> failed;
+    // optional: holds one of the node's places for partner changes. Without
+    // it every shard changes at once.
+    std::function<kj::Promise<kj::Own<void>>()> turn = {};
 
     void requireComplete() const {
       KJ_REQUIRE(bool(current) && fenced && report && wait && nonce && now && failed, "incomplete partner schedule");
@@ -304,6 +377,10 @@ private:
     if (!next) co_return false;
     KJ_REQUIRE(next->shard == shard && next->owner == local && next->number == owner.open.number + 1,
         "unrelated partner change");
+    // The open term goes on meanwhile. The proposal is checked against the
+    // members and links of the moment before anything stops.
+    kj::Own<void> place;
+    if (hooks.turn) place = co_await hooks.turn();
     if (!hooks.current() || !binding.active() || hooks.fenced(next->number)) co_return false;
     auto result = co_await binding.change();
     co_return observe(std::move(owner.open), std::move(result));

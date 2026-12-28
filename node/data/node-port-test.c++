@@ -57,6 +57,7 @@ struct Reader final: state::NamespaceReader {
     KJ_REQUIRE(id == scope.namespaceId || (other && other->namespaceId == id));
     auto expected = id == scope.namespaceId ? record : *other;
     if (auto pause = std::exchange(beforeRegistration, {})) co_await pause();
+    if (probe.beforeRegistration) co_await probe.beforeRegistration();
     if (!bucket) co_return expected;
     auto response = co_await bucket->get(state::key(state::NamespaceKey{id, false}));
     if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
@@ -84,7 +85,7 @@ struct Reader final: state::NamespaceReader {
 };
 
 struct Catalog final: catalog::TenantAccess {
-  bool refusePin = false;
+  bool refusePin = false, unloaded = false;
   unsigned pins = 0;
   static catalog::Tenant load(const Shard& shard, std::string id) {
     auto loaded = std::make_shared<catalog::LoadedTenant>();
@@ -123,6 +124,11 @@ struct Catalog final: catalog::TenantAccess {
     KJ_REQUIRE(id == "blue");
     if (beforeLookup) return beforeLookup().then([this] { return catalog::Lookup{loaded}; });
     return catalog::Lookup{loaded};
+  }
+  std::optional<Identity> identity(const std::string& id) const override {
+    if (unloaded || (id != "blue" && !(other && id == other->manifest.tenantId))) return std::nullopt;
+    const auto& manifest = (id == "blue" ? loaded : other)->manifest;
+    return Identity{manifest.revision, manifest.computation};
   }
   bool isCurrent(const catalog::Tenant& tenant) const override {
     return tenant == loaded || (other && tenant == other);
@@ -502,10 +508,23 @@ void firstTerm(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& objects, Node
   KJ_REQUIRE(open().wait(wait).status == Takeover::OPEN && !observed, "retry recreated a locator");
 }
 
+// No loop of these fixtures brings the node its control information. It is
+// as fresh as it can be here, on a clock that stands still unless a test moves it.
+std::shared_ptr<ControlRounds> freshRounds(ControlRounds::Clock clock = [] { return 0.0; }) {
+  auto rounds = std::make_shared<ControlRounds>(std::move(clock));
+  for (auto kind: ControlRounds::KINDS) rounds->applied(rounds->begin(kind));
+  return rounds;
+}
+
+void bindFixture(DurableShards& shards, DurableLogPort& port, AlarmSchedule& alarms, DataHooks hooks) {
+  if (!hooks.rounds) hooks.rounds = freshRounds();
+  bindDataHooks(shards, port, alarms, std::move(hooks));
+}
+
 template <class T>
-void refused(kj::Promise<T> call, kj::WaitScope& wait) {
+void refused(kj::Promise<T> call, kj::WaitScope& wait, kj::SourceLocation at = {}) {
   auto error = kj::runCatchingExceptions([&] { call.wait(wait); });
-  KJ_REQUIRE(error != kj::none, "admitted an obsolete registration");
+  KJ_REQUIRE(error != kj::none, "admitted an obsolete registration", at.lineNumber);
 }
 
 // Test-only rendezvous with the kernel process. Each turn is bound to
@@ -891,49 +910,6 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
 
 // The kernel proposes real SQLite commits starting at the empty image.
 // Independent readers inspect the resulting log and replayed SQLite file.
-// Test-only framing. The node supplies storage identity from the live
-// binding, and the writer must wait for the actual file worker receipt.
-kj::Promise<void> recordPositions(const NodeImage& image, kj::Own<kj::AsyncIoStream> socket) {
-  unsigned records = 0;
-  for (;;) {
-    std::array<uint64_t, 5> request;
-    auto bytes = kj::arrayPtr(request.data(), request.size()).asBytes();
-    auto count = co_await socket->tryRead(bytes.begin(), bytes.size(), bytes.size());
-    if (!count) break;
-    KJ_REQUIRE(count == bytes.size() && request[0] == 23 && request[1] == 2 &&
-        request[2] == 4096 && request[3] < UINT32_MAX && (records++ == 0) == (request[3] != 0));
-    WalCursor cursor{{image.image->history.database().object.objectId, request[0], request[1],
-        uint32_t(request[2]), uint32_t(request[3]), {}}, request[4]};
-    auto& end = cursor.tip.end;
-    co_await socket->read(kj::arrayPtr(end.data(), end.size()));
-    auto reject = [&](WalCursor wrong) -> kj::Promise<void> {
-      try { co_await image.recordCursor(std::move(wrong)); }
-      catch (const kj::Exception&) { co_return; }
-      KJ_FAIL_REQUIRE("accepted an unrelated checkpoint");
-    };
-    if (cursor.tip.frames) {
-      auto wrong = cursor;
-      wrong.tip.openId++;
-      co_await reject(wrong);
-      wrong = cursor;
-      wrong.tip.end.back() ^= 1;
-      co_await reject(wrong);
-      wrong = cursor;
-      wrong.checksum ^= 1;
-      co_await reject(wrong);
-      wrong = cursor;
-      wrong.tip.frames = 0;
-      wrong.tip.end = {};
-      co_await reject(wrong);
-    }
-    co_await image.recordCursor(cursor);
-    co_await reject(cursor);
-    kj::byte reply = 'r';
-    co_await socket->write(kj::arrayPtr(&reply, 1));
-  }
-  KJ_REQUIRE(records && records <= 2);
-}
-
 std::string little(uint64_t value, size_t width) {
   std::string bytes(width, 0);
   for (size_t i = 0; i < width; ++i) bytes[i] = char(value >> (8 * i));
@@ -1062,7 +1038,7 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
 
 void sessionDemand(kj::WaitScope& wait, const state::Bucket& bucket) {
   ControlPeers control(self.nodeId, bucket, []() -> kj::Promise<void> { return kj::READY_NOW; },
-      [](uint64_t epoch) { return epoch == self.nodeEpoch; });
+      [](uint64_t epoch) { return epoch == self.nodeEpoch; }, [](uint64_t) { return true; });
   KJ_REQUIRE(control.rotate(self.nodeEpoch));
   control.written(control.prepare(self.nodeEpoch).wait(wait).value());
   MemberTable view;
@@ -1219,9 +1195,10 @@ struct EmptyWriter {
   // Finish the empty open. Stop reading before the ATTACH reply, leaving
   // the next PROPOSE in the exit tail or behind a broken return channel.
   // Neither order can start the socket write for that grant.
+  uint64_t firstOpen = 1;  // A process never uses a number twice.
   void attach(bool skipGrant, uint32_t facet = 0, std::function<void()> afterSelect = {},
       bool rejected = false, bool closeChannel = false, bool reload = false, bool lostClose = false) {
-    auto id = little(1 + facet, 8);
+    auto id = little(firstOpen + facet, 8);
     auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
     auto frame = [](std::string v) { return little(v.size(), 4) + v; };
     auto write = [&](std::string bytes) {
@@ -1242,8 +1219,8 @@ struct EmptyWriter {
     if (reload) {
       char close[4 + 9];
       peer->read(kj::arrayPtr(close, sizeof(close)).asBytes()).wait(io.waitScope);
-      KJ_REQUIRE(std::string_view(close, sizeof(close)) == frame(little(6, 1) + little(1, 8)));
-      if (!lostClose) write(frame(little(7, 1) + little(1, 8) + text(name + "/0") + std::string(16, 0)));
+      KJ_REQUIRE(std::string_view(close, sizeof(close)) == frame(little(11, 1) + little(firstOpen, 8)));
+      if (!lostClose) write(frame(little(7, 1) + little(firstOpen, 8) + text(name + "/0") + std::string(16, 0)));
     }
     if (rejected) {
       char failure[4 + 19];
@@ -1287,30 +1264,24 @@ struct EmptyWriter {
 // A retry must join the installation outside the process, even when
 // earlier siblings or ancestors have already attached.
 void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket& bucket,
-    std::string_view scenario, const std::string& log, const std::function<void()>& signal) {
+    std::string_view scenario, const std::string& log, const std::function<void()>& signal,
+    const std::function<void()>& retire = {}) {
   bool nested = scenario == "reload-nested";
   bool client = scenario == "reload-client";
   bool reset = scenario == "reload-reset";
-  bool broken = scenario == "reload-broken";
   bool written = scenario == "reload-written";
-  bool fault = scenario.starts_with("reload-fault");
-  bool wide = scenario == "reload-wide";
-  // Change two siblings before refusing the third. Each has to replay
-  // after the new size pass, giving a barrier inside either restore.
-  uint32_t warm = fault ? 2 : wide ? 19 : 0;
-  uint32_t count = warm + (written ? 3 : nested || wide || scenario == "reload-siblings" ? 2 : 1);
+  uint32_t count = written ? 3 : nested || scenario == "reload-siblings" ? 2 : 1;
   auto& wait = writer.io.waitScope;
   auto& root = writer.root;
   Object object{root.namespaceId, root.objectId};
   FacetRegistry<ObjectStore> registry(objects, object, bucket, [] { return true; });
   auto parent = [&](uint32_t n) -> uint32_t {
-    if (wide && n == 20) return 19;
     return n == 2 && nested ? 1 : 0;
   };
   auto name = [](uint32_t n) { return n ? std::to_string(n) : std::string{}; };
   // The registry scan fences growth. The concurrent client replaces
   // an existing page while the sibling's size is being revalidated.
-  for (uint32_t n = client ? 0 : 1; n <= (broken ? 2 : count); ++n) {
+  for (uint32_t n = client ? 0 : 1; n <= count; ++n) {
     Database db{object, n};
     if (n) {
       KJ_REQUIRE(registry.resolve({parent(n), name(n)}, FacetAccess::CREATE).wait(wait) == db);
@@ -1340,7 +1311,8 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
   };
   uint64_t serial = 0;
   auto place = writer.reserve(1, 7);
-  for (uint32_t pass = 0; pass + warm <= count; ++pass) {
+  std::map<uint32_t, uint64_t> ends;  // Of the databases with frames in their WAL.
+  for (uint32_t pass = 0; pass <= count; ++pass) {
     place.hold.sent();
     auto id = [&](uint32_t n) { return little(1 + pass * 256 + n, 8); };
     std::function<void()> whileStalled;
@@ -1351,7 +1323,7 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
       if (refuse) {
         signal();
         if (whileStalled) whileStalled();
-        read(little(6, 1) + id(0));
+        read(little(11, 1) + id(0));
       }
       auto reply = read(little(9, 1) + request + little(refuse, 1), op == 1 && !refuse ? 176 : 0);
       if (refuse) {
@@ -1361,10 +1333,15 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
           auto write = little(++serial, 8) + id(0) + little(5, 1);
           send(little(12, 1) + write + id(0) + little(1, 8) + little(4096, 4) + little(0, 4) +
               little(1, 4) + little(1, 4) + little(1, 4) + little(0, 1));
-          read(little(9, 1) + write + little(3, 1));
-          send(little(11, 1) + id(0) + text(host) + text("DO_OBJECT_TOO_LARGE"));
+          read(little(9, 1) + write + little(1, 1));
+          send(little(11, 1) + id(0) + text(host) + text("DO_UNAVAILABLE"));
         }
-        if (broken) send(little(7, 1) + id(2) + key(2) + std::string(16, 0));
+        // The process folds each WAL into the main file before it closes.
+        for (auto& [i, through]: std::exchange(ends, {})) {
+          auto fold = little(++serial, 8) + id(i) + little(9, 1);
+          send(little(12, 1) + fold + id(i) + little(through, 8) + little(4096, 4) + std::string(20, 0));
+          read(little(9, 1) + fold + little(0, 1));
+        }
         for (uint32_t i = n; i--;) send(little(7, 1) + id(i) + key(i) + std::string(16, 0));
       }
       return reply;
@@ -1374,9 +1351,8 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
     };
     auto attach = [&](uint32_t n) {
       auto selected = select(n);
-      auto through = n ? 1u : (reset || broken ? 0u : pass + client);
+      auto through = n ? 1u : (reset ? 0u : pass + client);
       if (n && written) through += pass - n;
-      if (fault && n && n <= warm) through += pass;
       KJ_REQUIRE(selected.substr(140, 8) == little(through, 8), "lost confirmed prefix");
       if (through) action(n, 2, little(1, 4) + std::string(4096, (n && through == 1) || !pass ? 'p' : 0));
       action(n, 3, {});
@@ -1394,21 +1370,39 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
       auto header = be(0x377f0683) + be(3007000) + be(4096) + std::string(12, 0) + be(0x1604e6d7) + be(0xbcddce90);
       auto frame = be(1) + be(1) + std::string(8, 0) + be(0x335e0a33) + be(0x50db0b2d) + std::string(4096, 0);
       auto attempt = id(n) + little(1, 8);
-      action(n, 5, attempt + little(4096, 4) + little(n || (!broken && (pass || client)), 4) + little(1, 4) + little(1, 4) +
+      action(n, 5, attempt + little(4096, 4) + little(n || pass || client, 4) + little(1, 4) + little(1, 4) +
           little(1, 4) + little(0, 1));
       action(n, 6, attempt);
+      if (retire) retire();
       send(little(2, 1) + id(n) + little(1, 8) + key(n) + text(host) + storage(n) + little(1, 8) +
           little(0, 8) + little(4096, 4) + little(1, 4) + little(1, 4) + little(1, 4) +
           std::string(24, 0) + little(1, 1) + header + frame);
+      if (retire) return;
       read(little(1, 1) + little(1, 8) + little(0, 1));
+      ends[n] = 1 + (n ? 1 + (written ? pass - n : 0) : pass + client);
     };
     std::optional<DurableLogPort::ObjectReservation> other;
-    if (!client && !reset && !broken) commit(0);
-    if (broken && !pass) {
-      // Change the second database before selecting the slow first one.
-      // The second must replay from the bucket after the size pass.
-      attach(2);
-      commit(2);
+    if (!client && !reset) commit(0);
+    if (retire) {
+      // The write was granted. It may be refused, or closed over, or left
+      // without an answer. It must not be confirmed.
+      auto& timer = writer.io.provider->getTimer();
+      const auto confirmed = little(1, 1) + little(1, 8) + little(0, 1);
+      for (auto by = timer.now() + 500 * kj::MILLISECONDS;;) {
+        auto frame = [&]() -> kj::Promise<std::string> {
+          char size[4];
+          if (co_await writer.peer->tryRead(size, 4, 4) != 4) co_return std::string{};
+          std::string body(uint8_t(size[0]) | uint8_t(size[1]) << 8, 0);
+          co_await writer.peer->read(kj::arrayPtr(body.data(), body.size()).asBytes());
+          co_return body;
+        };
+        std::optional<std::string> body;
+        if (kj::runCatchingExceptions([&] { body = timer.timeoutAt(by, frame()).wait(wait); }) != kj::none) break;
+        if (body->empty()) break;
+        KJ_REQUIRE(*body != confirmed, "a retired owner confirmed a write");
+      }
+      place.hold.finish();
+      return;
     }
     if (client && !pass) {
       // Only the other request writes, during the blocked serving GET.
@@ -1419,23 +1413,12 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
         other->hold.finish();
       };
     }
-    for (uint32_t n = 1; n <= warm + pass; ++n) {
+    for (uint32_t n = 1; n <= pass; ++n) {
       attach(n);
-      if (written || (fault && n <= warm)) commit(n);
+      if (written) commit(n);
     }
-    if (broken && pass) {
-      // The restored root and first facet can both write. Only a
-      // selection of the database with a bad checksum must fail.
-      commit(0);
-      commit(1);
-      auto request = little(++serial, 8) + id(2) + little(1, 1);
-      send(little(12, 1) + request + text(host) + text(ref.uniqueKey) + storage(2));
-      read(little(9, 1) + request + little(1, 1));
-      auto next = writer.reserve(1, 7);
-      next.hold.neverSent();
-    }
-    if (pass + warm == count) break;
-    auto next = warm + pass + 1;
+    if (pass == count) break;
+    auto next = pass + 1;
     std::cout << "stall " << next << std::endl;
     signal();
     select(next, true);
@@ -1443,42 +1426,141 @@ void reloadFacets(EmptyWriter& writer, ObjectStore& objects, const state::Bucket
     auto joined = writer.port.reserveObject(root, 1, writer.process, 7, "v1");
     KJ_REQUIRE(!joined.poll(wait));
     std::cout << "release" << std::endl;
-    if (scenario.starts_with("reload-fault-cancel")) {
-      signal();
-      // Revoke the installation itself, not just one branch of its fork.
-      cancelServingOpen(writer.port, root.namespaceId);
-    }
     place = joined.wait(wait);
-    if (fault || broken) {
-      if (fault) {
-        std::cout << "reserved " << place.ready << std::endl;
-        signal();
-      }
-      if (scenario != "reload-fault-sweep") {
-        KJ_REQUIRE(!place.ready);
-      }
-      if (!place.ready) {
-        // One install failure invokes the normal one-second backoff.
-        // The very next attempt must admit the root on this generation.
-        KJ_REQUIRE(!place.generationMustClose, place.reason.c_str());
-        writer.io.provider->getTimer().afterDelay(1100 * kj::MILLISECONDS).wait(wait);
-        place = writer.reserve(1, 7);
-      }
-      continue;  // SELECT, check the prefix and write again on the next pass.
-    }
     KJ_REQUIRE(place.ready, place.reason.c_str());
-    for (uint32_t n = 1; n <= next; ++n) {
-      auto lookup = [&] { return writer.port.socketFacetDatabase(root, 1, writer.process, 7, slot(n)); };
-      // Keep 19 → 20 when 21 is refused next, even though neither
-      // member of that first slow path is in the first 16 numbers.
-      if (wide && n > (pass ? 14u : 16u) && n < 19) {
-        KJ_REQUIRE(kj::runCatchingExceptions([&] { lookup(); }) != kj::none);
-      } else {
-        KJ_REQUIRE(lookup() == n);
-      }
-    }
+    if (reset) continue;  // Read from the store again, each facet at its use.
+    for (uint32_t n = 1; n <= next; ++n)
+      KJ_REQUIRE(writer.port.socketFacetDatabase(root, 1, writer.process, 7, slot(n)) == n);
   }
   place.hold.finish();
+}
+
+// A process ends in the middle of a commit. The next one opens the object
+// with exactly the commits confirmed before, and can write again.
+void deathInCommit(EmptyWriter& writer, ProcessPool::DurableChannel& channel, std::string_view scenario,
+    const std::string& stack) {
+  auto& wait = writer.io.waitScope;
+  auto& timer = writer.io.provider->getTimer();
+  auto& root = writer.root;
+  auto text = [](std::string_view s) { return little(s.size(), 2) + std::string(s); };
+  auto ref = makeRootStorageRef(root.namespaceId, root.objectId, root.dataEpoch);
+  auto host = text(durableHostName(root.namespaceId, root.objectId, root.dataEpoch));
+  auto storage = text(ref.storageId) + little(0, 8) + text("");
+  auto route = text(durableHostName(root.namespaceId, root.objectId, root.dataEpoch) + "/0");
+  // The files as a real process treats them. It lays the marker before it
+  // proposes, with the length of the WAL that stays valid, then writes the
+  // WAL under its grant and removes the marker before it reports.
+  auto fs = kj::newDiskFilesystem();
+  auto file = [&](const char* suffix) {
+    return fs->getCurrentPath().evalNative(ref.databasePath(stack, 0, suffix).string().c_str());
+  };
+  auto exists = [&](const char* suffix) { return fs->getRoot().exists(file(suffix)); };
+  auto lay = [&](uint64_t bytes) {
+    auto prefix = little(bytes, 8) + little(~bytes, 8);
+    fs->getRoot().openFile(file("-wal-pending"), kj::WriteMode::CREATE)
+        ->writeAll(kj::arrayPtr(prefix.data(), prefix.size()).asBytes());
+  };
+  auto writeWal = [&] {
+    fs->getRoot().openFile(file("-wal"), kj::WriteMode::CREATE | kj::WriteMode::MODIFY)->writeAll("frames");
+    fs->getRoot().remove(file("-wal-pending"));
+  };
+  uint64_t serial = 0;
+  std::string id;
+  auto send = [&](EmptyWriter& child, std::string body) {
+    auto data = little(body.size(), 4) + body;
+    child.peer->write(kj::arrayPtr(data.data(), data.size()).asBytes()).wait(wait);
+  };
+  auto read = [&](EmptyWriter& child, std::string expected, size_t extra = 0) {
+    auto prefix = little(expected.size() + extra, 4) + expected;
+    std::string bytes(prefix.size() + extra, 0);
+    timer.timeoutAfter(5 * kj::SECONDS,
+        child.peer->read(kj::arrayPtr(bytes.data(), bytes.size()).asBytes())).wait(wait);
+    KJ_REQUIRE(bytes.starts_with(prefix), "unexpected writer reply", unsigned(uint8_t(bytes[prefix.size() - 1])));
+    return bytes.substr(prefix.size());
+  };
+  auto action = [&](EmptyWriter& child, uint8_t op, std::string data) {
+    auto request = little(++serial, 8) + id + little(op, 1);
+    send(child, little(12, 1) + request + data);
+    if (op == 6) return std::string{};
+    return read(child, little(9, 1) + request + little(0, 1), op == 1 ? 176 : 0);
+  };
+  auto open = [&](EmptyWriter& child, uint64_t number, uint64_t through) {
+    id = little(number, 8);
+    auto selected = action(child, 1, host + text(ref.uniqueKey) + storage);
+    KJ_REQUIRE(exists("") == bool(through) && !exists("-wal") && !exists("-wal-pending"),
+        "the process would refuse to open over what the last one left");
+    KJ_REQUIRE(selected.substr(140, 16) == little(through, 8) + little(4096, 4) + little(through ? 1 : 0, 4),
+        "opened another position than the confirmed one");
+    if (through) action(child, 2, little(1, 4) + std::string(4096, 0));
+    action(child, 3, {});
+    send(child, little(3, 1) + id + route + host + storage + std::string(44, 0));
+    read(child, little(7, 1) + id + little(0, 1));
+    action(child, 4, id + little(0, 4));
+  };
+  auto attempt = [&](uint64_t n) { return id + little(n, 8); };
+  // The page count before and after, then the first frame of a single one.
+  auto grant = [&](EmptyWriter& child, uint64_t n, uint32_t before, uint32_t after, uint32_t first,
+      std::string ticket = {}) {
+    lay(first == 1 ? 0 : 32 + (first - 1) * (4096 + 24));
+    action(child, ticket.empty() ? 5 : 12, attempt(n) + little(4096, 4) + little(before, 4) + little(after, 4) +
+        little(first, 4) + little(1, 4) + little(0, 1) + ticket);
+  };
+  auto commit = [&](EmptyWriter& child, uint32_t before) {
+    // A fresh WAL with a single zero-filled page and SQLite's big-endian checksums.
+    auto be = [](uint32_t n) {
+      auto bytes = little(n, 4);
+      return std::string(bytes.rbegin(), bytes.rend());
+    };
+    auto header = be(0x377f0683) + be(3007000) + be(4096) + std::string(12, 0) + be(0x1604e6d7) + be(0xbcddce90);
+    auto frame = be(1) + be(1) + std::string(8, 0) + be(0x335e0a33) + be(0x50db0b2d) + std::string(4096, 0);
+    grant(child, 1, before, 1, 1);
+    writeWal();
+    action(child, 6, attempt(1));
+    send(child, little(2, 1) + id + little(1, 8) + route + host + storage + little(1, 8) +
+        little(0, 8) + little(4096, 4) + little(1, 4) + little(1, 4) + little(1, 4) +
+        std::string(24, 0) + little(1, 1) + header + frame);
+    read(child, little(1, 1) + little(1, 8) + little(0, 1));
+  };
+  auto request = writer.reserve(1, 7);
+  request.hold.sent();
+  open(writer, 1, 0);
+  // SQLite writes a header page into a new file before its first commit.
+  const uint32_t confirmed = scenario != "death-first";
+  if (confirmed) commit(writer, 0);
+  std::string ticket;
+  if (scenario.starts_with("death-clear")) {
+    ticket = little(++serial, 8);
+    action(writer, 11, ticket);
+  }
+  if (scenario == "death-before") {
+    lay(32 + 4096 + 24);  // Its proposal never leaves the process.
+  } else if (scenario != "death-clear") {
+    // The database grows, so a commit that stays counted is seen in its size.
+    grant(writer, 2, 1, 1 + confirmed, 1 + confirmed, ticket);
+    if (!scenario.ends_with("-granted")) {
+      writeWal();
+      action(writer, 6, attempt(2));
+    }
+  }
+  writer.peer = nullptr;
+  request.hold.finish();
+  // Its channel is closed, but nobody has reaped the process yet.
+  EmptyWriter next{writer.io, writer.port, writer.channel};
+  next.root = root;
+  next.launch(8);
+  for (unsigned i = 0; i < 20; ++i) {
+    auto early = writer.port.reserveObject(root, 1, "empty", 8, "v1").wait(wait);
+    KJ_REQUIRE(!early.ready, "opened the object while its process could still write");
+    timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
+  }
+  channel.ended("empty-7").wait(wait);
+  auto place = next.reserve(1, 8);
+  place.hold.sent();
+  open(next, 2, confirmed);
+  commit(next, confirmed);
+  place.hold.finish();
+  next.peer = nullptr;
+  channel.ended("empty-8").wait(wait);
 }
 
 struct RouteProbe {
@@ -1669,7 +1751,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
       {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20}});
   auto request = NodeOpen{db, term, 4096, slot, {},
       [](NodeImage image, auto listing) -> kj::Promise<void> {
-    KJ_REQUIRE(!image.attachOwner && !image.writerCurrent() && !image.recordCursor && listing.empty());
+    KJ_REQUIRE(!image.attachOwner && !image.writerCurrent() && listing.empty());
     return kj::READY_NOW;
   }};
   request.process = spec;
@@ -1827,23 +1909,10 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   }
   auto fs = kj::newDiskFilesystem();
   auto root = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(stack.c_str()), kj::WriteMode::MODIFY);
-  CachedPosition receipt{bucket, self, term};
   if (maintenance) {
     KJ_REQUIRE(graceful);
-    auto cursor = receipt.cursor(*root, db, CachedPosition::boot(), [] {});
-    KJ_REQUIRE(cursor.has_value() && cursor->tip.openId);
-    auto open = cursor->tip.openId;
-    auto authorize = [&] { return port.authorizeSocketOpen(object, 7, open).wait(wait); };
-    auto first = authorize();
-    KJ_REQUIRE(first.has_value() && first->process == "durable");
-    first->transitions->park = {2, true};
-    auto again = authorize();
-    KJ_REQUIRE(again.has_value() && again->transitions == first->transitions && again->transitions->park.accepted);
     auto other = object;
     ++other.shardEpoch;
-    KJ_REQUIRE(!port.authorizeSocketOpen(other, 7, open).wait(wait) &&
-        !port.authorizeSocketOpen(object, 8, open).wait(wait) &&
-        !port.authorizeSocketOpen(object, 7, open + 1).wait(wait));
     std::vector<std::string> otherNamespace{std::string(64, 'c')};
     KJ_REQUIRE(port.closeNamespaces(otherNamespace).wait(wait) == otherNamespace);
     auto active = reserve(object, 7, "v2");
@@ -1851,7 +1920,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     auto stale = port.holdConnection(object, "elsewhere", 7);
     auto relay = port.holdConnection(object, "durable", 7);
     auto close = [&] { return port.closeNamespaces({object.namespaceId}).wait(wait); };
-    KJ_REQUIRE(close().empty() && !authorize() && !reserve(object, 7, "v2").ready);
+    KJ_REQUIRE(close().empty() && !reserve(object, 7, "v2").ready);
     active.hold.neverSent();
     KJ_REQUIRE(close().empty());
     // CLOSED is ordered on LOG. Only the matching request for this
@@ -1868,18 +1937,14 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     timer.timeoutAfter(10 * kj::SECONDS, channel.drain("durable-7")).wait(wait);
     // CLOSED alone cannot release a root while its real relay is live.
     // A stray relay for another process must not keep it busy.
-    KJ_REQUIRE(close().empty() && !authorize());
+    KJ_REQUIRE(close().empty());
     relay = nullptr;
     KJ_REQUIRE(close() == std::vector{object.namespaceId});
   }
   if (graceful) {
     // Drain must finish while the process is alive, after the actual
     // SQLite close. It cannot use EOF as a substitute for CLOSED.
-    if (!maintenance) {
-      auto cursor = receipt.cursor(*root, db, CachedPosition::boot(), [] {});
-      KJ_REQUIRE(cursor.has_value() && !port.authorizeSocketOpen(object, 7, cursor->tip.openId).wait(wait));
-      timer.timeoutAfter(10 * kj::SECONDS, kj::mv(rotating)).wait(wait);
-    }
+    if (!maintenance) timer.timeoutAfter(10 * kj::SECONDS, kj::mv(rotating)).wait(wait);
     KJ_REQUIRE(reserve(object, 7, "v2").notReady);
     std::cout << "ox-writer-closed" << std::endl;
     std::getline(std::cin, line);
@@ -1926,10 +1991,6 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   auto room = (4ull << 30) - charge;
   KJ_REQUIRE(!budget->reserve(db, term, room + 1));
   KJ_REQUIRE(bool(budget->reserve(db, term, room)));
-  auto saved = receipt.cursor(*root, db, CachedPosition::boot(), [] {});
-  KJ_REQUIRE(saved.has_value() && !saved->tip.frames && saved->tip.through == 2 &&
-      saved->checksum == second->postChecksum, "missing checkpoint receipt");
-  KJ_REQUIRE(!receipt.run(*root, db, CachedPosition::boot(), [] {}));
   if (reopen) {
     std::getline(std::cin, line);
     auto next = uint32_t(std::stoul(line));
@@ -1949,22 +2010,15 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     KJ_REQUIRE(!reserve(wrong, 8).ready && !disk.evidence().published);
     KJ_REQUIRE(port.openObject(object, 1).wait(wait).ready);
     for (auto suffix: {"", "-wal", "-journal", "-shm"}) seedStale(suffix);
-    if (marker) {
-      seedStale("-wal-pending");
-      // The marker requires separate reconciliation. An otherwise valid
-      // replay cannot clear it or replace the suspect WAL in passing.
-      auto denied = reserve(object, 8);
-      KJ_REQUIRE(!denied.ready && std::filesystem::file_size(storage.databasePath(stack, 0, "-wal")) == debris.size() &&
-          std::filesystem::file_size(storage.databasePath(stack, 0)) == debris.size());
-      KJ_REQUIRE(std::filesystem::remove(storage.databasePath(stack, 0, "-wal-pending")));
-    }
+    // A process that ended inside a commit leaves its marker behind too.
+    if (marker) seedStale("-wal-pending");
     // Reinstall on the same node. The evicted charge from the first
     // writer must agree with the recovered size, also after a clear.
     auto read = reserve(object, 8);
     KJ_REQUIRE(read.ready, read.code.c_str(), read.reason.c_str());
     KJ_REQUIRE(std::filesystem::file_size(storage.databasePath(stack, 0)) == bytes &&
         std::filesystem::file_size(storage.databasePath(stack, 1)) == debris.size());
-    for (auto suffix: {"-wal", "-journal", "-shm"})
+    for (auto suffix: {"-wal", "-journal", "-shm", "-wal-pending"})
       KJ_REQUIRE(!std::filesystem::exists(storage.databasePath(stack, 0, suffix)));
     read.hold.sent();
     auto resumed = grant.writerAttached(db, term);
@@ -1980,22 +2034,15 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   KJ_REQUIRE(disk.evidence().published == 2 && !disk.read(1) && !disk.read(2));
   KJ_REQUIRE(bool(budget->reserve(db, term, 4ull << 30)));
 
-  auto logical = receipt.run(*root, db, CachedPosition::boot(), [] {});
-  KJ_REQUIRE(logical.has_value() && logical->endpoint && logical->position == (LocalPosition{term, 2, saved->checksum}) &&
-      logical->endpoint->pageSize == saved->tip.pageSize && logical->endpoint->checksum == second->postChecksum &&
-      receipt.cursor(*root, db, CachedPosition::boot(), [] {}) == saved, "missing publication receipt");
   auto restored = std::make_shared<ProbeSlot>();
   restored->term = term;
   auto restore = [&](NodeImage image, auto listing) -> kj::Promise<void> {
     KJ_REQUIRE(image.image->history.plan().through == 2 && listing.size() == (split ? 2 : 1) &&
-        listing.back().key == key(logical->endpoint->key) && listing.back().etag == logical->endpoint->etag &&
-        listing.back().size == logical->endpoint->bytes &&
-        image.image->history.boundary()->pageCount == logical->endpoint->pageCount &&
         image.image->history.checksum() == second->postChecksum);
     if (erase) {
-      KJ_REQUIRE(logical->endpoint->pageCount == 1 &&
+      KJ_REQUIRE(image.image->history.boundary()->pageCount == 1 &&
           listing.front().key == key(FileKey{db, {File::SMALL_LOG, 1, 2, term}}) &&
-          image.image->reader()->stat().size == logical->endpoint->pageSize,
+          image.image->reader()->stat().size == image.image->history.boundary()->pageSize,
           "clear did not replay to a one-page database");
     }
     if (split) {
@@ -2226,11 +2273,6 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
         refused(stream->publish({db, {File::SMALL_LOG, 1, 2, term}}), wait);
         initial->evictOwner().wait(wait);
         KJ_REQUIRE(!guard.history.writesPending() && !initial->ownerCurrent());
-      } else if (mode == "data-port-resume") {
-        auto positions = recordPositions(*initial, writer->wrapSocketFd(kj::OwnFd(7)));
-        auto delivered = channel.then([](uint64_t through) { KJ_REQUIRE(through == 2); });
-        kj::joinPromisesFailFast(kj::arr(kj::mv(positions), kj::mv(delivered))).wait(wait);
-        KJ_REQUIRE(delivery->number == 2);
       } else {
         KJ_REQUIRE(kj::mv(channel).wait(wait) == 2 && delivery->number == 2);
       }
@@ -2455,29 +2497,8 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
 
 }  // namespace
 
-// Model a previous host boot without changing the machine or adding a
-// runtime override. Rewrite only the offline receipt, including its digest.
-void previousBoot(const std::string& root, const state::Bucket& bucket, const Shard& scope) {
-  auto fs = kj::newDiskFilesystem();
-  auto stack = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(root.c_str()), kj::WriteMode::MODIFY);
-  const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
-  auto boot = CachedPosition::boot();
-  KJ_REQUIRE(!boot.empty());
-  CachedPosition receipt{bucket, {"owner", 1}, 1};
-  auto saved = receipt.run(*stack, db, boot, [] {});
-  KJ_REQUIRE(saved.has_value() && saved->position.through == 2 && saved->endpoint.has_value());
-  auto old = boot;
-  old.front() = old.front() == '1' ? '2' : '1';
-  auto replace = receipt;
-  replace.save = saved;
-  replace.run(*stack, db, old, [] {});
-  auto prior = receipt.run(*stack, db, old, [] {});
-  KJ_REQUIRE(prior.has_value() && prior->position == saved->position &&
-      prior->endpoint->etag == saved->endpoint->etag && !receipt.run(*stack, db, boot, [] {}));
-}
-
-std::function<bool(NodeGrant&)> routeRestartTest(kj::WaitScope&, ObjectStore&, const state::Bucket&,
-    std::filesystem::path, Shard, kj::LowLevelAsyncIoProvider&, DurableShards&, RouteInputs&,
+std::function<void(NodeGrant&)> routeRestartTest(kj::WaitScope&, ObjectStore&, const state::Bucket&,
+    std::filesystem::path, Shard, DurableShards&, RouteInputs&,
     std::function<void()>, bool&);
 void settlementRestoreTest(kj::WaitScope&, ObjectStore&, const state::Bucket&);
 void ownerRestartTest(kj::WaitScope&, kj::Timer&, ObjectStore&, NodeGrant&, const state::Bucket&,
@@ -2533,23 +2554,25 @@ void leavingPartner(kj::AsyncIoContext& io, const std::filesystem::path& root, c
   catalog::NamespaceDispatch dispatch(names, catalog, *registry);
   auto& timer = io.provider->getTimer();
   DurableShards shards({"owner"}, config, io.provider->getNetwork(), timer, membership, [] { return true; });
-  DurableLogPort port({"owner", "one", root, {}}, config, timer, membership, lease);
   auto routes = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
   routes->departure = intent;
-  unsigned markers = 0;
-  bindDataHooks(shards, port, alarms, {bucket, [&] { ++markers; return kj::READY_NOW; },
-      dispatch, catalog, recovery, {}, routes});
-  port.start(1).wait(wait);
-  coldChain(port, scope);
-  refused(port.departPartner(self, PartnerDeparture::CLOSE), wait);
-  intent->beginDeparture().wait(wait);
-  refused(port.departPartner(self, PartnerDeparture::SETTLE), wait);
-  port.departPartner(self, PartnerDeparture::CLOSE).wait(wait);
-  port.departPartner(self, PartnerDeparture::SETTLE).wait(wait);
-  port.departPartner(self, PartnerDeparture::UPLOAD).wait(wait);
-  KJ_REQUIRE(port.stop(0).wait(wait));
+  {
+    DurableLogPort port({"owner", "one", root, {}}, config, timer, membership, lease);
+    bindFixture(shards, port, alarms, {bucket, [] { return kj::READY_NOW; },
+        dispatch, catalog, recovery, {}, routes});
+    port.start(1).wait(wait);
+    coldChain(port, scope);
+    refused(port.departPartner(self, PartnerDeparture::CLOSE), wait);
+    intent->beginDeparture().wait(wait);
+    refused(port.departPartner(self, PartnerDeparture::SETTLE), wait);
+    port.departPartner(self, PartnerDeparture::CLOSE).wait(wait);
+    port.departPartner(self, PartnerDeparture::SETTLE).wait(wait);
+    port.departPartner(self, PartnerDeparture::UPLOAD).wait(wait);
+    KJ_REQUIRE(port.stop(0).wait(wait));
+  }
+  // The files are on the disk once the port has ended.
   PartnerFiles reopened(*files);
-  KJ_REQUIRE(markers > 1 && registry->isNamespaceDeleted(scope.namespaceId) &&
+  KJ_REQUIRE(registry->isNamespaceDeleted(scope.namespaceId) &&
       reopened.admissionClosed() && !reopened.lookup(position), "unsettled departing partner");
 }
 
@@ -2565,6 +2588,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     kj::Promise<void>& last;
     unsigned inFlight = 0, peak = 0;
     std::map<char, unsigned> reads, marks;
+    bool gone = false;
     kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
       auto name = id.front();
       peak = std::max(peak, ++inFlight);
@@ -2583,7 +2607,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     kj::Promise<bool> deleted(std::string id) override {
       ++marks[id.front()];
       KJ_REQUIRE(id.front() != 'b', "unknown namespace deletion");
-      co_return true;
+      co_return id.front() != 'f' || gone;
     }
   } names(slow, last.promise);
   auto files = root / "partner-records";
@@ -2604,6 +2628,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
       disk.trim(pos, true, 1);
     }
     for (unsigned i = 2; i <= 34; ++i) disk.trim(position('a', i), true, 1);
+    disk.trim(position('f', 1), true, 1);
     for (char id: {'a', 'b', 'c', 'd', 'e'}) {
       auto pos = position(id, 1);
       disk.append({pos.database, pos.shard, pos.term, 1, 0, uint64_t{1} << 63,
@@ -2621,15 +2646,31 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     DurableLogPort port(settings, config, timer, membership, lease);
     unsigned markers = 0;
     bool allow = false;
-    bindDataHooks(shards, port, alarms, {bucket, [&]() -> kj::Promise<void> {
+    auto marker = [&]() -> kj::Promise<void> {
       KJ_REQUIRE(++markers == 1 || allow, "unknown bucket marker");
       co_return;
-    }, dispatch, catalog, recovery, {}});
+    };
+    // Old rounds. Every pass asks once for all its namespaces, and none of them goes on without the marker.
+    auto rounds = std::make_shared<ControlRounds>([] { return 0.0; });
+    rounds->renewMembers = [&]() -> kj::Promise<void> {
+      for (auto kind: {ControlRounds::MEMBERS, ControlRounds::RETIREMENT}) rounds->applied(rounds->begin(kind));
+      co_return;
+    };
+    rounds->renewCatalog = [&]() -> kj::Promise<void> {
+      co_await marker();
+      for (auto kind: {ControlRounds::MARKER, ControlRounds::CHANGES}) rounds->applied(rounds->begin(kind));
+    };
+    bindFixture(shards, port, alarms, {bucket, marker, dispatch, catalog, recovery, {}, {}, rounds});
     port.start(1).wait(io.waitScope);
     auto exercise = [&]() -> kj::Promise<void> {
       auto step = [&] { return timer.afterDelay(10 * kj::MILLISECONDS); };
-      while (markers < 36) co_await step();
-      KJ_REQUIRE(names.reads.empty());
+      const auto from = timer.now();
+      // Between two passes, after some that failed.
+      for (unsigned seen = 0; markers < 5 || markers != seen;) {
+        seen = markers;
+        co_await timer.afterDelay(50 * kj::MILLISECONDS);
+      }
+      KJ_REQUIRE(names.reads.empty() && timer.now() - from > 100 * kj::MILLISECONDS, "each namespace asked for itself");
       allow = true;
       while (names.reads['b'] < 2) co_await step();
       KJ_REQUIRE(names.inFlight == 32 && names.peak == 32 && names.reads.at('d') == 1 &&
@@ -2647,6 +2688,13 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
           names.reads.at('a') == 1 && paused.fulfiller->isWaiting() &&
           !registry->isNamespaceDeleted(std::string(64, 'a')), "stalled lookup blocked independent recovery");
       paused.fulfiller->fulfill();
+      // Nothing is left of 'f' but the row, and it is live: one question for the registration of the node.
+      while (!names.reads['f']) co_await step();
+      const auto passes = names.reads.at('b');
+      while (names.reads.at('b') < passes + 3) co_await step();
+      KJ_REQUIRE(names.reads.at('f') == 1, "asked again about a trimmed row", names.reads.at('f'));
+      names.gone = true;
+      dispatch.onDeletion(std::string(64, 'f'));
       // The journal can limit each timer to a page of cleanups.
       while (!idleJournal(port, 0)) co_await step();
     };
@@ -2654,7 +2702,9 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     KJ_REQUIRE(port.stop(0).wait(io.waitScope));
   }
   PartnerFiles disk(*dir);
-  KJ_REQUIRE(names.marks.contains('b') && names.marks.contains('c') && names.marks.size() == 2 && !catalog.pins);
+  KJ_REQUIRE(names.marks.contains('b') && names.marks.contains('c') && names.marks.at('f') == 2 &&
+      names.reads.at('f') == 2 &&
+      names.marks.size() == 3 && !catalog.pins);
   for (char id: {'a', 'b', 'c', 'd', 'e'}) {
     bool keep = id == 'b' || id == 'e';
     KJ_REQUIRE(!registry->isNamespaceDeleted(std::string(64, id)), "partner observation outlived LOG");
@@ -2792,7 +2842,7 @@ void seedPeer(kj::AsyncIoContext& io, const ObjectStoreConfig& config, const sta
   xs::SetupStore<ObjectStore> markers(objects);
   state::MemberFeatures member{"prior", bucket.clusterId, {}};
   DurableLogPort port({"prior", "left", root, {}}, config, timer, membership, lease, {&auth});
-  bindDataHooks(shards, port, alarms, {bucket, [&]() -> kj::Promise<void> {
+  bindFixture(shards, port, alarms, {bucket, [&]() -> kj::Promise<void> {
     KJ_REQUIRE(!(co_await xs::check(markers, state::Access::READ, member)));
   }, dispatch, catalog, {*io.lowLevelProvider, scratch}, admittedPeer(bucket, {"peer", "two", 6})});
   port.start(1).wait(wait);
@@ -2931,10 +2981,13 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
   xs::SetupStore<ObjectStore> markers(objects);
   state::MemberFeatures member{holder.nodeId, bucket.clusterId, {}};
   auto marker = [&]() -> kj::Promise<void> {
-    if (active && active->beforeCheck) active->beforeCheck();
     KJ_REQUIRE(!(co_await xs::check(markers, state::Access::READ, member)));
   };
   reader.bucket = &objects;
+  reader.probe.beforeRegistration = [&]() -> kj::Promise<void> {
+    if (active && active->beforeCheck) active->beforeCheck();
+    return kj::READY_NOW;
+  };
   auto lease = std::make_shared<NodeLease>(60000, 5000);
   lease->begin(holder.nodeEpoch);
   KJ_REQUIRE(lease->settled(lease->sent(holder.nodeEpoch, false, 0, 0), true));
@@ -2960,7 +3013,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
         uint16_t endpoint) {
       unsigned admissions = 0;
       DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, sessions);
-      bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
+      bindFixture(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
           [&](const state::NodeRegistration& key) { ++admissions; return lookup(key); }});
       port.start(holder.nodeEpoch, std::move(router)).wait(wait);
       port.setMembers(peers);
@@ -2984,8 +3037,22 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
   }
   PeerAuth auth({"peer.json", 30000}, holder.nodeId, timer);
   DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, {&auth});
-  bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
-      [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; }});
+  auto rounds = freshRounds();
+  if (phase == "registration" || phase == "disconnect" || phase == "admission") {
+    // Without the notices it reads the namespace at each question, where the sender is withdrawn.
+    rounds->missedChange();
+    rounds->renewMembers = [rounds = rounds.get()]() -> kj::Promise<void> {
+      for (auto kind: {ControlRounds::MEMBERS, ControlRounds::RETIREMENT}) rounds->applied(rounds->begin(kind));
+      return kj::READY_NOW;
+    };
+    rounds->renewCatalog = [marker, rounds = rounds.get()]() -> kj::Promise<void> {
+      co_await marker();
+      rounds->applied(rounds->begin(ControlRounds::MARKER));
+    };
+  }
+  bindFixture(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
+      [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; },
+      {}, rounds});
   port.start(holder.nodeEpoch).wait(wait);
   port.setMembers(peers);
   Holder service(auth, port, shards, objects, bucket, registry, phase, peers);
@@ -2997,7 +3064,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
   auto stream = timer.timeoutAfter(15 * kj::SECONDS, listener->accept()).wait(wait);
   timer.timeoutAfter(25 * kj::SECONDS, server.listenHttp(kj::mv(stream))).wait(wait);
   KJ_REQUIRE(service.denied == 1 && !catalog.pins);
-  if (service.withdrawing()) { KJ_REQUIRE(!service.pages && service.checks == 2); }
+  if (service.withdrawing()) { KJ_REQUIRE(!service.pages && service.checks == 2, service.pages, service.checks); }
   else KJ_REQUIRE(service.pages == 2);
   KJ_REQUIRE(port.stop(0).wait(wait));
 }
@@ -3121,8 +3188,12 @@ state::Bucket setupListenerBucket(kj::AsyncIoContext& io, const ObjectStoreConfi
   return bucket;
 }
 
+state::NamespaceRegistration listenerNamespace() { return Reader().record; }
+
+// With `controls`, the node admits the data RPCs of every node they name, reads
+// the namespace from the bucket as a node does and can hold grants.
 kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, const ObjectStoreConfig& config,
-    const state::Bucket& bucket, const std::string& id, uint64_t epoch) {
+    const state::Bucket& bucket, const std::string& id, uint64_t epoch, test::ListenerControls* controls) {
   struct Fixture {
     coworkerd::MembershipView membership;
     Reader reader;
@@ -3133,26 +3204,71 @@ kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, con
     ObjectStore objects;
     xs::SetupStore<ObjectStore> markers;
     state::MemberFeatures member;
+    std::unique_ptr<VoluntaryDepartureStore> departures;
     DurableShards shards;
     AlarmSchedule alarms;
 
     Fixture(kj::AsyncIoContext& io, const ObjectStoreConfig& config,
-        const state::Bucket& bucket, const std::string& id, uint64_t epoch)
+        const state::Bucket& bucket, const std::string& id, uint64_t epoch, test::ListenerControls* controls)
         : objects(config, io.provider->getNetwork(), io.provider->getTimer()), markers(objects),
           member{id, bucket.clusterId, {}},
-          shards({id}, config, io.provider->getNetwork(), io.provider->getTimer(), membership, [] { return false; }),
+          shards({id}, config, io.provider->getNetwork(), io.provider->getTimer(), membership,
+              [controls] { return controls && controls->draining; }),
           alarms({id, {}}, config, io.provider->getNetwork(), io.provider->getTimer(), membership, {}) {
       membership.conditionalPutAtomic = "true";
       membership.epoch = std::to_string(epoch);
     }
   };
-  auto fixture = kj::heap<Fixture>(io, config, bucket, id, epoch);
+  auto fixture = kj::heap<Fixture>(io, config, bucket, id, epoch, controls);
   auto marker = [self = fixture.get()]() -> kj::Promise<void> {
     KJ_REQUIRE(!(co_await xs::check(self->markers, state::Access::READ, self->member)));
   };
+  if (controls) {
+    auto* self = fixture.get();
+    self->reader.bucket = &self->objects;
+    auto lookup = [cluster = bucket.clusterId, controls](const state::NodeRegistration& key)
+        -> std::optional<state::MemberFeatures> {
+      if (!controls->peers.contains(key.nodeId) || key.instance != "instance-" + key.nodeId) return std::nullopt;
+      return state::MemberFeatures{key.nodeId, cluster, {"fixture"}};
+    };
+    controls->rounds = std::make_shared<ControlRounds>([controls] { return controls->clock; });
+    controls->at(controls->clock);
+    controls->deleteNamespace = [self] { self->dispatch.noticeDeletion(scope.namespaceId); };
+    controls->noticeTenant = [self] { self->dispatch.onTenantChange("blue"); };
+    controls->unloadTenant = [self] { self->tenants.unloaded = true; };
+    controls->editTenant = [self] {
+      auto next = std::make_shared<catalog::LoadedTenant>(*self->tenants.loaded);
+      ++next->manifest.revision;
+      self->tenants.replace(std::move(next));
+    };
+    controls->readTerms = [self, id, epoch](std::shared_ptr<NodeControl> control) -> kj::Promise<void> {
+      auto grant = co_await NodeGrant::resolve(std::move(control), scope, {id, epoch}, self->objects, [] { return true; });
+      auto terms = grant->terms({});
+      co_await terms.tip(scope);
+    };
+    std::shared_ptr<RouteInputs> routes;
+    if (!controls->identity.empty()) {
+      auto dir = kj::newDiskFilesystem()->getRoot().openSubdir(
+          kj::newDiskFilesystem()->getCurrentPath().evalNative(controls->identity.c_str()),
+          kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+      dir->openFile(kj::Path({"cluster-id"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY)
+          ->writeAll(kj::str(bucket.clusterId.c_str()));
+      self->departures = makeDepartureStore(
+          KJ_SYSCALL_FD(::open(controls->identity.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)), bucket, id,
+          [] { return true; });
+      routes = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
+      routes->departure = std::make_shared<VoluntaryDepartureController>(id, *self->departures);
+      routes->departure->recover().wait(io.waitScope);
+      controls->leave = [departure = routes->departure] { return departure->beginDeparture(); };
+    }
+    bindFixture(self->shards, port, self->alarms, {bucket, marker, self->dispatch, self->tenants,
+        {*io.lowLevelProvider, self->scratch}, lookup, routes, controls->rounds,
+        [controls] { return controls->catalogRunning; }});
+    return kj::mv(fixture);
+  }
   auto remote = id == "a" ? state::NodeRegistration{"b", "instance-b", 9} :
       state::NodeRegistration{"a", "instance-a", 7};
-  bindDataHooks(fixture->shards, port, fixture->alarms, {bucket, marker, fixture->dispatch, fixture->tenants,
+  bindFixture(fixture->shards, port, fixture->alarms, {bucket, marker, fixture->dispatch, fixture->tenants,
       {*io.lowLevelProvider, fixture->scratch}, admittedPeer(bucket, remote)});
   return kj::mv(fixture);
 }
@@ -3319,7 +3435,9 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(objects.createOnce(name, state::encodeRegistration(namespaces.record)).wait(wait).created);
     namespaces.bucket = &objects;
   }
-  auto lease = std::make_shared<NodeLease>(60000, 5000);
+  static double leaseAheadMs;
+  leaseAheadMs = 0;
+  auto lease = std::make_shared<NodeLease>(60000, 5000, [] { return leaseClockMs() + leaseAheadMs; });
   coworkerd::MembershipView membership;
   membership.conditionalPutAtomic = "true";
   auto registerNode = [&](uint64_t epoch) {
@@ -3347,9 +3465,32 @@ void nodePortTest(std::string_view mode) {
   OpenScratch scratch(8u << 20, 4u << 20);
   NodeRecovery recovery{*io.lowLevelProvider, scratch};
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
+  double roundsClock = 0;
+  hooks.rounds = freshRounds([&] { return roundsClock; });
+  // What the membership and the catalog do on a node when somebody finds the rounds old.
+  unsigned renewals = 0;
+  double renewalTakesMs = 0;
+  bool noticesReadable = true;
+  bool retired = bucket;  // the object directory cannot prove that a record is absent
+  auto& rounds = *hooks.rounds;
+  rounds.renewCatalog = [&]() -> kj::Promise<void> {
+    ++renewals;
+    auto checked = rounds.begin(ControlRounds::MARKER), polled = rounds.begin(ControlRounds::CHANGES);
+    roundsClock += renewalTakesMs;
+    co_await marker();
+    rounds.applied(checked);
+    KJ_REQUIRE(noticesReadable, "unreadable change notice");
+    rounds.applied(polled);
+  };
+  rounds.renewMembers = [&]() -> kj::Promise<void> {
+    if (rounds.readOwnRetirement && retired) co_await rounds.readOwnRetirement();
+    for (auto kind: {ControlRounds::MEMBERS, ControlRounds::RETIREMENT}) rounds.applied(rounds.begin(kind));
+  };
   struct Live {
     DataHooks& hooks;
     kj::Promise<void> checkMarker() { return hooks.checkMarker(); }
+    bool running() const { return true; }
+    std::shared_ptr<ControlRounds> controlRounds() const { return hooks.rounds; }
     catalog::NamespaceDispatch& dispatch() { return hooks.dispatch; }
     catalog::TenantAccess& tenants() { return hooks.tenants; }
     std::optional<state::MemberFeatures> admittedNode(const state::NodeRegistration& member) {
@@ -3434,7 +3575,7 @@ void nodePortTest(std::string_view mode) {
   }
   {
     DurableLogPort blocked({"owner", "one", root, {}}, config, timer, membership, lease);
-    bindDataHooks(shards, blocked, alarms, hooks);
+    bindFixture(shards, blocked, alarms, hooks);
     refused(blocked.start(1), wait);
     KJ_REQUIRE(reads == 1 && !std::filesystem::exists(std::filesystem::path(root) / "do/log"));
   }
@@ -3478,7 +3619,7 @@ void nodePortTest(std::string_view mode) {
       DurableLog::Settings settings{"owner", "one", root, {}};
       settings.config.segmentIntervalMs = 100;
       DurableLogPort idle(settings, config, timer, membership, lease);
-      bindDataHooks(unattended, idle, alarms, {expected, [&]() -> kj::Promise<void> {
+      bindFixture(unattended, idle, alarms, {expected, [&]() -> kj::Promise<void> {
         KJ_REQUIRE(!(co_await xs::check(reader, state::Access::READ, member)));
       }, observed, catalog, recovery, {}});
       idle.start(1).wait(wait);
@@ -3530,7 +3671,7 @@ void nodePortTest(std::string_view mode) {
     live.published({published, {File::SMALL_LOG, 1, 1, term}});
     RecoveryJournal deleted(*owners, removedFacet, term);
     deleted.registered(namespaces.record);
-    deleted.expose(2);
+    deleted.endsAt(2);
     deleted.settle(2, DeletionBasis::FACET);
     auto ticket = std::make_shared<const Member>(self);
     OwnerIndexReply::run(root, {self, ticket, namespaces.record, emptyTerm, {}, expected.format, OwnerIndexJob::PROPOSE});
@@ -3554,9 +3695,9 @@ void nodePortTest(std::string_view mode) {
   if (mode == "data-port-log" || dropped || lifetime) {
     channel = bindWriterChannels(shards, port, alarms, expected, live, recovery, *hooks.routes);
   } else {
-    bindDataHooks(shards, port, alarms, hooks);
+    bindFixture(shards, port, alarms, hooks);
   }
-  KJ_REQUIRE(kj::runCatchingExceptions([&] { bindDataHooks(shards, port, alarms, hooks); }) != kj::none);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { bindFixture(shards, port, alarms, hooks); }) != kj::none);
   auto next = kj::newPromiseAndFulfiller<void>();
   auto retiringSocket = kj::newPromiseAndFulfiller<DurableLog::ObjectIdentity>();
   port.listen({.epochWritten = [&](uint64_t n) { if (n == 2) next.fulfiller->fulfill(); },
@@ -3617,6 +3758,8 @@ void nodePortTest(std::string_view mode) {
     auto request = writer.reserve(1, 7);
     request.hold.neverSent();
     auto saved = records.evidence();
+    // A covered record goes after the round that took its position to the disk.
+    for (int i = 0; i < 1000 && records.read(1); ++i) ::usleep(5000);
     KJ_REQUIRE(!records.read(1));
     if (pruned) {
       KJ_REQUIRE(!saved.published && saved.settled == 1 && saved.deletion == DeletionBasis::SUPERSEDED);
@@ -3643,6 +3786,50 @@ void nodePortTest(std::string_view mode) {
       char signal;
       timer.timeoutAfter(5 * kj::SECONDS, gate->read(kj::arrayPtr(&signal, 1).asBytes())).wait(wait);
     };
+    if (scenario == "unused-shards") {
+      auto discover = [&] { timer.timeoutAfter(3 * kj::SECONDS, discoverOnce(alarms)).wait(wait); };
+      auto put = [&](const std::string& name, std::string bytes) {
+        KJ_REQUIRE(objects.createOnce(name, bytes).wait(wait).created);
+      };
+      auto term = [&](uint32_t shard, uint64_t number, std::vector<std::string> partners = {}) {
+        const uint32_t confirmations = partners.empty() ? 0 : 1;
+        TermRecord record{{scope.namespaceId, shard}, number, routeProbe.peer, "other", std::string(32, char(0x61 + number)),
+            std::move(partners), confirmations};
+        put(key(TermKey{record.shard, number, TermKey::TERM}), encodeTerm(record, expected.format));
+        put(key(termLocator(record)), "");
+        return record;
+      };
+      auto end = [&](const TermRecord& record, EndMark::Kind kind) {
+        put(key(TermKey{record.shard, record.number, TermKey::END}),
+            encodeEnd({record.shard, record.number, record.owner, kind}, expected.format));
+      };
+      auto clue = [&](const TermRecord& record) { return objects.exists(key(termLocator(record))).wait(wait); };
+      auto held = [&](uint32_t shard) { return shards.heldShardEpoch(scope.namespaceId, shard); };
+      // Released, without an alarm: nobody takes it, and its clues go, also those of its earlier terms.
+      std::vector<TermRecord> unused;
+      for (uint32_t shard: {5, 6}) {
+        for (uint64_t number: {1, 2, 3}) {
+          unused.push_back(term(shard, number));
+          end(unused.back(), number == 3 ? EndMark::RELEASED : EndMark::CONTINUED);
+        }
+      }
+      // Released with an alarm, and lost without a mark: both still get an owner by themselves.
+      auto alarm = term(7, 1), lost = term(8, 1, {self.nodeId});
+      put(alarmsPrefix(alarm.shard) + std::string(64, '7') + "/00000001-0000000000000001-0000000000000009", "");
+      end(alarm, EndMark::RELEASED);
+      discover();
+      KJ_REQUIRE(!held(5) && !held(6) && held(7) == 2 && held(8) == 2 && shards.heldCount() == 2,
+          shards.heldCount(), held(5), held(6), held(7), held(8));
+      for (auto& record: unused) KJ_REQUIRE(!clue(record), "a clue of an unused shard stayed", record.number);
+      KJ_REQUIRE(clue(alarm) && clue(lost));
+      // Its terms stay, and the next request finds it.
+      auto route = shards.route(scope.namespaceId, 5).wait(wait);
+      KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 4, route.code.c_str(), route.reason.c_str());
+      KJ_REQUIRE(!held(6));
+      shards.closeLocalRoutes();
+      KJ_REQUIRE(port.stop(0).wait(wait));
+      return;
+    }
     if (scenario.starts_with("selection-")) {
       unsigned number = scenario.ends_with("-2") ? 2 : 1;
       bool progress = scenario == "selection-progress-2";
@@ -3666,7 +3853,7 @@ void nodePortTest(std::string_view mode) {
       Hold hold, closing;
       KJ_DEFER({
         shards.closeLocalRoutes();
-        namespaces.probe.beforeMarker = {};
+        namespaces.probe.beforeRegistration = {};
         routeProbe.pause = nullptr;
       });
       if (continued) {
@@ -3750,11 +3937,25 @@ void nodePortTest(std::string_view mode) {
         KJ_REQUIRE(!joined.poll(wait) && shards.json().find("\"waits\":1,") != std::string::npos);
         fresh.gate.fulfiller->fulfill();
         KJ_REQUIRE(kj::mv(replacement).wait(wait).nodeEpoch == 2 && kj::mv(joined).wait(wait).nodeEpoch == 2);
+      } else if (scenario.starts_with("selection-doubt-")) {
+        // The lease ran out and a heartbeat still decides. The node may not open a term, nor end another node's.
+        leaseAheadMs = 60000;
+        KJ_REQUIRE(lease->judge(1).verdict == LeaseTracker::Verdict::WAIT && lease->mine(1));
+        auto refused = local().wait(wait);
+        KJ_REQUIRE(refused.kind == ShardRoute::Kind::REFUSE && refused.status == 503 && !shards.heldCount(),
+            refused.code.c_str(), refused.reason.c_str());
+        KJ_REQUIRE(!objects.exists(key(TermKey{scope, number, TermKey::TERM})).wait(wait) &&
+            !objects.exists(key(TermKey{scope, 1, TermKey::END})).wait(wait));
+        KJ_REQUIRE(lease->judge(1).verdict == LeaseTracker::Verdict::WAIT, "the case took too long");
+        KJ_REQUIRE(lease->settled(lease->sent(1, true, 0, 60000), true));
+        auto route = local().wait(wait);
+        KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == number, route.code.c_str(), route.reason.c_str());
       } else if (idleSelection || shared || scenario.starts_with("selection-initial-") || scenario.starts_with("selection-final-")) {
         if (scenario.starts_with("selection-initial-")) {
           routeProbe.pause = &hold;
         } else {
-          namespaces.probe.beforeMarker = [&]() -> kj::Promise<void> {
+          // The namespace is read after the create in any case.
+          namespaces.probe.beforeRegistration = [&]() -> kj::Promise<void> {
             if (hold.entered.fulfiller->isWaiting() && (co_await objects.exists(name))) {
               hold.entered.fulfiller->fulfill();
               co_await kj::mv(hold.gate.promise);
@@ -3828,6 +4029,9 @@ void nodePortTest(std::string_view mode) {
         KJ_REQUIRE(prior.status == 200 && prior.bytes == encodeEnd({scope, 1, self, kind}, expected.format));
       }
       KJ_REQUIRE(accept(number).wait(wait).epoch == number && accept(number + 1).wait(wait).status == 409);
+      // Term 1 was another home, whether this node or another one owned it. Only the terms since this home was opened
+      // name it.
+      if (number == 2) KJ_REQUIRE(accept(1).wait(wait).status == 409, "took a request for the term of another home");
       // All selection work must be gone before its dependencies close.
       Shard unused{scope.namespaceId, scope.number + 20};
       routeProbe.pause = &closing;
@@ -3849,6 +4053,12 @@ void nodePortTest(std::string_view mode) {
     auto route = shards.route(object.namespaceId, object.shard).wait(wait);
     KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 1, route.reason.c_str());
     writer.launch(7);
+    if (scenario.starts_with("death-")) {
+      deathInCommit(writer, *channel, scenario, root);
+      shards.dropAll("finished the death in a commit");
+      KJ_REQUIRE(port.stop(0).wait(wait));
+      return;
+    }
     Database db{{object.namespaceId, object.objectId}, 0};
     Term term{1};
     DurableLogPort::ObjectReservation first;
@@ -3866,7 +4076,8 @@ void nodePortTest(std::string_view mode) {
         ltx::replacePage(0, 0, ltx::pageChecksum(1, page)),
         [&](const ltx::Page& emit) { emit(1, page); }, [&](std::string_view chunk) { log += chunk; });
     std::vector<DurableLog::ObjectIdentity> batch;
-    for (int i = 0; i < (reload ? 0 : scenario == "burst" ? 6 : 1); ++i) {
+    const bool cold = scenario.starts_with("cold-");
+    for (int i = 0; i < (reload || cold ? 0 : scenario == "burst" ? 6 : 1); ++i) {
       auto& id = batch.emplace_back(object);
       if (scenario == "burst") id.objectId.back() = 'a' + i;
       db.object.objectId = id.objectId;
@@ -3882,16 +4093,53 @@ void nodePortTest(std::string_view mode) {
       for (auto& id: batch) requests.push_back(port.reserveObject(id, 1, "empty", 7, "v1"));
       return requests;
     };
-    if (!reload && !slowFacet && scenario != "facet" && !scenario.starts_with("late")) {
+    if (!reload && !cold && !slowFacet && scenario != "facet" && !scenario.starts_with("late")) {
       auto requests = reserveAll();
       waitForRead();
       for (auto& request: requests) KJ_REQUIRE(!request.poll(wait));
       for (auto& id: batch) KJ_REQUIRE(!port.waitForAlarmRebuild(id).poll(wait));
     }
-    if (reload) {
+    if (cold) {
+      // The first opening of an object and of a new facet. The parent counts how often each asks for the owner's place.
+      if (scenario == "cold-aged") roundsClock = 15000;
+      if (scenario == "cold-old") roundsClock = 15001;
+      if (scenario == "cold-missed") hooks.rounds->missedChange();
+      auto phase = [&](std::string_view name) {
+        std::cout << "phase " << name << std::endl;
+        waitForRead();
+      };
+      phase("before");
+      first = writer.reserve(1, 7);
+      phase("object");
+      first.hold.sent();
+      writer.attach(false);
+      phase("attached");
+      writer.attach(false, 7);
+      phase("facet");
+      // A shard whose owner is gone.
+      Shard lost{object.namespaceId, object.shard + 1};
+      TermRecord prior{lost, 1, {"gone", 5}, "other", std::string(32, 'a'), {self.nodeId}, 1};
+      KJ_REQUIRE(objects.createOnce(key(TermKey{lost, 1, TermKey::TERM}),
+          encodeTerm(prior, expected.format)).wait(wait).created);
+      phase("prepared");
+      auto taken = shards.route(lost.namespaceId, lost.number).wait(wait);
+      KJ_REQUIRE(taken.kind == ShardRoute::Kind::LOCAL && taken.epoch == 2, taken.reason.c_str());
+      phase("taken");
+      finish(7);
+    } else if (scenario == "reload-retired") {
+      // The background round reads that this node is retired. It has a
+      // valid lease and an open term without partners.
+      reloadFacets(writer, objects, expected, scenario, log, waitForRead, [&] {
+        objects.put(state::key(state::RetiredNodeKey{self.nodeId}),
+            encodeRetirement({self.nodeId, "test", "test", 1}, expected.format)).wait(wait);
+        hooks.rounds->readOwnRetirement().wait(wait);
+      });
+      KJ_REQUIRE(!shards.heldCount(), "a retired node kept its shards");
+      KJ_REQUIRE(shards.route(object.namespaceId, object.shard).wait(wait).kind == ShardRoute::Kind::REFUSE);
+    } else if (reload) {
       reloadFacets(writer, objects, expected, scenario, log, waitForRead);
       auto count = scenario == "reload-written" ? 3u :
-          scenario == "reload-siblings" || scenario == "reload-nested" || scenario == "reload-wide" ? 2u : 1u;
+          scenario == "reload-siblings" || scenario == "reload-nested" ? 2u : 1u;
       KJ_REQUIRE(resets.size() == count && channel->current("empty", 7));
     } else if (scenario.starts_with("late")) {
       // In a root reservation the first lookup is checkRootSelection,
@@ -3989,6 +4237,7 @@ void nodePortTest(std::string_view mode) {
         auto result = joined.wait(wait);
         KJ_REQUIRE(result.ready, result.reason.c_str());
         result.hold.sent();
+        writer.firstOpen = 101;
         writer.attach(false);
         writer.attach(false, 7, [] {});
         KJ_REQUIRE(port.socketFacetDatabase(object, 1, "empty", 7, 7) == 1);
@@ -4082,7 +4331,38 @@ void nodePortTest(std::string_view mode) {
   refused(shards.dataGrant({scope.namespaceId, 1024}), wait);
   auto grant = shards.dataGrant(scope).wait(wait);
   KJ_REQUIRE(grant->registration().tenantId == "blue" && grant->registration().shards == 1024);
-  auto terms = grant->terms({});
+  // Fresh rounds answer for the marker, also while it cannot be read.
+  fail = true;
+  grant->terms({}).checkMarker().wait(wait);
+  roundsClock = 15001;
+  refused(grant->terms({}).checkMarker(), wait);
+  fail = false;
+  auto renewed = [&, before = renewals]() mutable { return renewals - std::exchange(before, renewals); };
+  // Everybody who finds the rounds old at the same time shares one renewal. It
+  // counts for them, even if it takes longer than rounds stay fresh.
+  unsigned registrations = 0;
+  namespaces.probe.beforeRegistration = [&]() -> kj::Promise<void> { ++registrations; co_return; };
+  renewalTakesMs = 20000;
+  {
+    auto first = grant->terms({}), second = grant->terms({});
+    kj::joinPromises(kj::arr(first.checkMarker(), second.checkMarker())).wait(wait);
+    KJ_REQUIRE(renewed() == 1 && rounds.stale(15000), "each question had a renewal of its own");
+    KJ_REQUIRE(first.active(scope).wait(wait) && renewed() == 1 && !registrations, registrations);
+  }
+  renewalTakesMs = 0;
+  // A notice that cannot be read stops nobody. The namespace itself is read then.
+  roundsClock += 15001;
+  noticesReadable = false;
+  KJ_REQUIRE(grant->terms({}).active(scope).wait(wait) && renewed() == 1 && registrations, "nobody read the namespace");
+  noticesReadable = true;
+  registrations = 0;
+  KJ_REQUIRE(grant->terms({}).active(scope).wait(wait) && renewed() == 1 && !registrations, registrations);
+  KJ_REQUIRE(grant->terms({}).active(scope).wait(wait) && renewed() == 0, "fresh rounds were renewed");
+  namespaces.probe.beforeRegistration = {};
+  reads = 2;
+  TermChecks full;
+  full.ask = true;
+  auto terms = grant->terms(std::move(full));
   terms.checkMarker().wait(wait);
   fail = true;
   refused(terms.checkMarker(), wait);
@@ -4105,7 +4385,9 @@ void nodePortTest(std::string_view mode) {
         !grant->adopt(term, claim.candidate, [] { return true; }).wait(wait) && !catalog.pins,
         "late candidate reacquired after retirement");
     auto inventory = port.departureInventory(self).wait(wait);
-    KJ_REQUIRE(inventory.rosters == (std::vector<OwnerReceipt>{{emptyTerm, true}}) && inventory.retained.streams.empty(),
+    KJ_REQUIRE(inventory.rosters == (std::vector<OwnerReceipt>{{emptyTerm, true}}) && std::ranges::all_of(inventory.retained.streams, [](auto& stream) {
+          return stream.bytes.empty() && stream.evidence.settled;
+        }),
         "departure lost an idle sole holder or charged a settled stream");
     proof.emplace(grant->handover(previous).wait(wait));
     auto page = proof->page(previous, 0).wait(wait);
@@ -4153,8 +4435,8 @@ void nodePortTest(std::string_view mode) {
       KJ_REQUIRE(accept(1).wait(wait).status == 409);
       Hold opening;
       auto name = key(TermKey{cold, 1, TermKey::TERM});
-      KJ_DEFER(namespaces.probe.beforeMarker = {});
-      namespaces.probe.beforeMarker = [&]() -> kj::Promise<void> {
+      KJ_DEFER(namespaces.probe.beforeRegistration = {});
+      namespaces.probe.beforeRegistration = [&]() -> kj::Promise<void> {
         if (opening.entered.fulfiller->isWaiting() && (co_await objects.exists(name))) {
           opening.entered.fulfiller->fulfill();
           co_await kj::mv(opening.gate.promise);
@@ -4323,8 +4605,8 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(frameReady(2) && !frameReady(1) && !port.socketFrameCurrent(writer.root, "empty", 13, 2));
     auto stopped = NodeFinishReceiver::stopping(port, notice);
     // Wait for the real pre-dispatch barrier while holding the old
-    // request. A forward that matches at entry can cross this exact
-    // continuation. The same epoch arriving afterwards is stale.
+    // request. A forward for a term of this home can cross the
+    // continuation, and one that arrives afterwards still names this owner.
     auto forward = [&] { return shards.accept(rolling.namespaceId, rolling.number, routed.epoch); };
     auto pending = forward();
     KJ_REQUIRE(!pending.poll(wait), "new dispatch crossed the required stop");
@@ -4363,6 +4645,24 @@ void nodePortTest(std::string_view mode) {
         retiringHome.objectId == retiring.root.objectId && retiringHome.tenant == retiring.root.tenant &&
         retiringHome.dataEpoch == routed.dataEpoch && retiringHome.shardEpoch == routed.epoch);
     lastRelay = nullptr;
+    // Calls that wait for the change look again every 10 ms. Busy like the
+    // daemon's loop, some of them look in the turns in which the new term
+    // arrives. Each must get the home that the shard was opened under.
+    std::vector<kj::Promise<ShardRoute>> callers;
+    wait.setBusyPollInterval(0);
+    KJ_DEFER(wait.setBusyPollInterval(kj::maxValue));
+    for (int n = 0; n < 400; ++n) {
+      callers.push_back(shards.route(rolling.namespaceId, rolling.number).eagerlyEvaluate(nullptr));
+      timer.afterDelay(25 * kj::MICROSECONDS).wait(wait);
+    }
+    std::map<std::string, unsigned> got;
+    for (auto& caller: callers) {
+      auto route = caller.wait(wait);
+      ++got[std::to_string(route.epoch) + "/" + std::to_string(route.dataEpoch)];
+    }
+    std::string all;
+    for (auto& [home, n]: got) all += home + " x" + std::to_string(n) + "; ";
+    KJ_REQUIRE(got.size() == 1 && got.contains("3/2"), "a call got another home of the same object", all.c_str());
     auto warm = timer.timeoutAfter(10 * kj::SECONDS, switched()).wait(wait);
     shards.onShardTaken({});
     KJ_REQUIRE(sawContinuation && warm.kind == ShardRoute::Kind::LOCAL && warm.epoch == 3 && warm.dataEpoch == 2,
@@ -4370,7 +4670,12 @@ void nodePortTest(std::string_view mode) {
     auto accepted = pending.wait(wait);
     KJ_REQUIRE(accepted.kind == ShardRoute::Kind::LOCAL && accepted.epoch == warm.epoch &&
         accepted.dataEpoch == warm.dataEpoch, "matching call lost at partner barrier", accepted.status);
-    KJ_REQUIRE(forward().wait(wait).status == 409, "obsolete forward accepted");
+    auto kept = forward().wait(wait);
+    KJ_REQUIRE(kept.kind == ShardRoute::Kind::LOCAL && kept.epoch == warm.epoch && kept.dataEpoch == warm.dataEpoch,
+        "sender that kept this owner refused after a partner change", kept.status);
+    // Term 1 was another home, whoever owned it.
+    KJ_REQUIRE(shards.accept(rolling.namespaceId, rolling.number, 1).wait(wait).status == 409,
+        "obsolete forward accepted");
     auto home = [&](const ShardRoute& route) {
       return homeFields(rolling.namespaceId, writer.root.objectId, route.dataEpoch, route.epoch);
     };
@@ -4452,9 +4757,22 @@ void nodePortTest(std::string_view mode) {
     TermRecord sent{unserved, 1, self, "one", std::string(32, 'e'), {peer.nodeId, "third"}, 1};
     {
       auto writer = shards.dataGrant(unserved).wait(wait);
-      auto members = BucketMembers(objects, expected.format, self, 60, 1000,
-          [] { return BucketMembers::Recovery{}; }, {});
+      // One read answers all who asked before it began. Who asks later gets a later one.
+      unsigned listings = 0;
+      std::vector<kj::Promise<std::vector<Member>>> late;
+      BucketMembers members(objects, expected.format, self, 60, 1000,
+          [] { return BucketMembers::Recovery{}; }, [&](const auto&) -> kj::Promise<void> {
+        if (++listings == 1) for (int i = 0; i < 30; ++i) late.push_back(members.read(unserved));
+        return kj::READY_NOW;
+      });
+      std::vector<kj::Promise<std::vector<Member>>> asked;
+      for (uint32_t n = 0; n < 30; ++n) asked.push_back(members.read({scope.namespaceId, n}));
+      for (auto& answer: asked) KJ_REQUIRE(kj::mv(answer).wait(wait).size() == 3);
+      KJ_REQUIRE(late.size() == 30);
+      for (auto& answer: late) KJ_REQUIRE(kj::mv(answer).wait(wait).size() == 3);
+      KJ_REQUIRE(listings == 2, "a question took an older answer or a read of its own", listings);
       auto snapshot = members.read(unserved).wait(wait);
+      KJ_REQUIRE(listings == 3, listings);
       NodeClaim claim{registry, [](const TermRecord&) { return false; }};
       claim.begin(sent);
       Hold hold;
@@ -4491,8 +4809,14 @@ void nodePortTest(std::string_view mode) {
       }
       connectHolder(port);
     }
+    // It breaks the namespace between two steps. That shows only while each step reads it, for want of the notices.
+    if (!remote) {
+      roundsClock += 15001;
+      noticesReadable = false;
+    }
     takeoverTest(io, objects, *grant, members, expected.format, registry, catalog.pins, false, namespaces.probe,
         remote ? &port : nullptr, expected.clusterId, false, autonomous);
+    noticesReadable = true;
     KJ_REQUIRE(port.stop(0).wait(wait));
     grant.reset();
     instance = nullptr;
@@ -4502,7 +4826,7 @@ void nodePortTest(std::string_view mode) {
     // the entire log loop and reopen the worker's private journal.
     DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
     DurableLogPort nextPort({"owner", "one", root, {}}, config, timer, membership, lease, {&auth});
-    bindDataHooks(replacement, nextPort, alarms, hooks);
+    bindFixture(replacement, nextPort, alarms, hooks);
     nextPort.start(1).wait(wait);
     auto fresh = replacement.dataGrant(scope).wait(wait);
     if (remote) connectHolder(nextPort);
@@ -4526,6 +4850,11 @@ void nodePortTest(std::string_view mode) {
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;
     }
+    // With old rounds. The first step renews them, and none asks for itself.
+    // Only the retry of an open term proves once more that it is the owner.
+    roundsClock += 15001;
+    noticesReadable = !race;  // without the notices a step sees the mark by itself
+    reads = renewals = 0;
     firstTerm(wait, timer, objects, *grant, expected.format, registry, race ? &receipts : nullptr);
     if (race) {
       if (!registry->isNamespaceDeleted(scope.namespaceId)) {
@@ -4539,9 +4868,7 @@ void nodePortTest(std::string_view mode) {
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;
     }
-    // Two checks bracket proposal planning and dispatch. The locator
-    // and the second acquire each check owner authority again.
-    KJ_REQUIRE(reads == 8 && catalog.pins == 1, reads);
+    KJ_REQUIRE(reads == 2 && renewals == 1 && catalog.pins == 1, reads, renewals);
     if (opening) {
       firstDatabase(wait, objects, shards, *grant, dispatch, writer ? io.lowLevelProvider.get() : nullptr,
           rotate ? registry : nullptr, mode, root, timer);
@@ -4554,14 +4881,13 @@ void nodePortTest(std::string_view mode) {
         grant.reset();
         instance = nullptr;
         KJ_REQUIRE(old.expired(), "original owner account survived teardown");
-        if (mode == "data-port-return") previousBoot(root, expected, scope);
         registerNode(2);
         auto freshRegistry = std::make_shared<NamespaceRevocations>();
         catalog::NamespaceDispatch freshDispatch(namespaces, catalog, *freshRegistry);
         DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
         DurableLogPort nextPort({"owner", "two", root, {}}, config, timer, membership, lease, {&auth});
         DataHooks nextHooks{expected, marker, freshDispatch, catalog, recovery, {}};
-        std::function<bool(NodeGrant&)> route;
+        std::function<void(NodeGrant&)> route;
         if (mode == "data-port-resume") {
           membership.instance = "two";
           membership.grantedTtlSeconds = 60;
@@ -4569,18 +4895,16 @@ void nodePortTest(std::string_view mode) {
           routeProbe.afterDispatch = &namespaces.probe;
           auto inputs = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
           test::observeListing = [&](const ObjectListing& listing) { return routeProbe.observe(listing); };
-          route = routeRestartTest(wait, objects, expected, root, scope, *io.lowLevelProvider,
-              replacement, *inputs, [&] { routeProbe.failAt = routeProbe.scans + 2; }, catalog.refusePin);
+          route = routeRestartTest(wait, objects, expected, root, scope, replacement,
+              *inputs, [&] { routeProbe.failAt = routeProbe.scans + 2; }, catalog.refusePin);
           nextHooks.routes = std::move(inputs);
         }
-        bindDataHooks(replacement, nextPort, alarms, std::move(nextHooks));
+        bindFixture(replacement, nextPort, alarms, std::move(nextHooks));
         if (route) channel = writerChannels(nextPort);
         nextPort.start(2).wait(wait);
         auto fresh = replacement.dataGrant(scope).wait(wait);
         if (route) {
-          // Use both existing prefix fixtures to exercise opposite exit
-          // orders, independently of the recovered database's contents.
-          bool exitAfterRotation = route(*fresh);
+          route(*fresh);
           // Open a second shard through LOG in this registration. Unlike
           // the explicitly released CONTROL producer, its original process
           // and outstanding holds are all accounted for on LOG.
@@ -4594,28 +4918,19 @@ void nodePortTest(std::string_view mode) {
           auto old = owner->terms({}).latest(shard).wait(wait).value();
           writer.launch(12);
           auto request = writer.reserve(2, 12);
-          kj::Own<void> relay;
-          if (exitAfterRotation) {
-            request.hold.neverSent();
-          } else {
-            relay = nextPort.holdConnection(writer.root, "empty", 12);
-            KJ_REQUIRE(!nextPort.authorizeSocketOpen(writer.root, 12, 1).wait(wait));
-          }
+          auto relay = nextPort.holdConnection(writer.root, "empty", 12);
+          KJ_REQUIRE(!nextPort.authorizeSocketOpen(writer.root, 12, 1).wait(wait));
           Database emptyDb{{shard.namespaceId, writer.root.objectId}, 0};
           auto account = prior;
           auto freeBudget = [&] {
             return bool(account->reserve(emptyDb, writer.root.shardEpoch, 4ull << 30));
           };
           KJ_REQUIRE(freeBudget());
-          if (!exitAfterRotation) {
-            request.hold.sent();
-            writer.attach(true);
-          }
+          request.hold.sent();
+          writer.attach(true);
           writer.peer = nullptr;
-          if (!exitAfterRotation) {
-            channel->ended("empty-12").wait(wait);
-            KJ_REQUIRE(!freeBudget(), "skipped grant lost before re-registration");
-          }
+          channel->ended("empty-12").wait(wait);
+          KJ_REQUIRE(!freeBudget(), "skipped grant lost before re-registration");
           // Re-register without replacing LOG. The new registration is
           // installed only after every writer of the earlier one has ended,
           // with an account and inventory rebuilt from the journals.
@@ -4638,15 +4953,10 @@ void nodePortTest(std::string_view mode) {
                 "a registration was installed while a writer of the earlier one was in use");
           };
           KJ_REQUIRE(!owner->live() && !catalog.pins);
-          if (exitAfterRotation) {
-            blocked();  // EOF alone cannot prove exit.
-            channel->ended("empty-12").wait(wait);
-          } else {
-            blocked();  // A request still owns the reaped generation.
-            request.hold.finish();
-            blocked();  // The independent connection hold still owns the slot.
-            relay = nullptr;
-          }
+          blocked();  // A request still owns the reaped generation.
+          request.hold.finish();
+          blocked();  // The independent connection hold still owns the slot.
+          relay = nullptr;
           timer.timeoutAfter(5 * kj::SECONDS, written.addBranch()).wait(wait);
           nextPort.listen({});
           auto won = acquire();
@@ -4731,7 +5041,7 @@ void nodePortTest(std::string_view mode) {
   refused(terms.checkMarker(), wait);
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(next.promise)).wait(wait);
   auto fresh = shards.dataGrant(scope).wait(wait);
-  KJ_REQUIRE(fresh->live() && reads == (bucket ? 9u : 5u));
+  KJ_REQUIRE(fresh->live() && reads == (bucket ? 3u : 5u), reads);
   if (!bucket) {
     KJ_REQUIRE(fresh->terms({}).retirementSeen("retired"), "rotation forgot retirement");
   }
@@ -4748,7 +5058,19 @@ void nodePortTest(std::string_view mode) {
     fresh->handover(previous).wait(wait).verify(previous).wait(wait);
   }
   namespaces.marked = true;
-  KJ_REQUIRE(!fresh->terms({}).active(scope).wait(wait));
+  // Marked, and no notice came yet. A create under what the rounds know still
+  // reads the registration afterwards, so its term never opens.
+  bool created = false;
+  KJ_REQUIRE(fresh->terms({}).active(scope).wait(wait));
+  KJ_REQUIRE(!dispatch.createTerm(scope, fresh->registration().tenantId, [&]() -> kj::Promise<bool> {
+    created = true;
+    return true;
+  }, true).wait(wait) && created && registry->isNamespaceDeleted(scope.namespaceId), "opened in a deleted namespace");
+  TermChecks doubt;
+  doubt.ask = true;
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    KJ_REQUIRE(!fresh->terms(std::move(doubt)).active(scope).wait(wait));
+  }) == kj::none);
   refused(shards.dataGrant(scope), wait);
   if (!bucket) {
     // The blue namespace remains revoked. Check local retirement on
@@ -4762,6 +5084,9 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(red->live());
     auto key = state::key(state::RetiredNodeKey{self.nodeId});
     objects.put(key, encodeRetirement({self.nodeId, "lost", "operator", 2}, expected.format)).wait(wait);
+    KJ_REQUIRE(!red->terms({}).declaredLost(self.nodeId).wait(wait), "asked although the last round is fresh");
+    roundsClock += 15001;
+    retired = true;
     auto observing = red->terms({});
     refused(observing.declaredLost(self.nodeId), wait);
     KJ_REQUIRE(!red->live() && !fresh->live(), "retired node retained a grant");

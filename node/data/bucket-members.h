@@ -9,9 +9,14 @@
 
 namespace coworkerd::data {
 
-// A complete bucket read for one control-loop decision. The node supplies
+// A complete bucket read for each control-loop decision. The node supplies
 // its recovery anchor and may observe the complete listing.
 // A failed read must reject, even if the last good view still looks usable.
+//
+// One of these serves the whole registration, and one read serves everybody
+// who asked before it began. A question never takes the answer of a read that
+// was under way already: it waits for the next one, so what it gets is as new
+// as a read of its own.
 class BucketMembers {
 public:
   struct Recovery {
@@ -64,13 +69,45 @@ public:
     co_return std::move(snapshot.participants);
   }
 
-  // Only a routing lookup can start over. The checks at term and end
-  // dispatch still reject an incomplete observation immediately.
-  kj::Promise<Snapshot> routingView(Shard shard) const {
-    return readView(std::move(shard), true);
+  kj::Promise<Snapshot> routingView(Shard shard) const { return readView(std::move(shard)); }
+
+  // Ends a read that nobody waits for any more.
+  void stopReads() {
+    waiting = kj::none;
+    begun = kj::none;
   }
 
-  kj::Promise<Snapshot> readView(Shard shard, bool refreshOnExit = false) const {
+  kj::Promise<Snapshot> readView(Shard shard) const {
+    auto result = *co_await next();
+    for (auto* group: {&result.present, &result.able, &result.participants, &result.draining}) {
+      std::erase_if(*group, [&](const Member& m) { return retirements.seen(m.nodeId); });
+      *group = ordered(shard, *group);
+    }
+    requireStorage(includesOwner(result.participants, self), "local epoch absent from shard membership");
+    co_return result;
+  }
+
+private:
+  using Shared = std::shared_ptr<const Snapshot>;
+
+  kj::Promise<Shared> next() const {
+    if (waiting == kj::none) waiting = begin().fork();
+    return KJ_ASSERT_NONNULL(waiting).addBranch();
+  }
+
+  kj::Promise<Shared> begin() const {
+    co_await kj::evalLater([] {});
+    KJ_IF_SOME(before, begun) {
+      co_await before.addBranch().ignoreResult().catch_([](kj::Exception&&) {});
+    }
+    begun = kj::mv(waiting);
+    waiting = kj::none;
+    co_return std::make_shared<const Snapshot>(co_await load());
+  }
+
+  // A member that leaves takes its heartbeat along. Then the listing is void
+  // and one more read starts over. A second missing one fails closed.
+  kj::Promise<Snapshot> load(bool again = false) const {
     // ObjectStore::list drains the pages with ListingProgress. Preserve
     // each heartbeat's own page date for the membership TTL calculation.
     auto listing = co_await store.list(MEMBERS_PREFIX);
@@ -86,12 +123,11 @@ public:
       // reason to assume fewer members or reduce the confirmation count.
       auto response = co_await store.get(candidate.recordKey());
       if (response.status != 200) {
-        // A departing node removes its heartbeat. Discard every result
-        // from this LIST, including earlier members and the recovery
-        // anchor. A second missing object still fails closed.
-        if (refreshOnExit && candidate.heartbeat && response.status == 404 &&
+        // Discard every result from this LIST, including earlier
+        // members and the recovery anchor.
+        if (!again && candidate.heartbeat && response.status == 404 &&
             objectErrorCode(response.bytes) == "NoSuchKey") {
-          co_return co_await readView(std::move(shard));
+          co_return co_await load(true);
         }
         failStorage(std::string("cannot verify listed member (") +
             (candidate.heartbeat ? "heartbeat" : "registration") + " HTTP " +
@@ -108,14 +144,10 @@ public:
         result.able.push_back(member);
       }
     }
-    for (auto* group: {&result.present, &result.able, &result.participants, &result.draining}) {
-      std::erase_if(*group, [&](const Member& m) { return retirements.seen(m.nodeId); });
-      *group = ordered(shard, *group);
-    }
-    requireStorage(includesOwner(result.participants, self), "local epoch absent from shard membership");
     co_return result;
   }
 
+public:
   static std::vector<Candidate> select(const ObjectListing& listing, const Member& self,
       uint32_t ttlSeconds, uint32_t graceMs, const Recovery& anchor) {
     KJ_REQUIRE(listing.pages && listing.dateUnixMs, "missing membership clock");
@@ -183,6 +215,8 @@ private:
   Observe observe;
   std::string instance;
   RetirementView retirements;
+  // The read that has not begun, and the last one that has.
+  mutable kj::Maybe<kj::ForkedPromise<Shared>> waiting, begun;
 };
 
 // S1-S3. Presence prevents a takeover even if the owner cannot

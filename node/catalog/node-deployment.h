@@ -18,10 +18,10 @@ public:
   NodeDeployment(NodeBinding<Objects>& node, DesiredStateConfig config, kj::Timer& timer,
       CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
       DeploymentInvalidation& cache, LoadAdmission ledger,
-      typename Live::Updates updates, ConsoleQuotas quotas)
+      typename Live::Updates updates, ConsoleQuotas quotas, StoredFiles* files = nullptr)
       : node(node), settings(checkedConfig(node, std::move(config))), timer(timer),
         limits(limits), defaultHost(std::move(defaultHost)), revoked(revoked), cache(cache), ledger(ledger),
-        updates(std::move(updates)), quotas(std::move(quotas)),
+        updates(std::move(updates)), quotas(std::move(quotas)), files(files),
         key(SecretsKey::load(settings.secretsKeyFile)) {}
   KJ_DISALLOW_COPY_AND_MOVE(NodeDeployment);
 
@@ -32,7 +32,7 @@ public:
     // deadline, miss window and recheck, including the first load.
     CatalogStartup progress{timer.now()};
     auto opened = co_await Live::open(node, state::ManifestLimits{}.encodedBytes, limits, defaultHost,
-        revoked, cache, ledger, std::move(updates), std::move(quotas), timer, &progress)
+        revoked, cache, ledger, std::move(updates), std::move(quotas), timer, &progress, files)
         .exclusiveJoin(watchStartup(progress));
     node.checked();
     live = kj::mv(opened);
@@ -74,16 +74,16 @@ public:
   }
 
   kj::Promise<void> run() override { return run(kj::NEVER_DONE); }
-  kj::Promise<void> run(kj::Promise<void> draining) {
+  kj::Promise<void> run(kj::Promise<void> released) {
     // Process up to one ordinary page of changes across all writers. A larger
     // backlog continues from the processed cursor on later polls.
-    return catalog().run(timer, settings.pollIntervalMs, 1000, kj::mv(draining));
+    return catalog().run(timer, settings.pollIntervalMs, 1000, kj::mv(released));
   }
   bool watchConnected() const override { return live.get() && live->watchConnected(); }
-  kj::Promise<void> watchPackageOwner() override { return kj::NEVER_DONE; }
+  kj::Promise<void> watchPackageOwner() override { return files ? files->watch() : kj::NEVER_DONE; }
   const DesiredStateConfig& config() const override { return settings; }
   const DeploymentState& state() const override { return empty; }
-  std::string bundlesJson() const override { return "{}"; }
+  std::string bundlesJson() const override { return files ? "{\"files\":" + files->json() + "}" : "{}"; }
   std::string json(bool full = true) const override {
     KJ_REQUIRE(live.get(), "catalog not started");
     return "{\"backend\":\"objectStore\",\"coverage\":\"loaded\"," + live->statusFields(full) + "}";
@@ -157,6 +157,7 @@ private:
   LoadAdmission ledger;
   typename Live::Updates updates;
   ConsoleQuotas quotas;
+  StoredFiles* const files;
   const SecretsKey key;
   const DeploymentState empty{};
   bool starting = false, following = false;

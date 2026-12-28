@@ -13,6 +13,7 @@
 #include "state/bucket-changes.h"
 #include "state/node-bucket.h"
 #include "usage-driver.h"
+#include "../control-rounds.h"
 #include "../invocation-rejection.h"
 
 #include <kj/debug.h>
@@ -90,22 +91,23 @@ public:
   static kj::Promise<kj::Own<LiveCatalog>> open(NodeBinding<Objects>& node, uint64_t readBudget,
       CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
       DeploymentInvalidation& cache, LoadAdmission ledger, Updates updates, ConsoleQuotas quotas,
-      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock(), CatalogStartup* startup = nullptr) {
+      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock(), CatalogStartup* startup = nullptr,
+      StoredFiles* files = nullptr) {
     node.checked();
     return openOn(node.objects, *node.bucket, readBudget, limits, std::move(defaultHost),
-        revoked, cache, ledger, std::move(updates), std::move(quotas), clock, startup);
+        revoked, cache, ledger, std::move(updates), std::move(quotas), clock, startup, files);
   }
 
 private:
   static kj::Promise<kj::Own<LiveCatalog>> openOn(Objects& objects, state::integration::NodeBucket& bucket,
       uint64_t readBudget, CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
       DeploymentInvalidation& cache, LoadAdmission ledger, Updates updates, ConsoleQuotas quotas,
-      const kj::MonotonicClock& clock, CatalogStartup* startup = nullptr) {
+      const kj::MonotonicClock& clock, CatalogStartup* startup = nullptr, StoredFiles* files = nullptr) {
     auto listing = kj::heap<state::BucketChanges<Objects>>(objects);
     auto changes = kj::heap<state::PagedChangeStore>(*listing, 1000);
     auto heads = co_await checkedHeads(bucket, *changes);
     if (startup) startup->lastProgress = clock.now();
-    auto source = kj::heap<BucketSource<Objects>>(defaultHost, objects, readBudget, clock);
+    auto source = kj::heap<BucketSource<Objects>>(defaultHost, objects, readBudget, clock, files);
     auto live = kj::heap<LiveCatalog>(bucket, *source, limits, std::move(defaultHost),
         *changes, std::move(heads), revoked, cache, ledger, std::move(updates), std::move(quotas));
     co_await live->start(startup);
@@ -285,10 +287,24 @@ public:
     }
   }
 
+  // False for good once any marker check, the driver's own included, found
+  // the bucket changed or incompatible.
+  bool running() const { return ready && !stopped(); }
+
+  // Where completed marker checks and change polls note their start. Call
+  // it before the first poll. The driver's polls end once a leaving node has
+  // handed over its shards.
+  void noteRounds(std::shared_ptr<ControlRounds> value) {
+    rounds = std::move(value);
+    if (rounds) rounds->renewCatalog = [this] { return renewals.wrap(renewRounds()); };
+  }
+  std::shared_ptr<ControlRounds> controlRounds() const { return rounds; }
+
   // Also bind this to the data plane's per-attempt marker callback.
   // A late success cannot undo a stop observed by another check.
   kj::Promise<void> checkMarker() {
     KJ_REQUIRE(running(), "catalog stopped");
+    auto round = rounds ? std::optional(rounds->begin(ControlRounds::MARKER)) : std::nullopt;
     try {
       co_await bucket.checkMarker();
     } catch (...) {
@@ -296,6 +312,7 @@ public:
       throw;
     }
     KJ_REQUIRE(running(), "catalog stopped");
+    if (round) rounds->applied(*round);
   }
 
   // The caller defers a tick that overlaps a poll. A successful tick
@@ -303,16 +320,26 @@ public:
   kj::Promise<void> poll(uint32_t maxEntries, bool discover, bool recheck) {
     KJ_REQUIRE(running() && !polling, "catalog poll unavailable");
     polling = true;
-    KJ_DEFER(polling = false);
+    auto done = kj::newPromiseAndFulfiller<void>();
+    polled = done.promise.fork();
+    KJ_DEFER({ polling = false; done.fulfiller->fulfill(); });
     // Only one reader runs. A marker failure during discovery invalidates
     // this attempt even if another tick verifies the marker before it ends.
     const auto failuresAtStart = pollFailures;
     batch = progress.batchVersion();
+    // The writers may be walked over several polls. The first one of a
+    // walk began before every later page of it.
+    if (rounds && !walk) walk = rounds->begin(ControlRounds::CHANGES);
+    KJ_DEFER({
+      if (rounds && reader.reach().missed) rounds->missedChange();
+      if (reader.reach().ended) walk.reset();
+    });
     try {
       co_await reader.poll(maxEntries, discover, recheck);
       if (running() && !markerFailed && failuresAtStart == pollFailures) {
         watchLastError.clear();
         availability.pollFinished(PollOutcome::OK);
+        if (walk && reader.reach().complete) rounds->applied(*walk);
       }
     } catch (...) {
       if (running()) {
@@ -321,6 +348,22 @@ public:
         availability.pollFinished(PollOutcome::FAILED);
       }
       throw;
+    }
+  }
+
+  // Now, and to the end of the notices, however far the timer is away and
+  // however many pages they take.
+  kj::Promise<void> renewRounds() {
+    const auto asked = rounds->begin(ControlRounds::CHANGES);
+    co_await checkMarker();
+    while (!rounds->since(asked)) {
+      if (polling) {
+        co_await polled.addBranch();
+        continue;
+      }
+      const bool whole = !walk;  // this poll begins a walk
+      co_await poll(1000, true, false);
+      if (whole && !walk) co_return;  // to its end, or a notice was missing
     }
   }
 
@@ -333,16 +376,17 @@ public:
   // long change read. Discovery keeps its cursor across ticks. A blocked
   // poll cannot defer resident verification or consume a full recheck.
   kj::Promise<void> run(kj::Timer& timer, uint32_t intervalMs, uint32_t maxEntries,
-      kj::Promise<void> draining = kj::NEVER_DONE) {
+      kj::Promise<void> released = kj::NEVER_DONE) {
     KJ_REQUIRE(running() && !driving && intervalMs && maxEntries, "invalid catalog driver");
     driving = true;
     auto stop = kj::newPromiseAndFulfiller<void>();
     driverStop = kj::mv(stop.fulfiller);
     KJ_DEFER(assets.forget(DEFAULT_TENANT); ready = false; driverStop = nullptr);
-    // Drain cancels polling and any outstanding refresh. Keep the
-    // registration and marker checks for admitted work and partner RPCs
-    // until shutdown cancels run(). An incompatible bucket still stops us.
-    auto updates = drive(timer, intervalMs, maxEntries).exclusiveJoin(kj::mv(draining));
+    // A leaving node polls until its shards are handed over: their release
+    // relies on fresh rounds. Keep the registration and marker checks for
+    // admitted work and partner RPCs until shutdown cancels run(). An
+    // incompatible bucket still stops us.
+    auto updates = drive(timer, intervalMs, maxEntries).exclusiveJoin(kj::mv(released));
     co_await updates.then([]() -> kj::Promise<void> { return kj::NEVER_DONE; })
         .exclusiveJoin(kj::mv(stop.promise));
   }
@@ -609,8 +653,12 @@ private:
   std::string watchLastError;
   bool starting = false, ready = false, polling = false;
   bool driving = false, checkingResidents = false, markerFailed = false;
+  std::shared_ptr<ControlRounds> rounds;
+  std::optional<ControlRounds::Start> walk;
+  kj::ForkedPromise<void> polled = kj::Promise<void>(kj::READY_NOW).fork();
   kj::Own<kj::PromiseFulfiller<void>> driverStop;
   kj::TaskSet tasks{*this};
+  kj::Canceler renewals;  // the rounds can outlive this
 
   kj::Promise<void> drive(kj::Timer& timer, uint32_t intervalMs, uint32_t maxEntries) {
     kj::TaskSet background(*this);
@@ -651,10 +699,18 @@ private:
     return bucket.stopped() || (driving && !ready) || availability.status() == AvailabilityStatus::STOPPED;
   }
   bool admitsLoad() const override { return !stopped() && ledger.admitsLoad(); }
-  bool running() const { return ready && !stopped(); }
 
   kj::Promise<void> deliver(state::Changes part) {
     KJ_REQUIRE(running(), "catalog stopped during poll");
+    // Everything below up to the first wait runs in this turn, before the
+    // node can report these changes as applied.
+    part.routine = part.recheckLoaded && !reader.reach().missed;
+    if (part.recheckLoaded && !part.routine) binding.dispatch.forgetKept();
+    if (binding.dispatch.onTenantChange) {
+      for (const auto& entry: part.entries) {
+        for (const auto& [id, revision]: entry.revisions) binding.dispatch.onTenantChange(id);
+      }
+    }
     auto tickets = deliverChanges(progress, binding.dispatch, cache, batch, part);
     if (tickets) {
       batch = progress.batchVersion();

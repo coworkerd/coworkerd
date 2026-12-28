@@ -383,7 +383,8 @@ void staleDelivery(kj::WaitScope& wait) {
   SizeHistory current({root, term, 4, 3, page, 1});
   f.sizes.sizeChanged(current);
   f.live = true;
-  expect(f.committed == before && !f.sizes.prepared(root), "updated after losing authority");
+  expect(f.committed.at(0) == *current.current().charge() && f.sizes.prepared(root),
+      "a lease in doubt for a moment lost the counted sizes");
 }
 
 void intermediate(kj::WaitScope& wait) {

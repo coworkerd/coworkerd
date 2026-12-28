@@ -33,7 +33,8 @@ ProcessPool::DurableChannel bindWriterChannels(DurableShards& shards, DurableLog
   DataHooks hooks{std::move(expected),
       [&catalog] { return catalog.checkMarker(); }, catalog.dispatch(), catalog.tenants(), recovery,
       [&catalog](const state::NodeRegistration& member) { return catalog.admittedNode(member); },
-      std::make_shared<const RouteInputs>(std::move(routes))};
+      std::make_shared<const RouteInputs>(std::move(routes)),
+      catalog.controlRounds(), [&catalog] { return catalog.running(); }};
   hooks.requireComplete();
   bindDataHooks(shards, port, alarms, std::move(hooks));
   return writerChannels(port);

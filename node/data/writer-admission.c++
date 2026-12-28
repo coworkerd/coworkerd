@@ -36,72 +36,7 @@ Answer refusal(Refusal reason) {
   if (reason == Refusal::QUOTA) return Answer::QUOTA;
   return Answer::REFUSED;
 }
-
-class InterruptedAdmission final: public WriterRecovery {
-public:
-  explicit InterruptedAdmission(WriterRestart callbacks): callbacks(std::move(callbacks)) {}
-
-  kj::Promise<void> excludeWriter(WriteCheck check) override {
-    KJ_REQUIRE(bool(callbacks.exit) && callbacks.current, "missing writer exit barrier");
-    auto receipt = co_await callbacks.exit(check);
-    KJ_REQUIRE(receipt.check == check && current(check), "unrelated writer exit");
-    if (receipt.unsent) {
-      KJ_REQUIRE(check->disconnectedAfterGrant && *receipt.unsent == check->offer.attempt,
-          "unrelated unsent WAL grant");
-      unsent = true;
-    }
-  }
-
-  kj::Promise<Result> inspect(WriteCheck check) override {
-    if (unsent) return Result{check, Outcome::EXCLUDED};
-    KJ_REQUIRE(bool(callbacks.inspect), "missing exclusive WAL inspection");
-    return callbacks.inspect(std::move(check));
-  }
-
-  bool current(const WriteCheck& check) const override { return callbacks.current(check); }
-
-private:
-  WriterRestart callbacks;
-  bool unsent = false;
-};
 }  // namespace
-
-kj::Promise<WriterRecovery::Outcome> reconcileWriterAdmission(
-    OwnerWrites& writes, WriteCheck check, WriterRestart restart) {
-  InterruptedAdmission recovery(std::move(restart));
-  co_return co_await writes.reconcile(std::move(check), recovery);
-}
-
-WriteCheck OwnerWrites::interrupted() {
-  if (entries.empty() || entries.back().state != State::UNCERTAIN) return {};
-  // Never allocate in settle(). The pending Change pins the position
-  // until we decide the outcome, even after losing the writer channel.
-  if (!check) {
-    auto& base = history.current();
-    check = std::make_shared<const InterruptedWrite>(
-        InterruptedWrite{entries.back().offer, base.term, base.through, disconnectedAfterGrant});
-  }
-  return check;
-}
-
-kj::Promise<WriterRecovery::Outcome> OwnerWrites::reconcile(WriteCheck original, WriterRecovery& recovery) {
-  KJ_REQUIRE(bool(original) && original == interrupted() && !recovering, "foreign or repeated WAL recovery");
-  recovering = true;
-  KJ_DEFER(recovering = false);
-  co_await recovery.excludeWriter(original);
-  auto proof = co_await recovery.inspect(original);
-  auto& base = history.current();
-  KJ_REQUIRE(proof.check == original && interrupted() == original && base.term == original->term &&
-      base.database == original->offer.database && base.through == original->before &&
-      recovery.current(original),
-      "unrelated WAL recovery proof");
-  using Outcome = WriterRecovery::Outcome;
-  if (proof.outcome == Outcome::UNKNOWN) co_return Outcome::UNKNOWN;
-  KJ_REQUIRE(proof.outcome == Outcome::EXCLUDED || proof.outcome == Outcome::ADOPTED);
-  finish(proof.outcome == Outcome::ADOPTED);
-  check.reset();
-  co_return proof.outcome;
-}
 
 admission::Answer WriterAdmission::propose(KernelWrite offer, bool current) {
   using namespace admission;
@@ -132,9 +67,7 @@ admission::Answer WriterAdmission::answer(admission::Action action, WriteAttempt
 
 void WriterAdmission::disconnect() noexcept {
   using admission::Action;
-  if (waiting && writes.settle(*waiting, exposed ? Action::RECOVERY_REQUIRED : Action::ROLLED_BACK)) {
-    writes.disconnectedAfterGrant = exposed;
-  }
+  if (waiting) writes.settle(*waiting, exposed ? Action::RECOVERY_REQUIRED : Action::ROLLED_BACK);
   waiting.reset();
 }
 
