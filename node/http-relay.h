@@ -262,8 +262,8 @@ inline kj::Promise<void> relayHttp(kj::TaskSet& background, kj::Own<kj::HttpServ
     auto upgrade = ref.takeUpgrade();
     if (upgrade.owner) {
       if (!ref.backendSettled()) {
-        // The current native protocol still reports the terminal outcome on
-        // the worker call. Release its inputs as soon as that outcome arrives.
+        // A supporting worker completes this call after ownership transfer.
+        // Legacy workers report the terminal result on the original call.
         // If the socket ends first, cancel the unfinished call as before.
         auto watch = HttpRelayExchange::waitForWorker(kj::mv(exchange))
             .then([]() -> kj::Promise<void> { return kj::NEVER_DONE; });
