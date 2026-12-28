@@ -3762,6 +3762,23 @@ void firstTrialDuringRefresh(kj::WaitScope& wait, TrialRace race) {
   } else {
     check(std::holds_alternative<ReceivedWorker>(result) && !failure.kind,
         "original trial did not resume after the same-revision refresh");
+
+    // A later periodic check inherits the revision floor from the notice.
+    // The floor alone does not identify what the new check will find.
+    n.store.errors.erase(key(code.key));
+    auto periodic = kj::newPromiseAndFulfiller<void>();
+    n.store.gate = &periodic.promise;
+    n.live.poll(8, false, true).wait(wait);
+    auto checking = n.live.drain();
+    check(!checking.poll(wait) && !n.store.gate && !n.live.deployment().trialReady("fresh", 1),
+        "periodic check did not start");
+    auto before = n.store.reads.at(key(code.key));
+    auto next = attempt();
+    check(next.poll(wait) && std::holds_alternative<Refusal>(next.wait(wait)) &&
+        n.store.reads.at(key(code.key)) == before, "trial mistook a routine check for a revision notice");
+    periodic.fulfiller->fulfill();
+    checking.wait(wait);
+    check(n.live.deployment().trialReady("fresh", 1), "trial disturbed the periodic check");
   }
 }
 

@@ -337,7 +337,9 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
       // catalog lets that read end (TenantCatalog), so it keeps its ticket.
       if (complete->recheckLoaded && !(complete->routine && entry.ticket)) {
         if (!entry.firstGap && !complete->routine) entry.firstGap = batch + 1;
-        refresh.emplace(id, entry.required);
+        // Keep the old floor in entry.required. Only a notice naming this
+        // tenant supplies a revision for the trial to wait for.
+        refresh.emplace(id, 0);
         if (!ready) {
           // No recovery tickets can be returned yet. Fence old replies at
           // detection, even when the external cache needs a retry.
