@@ -1614,11 +1614,12 @@ An object closes with its facets. The next request opens the object's own file, 
 used. If one of these databases must be read from the bucket again, the whole object is. The owner reads the names of the
 facets from the bucket once in its term and keeps them.
 
-Local database files can persist across a process restart and after a change of owner.
-Nodes do not evict them by idle time or size ([#952](https://github.com/coworkerd/coworkerd/issues/952)).
-A node does not use a retained file after a restart ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
-After an unclean machine restart, the node drops its local database files.
-Local files are outside the bucket format.
+The name of a local database file holds the term in which the shard was taken. After a restart, or when a node registers
+again, it takes every shard anew, so it can use none of the files that are there
+([#359](https://github.com/coworkerd/coworkerd/issues/359)). It drops them all at that point, and those of a namespace when
+the namespace is deleted. It renames the directories at once and removes the files beside its work. The files of a shard
+that another node took over meanwhile stay until then. Nodes do not evict files by idle time or size
+([#952](https://github.com/coworkerd/coworkerd/issues/952)). Local files are outside the bucket format.
 
 A sole holder may discard a flushed suffix only under the proof and fencing rules
 of section 4.1. Neither the image nor the next commit number may bring it back in its old term.
