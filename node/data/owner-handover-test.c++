@@ -865,9 +865,14 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
     KJ_REQUIRE(reads == 2);
     different = false;
     KJ_REQUIRE(!large);
-    // A lost trim reply must retry exactly this file. With a complete
-    // small-log chain the old merge is never read. With a gap it is.
+    // A lost trim reply must retry exactly this file. With a gap the old
+    // merge is read too.
+    // Under the merge, that file and the old merge have been removed since.
     auto& inputs = cover->kind == File::SNAPSHOT ? missing : listing;
+    if (cover->kind != File::SNAPSHOT) std::erase_if(inputs, [&](auto& item) {
+      return item.key == key(FileKey{db, {File::SMALL_LOG, 1, 18, term}}) ||
+          item.key == key(FileKey{db, {File::MERGED_LOG, 1, 54, term}});
+    });
     originals.add(db, {inputs, {}, {}}, true);
     stream.pendingTrim = OwnerCoverage{{db, {File::SMALL_LOG, 1, 18, term}}, 0};
     records.published(stream.pendingTrim->accepted, 0);
@@ -882,7 +887,7 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
   }
   settle();
   bool fallback = cover && cover->kind == File::SNAPSHOT;
-  KJ_REQUIRE(large == unsigned(fallback) && reads == (fallback ? 2 : cover ? 3 : 0));
+  KJ_REQUIRE(large == unsigned(fallback) && reads == (cover ? 2 : 0));
   for (int n = 1; n <= 54; ++n) KJ_REQUIRE(image.at(n) == n);
   auto saved = journal.read();
   KJ_REQUIRE(image.at(55) == (cover ? 'z' : 0) && saved.exposed == 55 && saved.published == 54 &&
@@ -907,7 +912,7 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
   KJ_REQUIRE(reads == 1 && later.trimmed == 55 && laterBudget->reserve(db, current, 100));
 }
 
-enum class Upgrade { MERGE, SNAPSHOT, NO_CUT, CONFLICT, NO_LINE, LATE_CUT };
+enum class Upgrade { MERGE, SNAPSHOT, NO_CUT, CONFLICT, NO_LINE, LATE_CUT, FRONT };
 
 void upgrade(kj::WaitScope& wait, Upgrade which) {
   auto temp = (std::filesystem::temp_directory_path() / "owner-upgrade-XXXXXX").string();
@@ -940,8 +945,9 @@ void upgrade(kj::WaitScope& wait, Upgrade which) {
   // Term 7 retained 2 and 3. A 0.7.2 owner pruned their original
   // publications under the new image. Only the replay is available.
   bool snapshot = which == Upgrade::SNAPSHOT || which == Upgrade::NO_CUT || which == Upgrade::CONFLICT;
+  // FRONT: the merge took only record 2. The original of 3 is still there.
   uint64_t end = which == Upgrade::LATE_CUT ? 2 : 3;
-  File cover{snapshot ? File::SNAPSHOT : File::MERGED_LOG, 1, end, serving};
+  File cover{snapshot ? File::SNAPSHOT : File::MERGED_LOG, 1, which == Upgrade::FRONT ? 2 : end, serving};
   File head{File::CUT, end + 1, end + 1, 9, term};
   std::vector<File> files{cover};
   if (which == Upgrade::MERGE) {
@@ -955,10 +961,10 @@ void upgrade(kj::WaitScope& wait, Upgrade which) {
     files.push_back(cut.file);
     if (which != Upgrade::NO_LINE) files.push_back(head);
   }
-  if (which == Upgrade::CONFLICT) files.push_back({File::SMALL_LOG, 3, 3, term});
+  if (which == Upgrade::CONFLICT || which == Upgrade::FRONT) files.push_back({File::SMALL_LOG, 3, 3, term});
   std::vector<ReplayedFile> replay;
   auto history = selected(files, replay);
-  KJ_REQUIRE(replay.size() == 1 && replay.front().first == cover);
+  KJ_REQUIRE(replay.size() == (which == Upgrade::FRONT ? 2 : 1) && replay.front().first == cover);
   ShardOpenings holder{{db.object.namespaceId, 0}, 1, head.term};
   holder.answered({db, head}, head.term);
   RetainedListing originals;
@@ -991,6 +997,12 @@ void upgrade(kj::WaitScope& wait, Upgrade which) {
         journal.read() == stream.evidence && records.read(2) && records.read(3) &&
         !budget->reserve(db, head.term, 1) && !std::filesystem::exists(archive));
     return;
+  }
+  if (which == Upgrade::FRONT) {
+    replay.back().second.checksum ^= 1;
+    KJ_REQUIRE(kj::runCatchingExceptions(settle) != kj::none && journal.read() == stream.evidence &&
+        !std::filesystem::exists(archive));
+    replay.back().second.checksum ^= 1;
   }
   auto name = [](unsigned n) { return ownerStem(db, term) + "-" + std::to_string(n) + ".commit"; };
   auto day = SettlementLinks::today();
@@ -1086,6 +1098,8 @@ void laterLogs() {
   }
   // Two later logs, one after the other.
   KJ_REQUIRE(verify({first.file, {File::MERGED_LOG, 2, 2, serving}, {File::MERGED_LOG, 3, 4, serving}}, 1, 3).settled == 3);
+  // The first merge ended before the line. The rest is there as it was.
+  KJ_REQUIRE(verify({first.file, {File::MERGED_LOG, 2, 2, serving}, third, later}, 1, 3).settled == 3);
   // The originals are there. They were not credited, so something is wrong.
   refused({first.file, second, third, later}, 1, 3);
   // The later log leaves a hole that only a file of this term fills.
@@ -1443,7 +1457,7 @@ int main(int argc, char** argv) {
     partnerPrefix(io.waitScope, File{File::SNAPSHOT, 1, 55, Term{9}});
     partnerPrefix(io.waitScope, {}, true);
     for (auto which: {Upgrade::MERGE, Upgrade::SNAPSHOT, Upgrade::NO_CUT, Upgrade::CONFLICT,
-             Upgrade::NO_LINE, Upgrade::LATE_CUT}) upgrade(io.waitScope, which);
+             Upgrade::NO_LINE, Upgrade::LATE_CUT, Upgrade::FRONT}) upgrade(io.waitScope, which);
     firstHigherLine();
     snapshotLine();
     laterLogs();
