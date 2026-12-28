@@ -94,8 +94,11 @@ bool DepartureAuthority::recorded(const TermRecord& term) const {
 }
 
 kj::Promise<bool> DepartureAuthority::known() const {
-  const bool known = inform ? co_await inform() : informed();
-  co_return known && live();
+  // A change notice that cannot be read says nothing about the standing of
+  // this node. namespaceActive() reads the namespace itself then.
+  if (!inform) co_return informed() && live();
+  co_await inform();
+  co_return live();
 }
 
 kj::Promise<bool> DepartureAuthority::retired(bool ask) const {

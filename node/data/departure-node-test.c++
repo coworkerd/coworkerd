@@ -159,9 +159,13 @@ struct Fixture {
   Directory directory;
   RetirementView view;
   unsigned stops = 0;
+  // A change notice cannot be read. Everything else about the node is known.
+  explicit Fixture(bool noticeMissing = false): noticeMissing(noticeMissing) {}
+  const bool noticeMissing;
   bool informed = false;  // the node's own rounds are fresh
   DepartureAuthority authority{directory, *retirement, registration, view, [] { return true; }, [this] { ++stops; },
-      [this] { return informed; }};
+      [this] { return informed; }, noticeMissing
+          ? std::function<kj::Promise<bool>()>([] { return kj::Promise<bool>(false); }) : nullptr};
   bool ownersStopped = false, partnerClosed = false, partnerSettled = false, inventoryTaken = false;
   bool partnerDrained = false, confirmedStopped = false;
   unsigned discarded = 0;
@@ -689,10 +693,10 @@ void maintenance() {
 
 // One read of the journals has shown that the open term owes nothing.
 void settledTerm() {
-  enum Case { KNOWN, UNKNOWN, DOUBT, MARKED, FOR_GOOD };
-  for (auto test: {KNOWN, UNKNOWN, DOUBT, MARKED, FOR_GOOD}) {
-    Fixture f;
-    f.informed = test != UNKNOWN;
+  enum Case { KNOWN, UNKNOWN, DOUBT, MARKED, FOR_GOOD, NO_NOTICE };
+  for (auto test: {KNOWN, UNKNOWN, DOUBT, MARKED, FOR_GOOD, NO_NOTICE}) {
+    Fixture f(test == NO_NOTICE);
+    f.informed = test != UNKNOWN && test != NO_NOTICE;
     auto disk = f.scratch.load();
     VoluntaryDepartureController local(self.nodeId, *disk);
     f.wait(local.recover());
@@ -726,7 +730,7 @@ void settledTerm() {
     KJ_REQUIRE(released == (test == MARKED ? 0 : 1) && f.bucket.files.at(releaseKey) ==
         encodeEnd({shard, open.number, self, EndMark::RELEASED}, FORMAT) && f.bucket.files.contains(logKey), int(test));
     const auto requests = f.bucket.requests;
-    if (test == KNOWN) {
+    if (test == KNOWN || test == NO_NOTICE) {
       KJ_REQUIRE(requests == 1 && !proofs, "more than its mark", requests, proofs);
     } else if (test == FOR_GOOD) {
       KJ_REQUIRE(!proofs && f.bucket.files.contains(retirementKey), "a departure for good read the journals again", proofs);

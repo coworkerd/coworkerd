@@ -3589,6 +3589,7 @@ void nodePortTest(std::string_view mode) {
     roundsClock += renewalTakesMs;
     co_await marker();
     rounds.applied(checked);
+    if (!noticesReadable) rounds.missedChange();
     KJ_REQUIRE(noticesReadable, "unreadable change notice");
     rounds.applied(polled);
   };
@@ -4491,12 +4492,17 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(first.active(scope).wait(wait) && renewed() == 1 && !registrations, registrations);
   }
   renewalTakesMs = 0;
-  // A notice that cannot be read stops nobody. The namespace itself is read then.
+  // A notice that cannot be read stops nobody. The namespace itself is read
+  // then, and nobody waits for a renewal that would end at the same notice.
   roundsClock += 15001;
   noticesReadable = false;
   KJ_REQUIRE(grant->terms({}).active(scope).wait(wait) && renewed() == 1 && registrations, "nobody read the namespace");
+  registrations = 0;
+  KJ_REQUIRE(grant->terms({}).active(scope).wait(wait) && registrations, "nobody read the namespace");
+  KJ_REQUIRE(renewed() == 0, "waited for a renewal without the notice");
   noticesReadable = true;
   registrations = 0;
+  rounds.renew().wait(wait);  // The node's own next poll.
   KJ_REQUIRE(grant->terms({}).active(scope).wait(wait) && renewed() == 1 && !registrations, registrations);
   KJ_REQUIRE(grant->terms({}).active(scope).wait(wait) && renewed() == 0, "fresh rounds were renewed");
   namespaces.probe.beforeRegistration = {};
