@@ -24,6 +24,7 @@ public:
       if (pending) ambiguous = true;
       pending = alarm = setter;
       setAt = position;
+      cleared = false;
       dirty = true;
     }
   }
@@ -39,26 +40,27 @@ public:
     } else if (pending || through <= setAt) {
       ambiguous = true;
     } else {
-      alarm = due;
+      cleared = true;
     }
+    if (ambiguous) cleared = false;
     dirty = true;
   }
 
   std::optional<AlarmState> candidate(uint64_t uploaded) const {
-    if (!dirty || lost || through != uploaded) return {};
+    if (!dirty || lost) return {};
     // A setter itself, or the opening read, proves the time at its position,
-    // whatever is reported about the ones before it.
-    if (through == setAt) return AlarmState{through, alarm};
-    // A clear may still be in flight after a setter, and says nothing about
-    // which one it followed.
-    if (ambiguous || pending || alarm) return {};
-    return AlarmState{through, alarm};
+    // whatever was written or reported since.
+    if (!cleared) return uploaded < setAt ? std::nullopt : std::optional(AlarmState{setAt, alarm});
+    // The position of a clear is not known. It is no later than this one.
+    if (through != uploaded) return {};
+    return AlarmState{through, {}};
   }
   void reconciled() { dirty = false; }
 
 private:
   uint64_t through = 0, setAt = 0;
-  bool observed = false, dirty = false, ambiguous = false, lost = false;
+  // cleared: since setAt, by a report that cannot be about an earlier setter.
+  bool observed = false, dirty = false, cleared = false, ambiguous = false, lost = false;
   std::optional<uint64_t> alarm, pending;
 };
 

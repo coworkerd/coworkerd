@@ -539,8 +539,11 @@ struct WriterHost::Writer final: OwnerIO {
     }
     auto current = [&] {
       auto state = alarm->candidate(uploaded);
-      return state && state->dueUnixMs == observed->dueUnixMs && accepting() && stream->accepting() &&
-          stream->sizes().current().through == uploaded && !stream->sizes().writesPending();
+      // The time that was set at a commit stays true for that commit while the
+      // object goes on. That there is no alarm holds only until the next write.
+      return state && state->commit == observed->commit && state->dueUnixMs == observed->dueUnixMs &&
+          accepting() && stream->accepting() && (observed->dueUnixMs ||
+          (stream->sizes().current().through == uploaded && !stream->sizes().writesPending()));
     };
     if (!current()) co_return;
     HintAuthority authority(first.winner, first.revocations, current, {});

@@ -226,7 +226,7 @@ public:
   }
   kj::Promise<void> reconcileAlarms() {
     if (!db.number && hooks.reconcile && !saving && pending.empty() && ready() &&
-        publication().confirmed == through) return hooks.reconcile(through);
+        publication().confirmed >= through) return hooks.reconcile(through);
     return kj::READY_NOW;
   }
   bool cleanupEnabled() const { return bool(hooks.abandoned); }

@@ -1022,6 +1022,16 @@ void testOwnHints(kj::WaitScope& wait) {
   KJ_REQUIRE(old.left().empty() && store.totalCreateCalls == 100 && store.totalRemoveCalls == 100 &&
       !store.objectListCalls && !store.shardListCalls, store.totalCreateCalls, store.totalRemoveCalls);
 
+  // An object that sets its alarm and goes on writing, without a pause, keeps
+  // one hint as well.
+  for (uint64_t n = 2602; n <= 2700; n += 2) {
+    old.set(n, n);
+    old.alarm.committed(n + 1, {});
+    old.reconcile(n + 1);
+    old.drain();
+    KJ_REQUIRE(old.left() == (std::vector<AlarmHint>{{SHARD_A, OBJ_1, 2, n, n}}), n);
+  }
+
   // An object without an alarm costs nothing at all.
   FakeHintStore none;
   OwnHints idle{none, source, 2, wait};
@@ -1057,14 +1067,16 @@ void testConfirmedAlarm(kj::WaitScope& wait) {
   alarm.reported(7000);
   KJ_REQUIRE(alarm.candidate(4)->dueUnixMs == 7000);
   alarm.committed(5, {});
-  // An unrelated transaction with no setter does not clear an alarm.
-  KJ_REQUIRE(!alarm.candidate(4) && !alarm.candidate(5));
+  // An unrelated transaction with no setter does not clear an alarm. What was
+  // true at the setter's commit stays true for it while others follow.
+  for (uint64_t at: {4, 5}) KJ_REQUIRE(alarm.candidate(at)->commit == 4 && alarm.candidate(at)->dueUnixMs == 7000);
   // A setter speaks for its own position. No report is needed for it.
   alarm.committed(6, 8000);
   KJ_REQUIRE(!alarm.candidate(5) && alarm.candidate(6)->dueUnixMs == 8000);
   alarm.reported(8000);
   KJ_REQUIRE(!alarm.candidate(5) && alarm.candidate(6)->dueUnixMs == 8000);
   alarm.committed(7, {});
+  KJ_REQUIRE(alarm.candidate(7)->commit == 6 && alarm.candidate(7)->dueUnixMs == 8000);
   alarm.reported({});
   KJ_REQUIRE(!alarm.candidate(6) && !alarm.candidate(7)->dueUnixMs);
 
@@ -1107,7 +1119,7 @@ void testConfirmedAlarm(kj::WaitScope& wait) {
   KJ_REQUIRE(alarm.candidate(8)->dueUnixMs == 9000);
   alarm.committed(9, {});
   alarm.reported({});
-  KJ_REQUIRE(!alarm.candidate(8) && !alarm.candidate(9));
+  KJ_REQUIRE(alarm.candidate(9)->commit == 8 && alarm.candidate(9)->dueUnixMs == 9000);
   alarm.attach(8);
   alarm.reported(0);
   KJ_REQUIRE(alarm.candidate(8)->dueUnixMs == 0);
@@ -1119,7 +1131,7 @@ void testConfirmedAlarm(kj::WaitScope& wait) {
   alarm.committed(11, {});
   alarm.reported({});
   alarm.reported(2000);
-  KJ_REQUIRE(!alarm.candidate(10) && !alarm.candidate(11));
+  KJ_REQUIRE(alarm.candidate(11)->commit == 10 && alarm.candidate(11)->dueUnixMs == 2000);
   alarm.committed(12, 3000);
   KJ_REQUIRE(alarm.candidate(12)->dueUnixMs == 3000);
 }
