@@ -858,13 +858,11 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
       return item.key == key(FileKey{db, {File::MERGED_LOG, 1, 54, term}});
     });
     originals.add(db, {gap, {}, {}}, true);
-    // Only a higher snapshot can cover the hole. A different original
+    // The later term's file covers the hole. A different original
     // beyond it must still stop settlement before the first trim.
-    different = cover->kind == File::SNAPSHOT;
+    different = true;
     refuse();
-    if (different) {
-      KJ_REQUIRE(reads == 2);
-    }
+    KJ_REQUIRE(reads == 2);
     different = false;
     KJ_REQUIRE(!large);
     // A lost trim reply must retry exactly this file. With a complete
@@ -987,7 +985,7 @@ void upgrade(kj::WaitScope& wait, Upgrade which) {
     }, [] { return true; }, &originals).wait(wait);
   };
   auto archive = std::filesystem::path(temp) / OwnerFiles::SUPERSEDED;
-  if (which == Upgrade::NO_LINE || which == Upgrade::LATE_CUT || which == Upgrade::CONFLICT) {
+  if (which == Upgrade::NO_LINE || which == Upgrade::CONFLICT) {
     auto error = kj::runCatchingExceptions(settle);
     KJ_REQUIRE(error != kj::none && reads == unsigned(which == Upgrade::CONFLICT) &&
         journal.read() == stream.evidence && records.read(2) && records.read(3) &&

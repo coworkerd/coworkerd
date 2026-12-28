@@ -1374,11 +1374,13 @@ image refuses settlement. A later owner may have removed originals (section 5).
 Then apply the same proofs as in 6.3. A selected higher-term cut at or before the
 first unresolved position excludes the suffix. A verified higher-term snapshot
 covers earlier positions and excludes records after its end. Selected logs of
-higher terms decide every position that they cover without a gap from the first
-unresolved one: no file of this term counts there (section 3, rule 3). With a cut at
-3, a higher-term merge through 2 or beyond settles a missing original at 2. A merge
-of the same term does not. 0.7.13 refused the database in that case, on the node that
-still had the record, until another node owned the shard. Reject a line that
+higher terms settle every position that they cover without a gap from the first
+unresolved one. No file of this term counts there (section 3, rule 3). A higher term
+exists only after `finish`, so every confirmed record is in its history (6.3), and a
+number before the first higher-term cut has only one content (4.3). With a cut at 3, a
+higher-term merge through 2 or beyond settles a missing original at 2. A merge of the
+same term does not. 0.7.3 to 0.7.13 refuse the database in that case, on the node
+that still has the record, whenever it owns the shard. Reject a line that
 contradicts a credited publication. Keep the old stream closed.
 Never serve, send, upload or count the excluded records as published.
 

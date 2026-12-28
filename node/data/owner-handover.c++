@@ -216,9 +216,10 @@ std::vector<const ListedOwnerFile*> missingInputs(
     }
     auto input = small && small->first.end > through ? small : large;
     if (!input || input->first.end <= through) {
-      // A higher snapshot can settle a missing range, but not a
+      // Files of later terms can settle a missing range, but not a
       // disagreement. Compare every eligible original beyond the hole.
-      if (plan.snapshot && plan.snapshot->term > startup.evidence.term) {
+      auto later = [&](const File& file) { return file.term > startup.evidence.term; };
+      if ((plan.snapshot && later(*plan.snapshot)) || std::ranges::any_of(plan.logs, later)) {
         needed.insert(needed.end(), next, candidates.end());
       }
       return needed;

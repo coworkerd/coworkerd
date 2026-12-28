@@ -176,10 +176,11 @@ SelectedOwnerCut SelectedOwnerCut::verify(const VerifiedHistory& history, Term s
     limit = std::min(limit, higherSnapshot->end);
   }
   // A listed and verified higher snapshot covers earlier positions and
-  // excludes later ones (§6.3). So do the selected logs of later terms: where
-  // one covers a position, no file of this term counts there (§3, rule 3), and
-  // its owner may have removed the originals (§5). A log of this term cannot
-  // do either. No line may contradict the already credited prefix.
+  // excludes later ones (§6.3). Selected logs of later terms cover positions
+  // too: no file of this term counts there (§3, rule 3), and their owner may
+  // have removed the originals (§5). Below the line the number has only one
+  // content (§4.3). A log of this term must be there as credited originals.
+  // No line may contradict the already credited prefix.
   bool snapshot = higherSnapshot && plan.snapshot && plan.snapshot->term > prefix.term;
   auto decided = prefix.published;
   for (auto& file : plan.logs) {
