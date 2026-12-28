@@ -635,20 +635,7 @@ std::string ServerCore::beginThreadedColdRoute(const VersionDefinition& version,
   if (!process) return {};
   // A scheduling hint only. Actual confirmation and admission select and
   // validate again; the hint itself consumes no process ticket.
-  std::string key;
-  if (source) {
-    key = loadKey(process->first, process->second, source->loadRevision(), "");
-  } else {
-    const auto& catalog = desiredState.state();
-    auto revision = std::pair{catalog.generation(), catalog.revision()};
-    if (threadedHintRevision != revision) {
-      threadedHintRevision = revision;
-      threadedHintLoads.clear();
-    }
-    auto [hint, inserted] = threadedHintLoads.try_emplace(version.definitionHash);
-    if (inserted) hint->second = loadRevision(version);
-    key = loadKey(process->first, process->second, hint->second, "");
-  }
+  auto key = loadKey(process->first, process->second, loadRevision(version, source), "");
   auto found = loadConfirmed.find(key);
   if (!threadedColdRoutes.contains(key) && found != loadConfirmed.end() &&
       monotonicTimeMs() - found->second <= loadCheckFreshMs()) return {};

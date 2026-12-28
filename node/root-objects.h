@@ -3,9 +3,12 @@
 #include "deployment.h"
 
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <functional>
 #include <iosfwd>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,6 +18,7 @@ namespace coworkerd {
 
 class DeploymentState;
 namespace state { struct Manifest; }
+namespace catalog { struct RuntimeClosure; class RuntimeRevision; }
 
 constexpr const char* DURABLE_ROOT_UNIQUE_KEY_PREFIX = "coworkerd-do-root-v1-";
 
@@ -46,21 +50,49 @@ struct RootDispatch {
   std::string descriptor(std::string encoded) const;
 };
 
-// Owned by one node's event loop. A new catalogue revision or generation
-// invalidates every entry, including environment and namespace changes.
-struct PlainPlanCache {
+// CONTROL only. A plan is reusable through load checks and dispatch. File
+// publications are fenced by their generation, revision and apply epoch.
+// Tenant publications are scoped
+// to the exact immutable revision, without keeping a retired tenant alive.
+class PlainPlanCache {
+public:
+  using Prepared = std::shared_ptr<const RootDispatch>;
+  Prepared prepare(const DeploymentState& catalog, const VersionDefinition& version,
+      const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib);
+  Prepared prepare(const catalog::RuntimeClosure& closure, const VersionDefinition& version,
+      uint32_t cpuLimitMs, uint32_t memoryLimitMib);
+  std::string loadRevision(const DeploymentState& catalog, const VersionDefinition& version);
+
+  PlainPlanCache() = default;
+  PlainPlanCache(const PlainPlanCache&) = delete;
+  PlainPlanCache& operator=(const PlainPlanCache&) = delete;
+private:
+  static constexpr size_t MAX_BYTES = 4u << 20;
+  static constexpr size_t MAX_ENTRIES = 16384;
   using Key = std::tuple<std::string, std::string, std::string, uint32_t, uint32_t>;
-  std::optional<uint64_t> generation;
-  std::optional<uint64_t> revision;
-  std::map<Key, std::string> plans;
+  struct Entry {
+    Prepared dispatch;
+    std::optional<std::weak_ptr<const catalog::RuntimeRevision>> tenant;
+    VersionPins services;
+    size_t bytes;
+  };
+  using Plans = std::map<Key, Entry, std::less<>>;
+  Plans plans;
+  std::deque<Plans::iterator> insertionOrder;
+  size_t bytes = 0;
+  std::optional<std::tuple<uint64_t, uint64_t, uint64_t>> publication;
+  std::map<std::string, std::string> fileRevisions;
+  void sync(const DeploymentState& catalog);
+  template <typename Catalog, typename Lookup>
+  Prepared acquire(const Catalog& view, const VersionDefinition& version, uint32_t cpuLimitMs,
+      uint32_t memoryLimitMib, const std::shared_ptr<const catalog::RuntimeRevision>& tenant, Lookup&& lookup);
 };
 
 std::string_view plainPlanFingerprint(std::string_view plan);
 std::string plainEnvironmentRevision(const DeploymentState& catalog, const VersionDefinition& version);
 
 RootDispatch preparePlainDispatch(const DeploymentState& catalog, const VersionDefinition& version,
-    const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib,
-    PlainPlanCache* cache = nullptr);
+    const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib);
 
 std::optional<RootDispatch> prepareRootDispatch(const DeploymentState& catalog,
     const VersionDefinition& version, uint32_t cpuLimitMs, uint32_t memoryLimitMib,

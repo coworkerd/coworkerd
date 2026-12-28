@@ -1262,7 +1262,8 @@ kj::String ServerCore::encodeDescriptor(
   descriptor.setProcessId(process.processId.c_str());
   descriptor.setProcessGeneration(process.generation);
   descriptor.setIngressServerId(ingressServerId.c_str());
-  WorkerLoads::describe(descriptor, version, source, source ? nullptr : &desiredState.state());
+  WorkerLoads::describe(descriptor, version, source, source ? nullptr : &desiredState.state(),
+      ordinaryLoad ? WorkerLoads::Definition::REFERENCED : WorkerLoads::Definition::INLINE);
   descriptor.setEntrypoint(entrypoint.c_str());
   if (const auto* owned = leases.find(invocationId); owned && owned->outboundPolicy) {
     KJ_REQUIRE(!trial && !loadCheck && durable == nullptr,
@@ -1298,8 +1299,6 @@ kj::String ServerCore::encodeDescriptor(
       ordinaryLoad->secrets = std::string(",\"secrets\":") + values.cStr();
       (void)descriptor.disownSecrets();
     }
-    (void)descriptor.disownCompatibilityDate();
-    (void)descriptor.disownMainModule();
   }
   // The shared dictionary holds every value a descriptor carries before the descriptor is returned (and so before
   // it can reach a runtime), for as long as the process it goes to may hold them (node/secret-dictionary.h).
@@ -1345,14 +1344,14 @@ kj::String ServerCore::encodeDescriptor(
       for (size_t i = 0; i < version.declaredClasses.size(); ++i) classes.set(i, version.declaredClasses[i].c_str());
     }
     const coworkerd::VersionPins emptyPins;
-    const auto plain = source ? source->plainDispatch(limits.cpuMs, limits.memoryMiB) :
-        coworkerd::preparePlainDispatch(desiredState.state(), version, emptyPins, limits.cpuMs, limits.memoryMiB, &plainPlanCache);
+    const auto plain = source ? source->preparedDispatch(plainPlanCache, limits.cpuMs, limits.memoryMiB) :
+        plainPlanCache.prepare(desiredState.state(), version, emptyPins, limits.cpuMs, limits.memoryMiB);
     auto encoded = encodeJson(descriptor.asReader());
     encoded.pop_back();
     if (!dispatchReceipt.empty()) encoded += ",\"dispatchReceipt\":\"" + dispatchReceipt + '"';
     encoded += '}';
-    holdSecrets(plain.plan);
-    return kj::str(plain.descriptor(std::move(encoded)).c_str());
+    holdSecrets(plain->plan);
+    return kj::str(plain->descriptor(std::move(encoded)).c_str());
   }
   if (durable) {
     auto target = descriptor.initDurableObject();
@@ -1423,35 +1422,36 @@ kj::String ServerCore::encodeDescriptor(
     if (worker && worker->valid) bindingPins = worker->closure;
   }
   const coworkerd::VersionPins emptyPins;
-  const auto plain = source ? source->plainDispatch(limits.cpuMs, limits.memoryMiB) :
-      coworkerd::preparePlainDispatch(desiredState.state(), version, bindingPins ? *bindingPins : emptyPins,
-          limits.cpuMs, limits.memoryMiB, &plainPlanCache);
+  const auto plain = source ? source->preparedDispatch(plainPlanCache, limits.cpuMs, limits.memoryMiB) :
+      plainPlanCache.prepare(desiredState.state(), version, bindingPins ? *bindingPins : emptyPins,
+          limits.cpuMs, limits.memoryMiB);
   auto encoded = encodeJson(descriptor.asReader());
   encoded.pop_back();
   if (!dispatchReceipt.empty()) encoded += ",\"dispatchReceipt\":\"" + dispatchReceipt + '"';
   encoded += '}';
-  holdSecrets(plain.plan);
+  holdSecrets(plain->plan);
   if (ordinaryLoad != nullptr) {
-    auto revision = std::string(coworkerd::plainPlanFingerprint(plain.plan));
+    const auto& revision = plain->fingerprint;
     KJ_REQUIRE(!revision.empty(), "ordinary dispatch requires a version fingerprint");
     ordinaryLoad->definition = ordinaryDefinitions.get(revision, [&] {
       capnp::MallocMessageBuilder storage;
       auto definition = storage.initRoot<rpc::InvocationDescriptor>();
       setEnvironment(definition);
       capnp::JsonCodec codec;
-      return std::string(",\"rootPlan\":") + plain.plan +
+      return std::string(",\"rootPlan\":") + plain->plan +
           ",\"compatibilityDate\":" + coworkerd::json::quote(version.compatibilityDate) +
           ",\"mainModule\":" + coworkerd::json::quote(version.mainModule) +
           ",\"compatibilityFlags\":" + codec.encode(definition.getCompatibilityFlags().asReader()).cStr() +
           ",\"variables\":" + codec.encode(definition.getVariables().asReader()).cStr();
     });
     encoded.pop_back();
-    encoded += ",\"rootSelection\":" + plain.selection;
+    encoded += ",\"rootSelection\":";
+    encoded += plain->selection;
     ordinaryLoad->prefixBytes = encoded.size();
     encoded += ",\"rootPlan\":{\"versionFingerprint\":" + coworkerd::json::quote(revision) + "}}";
     return kj::str(encoded.c_str());
   }
-  return kj::str(plain.descriptor(std::move(encoded)).c_str());
+  return kj::str(plain->descriptor(std::move(encoded)).c_str());
 }
 
 void ServerCore::expireLeases(double nowMonotonicMs) {

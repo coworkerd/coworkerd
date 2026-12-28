@@ -775,8 +775,8 @@ public:
     return evict > 0 ? std::min<double>(evict, serverConfig.idleMs) : serverConfig.idleMs;
   }
   std::string loadRevision(const VersionDefinition& version, const WorkerSource* source = nullptr) const {
-    if (source) return source->loadRevision();
-    return version.definitionHash + ":" + coworkerd::plainEnvironmentRevision(desiredState.state(), version);
+    if (source) return source->loadRevision(plainPlanCache);
+    return plainPlanCache.loadRevision(desiredState.state(), version);
   }
   static std::string loadKey(const std::string& processId, uint64_t generation, const std::string& hash, const std::string& entrypoint) {
     return processId + ":" + std::to_string(generation) + ":" + hash + "#" + (entrypoint.empty() ? "default" : entrypoint);
@@ -1343,8 +1343,6 @@ private:
   std::map<std::string, double> loadConfirmed;
   std::map<std::string, std::shared_ptr<PendingThreadedLoad>> threadedLoads;
   std::map<std::string, uint> threadedColdRoutes;
-  std::pair<uint64_t, uint64_t> threadedHintRevision{0, 0};
-  std::map<std::string, std::string> threadedHintLoads;
   // Durable Objects: each object's requests in flight here and how many calls led to them (objectHops), by its key.
   std::map<std::string, ObjectActivity> objects;
   std::set<std::string> rootNamespaces;

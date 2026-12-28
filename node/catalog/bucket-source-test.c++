@@ -4846,6 +4846,20 @@ void dispatchPlans() {
       !source.rootDispatch(7, 128, db, object, 12, 0, 0), "incorrect Durable Object dispatch");
   const std::string base = R"({"workerId":"a/site"})";
   auto wire = plain.descriptor(base);
+  PlainPlanCache cache;
+  auto reused = source.preparedDispatch(cache, 7, 128);
+  auto next = std::make_shared<RuntimeClosure>(*bound);
+  check(reused->descriptor(base) == wire && source.loadRevision(cache) == plainPlanFingerprint(plain.plan) &&
+      WorkerSource(next, selected).preparedDispatch(cache, 7, 128) == reused,
+      "separate admissions did not share an identical plan");
+  check(source.preparedDispatch(cache, 8, 128)->fingerprint != reused->fingerprint &&
+      source.preparedDispatch(cache, 7, 256)->fingerprint != reused->fingerprint &&
+      source.preparedDispatch(cache, 7, 128) == reused, "shared a plan across different resource limits");
+  next->workers.at("a/child").pin.versionId = "other-service-version";
+  auto alternate = WorkerSource(next, selected).preparedDispatch(cache, 7, 128);
+  check(alternate->plan == reused->plan && alternate->selection.contains("other-service-version") &&
+      alternate->selection != reused->selection && source.preparedDispatch(cache, 7, 128)->descriptor(base) == wire,
+      "changed service pins crossed call trees");
   capnp::MallocMessageBuilder message;
   auto descriptor = message.initRoot<json::Json>();
   capnp::JsonCodec().decodeRaw(kj::arrayPtr(wire.data(), wire.size()), descriptor);
@@ -4861,7 +4875,8 @@ void dispatchPlans() {
 
   w.secrets.at("CONFIG").value.ciphertext = "second-sealed-value";
   WorkerSource updated(bind(), selected);
-  check(source.loadRevision() != updated.loadRevision() &&
+  check(source.loadRevision() != updated.loadRevision() && updated.loadRevision(cache) != reused->fingerprint &&
+      updated.loadRevision(cache) == updated.loadRevision() &&
       plainPlanFingerprint(plain.plan) != plainPlanFingerprint(updated.plainDispatch(7, 128).plan) &&
       root->fingerprint != updated.rootDispatch(7, 128, ns, object, 12, 0, 0).value().fingerprint,
       "same-time secret change reused a running isolate");
@@ -4869,7 +4884,8 @@ void dispatchPlans() {
   WorkerSource removed(bind(), selected);
   auto remaining = removed.plainDispatch(7, 128);
   auto siblingRoot = removed.rootDispatch(7, 128, sibling, object, 12, 0, 0);
-  check(removed.loadRevision() != updated.loadRevision() && !remaining.plan.contains("\"OBJECT\"") &&
+  check(removed.preparedDispatch(cache, 7, 128)->descriptor(base) == remaining.descriptor(base) &&
+      removed.loadRevision() != updated.loadRevision() && !remaining.plan.contains("\"OBJECT\"") &&
       !remaining.selection.contains("\"OBJECT\"") && remaining.selection.contains(sibling) &&
       remaining.selection.contains(db) && siblingRoot && !siblingRoot->plan.contains("\"OBJECT\"") &&
       siblingRoot->plan.contains(sibling) && siblingRoot->plan.contains(db),
@@ -4877,12 +4893,20 @@ void dispatchPlans() {
   f.tenant.databases.at("orders").status = "restoring";
   WorkerSource closing(bind(), selected);
   auto stale = closing.plainDispatch(7, 128);
-  check(closing.namespaceId("Owner").empty() && !closing.rootDispatch(7, 128, ns, object, 12, 0, 0) &&
+  check(closing.preparedDispatch(cache, 7, 128)->descriptor(base) == stale.descriptor(base) &&
+      closing.namespaceId("Owner").empty() && !closing.rootDispatch(7, 128, ns, object, 12, 0, 0) &&
       !stale.plan.contains("\"DB\"") && !stale.selection.contains("\"DB\"") &&
       !stale.selection.contains(db) && !stale.selection.contains(ns), "inactive namespace still bound");
-  check(source.plainDispatch(7, 128).descriptor(base) == wire &&
+  check(source.preparedDispatch(cache, 7, 128)->descriptor(base) == wire && reused->descriptor(base) == wire &&
       source.rootDispatch(7, 128, ns, object, 12, 44, 3)->plan == root->plan,
       "an admitted request switched revisions");
+  std::weak_ptr<const RuntimeRevision> retired;
+  {
+    auto temporary = bind();
+    retired = temporary->revision;
+    WorkerSource(temporary, selected).preparedDispatch(cache, 7, 128);
+  }
+  check(retired.expired(), "a cached dispatch retained a tenant revision");
   auto refuse = [](auto action) {
     try { action(); } catch (const kj::Exception&) { return; }
     throw std::runtime_error("incomplete dispatch accepted");
@@ -4893,6 +4917,10 @@ void dispatchPlans() {
     capnp::MallocMessageBuilder message;
     auto wire = message.initRoot<v1::rpc::InvocationDescriptor>();
     WorkerLoads::describe(wire, version, input, file);
+    check(wire.hasCompatibilityDate() && wire.hasMainModule(), "inline definition missing");
+    wire = message.initRoot<v1::rpc::InvocationDescriptor>();
+    WorkerLoads::describe(wire, version, input, file, WorkerLoads::Definition::REFERENCED);
+    check(!wire.hasCompatibilityDate() && !wire.hasMainModule(), "referenced definition sent inline");
     auto secrets = wire.getSecrets();
     check(secrets.size() == 1 && secrets[0].getName() == "CONFIG" && secrets[0].getValue() == expected.c_str() &&
         wire.getContentHash() == hash.c_str(), "descriptor crossed deployment views");
@@ -4905,26 +4933,39 @@ void dispatchPlans() {
   files.apply({{deploymentSecretKey(version.workerId, "CONFIG"), secretRecordJson("file", 19)}}, false, 1);
   // The old file catalog still invalidates a cached plan on either
   // counter. Neither counter is part of the dispatch selection.
-  PlainPlanCache cache;
-  auto legacy = [&] { return preparePlainDispatch(files, version, {}, 7, 128, &cache); };
+  auto legacy = [&] { return cache.prepare(files, version, {}, 7, 128); };
   auto original = legacy();
-  check(cache.plans.size() == 1 && !original.selection.contains("catalogGeneration"), "legacy selection");
-  for (auto counter: {&cache.generation, &cache.revision}) {
-    cache.plans.begin()->second = "stale";
-    check(legacy().plan == "stale", "legacy cache missed a matching catalog");
-    counter->reset();
-    check(legacy().plan == original.plan && cache.generation == files.generation() &&
-        cache.revision == files.revision(), "legacy cache retained stale plan");
-  }
+  constexpr std::string_view marker = ",\"versionFingerprint\":";
+  const auto prefix = original->plan.substr(0, original->plan.rfind(marker) + marker.size());
+  auto firstRevision = cache.loadRevision(files, version);
+  check(legacy() == original && !original->selection.contains("catalogGeneration") &&
+      original->fingerprint == version.definitionHash + ":" + sha256Hex(prefix + plainEnvironmentRevision(files, version)) &&
+      original->fingerprint == plainPlanFingerprint(original->plan), "legacy selection or loader identity changed");
+  files.apply({{"generation", R"("1")"}}, false, 1);
+  auto generation = legacy();
+  check(generation != original && generation == legacy() && generation->plan == original->plan,
+      "legacy cache ignored generation");
+  VersionPins pins{{"a/child", bound->workers.at("a/child").pin}};
+  auto pinned = cache.prepare(files, version, pins, 7, 128);
+  check(pinned->selection.contains("a/child") && !legacy()->selection.contains("a/child"),
+      "legacy trial and admitted selection shared pins");
   describe(version, nullptr, &files, "file", selected.contentHash);
+  files.apply({{deploymentSecretKey(version.workerId, "CONFIG"), secretRecordJson("replacement-file", 20)}}, false, 2);
+  check(legacy()->fingerprint != original->fingerprint && cache.loadRevision(files, version) != firstRevision &&
+      cache.loadRevision(files, version) == version.definitionHash + ":" + plainEnvironmentRevision(files, version),
+      "legacy cache retained stale secret revision");
+  auto beforeApply = legacy();
+  files.apply({{deploymentSecretKey(version.workerId, "CONFIG"), secretRecordJson("again", 21)}}, false, 2);
+  check(legacy()->fingerprint != beforeApply->fingerprint, "same-counter update retained a file plan");
   describe(version, &source, nullptr, "original", source.loaderPin().contentHash);
   describe(updated.version(), &updated, nullptr, "replacement", source.loaderPin().contentHash);
   auto bad = std::make_shared<RuntimeClosure>(*bound);
+  source.preparedDispatch(cache, 7, 128);
   bad->workers.erase("a/child");
-  refuse([&] { WorkerSource(bad, selected).plainDispatch(7, 128); });
+  refuse([&] { WorkerSource(bad, selected).preparedDispatch(cache, 7, 128); });
   bad->workers = bound->workers;
   bad->workers.at("a/child").pin = selected;
-  refuse([&] { WorkerSource(bad, selected).plainDispatch(7, 128); });
+  refuse([&] { WorkerSource(bad, selected).preparedDispatch(cache, 7, 128); });
   auto detached = f.tenant;
   auto trial = preparePlainDispatch(detached, source.version(), {}, 7, 128);
   check(!trial.selection.contains("a/child") && trial.selection.contains(selected.contentHash), "trial pins");

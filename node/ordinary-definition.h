@@ -43,7 +43,7 @@ public:
   static constexpr size_t MAX_ENTRIES = 2048;
 
   template <typename Build>
-  std::shared_ptr<const std::string> get(std::string revision, Build&& build) {
+  std::shared_ptr<const std::string> get(const std::string& revision, Build&& build) {
     if (auto at = entries.find(revision); at != entries.end()) return at->second;
     auto value = std::make_shared<const std::string>(build());
     const auto amount = value->capacity() + 1;
@@ -54,7 +54,7 @@ public:
       order.pop_front();
       entries.erase(at);
     }
-    auto at = entries.emplace(std::move(revision), value).first;
+    auto at = entries.emplace(revision, value).first;
     try {
       order.push_back(at->first);
     } catch (...) {

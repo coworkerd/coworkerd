@@ -16,14 +16,17 @@ public:
 
   // Only the executing node supplies secrets. Select a single view for
   // the entire descriptor and never look up a missing value in another one.
+  enum class Definition { INLINE, REFERENCED };
   static void describe(v1::rpc::InvocationDescriptor::Builder descriptor, const VersionDefinition& version,
-      const WorkerSource* source, const DeploymentState* files) {
+      const WorkerSource* source, const DeploymentState* files, Definition definition = Definition::INLINE) {
     KJ_REQUIRE((source != nullptr) != (files != nullptr), "ambiguous Worker source");
     KJ_REQUIRE(!source || &source->version() == &version, "Worker descriptor changed after admission");
     descriptor.setWorkerId(version.workerId.c_str());
     descriptor.setVersionId(version.versionId.c_str());
-    descriptor.setCompatibilityDate(version.compatibilityDate.c_str());
-    descriptor.setMainModule(version.mainModule.c_str());
+    if (definition == Definition::INLINE) {
+      descriptor.setCompatibilityDate(version.compatibilityDate.c_str());
+      descriptor.setMainModule(version.mainModule.c_str());
+    }
     descriptor.setContentHash((source ? source->loaderPin().contentHash : version.contentHash).c_str());
     descriptor.setDefinitionHash(version.definitionHash.c_str());
     descriptor.setFormat(version.format.c_str());
