@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.13 (2026-12-28)
+
+Upgrade from 0.7.4 to 0.7.12, one node at a time. The format of the bucket does not change. You can go back to 0.7.12. See the
+[0.7.13 release notes](docs/releases/0.7.13.md).
+
+- The owner of a database removes the files that a merge or a snapshot has replaced, also those that 0.7.3 to 0.7.12 have left.
+  D1 databases keep seven days of history. [#1180](https://github.com/coworkerd/coworkerd/pull/1180)
+- Entries in the bucket that lead to an alarm or to a former owner go when they are no longer needed.
+  [#1178](https://github.com/coworkerd/coworkerd/pull/1178), [#1179](https://github.com/coworkerd/coworkerd/pull/1179)
+- A stopping node does not begin again with all shards when another node has taken one of them.
+  [#1172](https://github.com/coworkerd/coworkerd/pull/1172)
+- A change notice that cannot be read no longer makes every step of a node wait.
+  [#1177](https://github.com/coworkerd/coworkerd/pull/1177)
+
 ## 0.7.12 (2026-12-28)
 
 Upgrade from 0.7.4 to 0.7.11, one node at a time. The bucket does not change. You can go back to 0.7.11. See the

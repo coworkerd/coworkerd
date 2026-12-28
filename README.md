@@ -23,7 +23,7 @@ series; Coworkerd adds what a shared, multi-tenant cluster needs around it:
 
 Accounts, billing and user interfaces are left to the platform on top. [Components and boundaries](docs/components.md) describes how the pieces fit together.
 
-## Status: 0.7.12
+## Status: 0.7.13
 
 Stateless Workers, Durable Objects and databases all use one backend, the threaded server. The package ships
 `coworkerd-threaded`, the node daemon, the control plane, the launcher and `cowctl`. The container image, for both
@@ -67,8 +67,8 @@ In 0.7.8 an object or a database that was idle opens its own local file again, w
 [0.7.8 release notes](docs/releases/0.7.8.md).
 In 0.7.9 a write no longer waits for a disk when its shard has partners. See the
 [0.7.9 release notes](docs/releases/0.7.9.md).
-In 0.7.12 a node at rest only sends its heartbeat and one listing to the object store, and writes no longer wait while a
-node of an older cluster comes back. See the [0.7.12 release notes](docs/releases/0.7.12.md).
+0.7.13 removes files from the bucket that a merge or a snapshot has replaced. Since 0.7.3 they had stayed there for good. See
+the [0.7.13 release notes](docs/releases/0.7.13.md).
 In 0.7.11 a node hands over all its objects within seconds when it stops. See the
 [0.7.11 release notes](docs/releases/0.7.11.md).
 In 0.7.10 an object or a database that ran into a fault comes back by itself, and others are not closed with it. See the
@@ -102,11 +102,11 @@ Boundaries to know about:
 ## Trying it
 
 With Docker Engine 28 or newer, Docker Compose v2 and Node.js 22.5 or newer, a cluster, a tenant and a first deployed
-Worker from the current 0.7.12 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
+Worker from the current 0.7.13 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
 
 ```bash
-tar -xzf coworkerd-0.7.12-linux-arm64.tar.gz
-cd coworkerd-0.7.12-linux-arm64 && export PATH="$PWD/bin:$PATH"
+tar -xzf coworkerd-0.7.13-linux-arm64.tar.gz
+cd coworkerd-0.7.13-linux-arm64 && export PATH="$PWD/bin:$PATH"
 (cd docker && docker compose --profile cluster up -d --wait)
 ```
 

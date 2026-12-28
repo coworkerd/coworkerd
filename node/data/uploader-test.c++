@@ -3,6 +3,7 @@
 #include "upload-pruning.h"
 #include "object-store.h"
 
+#include <set>
 #include <kj/debug.h>
 
 #include <algorithm>
@@ -425,6 +426,7 @@ struct Source final: UploadSource {
   // The node's queue. What it accepts is gone at once here.
   bool removing = true;
   size_t room = SIZE_MAX;
+  std::vector<File>* held = nullptr;  // sent, and not yet at the store
   std::function<void()> afterListing;
   bool superseded = false;  // known to the store alone, not yet to the lease
   struct Removed { uint64_t listed, removed; bool more; };
@@ -757,6 +759,10 @@ struct Store final: UploadStore {
 bool Source::remove(const FileKey& file) {
   if (!room) return false;
   if (room != SIZE_MAX) --room;
+  if (held) {
+    held->push_back(file.file);
+    return true;
+  }
   backend->mutate("delete " + fileName(file.file));
   backend->objects.erase(key(file));
   if (backend->changed) backend->changed();
@@ -2502,6 +2508,82 @@ void coveredFiles(kj::WaitScope& wait) {
     tick();
     KJ_REQUIRE(store.scan == (test == FULL_QUEUE ? 2 : 1) && source.events.size() == 5);
   }
+}
+
+void lateRemovals(kj::WaitScope& wait) {
+  // An owner sends its removals and is gone. Any part of them arrives before
+  // the next owner lists the directory, the rest one by one after that owner
+  // has replaced files and removed some itself. It opens from what it listed,
+  // and every later reader still finds the whole history.
+  constexpr Term next{3};
+  constexpr uint64_t last = 3;
+  const std::vector<File> covers{{File::MERGED_LOG, 1, 2, term}, {File::MERGED_LOG, 1, 3, term},
+      {File::MERGED_LOG, 2, 3, term}, {File::SNAPSHOT, 1, 2, term}, {File::SNAPSHOT, 1, 3, term}};
+  auto read = [](const std::set<std::string>& names, uint64_t through) {
+    auto planner = coworkerd::data::newPlanner();
+    do {
+      for (std::string_view name : names) planner->add({&name, 1});
+    } while (planner->repeat());
+    auto result = planner->finish();
+    auto plan = std::get_if<ReadPlan>(&result);
+    KJ_REQUIRE(plan && plan->through == through, "a late removal broke the history");
+    return *plan;
+  };
+  unsigned sent = 0;
+  for (unsigned present = 0; present < 1u << covers.size(); ++present) {
+    Fixture f;
+    std::set<std::string> listed;
+    std::vector<File> held;
+    f.source.held = &held;
+    f.store.pageSizeLimit = 1000;
+    for (uint64_t n = 1; n <= last; ++n) listed.insert(fileName({File::SMALL_LOG, n, n, term}));
+    for (size_t n = 0; n < covers.size(); ++n) if (present >> n & 1) listed.insert(fileName(covers[n]));
+    std::vector<coworkerd::ListedObject> listing;
+    for (const auto& file : listed) {
+      f.store.objects[databasePrefix(db) + file] = "file";
+      listing.push_back(f.store.metadata(databasePrefix(db) + file));
+    }
+    f.source.uploadedThrough = last;
+    f.uploader.firstOpen(listing, read(listed, last));
+    f.uploader.tick(4096, last, 0).wait(wait);
+    sent += held.size();
+    for (unsigned arrived = 0; arrived < 1u << held.size(); ++arrived) {
+      auto found = listed;
+      std::vector<File> late;
+      for (size_t n = 0; n < held.size(); ++n) {
+        if (arrived >> n & 1) found.erase(fileName(held[n]));
+        else late.push_back(held[n]);
+      }
+      auto plan = read(found, last);
+      for (const auto& file : late)
+        KJ_REQUIRE(plan.snapshot != file && !std::ranges::contains(plan.logs, file), "removed under an opening");
+      found.insert(fileName({File::CUT, last + 1, last + 1, next}));
+      found.insert(fileName({File::SMALL_LOG, last + 1, last + 1, next}));
+      const uint64_t from = plan.snapshot ? plan.snapshot->end + 1 : 1;
+      for (auto cover : {std::optional<File>{}, std::optional(File{File::MERGED_LOG, from, last + 1, next}),
+            std::optional(File{File::SNAPSHOT, 1, last + 1, next})}) {
+        auto bucket = found;
+        if (cover) {
+          // Everything inside its range goes. That is all it could ever remove.
+          std::erase_if(bucket, [&](const std::string& name) {
+            auto file = *parseFileName(name);
+            return file.kind != File::CUT && file.start >= cover->start &&
+                (file.kind != File::SNAPSHOT || cover->kind == File::SNAPSHOT);
+          });
+          bucket.insert(fileName(*cover));
+        }
+        for (bool reverse : {false, true}) {
+          auto names = bucket;
+          (void)read(names, last + 1);
+          for (size_t n = 0; n < late.size(); ++n) {
+            names.erase(fileName(late[reverse ? late.size() - 1 - n : n]));
+            (void)read(names, last + 1);
+          }
+        }
+      }
+    }
+  }
+  KJ_REQUIRE(sent > covers.size(), "nothing was removed", sent);
 }
 
 void selectedCover(kj::WaitScope& wait, bool otherSize) {
@@ -4277,6 +4359,7 @@ int main() {
   delayedSnapshot(io.waitScope);
   uploadPressure(io.waitScope);
   coveredFiles(io.waitScope);
+  lateRemovals(io.waitScope);
   selectedCover(io.waitScope, false);
   selectedCover(io.waitScope, true);
   directoryTies();
