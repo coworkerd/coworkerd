@@ -942,6 +942,43 @@ void freshPolicy(kj::WaitScope& wait) {
   check(takeOver(retry, replies, next, {B, C, D, E}, {}).wait(wait).status == Takeover::OPEN, "recovery after third answer");
 }
 
+// One of the members leaves and hands its shard to a. Who are the partners?
+void leavingMember(kj::WaitScope& wait) {
+  struct Row {
+    std::vector<Member> members, leaving;
+    Strings ids;
+    uint32_t confirmations;
+  };
+  for (auto& row: std::vector<Row>{
+      {{A, B}, {}, {"b"}, 1},
+      {{A, B}, {B}, {}, 0},  // Nobody else can answer.
+      {{A, B, C}, {B}, {"b", "c"}, 1},  // As without the leaving: c answers, and b returns.
+      {{A, B, C}, {B, C}, {}, 0},
+      {{A, B, C, D}, {B}, {"b", "c", "d"}, 2},
+      {{A, B, C, D}, {B, C}, {"d"}, 1},
+      {{A, B, C, D, E}, {}, {"b", "c", "d"}, 2},
+      {{A, B, C, D, E}, {B}, {"c", "d", "e"}, 2},  // Others can take its place.
+      {{A, B, C, D, E}, {D}, {"b", "c", "e"}, 2},
+      {{A, B, C, D, E}, {B, C}, {"b", "d", "e"}, 2},
+      {{A, B, C, D, E}, {A, E}, {"b", "c", "d"}, 2}}) {
+    auto fresh = freshPartners(row.members, row.leaving, "a");
+    check(fresh.ids == row.ids && fresh.confirmations == row.confirmations, "partners beside a leaving member");
+    // The new owner checks its own proposal in the same way.
+    for (bool told: {true, false}) {
+      Bucket bucket;
+      bucket.currentMembers = row.members;
+      Client client(bucket);
+      Replies partners;
+      auto next = proposal(A, row.ids);
+      next.confirmations = row.confirmations;
+      auto same = freshPartners(row.members, {}, "a");
+      auto status = takeOver(client, partners, next, row.members, {}, {}, {},
+          told ? row.leaving : std::vector<Member>{}).wait(wait).status;
+      check(status == (told || same.ids == row.ids ? Takeover::OPEN : Takeover::INELIGIBLE), "different check");
+    }
+  }
+}
+
 // A sole partner B under an explicit confirmation count of one leaves
 // membership while its link stays up, once before and once after a write
 // starts waiting. One condition alone keeps the term. With both, no
@@ -2207,6 +2244,7 @@ int main() {
     necessaryStopRetry(wait);
     membership(wait);
     freshPolicy(wait);
+    leavingMember(wait);
     droppedSolePartnerOverride(wait);
     fewerEligiblePartners(wait);
 
