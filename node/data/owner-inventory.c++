@@ -277,6 +277,57 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
 
 }  // namespace
 
+void ReplacedRecords::observe(std::string_view name) {
+  auto dot = name.rfind('.');
+  if (dot == name.npos) return;
+  auto stem = name.substr(0, dot), suffix = name.substr(dot);
+  auto hash = [](std::string_view text) { return std::hash<std::string_view>()(text); };
+  if (suffix == ".commit") {
+    if (auto at = stem.rfind('-'); at != stem.npos) records.insert(hash(stem.substr(0, at)));
+    return;
+  }
+  auto at = stem.rfind('-');
+  if ((suffix != ".recovery" && suffix != ".holder") || at == stem.npos) return;
+  auto stream = stem.substr(0, at + 1);
+  auto term = parseTermDigits(stem.substr(at + 1));
+  if (!term) return;
+  auto [it, first] = latest.try_emplace(hash(stream) ^ (suffix == ".holder"), *term);
+  if (first || it->second == *term) return;
+  auto [earlier, later] = std::minmax(it->second, *term);
+  older.push_back({std::string(stream), std::string(suffix), earlier, later});
+  it->second = later;
+}
+
+std::vector<ReplacedRecords::Older> ReplacedRecords::take() {
+  std::erase_if(older, [&](const Older& file) {
+    return file.suffix == ".recovery" &&
+        records.contains(std::hash<std::string>()(file.stream + termDigits(file.term)));
+  });
+  std::ranges::sort(older, {}, &Older::term);
+  return std::move(older);
+}
+
+bool ReplacedRecords::remove(const kj::Directory& directory, const Older& file) {
+  auto stem = [&](Term term) { return file.stream + termDigits(term); };
+  auto path = [&](Term term, std::string_view suffix) {
+    return kj::Path::parse((stem(term) + std::string(suffix)).c_str());
+  };
+  auto name = path(file.term, file.suffix);
+  if (file.later <= file.term || !directory.exists(name) || !directory.exists(path(file.later, file.suffix)))
+    return false;
+  if (file.suffix == ".holder") {
+    // One that is not used yet belongs to a proposal. R1 settles it.
+    kj::byte state = 0;
+    if (directory.openFile(name)->read(0, kj::arrayPtr(&state, 1)) != 1 || state != '1') return false;
+  } else {
+    auto saved = identify(directory, stem(file.term));
+    if (!saved.registered || saved.settled || saved.exposed > saved.published ||
+        !identify(directory, stem(file.later)).registered ||
+        directory.exists(path(file.term, ".ranges"))) return false;
+  }
+  return directory.tryRemove(name);
+}
+
 OwnerInventory::Retained::Image OwnerInventory::Retained::Image::from(const Commit& entry) {
   // The journal checks framing and the record digest. The database
   // page count is the big-endian commit marker of the last WAL frame.

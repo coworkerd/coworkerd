@@ -1475,6 +1475,13 @@ admitted a database for this term. A consumed receipt still requires a journal.
 On return in a higher epoch with no journals, only an exact receipt in state `0` can prove
 an empty roster. This file is private to the holder.
 
+The node removes a receipt in state `1` once it has one of a later term of the
+shard: the term it belongs to has ended. A receipt in state `0` goes only by the
+rules of 6.4. In the same way it removes the `.recovery` file of a database once a
+later term of the same database has one, if all records of the earlier term are
+in the bucket and none is on the disk any more. A stream with a settlement keeps
+its file. The node looks for such files at its start and once a minute.
+
 **Local owner commit records**
 
 One file in the node's private `owner-records` directory holds one SQLite
