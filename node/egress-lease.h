@@ -8,7 +8,7 @@ namespace coworkerd {
 // A durable event can retain its budget record after its deadline without
 // authorizing another policy invocation. An ordinary held socket stays active.
 inline EgressDebit debitEgressEvent(const EgressInvocation& invocation, InvocationLeaseState* lease,
-    bool attached, bool unavailable, double now) {
+    bool attached, bool unavailable, double now, const EnqueuedDebit* submitted = nullptr) {
   if (invocation.actorOwned || (lease && !lease->matchesExecution(invocation.execution)))
     return EgressDebit::unknownSource;
   if (!lease || !lease->hasActiveBudget(now) || (attached && invocation.durable && !lease->live(now)) ||
@@ -16,6 +16,11 @@ inline EgressDebit debitEgressEvent(const EgressInvocation& invocation, Invocati
     return invocation.durable && !attached ? EgressDebit::charged : EgressDebit::expired;
   }
   if (unavailable) return EgressDebit::outboundUnavailable;
+  if (submitted) {
+    const auto decision = submitted->take(lease->budget.account.get(), false);
+    if (!decision) return EgressDebit::expired;
+    return decision->result == BudgetDebit::charged ? EgressDebit::charged : EgressDebit::exhausted;
+  }
   return lease->budget.debit(false) == BudgetDebit::subrequestsExhausted
       ? EgressDebit::exhausted : EgressDebit::charged;
 }

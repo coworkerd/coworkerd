@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <memory>
 #include <optional>
 #include <cstdint>
@@ -39,13 +40,10 @@ inline std::string invocationName(const std::string& node, const std::string& ep
 
 enum class BudgetDebit { charged, subrequestsExhausted, d1Exhausted };
 
-// Each live endpoint has one account. Binding enqueue and egress may run on
-// different threads. Pack both counters in one word so a failed D1 charge
-// never consumes a subrequest, even across a concurrent message boundary.
+// Both counters must change together. A failed D1 reservation never spends
+// a subrequest, even if a message starts concurrently.
 struct ExecutionBalance {
   uint32_t subrequests, d1;
-  uint64_t packed() const { return (uint64_t(d1) << 32) | subrequests; }
-  static ExecutionBalance unpack(uint64_t value) { return {uint32_t(value), uint32_t(value >> 32)}; }
   BudgetDebit debit(bool database, bool count) {
     if (database && d1 == 0) return BudgetDebit::d1Exhausted;
     if (count && subrequests == 0) return BudgetDebit::subrequestsExhausted;
@@ -60,47 +58,91 @@ struct ExecutionDebit {
   uint32_t remaining;
 };
 
+// One account per live endpoint. Publication, reservation and cancellation
+// only touch this endpoint's counters. No callbacks, allocation or I/O under
+// this lock. Ordinary HTTP without a shared endpoint keeps its inline budget.
 class ExecutionAccount {
 public:
   ExecutionAccount(ExecutionBalance limits, ExecutionBalance initial)
-      : limits(limits.packed()), current(initial.packed()) {}
-  ExecutionBalance balance() const { return ExecutionBalance::unpack(current.load(std::memory_order_relaxed)); }
-  // Only the endpoint's trusted, ordered receive loop advances a window.
-  void onMessage() { current.store(limits, std::memory_order_relaxed); }
+      : limits(limits), current(initial) {}
+  ExecutionBalance balance() const {
+    std::lock_guard lock(mutex);
+    return window == published.load(std::memory_order_relaxed) ? current : limits;
+  }
+
+  // The accepting loop is the only publisher. It never waits on a lock
+  // held by CONTROL. No per-message allocation, and an echo-only connection
+  // never enters the counters below. Consumers linearize at their load.
+  void onMessage() {
+    published.store(published.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  }
+
   ExecutionDebit debit(bool database, bool count = true) {
-    auto before = current.load(std::memory_order_relaxed);
-    for (;;) {
-      auto next = ExecutionBalance::unpack(before);
-      auto result = next.debit(database, count);
-      if (result != BudgetDebit::charged ||
-          current.compare_exchange_weak(before, next.packed(), std::memory_order_relaxed)) {
-        return {result, next.subrequests};
-      }
+    std::lock_guard lock(mutex);
+    refresh();
+    return {current.debit(database, count), current.subrequests};
+  }
+
+private:
+  friend class EnqueuedDebit;
+  const ExecutionBalance limits;
+  std::atomic<uint64_t> published{0};
+  mutable std::mutex mutex;
+  uint64_t window = 0;
+  ExecutionBalance current;
+
+  void refresh() {
+    const auto latest = published.load(std::memory_order_relaxed);
+    if (window != latest) {
+      current = limits;
+      window = latest;
     }
   }
-private:
-  const uint64_t limits;
-  std::atomic<uint64_t> current;
+
+  ExecutionDebit reserve(bool database, uint64_t& at) {
+    std::lock_guard lock(mutex);
+    refresh();
+    at = window;
+    return {current.debit(database, true), current.subrequests};
+  }
+
+  void release(bool database, uint64_t at) {
+    std::lock_guard lock(mutex);
+    if (at != published.load(std::memory_order_relaxed)) return;
+    ++current.subrequests;
+    if (database) ++current.d1;
+  }
 };
 
-// Local to the node. A ticket cannot outlive and then match a reused slot:
-// it retains the actual account, and even a refusal is final at enqueue.
+// Reserve at submission, commit exactly once at the original admission
+// point. Dropping an unclaimed ticket releases its reservation. A late
+// refusal can never credit a later message, even if both balances match.
 class EnqueuedDebit {
 public:
   EnqueuedDebit(std::shared_ptr<ExecutionAccount> account, bool database)
-      : account(std::move(account)), database(database), decision(this->account->debit(database)) {}
+      : account(std::move(account)), database(database), decision(this->account->reserve(database, window)) {}
   EnqueuedDebit(const EnqueuedDebit&) = delete;
   EnqueuedDebit& operator=(const EnqueuedDebit&) = delete;
+  ~EnqueuedDebit() { cancel(); }
+
   std::optional<ExecutionDebit> take(const ExecutionAccount* expected, bool isDatabase) const {
-    if (account.get() != expected || database != isDatabase || taken) return {};
-    taken = true;  // CONTROL is the single consumer.
+    if (account.get() != expected || database != isDatabase || settled) return {};
+    settled = true;  // CONTROL is the single consumer.
     return decision;
   }
+
+  void cancel() const {
+    if (settled) return;
+    settled = true;
+    if (decision.result == BudgetDebit::charged) account->release(database, window);
+  }
+
 private:
   std::shared_ptr<ExecutionAccount> account;
+  uint64_t window = 0;
   bool database;
   ExecutionDebit decision;
-  mutable bool taken = false;
+  mutable bool settled = false;
 };
 
 struct InvocationBudget {

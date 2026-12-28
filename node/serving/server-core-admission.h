@@ -160,14 +160,23 @@ coworkerd::EgressCharge ServerCore::chargeEgress(const coworkerd::EgressInvocati
     return result;
   }
   const auto* current = leases.find(invocation.invocationId);
+  std::optional<coworkerd::EnqueuedDebit> submitted;
   if (current && current->held && current->matchesExecution(invocation.execution)) {
     if (auto found = socketReports.find(invocation.invocationId); found != socketReports.end()) {
       const auto& report = found->second;
+      // HTTP and CONNECT already acquired node capacity. Reserve a live
+      // ordinary call before log/progress callbacks can admit a new frame.
+      // A closed endpoint must go through the retained-budget checks below.
+      if (!invocation.durable && !context.unavailable && current->budget.account &&
+          current->generation == report.generation && report.source->publishedEnd() == nullptr &&
+          !(current->requestLease && current->requestLease->isClosed())) {
+        submitted.emplace(current->budget.account, false);
+      }
       receiveSocketMessage(invocation.invocationId, report.generation, report.source->publishedFrame(), true);
     }
   }
   const auto result = coworkerd::debitEgressEvent(invocation, leases.find(invocation.invocationId),
-      attached, context.unavailable, monotonicTimeMs());
+      attached, context.unavailable, monotonicTimeMs(), submitted ? &*submitted : nullptr);
   if (result == coworkerd::EgressDebit::expired) ++expiredLeaseRejections;
   if (result == coworkerd::EgressDebit::exhausted) ++budgetRejections;
   return result;

@@ -2714,6 +2714,9 @@ public:
   kj::Promise<void> binding(BindingContext context) override {
     KJ_REQUIRE(bindingOwner != nullptr && context.getParams().hasTransport(), "Binding preparation requires its owners");
     auto selected = mailbox->take(context.getParams().getTicket());
+    // We won the handoff. No transport-side cancellation can settle this
+    // reservation now. Release any uncommitted credit on every exit.
+    KJ_DEFER(if (selected && selected->bindingDebit) selected->bindingDebit->cancel());
     KJ_REQUIRE(selected != nullptr && selected->binding.has_value() && selected->grantReturn.has_value() && selected->grantReturn->isWaiting(),
         "Binding preparation cancelled or missing metadata");
     auto transport = context.getParams().getTransport();

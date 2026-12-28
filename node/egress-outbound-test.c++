@@ -723,6 +723,25 @@ void heldSocket() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  for (bool before: {false, true}) {
+    InvocationLeaseState lease{"tree", {1, 1}, 0, 30000, {}, "fixture"};
+    lease.executionSource = InvocationExecutionSource{"customer/api", "v2", "copy", 1};
+    const EgressInvocation event{*lease.executionSource, "socket", false, false};
+    auto account = lease.budget.share();
+    account->onMessage();
+    if (before) { KJ_REQUIRE(lease.budget.debit(false) == BudgetDebit::charged); }
+    EnqueuedDebit submitted(account, false);
+    account->onMessage();
+    InvocationLeaseState other{"tree", {1, 1}, 0, 30000, {}, "fixture"};
+    other.executionSource = lease.executionSource;
+    other.budget.share();
+    KJ_REQUIRE(debitEgressEvent(event, &other, false, false, 1, &submitted) == EgressDebit::expired);
+    KJ_REQUIRE(debitEgressEvent(event, &lease, false, true, 1, &submitted) == EgressDebit::outboundUnavailable);
+    const auto decision = before ? EgressDebit::exhausted : EgressDebit::charged;
+    KJ_REQUIRE(debitEgressEvent(event, &lease, false, false, 1, &submitted) == decision);
+    KJ_REQUIRE(debitEgressEvent(event, &lease, false, false, 1, &submitted) == EgressDebit::expired);
+    KJ_REQUIRE(account->balance().subrequests == 1 && other.budget.balance().subrequests == 1);
+  }
   for (const bool abandoned: {false, true}) {
     InvocationLeases leases;
     InvocationLeaseState original{"tree", {5, 1}, 2, 30'000, {}, "fixture"};

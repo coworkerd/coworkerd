@@ -269,7 +269,12 @@ public:
     pending.erase(found);
     return request;
   }
-  void cancel(uint64_t id) { std::lock_guard lock(mutex); pending.erase(id); }
+  void cancel(uint64_t id) {
+    // Only the winner of take() owns the ticket. The RPC capability can
+    // keep the request alive long after cancellation. Release the unclaimed
+    // allowance now, outside the mailbox lock.
+    if (auto selected = take(id); selected && selected->bindingDebit) selected->bindingDebit->cancel();
+  }
   size_t size() const { std::lock_guard lock(mutex); return pending.size(); }
 private:
   mutable std::mutex mutex;

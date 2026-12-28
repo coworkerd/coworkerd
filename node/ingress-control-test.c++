@@ -443,6 +443,56 @@ void nativeUpgradeResponse(bool accept, const char* handoffNonce = ACCEPTING_HAN
 }
 
 void enqueueAccounting() {
+  // Simulate an RPC capability retaining both requests past cancellation.
+  // Only the side which removed the mailbox entry gets to settle the ticket.
+  {
+    InvocationBudget budget(1, 1);
+    auto account = budget.share();
+    SelectedIngressMailbox mailbox;
+    auto pending = std::make_shared<SelectedIngressRequest>();
+    pending->bindingDebit = std::make_unique<EnqueuedDebit>(account, false);
+    const auto id = mailbox.put(pending);
+    mailbox.cancel(id);
+    KJ_REQUIRE(!mailbox.take(id) && account->balance().subrequests == 1);
+    KJ_REQUIRE(!pending->bindingDebit->take(account.get(), false));
+    auto retry = std::make_shared<SelectedIngressRequest>();
+    retry->bindingDebit = std::make_unique<EnqueuedDebit>(account, false);
+    const auto next = mailbox.put(retry);
+    auto taken = mailbox.take(next);
+    mailbox.cancel(next);
+    KJ_REQUIRE(taken != nullptr && account->balance().subrequests == 0);
+    KJ_REQUIRE(taken->bindingDebit->take(account.get(), false)->result == BudgetDebit::charged);
+    KJ_REQUIRE(mailbox.size() == 0);
+  }
+  // A pre-admission refusal restores only its own successful reservation,
+  // once, and only in the same message. A committed call is never refunded.
+  {
+    InvocationBudget budget(1, 1);
+    auto account = budget.share();
+    {
+      EnqueuedDebit first(account, true);
+      EnqueuedDebit denied(account, true);
+      denied.cancel();
+      KJ_REQUIRE(account->balance().subrequests == 0 && account->balance().d1 == 0);
+      first.cancel();
+      first.cancel();
+      KJ_REQUIRE(!first.take(account.get(), true));
+      KJ_REQUIRE(account->balance().subrequests == 1 && account->balance().d1 == 1);
+      EnqueuedDebit retry(account, true);
+      KJ_REQUIRE(retry.take(account.get(), true)->result == BudgetDebit::charged);
+      retry.cancel();
+    }
+    KJ_REQUIRE(account->balance().subrequests == 0 && account->balance().d1 == 0);
+    account->onMessage();
+    { EnqueuedDebit abandoned(account, true); }
+    KJ_REQUIRE(account->balance().subrequests == 1 && account->balance().d1 == 1);
+    {
+      EnqueuedDebit late(account, true);
+      account->onMessage();
+      KJ_REQUIRE(budget.debit(true) == BudgetDebit::charged);
+    }
+    KJ_REQUIRE(account->balance().subrequests == 0 && account->balance().d1 == 0);
+  }
   auto memory = std::make_shared<NativeExecutionByteBudget>(1024 * 1024);
   for (unsigned order = 0; order < 3; ++order) {
     std::array<unsigned, 3> completion{0, 1, 2};

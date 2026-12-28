@@ -954,6 +954,9 @@ public:
         co_return;
       }
       if (auto refused = server.nodeDaemonMemoryRefusal(false)) {
+        // A same-message retry can arrive before the response capability
+        // drops the last reference to the selected request.
+        if (queued) queued->cancel();
         server.observeLocalRefusal(*refused, "localBinding");
         context.initResults().setDispatcher(rejectedDispatcher(factory, headerTable, *refused, expiresAtMonotonicMs));
         co_return;
