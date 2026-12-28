@@ -423,12 +423,13 @@ void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
       overlap(wait, peer);
       log.reportPartnerSettlement(at(2), 1, "cut", false);
       log.reportPartnerSettlement(at(3), 3, "snapshot", false);
+      log.reportPartnerSettlement(at(3), 3, "merge", false);
       log.reportPartnerSettlement(at(4), 4, "original", false);
       log.reportPartnerSettlement(at(5), 5, "original", true);
-      KJ_REQUIRE(log.json("{}").find("\"partnerSettlements\":{\"original\":1,\"cut\":1,\"snapshot\":1,\"conflicts\":1}") !=
+      KJ_REQUIRE(log.json("{}").find("\"partnerSettlements\":{\"original\":1,\"cut\":1,\"snapshot\":1,\"merge\":1,\"conflicts\":1}") !=
           std::string::npos);
     } else {
-      KJ_REQUIRE(log.json("{}").find("\"partnerSettlements\":{\"original\":0,\"cut\":0,\"snapshot\":0,\"conflicts\":0}") !=
+      KJ_REQUIRE(log.json("{}").find("\"partnerSettlements\":{\"original\":0,\"cut\":0,\"snapshot\":0,\"merge\":0,\"conflicts\":0}") !=
           std::string::npos);
     }
     continuation(wait, peer, cursor);

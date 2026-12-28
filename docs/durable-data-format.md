@@ -941,6 +941,12 @@ Require one of the following proofs for each record.
 - The record lies after the end of a verified higher-term snapshot that
   counts under section 3, rule 4. The snapshot's line excludes the old
   record even if replay starts from another snapshot.
+- Verified higher-term logs on the selected chain cover the record's position
+  and every position before it back to the prefix that this partner has proven.
+  At each of them the higher term wins under section 3, rule 3, so no file of
+  the old term is read there. The owner may have merged the old term's files and
+  removed them (section 5), so this partner cannot always compare its records
+  with the originals.
 
 A later term alone, a cut outside the chain, a matching commit number
 or a missing file is insufficient.
@@ -1570,7 +1576,7 @@ advance nor a finish vote for the shard term.
 The links are outside the live disk budget and still occupy physical space.
 Recovery never reads them as evidence. At startup remove only day directories
 older than seven UTC days. A cleanup failure produces one warning and startup
-continues. The `partner-settled` event names the directory for a cut or snapshot.
+continues. The `partner-settled` event names the directory for a cut, a snapshot or a merge.
 The node's `partnerSettlements` counts successful ranges by proof and conflicts
 separately since process start.
 

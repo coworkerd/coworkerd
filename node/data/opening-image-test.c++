@@ -260,7 +260,7 @@ void partnerHistory(kj::AsyncIoContext& io, File::Kind kind) {
       page(n, std::string_view(s.expected).substr((n - 1) * 4096, 4096));
   }, [&](auto bytes) { object.bytes += bytes; });
   ObjectStore store(t.config, io.provider->getNetwork(), io.provider->getTimer());
-  auto run = [&](uint64_t before = 1, uint64_t held = 3, uint64_t boundary = 3) {
+  auto run = [&](uint64_t before = 1, uint64_t held = 3, uint64_t boundary = 3, Term named = old) {
     auto prefix = databasePrefix(db);
     auto page = s.listPage(prefix, 1000, "").wait(io.waitScope);
     std::vector<PartnerListedFile> files;
@@ -269,10 +269,10 @@ void partnerHistory(kj::AsyncIoContext& io, File::Kind kind) {
     auto fs = kj::newDiskFilesystem();
     auto scratch = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(t.directory.c_str()),
         kj::WriteMode::MODIFY);
-    if (boundary != 3) {
+    if (boundary != 3 || named != old) {
       for (auto& item: files)
         if (item.name == fileName({File::CUT, 3, 3, term, old}))
-          item.name = fileName({File::CUT, boundary, boundary, term, old});
+          item.name = fileName({File::CUT, boundary, boundary, term, named});
     }
     return stagePartnerPrefix(db, old, before, files, store, *scratch->createTemporary(), io.waitScope, [] {}, held);
   };
@@ -330,12 +330,44 @@ void partnerHistory(kj::AsyncIoContext& io, File::Kind kind) {
     KJ_REQUIRE(published.file.term == old && published.file.end == 2 &&
         published.checksum == s.post && published.pageCount == 100 && published.pageSize == 4096);
     auto original = s.files.extract(key(FileKey{db, {File::SMALL_LOG, 2, 2, old}}));
-    KJ_REQUIRE(!run().has_value(), "a later merge alone cannot prove the old record");
+    // Cleanup removes it once the merge holds it. At 2 the merge of the later
+    // term wins over any file of this one, and the cut excludes 3.
+    auto merged = run();
+    KJ_REQUIRE(merged.has_value() && merged->merged && !merged->snapshot && merged->supersededFrom == 2 &&
+        merged->originals.empty());
+    // With the original of 3 still there and the cut behind it, the merge
+    // proves the boundary at 2 only. The rest goes by its original.
+    auto rest = key(FileKey{db, {File::SMALL_LOG, 3, 3, old}});
+    ltx::codec().write({format.version, format.flags, 4096, 100, 3, 3, s.post, 1000}, s.post,
+        [&](const ltx::Page& page) {
+      for (uint32_t n = 1; n <= 100; ++n)
+        page(n, std::string_view(s.expected).substr((n - 1) * 4096, 4096));
+    }, [&](auto bytes) { s.files[rest].bytes += bytes; });
+    auto partly = run(1, 3, 4);
+    KJ_REQUIRE(partly.has_value() && !partly->merged && !partly->supersededFrom && partly->through == 2 &&
+        partly->checksum == s.post && partly->pageSize == 4096 && partly->originals.empty());
+    auto whole = run(1, 2, 4);
+    KJ_REQUIRE(whole.has_value() && whole->merged && whole->supersededFrom == 2);
+    auto after = run(2, 3, 4);
+    KJ_REQUIRE(after.has_value() && !after->merged && after->originals.size() == 1);
+    s.files.erase(rest);
     auto excluded = run(2);
     KJ_REQUIRE(excluded.has_value() && excluded->supersededFrom == 3 && excluded->originals.empty());
     s.files.insert(std::move(original));
     s.files.erase(key(FileKey{db, {kind, 1, 2, term}}));
-    s.files.erase(key(FileKey{db, {File::SMALL_LOG, 1, 1, old}}));
+    // At 1 is a file of an earlier term, so the later one at 2 does not
+    // reach back to what this partner has proven.
+    auto first = s.files.extract(key(FileKey{db, {File::SMALL_LOG, 1, 1, old}}));
+    auto second = s.files.extract(key(FileKey{db, {File::SMALL_LOG, 2, 2, old}}));
+    const auto earlier = key(FileKey{db, {File::SMALL_LOG, 1, 1, old - 1}}), apart = key(FileKey{db, {kind, 2, 2, term}});
+    s.files[earlier].bytes = first.mapped().bytes;
+    s.files[apart].bytes = second.mapped().bytes;
+    auto reached = run(1, 2, 3, old - 1);
+    KJ_REQUIRE(reached.has_value() && reached->merged);
+    KJ_REQUIRE(!run(0, 2, 3, old - 1).has_value(), "took a merge behind a break as proof");
+    s.files.erase(earlier);
+    s.files.erase(apart);
+    s.files.insert(std::move(second));
     KJ_REQUIRE(!run().has_value() && !run(2).has_value(), "a gap invalidates even the cut proof");
   }
 }

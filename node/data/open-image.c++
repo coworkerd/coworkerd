@@ -118,9 +118,14 @@ std::optional<PartnerImage> stagePartnerPrefix(const Database& db, Term term, ui
     return std::nullopt;
   requireStorage(std::holds_alternative<ReadPlan>(result), "invalid partner history");
   auto& plan = capture.plan = std::get<ReadPlan>(std::move(result));
-  std::optional<PartnerImage> point;
+  std::optional<PartnerImage> point, later;
   std::map<std::string, PartnerOriginal> selected;
   auto observe = [&](const File& file, const AppliedFile& image) {
+    // At every position that it covers, a selected log of a later term wins
+    // over all files of this one (§3, rule 3).
+    if (held && file.kind != File::SNAPSHOT && file.term > term &&
+        file.start - 1 <= (later ? later->through : previous) && file.end > previous)
+      later = PartnerImage{file.end, image.checks.actualAfterApply, image.pageSize};
     if (held && file.term == term && file.end > previous && file.start <= held)
       selected.emplace(fileName(file), PartnerOriginal{file, image.checks.preChecksum,
           image.checks.actualAfterApply, image.pageSize, image.pageCount, true});
@@ -185,6 +190,13 @@ std::optional<PartnerImage> stagePartnerPrefix(const Database& db, Term term, ui
   // An absent original cannot invalidate an independently verified line.
   if (proof.snapshot) return proof;
   if (proof.originals.empty() || proof.originals.front().file.start - 1 > previous) {
+    // The originals can be gone once such a log holds what was in them.
+    if (later && later->through < held && !(excluded && excluded - 1 <= later->through)) return later;
+    if (later) {
+      proof.merged = true;
+      proof.supersededFrom = previous + 1;
+      return proof;
+    }
     if (point && point->through > previous) return point;
     if (plan.through != previous) return std::nullopt;
     return proof;
