@@ -274,9 +274,11 @@ ServerCore::OutboundSelection ServerCore::allocateOutbound(const coworkerd::Egre
       if (auto child = weak.lock()) child->abandon(
           static_cast<int64_t>(std::min(30'000.0, parentRequest->remainingMs())) * kj::MILLISECONDS);
     });
+    // The HTTP preparation can disappear at upgrade. Keep its original
+    // deadline until this child is gone or the parent actually closes.
     auto closed = parentRequest->whenClosed().then([weak] {
       if (auto child = weak.lock()) child->close();
-    });
+    }).attach(kj::cp(parentRequest));
     childRequest->watchCaller(kj::joinPromises(kj::arr(kj::mv(closing), kj::mv(closed))));
   }
   // A fixed event's deadline bounds admission and response headers. Once

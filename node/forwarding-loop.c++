@@ -2919,8 +2919,7 @@ public:
         client = co_await kj::mv(transfer).exclusiveJoin(kj::mv(cutoff));
         if (completed) completed((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
         createOwner = {};
-        upgrade.lifetime = ownConnection(kj::mv(client), kj::mv(worker), invocation)
-            .attach(shared_from_this());
+        upgrade.lifetime = ownConnection(kj::mv(client), kj::mv(worker), invocation);
         upgrade.owner = connections;
         decide(true);
         co_return;
@@ -3014,19 +3013,25 @@ private:
     if (adoption.get() && adoption->isWaiting()) adoption->fulfill(kj::mv(accepted));
     adoption = nullptr;
   }
-  // Keep only owned streams across this wait. In particular this coroutine
-  // takes no header reader, RPC reply, HTTP response or caller stack reference.
+  // Attach the stream owners to the transport's own end signal. No second
+  // lifetime task, HTTP input or borrowed caller state survives this return.
   kj::Promise<void> ownConnection(kj::Own<kj::WebSocket> client, kj::Own<kj::WebSocket> worker,
       std::string invocation) {
-    // Cancel the transport and any pending close writer before either stream
-    // parameter is released, including when the loop cancels this task.
-    KJ_DEFER(if (!settledOrdinary) settle());
-    KJ_DEFER(socketReports->close(invocation));
-    startTransport(*client, *worker, true);
+    auto& gateway = *client;
+    auto& upstream = *worker;
+    auto release = kj::defer([self = shared_from_this(), invocation = std::move(invocation),
+        client = kj::mv(client), worker = kj::mv(worker)] {
+      self->socketReports->close(invocation);
+      // Cancel the transport, including any pending close writer, before
+      // releasing either stream. This also runs on loop teardown.
+      if (!self->settledOrdinary) self->settle();
+    });
+    startTransport(gateway, upstream, true);
+    auto lifetime = runTransport();
     KJ_IF_SOME(deadline, closeDeadline) {
-      co_return co_await runTransport().exclusiveJoin(timer.atTime(deadline));
+      lifetime = kj::mv(lifetime).exclusiveJoin(timer.atTime(deadline));
     }
-    co_await runTransport();
+    return lifetime.attach(kj::mv(release));
   }
   void startTransport(kj::WebSocket& gateway, kj::WebSocket& worker, bool execution) {
     transport = std::make_unique<OrdinaryWebSocketTransport>(timer, gateway, worker, execution, !execution,
@@ -3045,7 +3050,10 @@ private:
     if (closeCause) transport->goAway(*closeCause);
   }
   kj::Promise<void> runTransport() {
-    co_await transport->run();
+    return transport->run().then([this] { return finishTransport(); });
+  }
+  // Only closing sockets need a settlement wait or a grace period.
+  kj::Promise<void> finishTransport() {
     if (retiring) co_return;
     const auto& state = transport->state();
     if (state.innerClosed && state.outerClosed && !state.closeGraceExpired && workerEnd == Reports::WorkerEnd::PENDING) {

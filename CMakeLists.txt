@@ -71,7 +71,7 @@ execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
 if(kj_read_patch EQUAL 0)
   set(kj_upgrade_patches)
 endif()
-foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-tsan-refcount.diff kj-unix-listen-addresses.diff
+foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-epoll-stream-disconnect.diff kj-tsan-refcount.diff kj-unix-listen-addresses.diff
     capnp-rpc-result-lifetime.diff ${kj_receive_patch} ${kj_upgrade_patches}
     ${capnp_http_patches} capnp-http-ingress-events.diff)
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")

@@ -87,7 +87,9 @@ public:
 
   kj::Promise<void> run() {
     KJ_REQUIRE(!started, "WebSocket transport already started"); started = true;
-    KJ_DEFER(stopPumps(); fenceHandoff());
+    // The end signal is the lifetime. Cancellation must detach any borrowed
+    // writer before the owner can drop the streams, even during startup.
+    auto stop = kj::defer([this] { stopPumps(); fenceHandoff(); });
     // Native worker frames arrive on the RPC receiver. Only the public
     // stream needs a read. Transferable and peer streams retain both pumps.
     KJ_IF_SOME(endpoint, kj::dynamicDowncastIfAvailable<IngressWorkerSocket>(*inner)) {
@@ -98,12 +100,11 @@ public:
       toClient = pump(false);
     }
     toWorker = pump(true);
-    co_await end.promise;
-    if (activePumps == 0 && !(handoff && handoff->committed)) {
-      // Both sides have exited. Observe unexpected exceptions without a permanent join.
-      co_await toWorker;
-      co_await toClient;
-    }
+    return end.promise.then([this]() -> kj::Promise<void> {
+      if (activePumps != 0 || (handoff && handoff->committed)) return kj::READY_NOW;
+      // Observe both pump results only once both sides have actually exited.
+      return kj::joinPromises(kj::arr(kj::mv(toWorker), kj::mv(toClient)));
+    }).attach(kj::mv(stop));
   }
   void goAway(const std::string& why) {
     if (progress.closing || (handoff && handoff->committed)) return;

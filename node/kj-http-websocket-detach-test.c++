@@ -334,10 +334,70 @@ void test(kj::AsyncIoContext& io, Mode mode, size_t split = 0, unsigned buffered
   kj::byte last;
   KJ_REQUIRE(client->tryRead(&last, 1, 1).wait(wait) == 0);
 }
+#if defined(__linux__)
+// The last HTTP listener may disappear long before the stream. Use real
+// descriptors so a lost edge cannot be hidden by the in-memory pipe.
+void testDisconnectSubscribers(kj::AsyncIoContext& io) {
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  {
+    auto pipe = io.provider->newTwoWayPipe();
+    // Dispatch the edge *before* the first subscriber exists.
+    pipe.ends[1] = nullptr;
+    kj::byte byte;
+    KJ_REQUIRE(pipe.ends[0]->tryRead(&byte, 1, 1).wait(wait) == 0);
+    timer.afterDelay(kj::MILLISECONDS).wait(wait);
+    timer.timeoutAfter(kj::SECONDS, pipe.ends[0]->whenWriteDisconnected()).wait(wait);
+  }
+  {
+    auto pipe = io.provider->newTwoWayPipe();
+    auto first = pipe.ends[0]->whenWriteDisconnected();
+    auto second = pipe.ends[0]->whenWriteDisconnected();
+    pipe.ends[0] = nullptr;
+    for (auto* waiter: {&first, &second}) {
+      auto error = kj::runCatchingExceptions([&] {
+        timer.timeoutAfter(kj::SECONDS, kj::mv(*waiter)).wait(wait);
+      });
+      KJ_REQUIRE(KJ_REQUIRE_NONNULL(error).getType() == kj::Exception::Type::FAILED);
+    }
+  }
+  for (bool gap: {false, true}) {
+    auto pipe = io.provider->newTwoWayPipe();
+    auto& stream = *pipe.ends[0];
+    auto first = stream.whenWriteDisconnected();
+    auto canceled = stream.whenWriteDisconnected();
+    KJ_REQUIRE(!first.poll(wait) && !canceled.poll(wait));
+    canceled = nullptr;
+    if (gap) first = nullptr;
+    pipe.ends[1]->shutdownWrite();
+    kj::byte byte;
+    KJ_REQUIRE(stream.tryRead(&byte, 1, 1).wait(wait) == 0);
+    // A read half-close still permits a reply.
+    auto again = stream.whenWriteDisconnected();
+    KJ_REQUIRE(!again.poll(wait));
+    if (gap) again = nullptr;
+    auto ended = stream.tryRead(&byte, 1, 1);
+    pipe.ends[1] = nullptr;
+    KJ_REQUIRE(ended.wait(wait) == 0);
+    if (gap) {
+      // Force an event loop turn with no registered write subscriber.
+      timer.afterDelay(kj::MILLISECONDS).wait(wait);
+    } else {
+      first.wait(wait);
+      again.wait(wait);
+    }
+    timer.timeoutAfter(kj::SECONDS, stream.whenWriteDisconnected()).wait(wait);
+  }
+}
+#endif
+
 }  // namespace
 
 int main() {
   auto io = kj::setupAsyncIo();
+#if defined(__linux__)
+  testDisconnectSubscribers(io);
+#endif
   for (size_t n = 0; n <= 8; ++n) test(io, Mode::DETACH, n);
   test(io, Mode::KEEP_ALIVE, 3, 48);
 #ifndef _WIN32

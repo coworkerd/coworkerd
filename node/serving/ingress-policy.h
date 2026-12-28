@@ -51,12 +51,25 @@
 
 namespace {
 
+// A draining node still waits for an accepted socket, independently of
+// whether the foreground HTTP request has anything left to do.
+class IngressFlight {
+public:
+  explicit IngressFlight(ServerCore& server): server(&server) { server.ingressBegin(); }
+  IngressFlight(IngressFlight&& other) noexcept: server(std::exchange(other.server, nullptr)) {}
+  ~IngressFlight() { end(); }
+  void end() {
+    if (auto* owner = std::exchange(server, nullptr)) owner->ingressEnd();
+  }
+private:
+  ServerCore* server;
+};
+
 // Owned only by CONTROL. Native lease transitions come from the accepting
 // owner's reserved reports, never from a delayed capability destruction time.
 struct PreparedIngressLifetime {
-  explicit PreparedIngressLifetime(ServerCore& server): server(server), timing(pathTiming("ingress")) {
-    server.ingressBegin();
-  }
+  explicit PreparedIngressLifetime(ServerCore& server)
+      : server(server), flight(server), timing(pathTiming("ingress")) {}
   ~PreparedIngressLifetime() {
     releaseLegacyLease();
     end();
@@ -70,12 +83,13 @@ struct PreparedIngressLifetime {
     if (ended) return;
     ended = true;
     server.endThreadedColdRoute(coldRoute);
-    server.ingressEnd();
+    flight.end();
   }
   std::optional<coworkerd::catalog::RuntimeRequest> request;
   std::shared_ptr<const WorkerSource> source;
   std::string coldRoute;
   ServerCore& server;
+  IngressFlight flight;
   SharedPathTiming timing;
   std::shared_ptr<coworkerd::RequestLease> lease;
   std::unique_ptr<IngressWebSocket> socket;
@@ -189,7 +203,8 @@ public:
     if (auto terminal = reports->takeTerminal()) {
       close(*terminal);
     } else {
-      const auto observedAt = life && life->releasedAtNanos ? life->releasedAtNanos->load(std::memory_order_acquire) : -1;
+      const auto& marker = ordinary ? ordinary->releasedAtNanos : life ? life->releasedAtNanos : nullptr;
+      const auto observedAt = marker ? marker->load(std::memory_order_acquire) : -1;
       close({observedAt < 0 ? server.clock().now() : kj::origin<kj::TimePoint>() + observedAt * kj::NANOSECONDS, true});
     }
   }
@@ -257,11 +272,16 @@ public:
     if (!registered || !alsoIngress || !life || !life->socket || life->socket->forwarded ||
         !slot || !slot->root || slot->durable || slot->peerIngressUpgrade.has_value() ||
         !slot->decided || slot->notExecuted || !nonce.empty() || handoff != kj::none) return false;
+    if (!life->nativeLeaseReports || life->ended) return false;
+    // The public 101 can still fail. Transfer the reservation and drain count
+    // together. On failure the very same registration closes them. The HTTP
+    // lease has separate owners for reports and any pre-upgrade descendants.
     ordinaryProcess = slot->process;
-    // decide(true) removed this generation's pending dispatch decision. The refusal callback
-    // can no longer act, but its weak_ptr would retain the make_shared slot allocation.
+    ordinary.emplace(Ordinary{std::move(life->socket), life->releasedAtNanos,
+        std::move(life->flight)});
     ordinaryProcess->onNativeRefused = {};
     slot.reset();
+    life.reset();
     return true;
   }
   const std::shared_ptr<coworkerd::ProcessCall>& executionCall() const {
@@ -691,11 +711,18 @@ private:
           &ingress, terminal.reason.data(), duration);
     }
     server.releaseLease(invocation, leaseGeneration, terminal.observedAt, terminal.abandoned);
-    if (life) life->socket.reset();
+    if (ordinary) ordinary->reservation.reset();
+    else if (life) life->socket.reset();
   }
+  struct Ordinary {
+    std::unique_ptr<IngressWebSocket> reservation;
+    std::shared_ptr<std::atomic<int64_t>> releasedAtNanos;
+    IngressFlight flight;
+  };
   ServerCore& server;
   std::shared_ptr<AdmissionSlot> slot;
   std::shared_ptr<coworkerd::ProcessCall> ordinaryProcess;
+  std::optional<Ordinary> ordinary;
   std::shared_ptr<PreparedIngressLifetime> life;
   std::shared_ptr<coworkerd::WebSocketPolicyReports> reports;
   std::string invocation;
@@ -749,10 +776,12 @@ public:
     auto exit = executionCall()->onExit().exclusiveJoin(server.ingressCutoff());
     if (!slot) return exit;  // A late watch after the 101 no longer follows the HTTP lease.
     const auto& lease = life ? life->lease : slot->requestLease;
+    // The watcher can briefly outlive the preparation during a 101. It
+    // borrows the HTTP deadline only until the caller drops its watch.
     if (lease) exit = kj::mv(exit).exclusiveJoin(lease->whenClosed().then([this]() -> kj::Promise<void> {
       if (socket) return kj::NEVER_DONE;
       return KJ_EXCEPTION(DISCONNECTED, "caller lease ended during execution");
-    }));
+    }).attach(kj::cp(lease)));
     return exit;
   }
   coworkerd::OpenedAcceptingWebSocket openWebSocket(kj::StringPtr protocol,
@@ -764,9 +793,10 @@ public:
     auto opened = registration->open(protocol, kj::mv(owner), handoffNonce, std::move(peerOutput));
     socket = std::move(registration);
     if (opened.execution && !opened.handoffAllowed && socket->releaseOrdinaryAdmission(handoffNonce)) {
-      // Native HTTP callbacks retain their own references until requestFinished. Let the
-      // last slot owner return the metadata credit in the normal destructor.
+      // Native reports still carry the exact HTTP terminal timestamps.
+      // Neither the registration nor this policy owns the preparation now.
       slot.reset();
+      life.reset();
     }
     return opened;
   }
