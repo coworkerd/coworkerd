@@ -206,7 +206,10 @@ struct Takeover {
 // two always ask the bucket. They stand before what changes it: a cut, a new
 // facet's name, an upload, a permanent mark, a removal. Only the request to
 // delete a facet may go first (docs/durable-data-format.md §2.1).
-enum class OwnerCheck { SERVE, WRITE, PUBLISH };
+// SETTLE is an upload after the owner has stopped confirming: the store's
+// answer to it confirms no write. A stopping node does not ask for it (§6.4).
+// Everywhere else it is a PUBLISH.
+enum class OwnerCheck { SERVE, WRITE, PUBLISH, SETTLE };
 
 class TermStore {
 public:

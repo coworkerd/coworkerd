@@ -196,6 +196,11 @@ kj::Promise<void> DepartureSession::authorizePublication(TermRecord term) {
   return grants.wrap(attempt->authorizePublication(std::move(term)));
 }
 
+kj::Promise<bool> DepartureSession::undisputed(TermRecord term) {
+  KJ_REQUIRE(running && attempt, "no active departure");
+  return grants.wrap(attempt->undisputed(std::move(term)));
+}
+
 void DepartureSession::ownerFailed(const Shard& shard, std::exception_ptr error) {
   KJ_REQUIRE(running && attempt, "no active departure");
   attempt->ownerFailed(shard, std::move(error));
@@ -314,6 +319,8 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
     OwnedPosition where{{stream.evidence.database.object.namespaceId, *stream.shard}, stream.evidence.term};
     if (!finished.contains(where)) debt.insert(std::move(where));
   }
+  std::map<std::pair<std::string, uint32_t>, uint64_t> held;
+  for (const auto& term: captured.owned) held[{term.shard.namespaceId, term.shard.number}] = term.number;
   std::map<OwnedPosition, TermRecord> rosters;
   for (const auto& receipt: captured.rosters) try {
     if (skipped(receipt.term.shard) || finished.contains(position(receipt.term))) continue;
@@ -324,6 +331,9 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
     // nothing, and asking about each would keep every mark waiting. Should the
     // term still be open, this node ends it on its return.
     if (!receipt.proposed && reason == StopReason::MAINTENANCE && !debt.contains(position(term))) continue;
+    // Any later term voids a proposal (section 6.4), and this node holds one.
+    if (auto it = held.find({term.shard.namespaceId, term.shard.number});
+        receipt.proposed && it != held.end() && it->second > term.number) continue;
     if (receipt.proposed) {
       // R2. A disappearing request can leave a receipt even before the
       // first PUT. Settle it before deciding which terms need publication.
@@ -558,6 +568,13 @@ kj::Promise<void> NodeDeparture::authorizePublication(TermRecord term) {
       (reason == StopReason::MAINTENANCE || ownershipExcludedDurably()),
       "departure publication outside drain");
   co_await authorizeUpload(term, true, true);
+}
+
+kj::Promise<bool> NodeDeparture::undisputed(TermRecord term) {
+  KJ_REQUIRE(running && ownersStopped, "departure publication outside drain");
+  if (reason != StopReason::MAINTENANCE || term.owner != authority.member() || !(co_await authority.known()) ||
+      !(co_await namespaceActive(term.shard.namespaceId))) co_return false;
+  co_return authority.live() && authority.recorded(term) && !superseded.contains(position(term));
 }
 
 DepartureWork::Send NodeDeparture::sender(const TermRecord& term, std::weak_ptr<const bool> stage) {

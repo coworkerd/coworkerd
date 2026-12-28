@@ -3408,6 +3408,39 @@ void drainAuthority(kj::WaitScope& wait) {
   s.disk.highest = false;
   reject([&] { s.source.drain(s.writer, 1).wait(wait); });
   expect(!s.writer.uploads && !s.owner.drained(), "sent a stopped owner's log under a newer term");
+
+  // Which question stands before an upload follows from the log itself. While
+  // it still confirms, a later term in the bucket stops the upload. After that
+  // the answer confirms nothing, whoever holds the shard by then.
+  for (bool stopped : {false, true}) {
+    Stream late;
+    late.open();
+    unsigned asked = 0, settled = 0;
+    late.disk.onLatest = [&] { ++asked; };
+    auto hooks = late.disk.hooks();
+    hooks.settling = [&](Term epoch) -> kj::Promise<bool> { ++settled; co_return epoch == term; };
+    OwnerPublication source{db, record, binding, late.recovered, late.holder, late.owner, late.disk, kj::mv(hooks)};
+    ReadPlan plan{};
+    plan.cutChain = {cut};
+    source.firstOpen(late.writer, {}, plan);
+    auto waiting = late.append(1);
+    late.disk.highest = false;
+    if (stopped) {
+      late.owner.stopConfirming();
+      expect(waiting.wait(wait) == Confirmation::NOT_CONFIRMED, "a write outlived the end of confirmations");
+    }
+    late.disk.flushes.at(0)->fulfill();
+    kj::evalLast([] {}).wait(wait);
+    late.source.saveCoverage().wait(wait);
+    auto error = kj::runCatchingExceptions([&] {
+      (stopped ? source.drain(late.writer, 1) : source.publish(late.writer)).wait(wait);
+    });
+    if (stopped) {
+      expect(settled == 1 && !asked && late.writer.uploads == 1, "a drain asked as if it could confirm");
+    } else {
+      expect(error != kj::none && !settled && asked && !late.writer.uploads, "a confirming upload did not ask");
+    }
+  }
 }
 
 const state::NamespaceRegistration space{db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 4, 1};

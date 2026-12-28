@@ -109,6 +109,7 @@ public:
   // CONTROL uses this in the final upload grant for an existing writer.
   // The immutable writer opening and its LOG-side lease must still match.
   kj::Promise<void> authorizePublication(TermRecord);
+  kj::Promise<bool> undisputed(TermRecord);
 
 private:
   friend class DepartureSession;
@@ -181,6 +182,9 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(DepartureSession);
   kj::Promise<void> run(StopPlan, DepartureAuthority&, DepartureWork);
   kj::Promise<void> authorizePublication(TermRecord);
+  // Whether the node knows by itself that the term is still the last one. It
+  // stands before an upload that confirms no write. If not, ask as above.
+  kj::Promise<bool> undisputed(TermRecord);
   bool superseded(const TermRecord&) const;
   void ownerFailed(const Shard&, std::exception_ptr);
 

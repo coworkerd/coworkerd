@@ -10,12 +10,13 @@ let reads, heads, child, lines, scenario, left;
 const seen = new Set();
 let stall, release;
 const passes = new Map();
-let selected, candidate, sweeps, previous, asked, requests;
+let selected, candidate, sweeps, previous, asked, requests, trace, lost;
 
 const store = createServer(async (req, res) => {
   const { pathname, searchParams } = new URL(req.url, 'http://localhost');
   const key = decodeURIComponent(pathname.slice('/ox-lifetime/'.length));
   ++requests;
+  trace.push(req.method + ' ' + (searchParams.get('prefix') ?? key));
   const reply = (status, body = '') => {
     res.writeHead(status, { 'content-length': Buffer.byteLength(body) });
     res.end(body);
@@ -36,6 +37,7 @@ const store = createServer(async (req, res) => {
     for await (const chunk of req) chunks.push(chunk);
     if (req.headers['if-none-match'] === '*' && objects.has(key)) return reply(412);
     const bytes = Buffer.concat(chunks);
+    if (lost && key.endsWith('.end')) return res.destroy();
     if (scenario.startsWith('selection-') && key.endsWith('/shards/3/terms/0000000' + scenario.at(-1))) {
       assert.equal(req.headers['if-none-match'], '*');
       if (!candidate) {
@@ -126,6 +128,7 @@ try {
   selections.push('selection-idle-1', 'selection-continued-2', 'selection-registration-1', 'selection-progress-2');
   const scenarios = [...selections, 'unused-shards',
     'cold-known', 'cold-aged', 'cold-old', 'cold-missed',
+    'stop-known', 'stop-old', 'stop-ended',
     'reload-written', 'reload-one', 'reload-siblings',
     'reload-nested', 'reload-client', 'reload-reset', 'reload-retired',
     'retained-facet', 'pruned-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
@@ -141,6 +144,7 @@ try {
     selected = candidate = previous = undefined;
     seen.clear();
     reads = heads = sweeps = asked = requests = 0;
+    trace = [];
     const late = scenario.startsWith('late');
     child = spawn(process.argv[2], ['data-port-lifetime'], {
       stdio: ['pipe', 'pipe', scenario === 'failure' || late ? 'pipe' : 'inherit'], timeout: 20000,
@@ -169,6 +173,35 @@ try {
       assert.deepEqual([phases.object, phases.attached, phases.facet], [1, 0, 2]);
       // Taking over a shard reads its terms at every step.
       assert.ok(all.taken < 45, all.taken);
+      continue;
+    }
+    if (scenario.startsWith('stop-')) {
+      const phases = {};
+      for await (const line of lines) {
+        if (!line.startsWith('phase ')) continue;
+        phases[line.slice(6)] = trace;
+        trace = [];
+        lost = line === 'phase ending';
+        child.stdin.write('!');
+      }
+      assert.deepEqual(await closed, [0, null]);
+      // Two uploads that confirm no write any more, then the mark. The node knows by itself that it is still the
+      // owner. If its own rounds are old, one look serves both. If it may have ended the term, it asks before each.
+      const uploads = phases.stopped.flatMap((request, i) => request.startsWith('PUT') && request.includes('/log0-') ? [i] : []);
+      const terms = phases.stopped.filter(request => request.startsWith('GET') && request.includes('/terms/'));
+      const names = phases.stopped.filter(request => request.startsWith('GET namespaces/'));
+      assert.equal(uploads.length, 2, phases.stopped.join('\n'));
+      assert.ok(phases.stopped.findIndex(r => r.startsWith('PUT') && r.endsWith('.end')) > uploads[1]);
+      if (scenario === 'stop-known') assert.equal(phases.stopped.length, 3, phases.stopped.join('\n'));
+      if (scenario === 'stop-old') {
+        assert.deepEqual([uploads[1] - uploads[0], terms, names], [1, [], []], phases.stopped.join('\n'));
+      }
+      if (scenario === 'stop-ended') {
+        for (const [from, to] of [[0, uploads[0]], [uploads[0], uploads[1]]]) {
+          assert.ok(phases.stopped.slice(from, to).some(r => r.startsWith('GET') && r.endsWith('/terms/')),
+            phases.stopped.join('\n'));
+        }
+      }
       continue;
     }
     if (scenario.startsWith('reload-')) {

@@ -138,7 +138,8 @@ struct NodeControl {
   void stopOwners();
   void stopConfirming(const TermRecord&);
   kj::Promise<DepartureInventory> freezeOwners(Member);
-  kj::Promise<void> authorizeDeparture(const std::shared_ptr<const WriterOpening>&);
+  // For an upload of a stopping node. `confirms`: a write waits for the answer.
+  kj::Promise<void> authorizeDeparture(const std::shared_ptr<const WriterOpening>&, bool confirms);
 };
 
 void bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, DataHooks);

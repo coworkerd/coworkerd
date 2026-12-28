@@ -3661,7 +3661,7 @@ void nodePortTest(std::string_view mode) {
     routeProbe.afterDispatch = &namespaces.probe;
     auto inputs = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
     test::observeListing = [&](const ObjectListing& listing) { return routeProbe.observe(listing); };
-    if (dropped || scenario == "drain") {
+    if (dropped || scenario == "drain" || scenario.starts_with("stop-")) {
       struct Directory final: state::NodeDirectory {
         state::NodeRegistration entry{"owner", "one", 1};
         std::optional<std::string> boundNodeId() const override { return entry.nodeId; }
@@ -4223,7 +4223,7 @@ void nodePortTest(std::string_view mode) {
         ltx::replacePage(0, 0, ltx::pageChecksum(1, page)),
         [&](const ltx::Page& emit) { emit(1, page); }, [&](std::string_view chunk) { log += chunk; });
     std::vector<DurableLog::ObjectIdentity> batch;
-    const bool cold = scenario.starts_with("cold-");
+    const bool stopping = scenario.starts_with("stop-"), cold = stopping || scenario.starts_with("cold-");
     for (int i = 0; i < (reload || cold ? 0 : scenario == "burst" ? 6 : 1); ++i) {
       auto& id = batch.emplace_back(object);
       if (scenario == "burst") id.objectId.back() = 'a' + i;
@@ -4263,6 +4263,34 @@ void nodePortTest(std::string_view mode) {
       phase("attached");
       writer.attach(false, 7);
       phase("facet");
+      if (stopping) {
+        // Two databases with a record that is confirmed and not uploaded yet. The parent sees what the stop asks.
+        writer.commit(0, 41);
+        writer.commit(7, 42);
+        char answers[2 * (4 + 10)];
+        timer.timeoutAfter(5 * kj::SECONDS, writer.peer->read(kj::arrayPtr(answers, sizeof(answers)).asBytes()))
+            .wait(wait);
+        KJ_REQUIRE(!answers[4 + 9] && !answers[14 + 4 + 9], "a write without partners was not confirmed");
+        first.hold.finish();
+        if (scenario == "stop-ended") {
+          Shard held{object.namespaceId, object.shard};
+          auto grant = shards.dataGrant(held).wait(wait);
+          auto terms = grant->terms({});
+          auto tip = terms.tip(held).wait(wait);
+          KJ_REQUIRE(tip.term.has_value() && !tip.end);
+          // The store never answers, so the mark may exist. The node cannot rule out a later term any more.
+          phase("ending");
+          refused(terms.end(*tip.term, EndMark::RELEASED, true), wait);
+        }
+        if (scenario == "stop-old") roundsClock += 15001;
+        phase("written");
+        maintaining = true;
+        finish(7);
+        shards.releaseAll(monotonicTimeMs() + 5000).wait(wait);
+        phase("stopped");
+        KJ_REQUIRE(port.stop(0).wait(wait));
+        return;
+      }
       // A shard whose owner is gone.
       Shard lost{object.namespaceId, object.shard + 1};
       TermRecord prior{lost, 1, {"gone", 5}, "other", std::string(32, 'a'), {self.nodeId}, 1};

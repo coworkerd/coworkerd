@@ -371,6 +371,7 @@ public:
   void stopConfirming();
   bool drained() const;
   bool answering() const;  // a write waits for its answer
+  bool confirming() const;  // until stopConfirming(), an upload can still confirm a write
   bool granted() const;    // one that was admitted can still arrive
   // Reserve both limits or neither. Rollback releases both exactly once.
   Admission reserve(uint64_t recordBytes) override;

@@ -275,7 +275,8 @@ struct WriterHost::Writer final: OwnerIO {
   }
   kj::Promise<bool> latest(Term term, OwnerCheck why = OwnerCheck::WRITE) {
     KJ_REQUIRE(term == opening->term() && leased());
-    if (why != OwnerCheck::SERVE &&
+    // Without a stop, host.latest() reads the same record for a SETTLE.
+    if (why != OwnerCheck::SERVE && why != OwnerCheck::SETTLE &&
         co_await readRetirement(objects(), opening->start.local.nodeId, opening->start.expected.format))
       co_return false;
     co_return leased() && co_await host.latest(opening, why);
@@ -667,6 +668,7 @@ struct WriterHost::Writer final: OwnerIO {
       };
     }
     hooks.latest = [this](Term term) { return latest(term, OwnerCheck::PUBLISH); };
+    hooks.settling = [this](Term term) { return latest(term, OwnerCheck::SETTLE); };
     hooks.removal = {[this](Term term) { return latest(term, OwnerCheck::SERVE); }, [this](const FileKey& file) {
       return host.remove({opening->start.local.nodeEpoch, databasePrefix(file.database), key(file)});
     }, [this] { return host.obsolete.size() > OBSOLETE_BATCH; },
@@ -1859,9 +1861,10 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
         if (!current()) co_return false;
         auto& term = opening->winner;
         if (!control.departure.expired()) {
-          co_await control.authorizeDeparture(opening);
+          co_await control.authorizeDeparture(opening, why != data::OwnerCheck::SETTLE);
           co_return current() && !control.departure.expired();
         }
+        if (why == data::OwnerCheck::SETTLE) why = data::OwnerCheck::PUBLISH;
         auto grant = co_await control.shards.dataGrant(term.shard, term.number);
         if (!current() || grant->registration() != opening->space) co_return false;
         co_return co_await grant->currentOwner(term, why) && current();
