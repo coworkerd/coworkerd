@@ -1370,11 +1370,15 @@ Numbers are unsigned decimal with no leading zeros except for zero itself.
 For reason four, the successor has completed the term change and opened the shard
 (6.3–6.5). After verifying the database history, credit only the matching
 contiguous prefix. Compare eligible originals even beyond a hole. A different
-image refuses settlement. When an old release has removed originals, apply
-the same proofs as in 6.3. A selected higher-term cut at or before the first
-unresolved position excludes the suffix. A verified higher-term snapshot
-covers earlier positions and excludes records after its end. A merge through
-2 and a cut at 3 cannot settle a missing original at 2. Reject a line that
+image refuses settlement. A later owner may have removed originals (section 5).
+Then apply the same proofs as in 6.3. A selected higher-term cut at or before the
+first unresolved position excludes the suffix. A verified higher-term snapshot
+covers earlier positions and excludes records after its end. Selected logs of
+higher terms decide every position that they cover without a gap from the first
+unresolved one: no file of this term counts there (section 3, rule 3). With a cut at
+3, a higher-term merge through 2 or beyond settles a missing original at 2. A merge
+of the same term does not. 0.7.13 refused the database in that case, on the node that
+still had the record, until another node owned the shard. Reject a line that
 contradicts a credited publication. Keep the old stream closed.
 Never serve, send, upload or count the excluded records as published.
 

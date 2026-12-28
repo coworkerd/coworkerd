@@ -1062,6 +1062,40 @@ void firstHigherLine() {
   KJ_REQUIRE(kj::runCatchingExceptions([&] { verify(1); }) != kj::none);
 }
 
+void laterLogs() {
+  // Term 8 began at 4. Record 2 of term 7 was in the bucket, and record 3 as
+  // well, and the owner of term 8 has merged and removed both.
+  File line{File::CUT, 4, 4, serving, term};
+  auto verify = [&](std::vector<File> files, uint64_t published, uint64_t last) {
+    std::vector<ReplayedFile> replay;
+    files.insert(files.end(), {cut.file, line});
+    auto history = selected(std::move(files), replay);
+    ShardOpenings holder{{db.object.namespaceId, 0}, 1, serving};
+    holder.answered({db, line}, serving);
+    return SelectedOwnerCut::verify(history, serving, holder, {db, term, true, last, published}, last).receipt();
+  };
+  auto refused = [&](std::vector<File> files, uint64_t published, uint64_t last) {
+    auto error = kj::runCatchingExceptions([&] { verify(std::move(files), published, last); });
+    KJ_REQUIRE(error != kj::none &&
+        KJ_ASSERT_NONNULL(error).getDescription().contains("unproved owner exclusion"));
+  };
+  const File merged{File::MERGED_LOG, 2, 5, serving}, second{File::SMALL_LOG, 2, 2, term};
+  const File third{File::SMALL_LOG, 3, 3, term}, later{File::SMALL_LOG, 4, 4, serving};
+  for (uint64_t last: {2, 3, 4}) {
+    // 4 is past the line. It never counted.
+    auto receipt = verify({first.file, merged}, 1, last);
+    KJ_REQUIRE(receipt.settled == last && receipt.published == 1 && receipt.deletion == DeletionBasis::SUPERSEDED);
+  }
+  // Two later logs, one after the other.
+  KJ_REQUIRE(verify({first.file, {File::MERGED_LOG, 2, 2, serving}, {File::MERGED_LOG, 3, 4, serving}}, 1, 3).settled == 3);
+  // The originals are there. They were not credited, so something is wrong.
+  refused({first.file, second, third, later}, 1, 3);
+  // The later log leaves a hole that only a file of this term fills.
+  refused({first.file, second, {File::MERGED_LOG, 3, 4, serving}}, 1, 3);
+  // A merge of this term is no better than its originals.
+  refused({first.file, {File::MERGED_LOG, 2, 3, term}, later}, 1, 3);
+}
+
 void snapshotLine() {
   // The higher snapshot fences the cut at 2. A later opening at 4
   // cannot by itself explain why the old owner lost records 2 and 3.
@@ -1414,6 +1448,7 @@ int main(int argc, char** argv) {
              Upgrade::NO_LINE, Upgrade::LATE_CUT}) upgrade(io.waitScope, which);
     firstHigherLine();
     snapshotLine();
+    laterLogs();
     selectedSuffix(io.waitScope, Cleanup::NORMAL);
     selectedSuffix(io.waitScope, Cleanup::PARTIAL);
     selectedSuffix(io.waitScope, Cleanup::INDEX_ONLY);

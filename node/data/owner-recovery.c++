@@ -176,11 +176,17 @@ SelectedOwnerCut SelectedOwnerCut::verify(const VerifiedHistory& history, Term s
     limit = std::min(limit, higherSnapshot->end);
   }
   // A listed and verified higher snapshot covers earlier positions and
-  // excludes later ones (§6.3). A merge ending before the next cut cannot
+  // excludes later ones (§6.3). So do the selected logs of later terms: where
+  // one covers a position, no file of this term counts there (§3, rule 3), and
+  // its owner may have removed the originals (§5). A log of this term cannot
   // do either. No line may contradict the already credited prefix.
   bool snapshot = higherSnapshot && plan.snapshot && plan.snapshot->term > prefix.term;
-  KJ_REQUIRE(limit == prefix.published || (snapshot && limit > prefix.published),
-      "unproved owner exclusion");
+  auto decided = prefix.published;
+  for (auto& file : plan.logs) {
+    if (file.term > prefix.term && file.start - 1 <= decided) decided = std::max(decided, file.end);
+  }
+  KJ_REQUIRE(limit == prefix.published || (limit > prefix.published &&
+      (snapshot || decided >= std::min(limit, last))), "unproved owner exclusion");
   prefix.settled = last;
   prefix.deletion = DeletionBasis::SUPERSEDED;
   return SelectedOwnerCut(std::move(prefix));
