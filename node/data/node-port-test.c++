@@ -2760,15 +2760,15 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
       KJ_REQUIRE(++markers == 1 || allow, "unknown bucket marker");
       co_return;
     };
-    // Old rounds. Every pass asks once for all its namespaces, and none of them goes on without the marker.
+    // Old rounds. Every pass asks once for all its namespaces, and none of them goes on without a listing of the members.
     auto rounds = std::make_shared<ControlRounds>([] { return 0.0; });
     rounds->renewMembers = [&]() -> kj::Promise<void> {
+      co_await marker();
       for (auto kind: {ControlRounds::MEMBERS, ControlRounds::RETIREMENT}) rounds->applied(rounds->begin(kind));
-      co_return;
     };
     rounds->renewCatalog = [&]() -> kj::Promise<void> {
-      co_await marker();
-      for (auto kind: {ControlRounds::MARKER, ControlRounds::CHANGES}) rounds->applied(rounds->begin(kind));
+      rounds->applied(rounds->begin(ControlRounds::CHANGES));
+      return kj::READY_NOW;
     };
     bindFixture(shards, port, alarms, {bucket, marker, dispatch, catalog, recovery, {}, {}, rounds});
     port.start(1).wait(io.waitScope);
@@ -3155,10 +3155,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
       for (auto kind: {ControlRounds::MEMBERS, ControlRounds::RETIREMENT}) rounds->applied(rounds->begin(kind));
       return kj::READY_NOW;
     };
-    rounds->renewCatalog = [marker, rounds = rounds.get()]() -> kj::Promise<void> {
-      co_await marker();
-      rounds->applied(rounds->begin(ControlRounds::MARKER));
-    };
+    rounds->renewCatalog = [marker]() -> kj::Promise<void> { return marker(); };
   }
   bindFixture(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
       [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; },
@@ -3585,14 +3582,14 @@ void nodePortTest(std::string_view mode) {
   auto& rounds = *hooks.rounds;
   rounds.renewCatalog = [&]() -> kj::Promise<void> {
     ++renewals;
-    auto checked = rounds.begin(ControlRounds::MARKER), polled = rounds.begin(ControlRounds::CHANGES);
+    auto polled = rounds.begin(ControlRounds::CHANGES);
     roundsClock += renewalTakesMs;
     co_await marker();
-    rounds.applied(checked);
     KJ_REQUIRE(noticesReadable, "unreadable change notice");
     rounds.applied(polled);
   };
   rounds.renewMembers = [&]() -> kj::Promise<void> {
+    co_await marker();  // the store answers
     if (rounds.readOwnRetirement && retired) co_await rounds.readOwnRetirement();
     for (auto kind: {ControlRounds::MEMBERS, ControlRounds::RETIREMENT}) rounds.applied(rounds.begin(kind));
   };
@@ -4441,7 +4438,7 @@ void nodePortTest(std::string_view mode) {
   refused(shards.dataGrant({scope.namespaceId, 1024}), wait);
   auto grant = shards.dataGrant(scope).wait(wait);
   KJ_REQUIRE(grant->registration().tenantId == "blue" && grant->registration().shards == 1024);
-  // Fresh rounds answer for the marker, also while it cannot be read.
+  // Fresh rounds answer, also while the store does not.
   fail = true;
   grant->terms({}).checkMarker().wait(wait);
   roundsClock = 15001;
@@ -4474,10 +4471,8 @@ void nodePortTest(std::string_view mode) {
   full.ask = true;
   auto terms = grant->terms(std::move(full));
   terms.checkMarker().wait(wait);
-  fail = true;
-  refused(terms.checkMarker(), wait);
-  fail = false;
-  KJ_REQUIRE(reads == 4 && terms.active(scope).wait(wait));
+  KJ_REQUIRE(reads == 2, "read the marker of an unchanged registration");
+  KJ_REQUIRE(terms.active(scope).wait(wait));
   TermChecks denied;
   denied.live = [] { return false; };
   auto withdrawn = grant->terms(std::move(denied));
@@ -5306,7 +5301,7 @@ void nodePortTest(std::string_view mode) {
   refused(terms.checkMarker(), wait);
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(next.promise)).wait(wait);
   auto fresh = shards.dataGrant(scope).wait(wait);
-  KJ_REQUIRE(fresh->live() && reads == (bucket ? 3u : 5u), reads);
+  KJ_REQUIRE(fresh->live() && reads == 3, reads);
   if (!bucket) {
     KJ_REQUIRE(fresh->terms({}).retirementSeen("retired"), "rotation forgot retirement");
   }

@@ -474,11 +474,11 @@ object. Each node decides for itself. Look at `durableLog.partnerGrants` in the 
 | `hits` | Writes taken that way since the node started. |
 | `granted`, `ended` | How often such a permission was made and how often one ended. |
 | `renewals`, `renewalsFailed` | Checks beside a write, which did not wait for them, and those that were refused or got no answer. |
-| `retirementTooOld` | Writes refused because this node could not read for 15 seconds whether it was declared lost. |
+| `retirementTooOld` | Writes refused because this node has not been able to read, since it registered, whether it was declared lost. |
 | `fullVerifications.total` | Writes that waited for a check in full. |
 | `fullVerifications.refused` | Those of them that were refused or could not be completed, for example a late write of a former owner or a store that did not answer. |
 | `fullVerifications.reasons` | Why they were checked in full. `noGrant` counts the first write of an owner in a term and the first after a permission ended. |
-| `ageMs` | Milliseconds since the last complete listing of the members, read of this node's own retirement record, marker check and change poll began. −1 means none yet. |
+| `ageMs` | Milliseconds since the last complete listing of the members began, and since the change notices were last known to be read to their end. For this node's own retirement record 0 once it was read. −1 means not yet. |
 
 | Reason that keeps growing | What to look at |
 | --- | --- |

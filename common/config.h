@@ -113,7 +113,7 @@ struct MembershipConfig {
   uint32_t retryMs = 250;
   // objectStore (the schema's comments; validated by ServerConfig::load).
   uint32_t heartbeatIntervalMs = 5000;
-  uint32_t listIntervalMs = 10000;
+  uint32_t listIntervalMs = 5000;
   uint32_t livenessGraceMs = 10000;
   uint32_t clockSkewToleranceMs = 2000;
   uint32_t createSettleMs = 1000;

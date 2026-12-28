@@ -679,13 +679,14 @@ private:
     (void)resolve(key, 0);
   }
 
-  kj::Promise<void> discover(uint32_t concurrency) {
+  kj::Promise<bool> discover(uint32_t concurrency) {
     KJ_REQUIRE(service.eligible(), "alarm discovery requires live membership");
     const data::Member self{service.settings.nodeId, service.ownEpoch()};
     std::weak_ptr<const uint8_t> original = session;
     auto live = [&] { return !original.expired() && service.eligible() && service.ownEpoch() == self.nodeEpoch; };
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->revocations);
+    bool failed = false;
     auto visit = [&](std::vector<data::Shard> page) -> kj::Promise<void> {
       auto work = [&]() -> kj::Promise<void> {
         while (!page.empty() && live()) {
@@ -703,7 +704,10 @@ private:
             co_await considerIdle(std::move(shard), self);
           } catch (kj::Exception& error) {
             if (!live()) co_return;
-            if (!control->revocations->isNamespaceDeleted(key.first)) service.taskFailed(kj::mv(error));
+            if (!control->revocations->isNamespaceDeleted(key.first)) {
+              failed = true;
+              service.taskFailed(kj::mv(error));
+            }
           }
           if (live() && control->revocations->isNamespaceDeleted(key.first)) revisits.erase(key);
         }
@@ -755,6 +759,7 @@ private:
             }
           }
         } catch (kj::Exception& error) {
+          failed = true;
           service.taskFailed(kj::mv(error));
         }
       }
@@ -781,7 +786,7 @@ private:
     });
     if (!jobs.isEmpty()) co_await jobs.onEmpty();
     for (auto& [_, clues]: seen) co_await forget(clues);
-    if (!live()) co_return;
+    if (!live()) co_return true;
     service.log("alarm-discovery", "", 0, "\"locators\":" + std::to_string(read) +
         ",\"unused\":" + std::to_string(unused));
     // Snapshot before yielding. OPEN and new requests can modify the set.
@@ -790,6 +795,7 @@ private:
       for (auto& [ns, number]: revisits) batch.push_back({ns, number});
       co_await visit(std::move(batch));
     }
+    co_return failed || !revisits.empty();
   }
 
   ShardRoute opened(const Key& key, const data::TermRecord& proposal, data::Takeover::Status status,

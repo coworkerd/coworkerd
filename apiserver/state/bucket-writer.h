@@ -35,6 +35,9 @@ public:
     std::function<bool()> canWrite;
     Stop stopNamespace;
     kj::Timer* timer = nullptr;
+    // After each change notice, and after an edit that ended without its own.
+    std::function<kj::Promise<void>()> published = {};
+    std::function<void()> abandoned = {};
   };
 
   BucketWriter(Objects& objects, state::Bucket expected, state::MemberFeatures local, Options options)
@@ -297,12 +300,14 @@ private:
           names(owner.transport, claims, changes, state::newChangeWriter(), state::newChangeWriter(),
               owner.options.limits, owner.graph, owner.options.stopNamespace) {
       claims.bind(names.tenants);
+      changes.published = owner.options.published;
     }
     ~Stream() noexcept(false) {
       if (pool) {
         if (removing) --pool->removing;
         --pool->allocated;
         pool->notifyAvailable();
+        if (!pool->stopped && pool->options.abandoned) pool->options.abandoned();
       }
     }
     BucketWriter* pool = nullptr;

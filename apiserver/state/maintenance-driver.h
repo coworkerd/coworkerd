@@ -30,8 +30,11 @@ public:
   void startTenant(std::string id) {
     KJ_REQUIRE(state::validTenantId(id), "invalid maintenance tenant");
     begin(Pass::TENANT);
+    deletions = false;
     visit.emplace(std::move(id));
   }
+  // The last visit of a tenant found a deletion that is under way.
+  bool unfinishedDeletion() const { return deletions; }
 
   // Explicit administrative passes only. Inventory uses the existing
   // orphan walk, including for permanent marks with no manifest. The
@@ -132,7 +135,7 @@ private:
   Pass pass = Pass::IDLE;
   std::optional<Directory> directory;
   std::optional<Visit> visit;
-  bool busy = false;
+  bool busy = false, deletions = false;
   kj::Canceler canceler;
 
   void begin(Pass kind) {
@@ -321,6 +324,7 @@ private:
           co_return true;
         }
         if (head->status == "deleting") {
+          deletions = true;
           requireStorage(v.id != DEFAULT_TENANT, "system tenant deleting");
           co_await removal.resumeTenant(v.id);
           co_return true;
@@ -333,6 +337,7 @@ private:
         };
         collect(head->databases);
         for (auto& [name, worker]: head->workers) collect(worker.namespaces);
+        deletions = !v.deleting.empty();
         v.phase = v.deleting.empty() ? Phase::PRUNE : Phase::NAMESPACE;
         break;
       }

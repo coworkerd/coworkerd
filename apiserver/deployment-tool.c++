@@ -3,6 +3,7 @@
 #include "deployment-limits.h"
 #include "coworkerd.capnp.h"
 #include "config.h"
+#include "state/control-admission.h"
 #include "state/tool-deployment.h"
 #include "object-store.h"
 #include "object-state.h"
@@ -398,12 +399,14 @@ kj::Promise<kj::Own<ToolWriter>> bindTool(ObjectStore& storage, const std::strin
   if (error) refuse("cannot read bucket " + bucket + ": missing or incompatible format");
   local.clusterId = *markers.localClusterId();
   state::Bucket expected{state::integration::FORMAT, local.clusterId};
+  auto count = [&storage, id = local.clusterId] { return control::countToolNotice(storage, id, nowUnixMs()); };
+  if (access == state::Access::REWRITE) co_await count();
   // There is no tool member record in 0.7. Bind the command to this
   // cluster for its lifetime. checkWriter revalidates REWRITE before PUT.
   auto writer = kj::heap<ToolWriter>(storage, expected, local, ToolWriter::Options{
       "*", {}, ToolOptions{}.cleanupGraceMs, state::ManifestLimits{}.encodedBytes,
       [access] { return access == state::Access::REWRITE; },
-      [](state::NamespaceRegistration) -> kj::Promise<void> { KJ_UNREACHABLE; }});
+      [](state::NamespaceRegistration) -> kj::Promise<void> { KJ_UNREACHABLE; }, nullptr, count});
   co_await writer->check();
   co_return kj::mv(writer);
 }

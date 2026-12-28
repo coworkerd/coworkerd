@@ -245,8 +245,8 @@ docker compose --profile cluster down -v      # stops all three nodes and delete
 ```
 
 Each node registers an epoch below `members/<nodeId>/`, writes its heartbeat every 5 seconds and lists
-`members/` every 10 seconds. Nodes connect by their aliases on the internal network (`node-N-peer:8934`).
-By default each node checks for changes every 5 seconds. After activation, `cowctl deploy` waits up to
+`members/` every 5 seconds. Nodes connect by their aliases on the internal network (`node-N-peer:8934`).
+That listing also tells each node of a new deployment. After activation, `cowctl deploy` waits up to
 15 seconds for confirmation of the tenant's writer and sequence. A warning means publication succeeded
 but confirmation is incomplete. `--no-wait` prints the published position and skips the confirmation check.
 A node that stops is dropped by the others at their next listing, one that crashed about half a minute after its last heartbeat; a fourth node joins as "Adding a node" in section 2 describes.
@@ -645,8 +645,9 @@ A node id must run in one place at a time. Before moving it to another machine, 
 and `control.temporaryDirectory` (default `$TMPDIR`, else `/tmp`: where an upload is unpacked; it must exist). It also needs `COWORKERD_MANAGEMENT_TOKEN` (to call the nodes' trial load and read their state and logs). It refuses to start without the admin credential or the secrets key. The admin credential is the platform's own;
 tenant credentials are created with it through `/v1` (`cowctl credential create --tenant T`), and the store keeps only their hashes. More than one writer of the desired state -- several control planes, or the operations tool beside one -- may use the same bucket only when the store's create-if-absent holds under concurrency (`conditionalPutAtomic: true`).
 
-**Tenant maintenance in 0.7** runs alongside the control plane's bucket checks.
-Both timers use `control.pollIntervalMs` (default 5000). A maintenance step gets
+**Tenant maintenance in 0.7** visits a tenant after a request for it, one step every
+`control.pollIntervalMs` (default 5000), and again after `control.cleanupGraceMs`. In between
+it asks the store nothing, unless a deletion is unfinished. A maintenance step gets
 `control.serverTimeoutMs` (default 2000). The store clock determines when unreferenced
 content is older than `control.cleanupGraceMs` (default 3600000) and can be reported.
 
@@ -854,7 +855,7 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `logs.tenantBufferBytes` / `logs.linesPerSecond` | `1048576` / `100` | How much log each tenant keeps on this node and how many lines per second are recorded; `logBufferBytes` and `logLinesPerSecond` of the tenant's quota take precedence |
 | `logs.totalBufferBytes` | `67108864` | Node-wide disk budget for attributed Worker history in `logs/workerd.log.history/`. The drainer keeps the index and one staged record in memory. The existing `COWORKERD_WORKER_LOG_TOTAL_BYTES` override now sets this disk budget. Ordinary traffic reaches this bound when many tenants fill their combined allocation. See [log retention and recovery](../process-isolation.md#10-logs) for accounting, scratch space and full-disk behavior. |
 | `logs.maxLineBytes` | `4096` | Maximum bytes of a message's escaped JSON text, cut at a character boundary |
-| `usage.flushIntervalMs` | `60000` | Delay between writes of changed hours to storage. Failed reads or writes can extend the interval and increase the counts at risk on a crash. |
+| `usage.flushIntervalMs` | `60000` | Delay between writes of changed hours to storage. An hour in which a tenant's loaded Workers only used memory is written when it is over. Failed reads or writes can extend the interval and increase the counts at risk on a crash. |
 | `usage.retentionHours` | `744` | In 0.7, `0` and values above `744` mean 744 hours. Export within 31 days or sooner for a shorter period. See [usage retention and export](#usage-retention-and-export-in-07). |
 | `usage.sampleIntervalMs` | `1000` | Sampling interval for resident isolate time. |
 | `egress.mode` | `on` | Outgoing requests of tenant code (section 11): `on` goes through this node's egress service; `off` refuses every outgoing request at the policy point (`EGRESS_DENIED: egress-off`). The environment variable `COWORKERD_EGRESS_MODE` overrides it |
@@ -866,10 +867,10 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `egress.tcpIdleMs` | `900000` | A raw TCP connection without traffic for this long is ended |
 | `egress.tcpConcurrency` / `egress.tcpConnectsPerSecond` | `256` / `100` | Open raw TCP connections, and new ones per second, for each tenant on each node. `0` turns the limit off |
 | `peerAuth.keyFile` / `peerAuth.windowMs` | none / `30000` | The cluster key file (section 12): when set, peer connections are signed and only signed ones accepted; the time window. The environment variable `COWORKERD_PEER_KEY_FILE` overrides it |
-| `membership.ttlSeconds` / `membership.heartbeatIntervalMs` / `membership.listIntervalMs` / `membership.livenessGraceMs` | `15` / `5000` / `10000` / `10000` | Membership on the object store: a heartbeat every interval (less than half the TTL), a listing of the members every interval, and a member whose heartbeat is older than the TTL plus the grace is dropped; the grace must be more than the heartbeat interval plus 2,150 ms (a node refuses to start otherwise and names the values); a node that wrote none for the TTL considers its epoch expired and confirms no Durable Object write of it from then on (cluster-state section 3); after this node could not list the store for longer than the TTL, the members whose heartbeat objects still exist are kept for the TTL plus the grace from its first listing again. **Every node must use the same TTL, interval and grace**: nothing checks this across nodes |
+| `membership.ttlSeconds` / `membership.heartbeatIntervalMs` / `membership.listIntervalMs` / `membership.livenessGraceMs` | `15` / `5000` / `5000` / `10000` | Membership on the object store: a heartbeat every interval (less than half the TTL), a listing of the members every interval, which also tells the node of deployments, and a member whose heartbeat is older than the TTL plus the grace is dropped; the grace must be more than the heartbeat interval plus 2,150 ms (a node refuses to start otherwise and names the values); a node that wrote none for the TTL considers its epoch expired and confirms no Durable Object write of it from then on (cluster-state section 3); after this node could not list the store for longer than the TTL, the members whose heartbeat objects still exist are kept for the TTL plus the grace from its first listing again. **Every node must use the same TTL, interval and grace**: nothing checks this across nodes |
 | `membership.clockSkewToleranceMs` / `membership.createSettleMs` | `2000` / `1000` | How far this machine's clock may be from the store's `Date` (more refuses the start, and is only warned of while running); how long a new epoch's registration settles before it is read back |
 | `membership.backend` / `desiredState.backend` | `objectStore` with the `storage` block | Where the members and the desired state are kept: a node started with `--config` requires `objectStore` for both, and `file` is only the command line's test form (a 0.3 `etcd` backend is refused, section 9) |
-| `desiredState.pollIntervalMs` | `5000` | Poll interval in milliseconds (50 to 3600000). The node follows changes per writer. |
+| `desiredState.pollIntervalMs` | `5000` | How often a node looks for changes, in milliseconds (50 to 3600000), after a look that failed and while a control plane of 0.7.11 or before is registered. Otherwise the listing of the members tells it. |
 | `desiredState.startupTimeoutMs` | `15000` | The node loads the `default` tenant before it becomes ready. Each completed metadata or code object read during this load renews the timeout. The node logs both counts about every five seconds. Individual storage requests can time out sooner. |
 | `control.pathRouting` | `true` | Controls submission of ordinary tenants' default-host routes. Turning it off leaves stored routes in service. See [tenant routes](#tenant-state-and-routes-in-07). |
 | `placement.subcalls` | `local` | Stateless Service Binding fetch / method placement: `local` tries the caller's node first and falls back to the normal warm/home policy on refusal. Select `home` to use that policy directly for memory-first deployments or large caller fan-out. Object calls follow their shard owner |
@@ -1278,7 +1279,7 @@ starts and names them ([#989](https://github.com/coworkerd/coworkerd/issues/989)
 | `uploadRetryMs` / `uploadRetryMaxMs` | `500` / `30000` | **No effect.** Accepted (`uploadRetryMaxMs` at least `uploadRetryMs`). A failed upload is tried again at a later pass |
 | `recoverParallelism` | `4` | Downloads in flight per recovery; range 1–16 |
 | `rebuildConcurrency` | `4` | Concurrent rebuilds doing work per node, range 1–64. Foreground and alarm recoveries share the slots. Collecting evidence or waiting for a holder releases the rebuild slot |
-| `alarmDiscoveryIntervalMs` | `60000` | How often a node with durable processes looks for shards of stopped members that have pending alarms (it also looks at each membership change); at least 200. After a restart of the cluster it goes on checking the shards of former owners at this interval, with requests to the object store. `600000` makes these fewer. The price: an alarm that is only found by this check, because its shard lost the owner, can come later. We did not measure how late ([#1120](https://github.com/coworkerd/coworkerd/issues/1120)) |
+| `alarmDiscoveryIntervalMs` | `60000` | A node with durable processes looks for shards of stopped members that have pending alarms at its start and at each membership change, then three more times at this interval and as long as something is left. After that it does not look until the members change again. At least 200 |
 | `alarmTakeoverConcurrency` | `4` | Such shards a node takes over at once; range 1–4 |
 | `versionDrainTimeoutMs` | `30000` | Time from the first refused request for the new definition to a targeted reset of the old threaded tree. The node can replace an unresponsive durable process after a further `confirmTimeoutMs` |
 | `partnerGrants` | `true` | As a partner, check the first write of an owner in a term against the store and take the next ones under that check, without waiting for the store: [how a partner checks a write](durable-objects.md#how-a-partner-checks-a-write). `false` checks every write in full. Earlier releases do not start with this key in the file |
@@ -1628,7 +1629,7 @@ A failed or incomplete member scan holds compaction. A stalled scan does too onc
 good scan is a listing interval plus one TTL old.
 
 After a crash, a heartbeat expires when its age at the store exceeds TTL plus grace (25 s
-by default). Allow for the next successful listing (normally every 10 s), the ten-minute
+by default). Allow for the next successful listing (normally every 5 s), the ten-minute
 wait from the last sighting and the next regular upload pass (30 s). Store outages and
 membership recovery can delay this. An eligible database that stays open can start on that
 pass even with no writes or reads, subject to staging capacity.
@@ -2336,14 +2337,6 @@ then the control plane.
    ```
 
 **At the end,** the commands of step 6 of the upgrade show the versions here too, unchanged.
-
-#### More requests to the object store afterwards
-
-After any restart of its nodes, a cluster asks the object store more than before, also while nobody uses it, and that does not
-stop by itself ([#1120](https://github.com/coworkerd/coworkerd/issues/1120)). `durableObjects.alarmDiscoveryIntervalMs` in the
-configuration file of every node lowers it, at a price: see its line in the [table of the settings for Durable
-Objects](#durable-objects-and-local-storage). The configuration that the image writes has no place for this setting. With
-Compose it needs a file of your own (`COWORKERD_CONFIG`).
 
 ### Recovery limits
 

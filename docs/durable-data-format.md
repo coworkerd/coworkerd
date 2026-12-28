@@ -668,14 +668,17 @@ through the last page. The end key for N itself fails this check.
 
 An owner that only goes on serving does not repeat these reads at every step.
 While its lease holds beyond doubt, nobody else can hold a later term (6.3,
-6.5). The node's own rounds read the members, its own retirement, the bucket
-marker and the change notices all the time. While the last round of each began
-at most 15 s ago, the owner goes by what they found and by its own record of
-the term. With one of the four older or a notice lost, the node reads all four
-once more, for all its shards together. No shard reads them for itself.
-Whoever asked goes by a renewal that began after its question and read
+6.5). Every 5 s the node lists the members. The same listing says whether there
+are new change notices, which it then reads (bucket-format.md, 7.1). It read the
+bucket marker and its own retirement when its registration began: the marker does
+not change, and a node can be declared lost only after its lease has run out,
+which ends the registration. While the last listing and the notices it told of
+are at most 15 s old, the owner goes by what they found and by its own record of
+the term. With one of them older or a notice lost, the node lists the members
+and reads the notices once more, for all its shards together. No shard reads them
+for itself. Whoever asked goes by a renewal that began after its question and read
 everything to its end, however long that took: it is as good as a read of its
-own. Without the marker or the own retirement the step fails as unavailable.
+own. Without the listing the step fails as unavailable.
 While a notice is missing or unreadable, the step reads the registration and
 the mark of its namespace itself. The list of members is read anew by every step
 that chooses partners. In doubt about the lease, the owner reads everything
@@ -881,18 +884,20 @@ An append under a grant does not wait for the store.
   object's place in the shard.
 - A grant ends when the partner has seen an end mark, a `finish` or a local
   refusal for the term, a later term of the shard or the owner's retirement,
-  or when the marker check has stopped the node. The next append takes the
+  or when the node has stopped over the bucket's marker. The next append takes the
   complete verification. After a partner has read its own retirement it admits
   no append at all, and it neither sends nor confirms anything for the shards
   it owns.
-- A partner refuses the append at once, without a look at the store, when
-  neither its last read of its own retirement record nor the last verification
-  of the term began within 15 seconds on the lease clock. Another partner can
-  confirm. It reads that record with each listing of the members and at least
-  every 5 seconds.
+- A partner refuses the append at once, without a look at the store, as long as
+  it has not read its own retirement record under its present registration and
+  has not verified the term within 15 seconds on the lease clock. Another partner
+  can confirm. It reads that record once for each registration and tries again
+  every half second until it has an answer. The answer holds as long as the
+  registration: the record may be written only once the leases of the node have
+  run out (6.4).
 - Anything else that is old or has changed does not hold up the append. One
   complete verification runs beside it. This applies when a listing of the
-  members, a marker check or a poll of the change notices has not completed
+  members or the change notices it tells of have not been read
   for 15 seconds, when a notice was missing, unreadable or of an unknown kind,
   when a notice named the tenant or it has another revision or computation than
   the one verified, and 45 seconds after a tenant that is not loaded was last
@@ -1069,8 +1074,9 @@ of their own. An operator can declare a node lost for good under section 6.4.
 This can lose confirmed commits held only on retired nodes, or past the
 selected cut on a returning owner. The record is
 `cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A retired
-node that still runs stops taking, sending and confirming records for good once
-a background round has read its own retirement record.
+node that still runs has lost its lease before that and confirms nothing. When it
+registers again it reads its own retirement record, and from then on it takes,
+sends and confirms no records for good.
 
 For example, B and C confirm W in a term with partners A, B and C and two
 confirmations required. The owner disappears without releasing the term.
@@ -1241,7 +1247,7 @@ still waits for settlement.
 
 For an unreachable node the operator first switches its machine off, so that the node cannot run or come back by itself under that id, then waits for all its membership leases to expire (6.5). The exclusion stays in force through any uncertain outcome, until retirement is durable and startup rejects the id. Without that guarantee the successor keeps waiting. The loss of data described in 6.3 remains possible.
 
-No waiting time replaces this exclusion, in any version. A partner no longer verifies each write against the store (6.3). A node that was declared lost and still runs stops only when it reads its own record in a background round, and a paused machine does not notice how long it stood still. Until then it can confirm writes for a former owner that the new owner does not have.
+No waiting time replaces this exclusion, in any version. A partner no longer verifies each write against the store (6.3). A node that was declared lost before its lease ran out reads its own record only when it registers again, and a paused machine does not notice how long it stood still. Until then it can confirm writes for a former owner that the new owner does not have.
 
 ### 6.5 An owner that stalls and wakes
 

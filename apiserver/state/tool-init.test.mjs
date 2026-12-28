@@ -678,7 +678,8 @@ test('settle competing proposals before control admission and serve only the sco
     clearTimeout(kill);
     assert.equal(code, 0);
   }
-  assert.ok(![...objects.keys()].some(k => k.startsWith('members/control-plane-')));
+  // Only what the commands that wrote left behind for the nodes.
+  assert.deepEqual([...objects.keys()].filter(k => k.startsWith('members/control-plane-')), ['members/control-plane-tool']);
   assert.ok(requests.some(k => k.startsWith('DELETE members/control-plane-')));
   assert.deepEqual(writes.filter(k => k === marker), [marker, marker]);
   const afterShutdown = writes.slice();

@@ -1096,7 +1096,7 @@ struct MembershipConfig {
   # is checked every minute and only warned of), and how long a new epoch's registration settles before it is read back
   # (a registration that reads back another process's is lost).
   heartbeatIntervalMs @7 :UInt32 = 5000;
-  listIntervalMs @8 :UInt32 = 10000;
+  listIntervalMs @8 :UInt32 = 5000;
   livenessGraceMs @9 :UInt32 = 10000;
   clockSkewToleranceMs @10 :UInt32 = 2000;
   createSettleMs @11 :UInt32 = 1000;

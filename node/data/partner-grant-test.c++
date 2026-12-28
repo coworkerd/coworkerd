@@ -52,6 +52,8 @@ struct Partner {
   // This round by itself began more than 15 s ago, and so did the last verification.
   void old(R::Kind kind) {
     clock += 15001;
+    // The answer about the own retirement has no age. It ends with the registration.
+    if (kind == R::RETIREMENT) rounds->newGeneration();
     for (auto other: R::KINDS) if (other != kind) rounds->applied(rounds->begin(other));
   }
 
@@ -148,7 +150,6 @@ void ends(kj::WaitScope& wait) {
 // beside it settles the doubt.
 const Case DOUBTS[] = {
   {"old members", [](auto& p) { p.old(R::MEMBERS); }},
-  {"old marker check", [](auto& p) { p.old(R::MARKER); }},
   {"old change poll", [](auto& p) { p.old(R::CHANGES); }},
   {"change notice lost", [](auto& p) { p.rounds->missedChange(); }},
   {"lost, then a complete poll", [](auto& p) { p.rounds->missedChange(); p.refresh(); }},
@@ -281,8 +282,8 @@ void ownRetirement(kj::WaitScope& wait) {
   };
   p.pause = [] { return kj::Promise<void>(kj::NEVER_DONE); };
   p.old(R::RETIREMENT);
-  refused("old");
-  refused("still old");
+  refused("unknown");
+  refused("still unknown");
   KJ_REQUIRE(p.grants.counters().retirementTooOld == 2 && p.grants.held() == 1);
   p.rounds->applied(p.rounds->begin(R::RETIREMENT));
   KJ_REQUIRE(!p.next(wait), "a read of the record did not help");

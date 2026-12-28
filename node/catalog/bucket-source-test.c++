@@ -779,8 +779,8 @@ void stoppedStartup(kj::WaitScope& wait) {
   }
 }
 
+// Without a control plane that counts its notices they are polled by the timer.
 void discoveryWatch(kj::WaitScope& wait) {
-  const auto marker = key(Marker::BUCKET);
   for (bool failed: {false, true}) {
     Node n(wait);
     kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
@@ -796,65 +796,156 @@ void discoveryWatch(kj::WaitScope& wait) {
     tick();
     check(!n.feed.headGate, "writer discovery did not start");
     n.expectWatch(true, 0);
-    n.store.errors[marker] = {503, {}};
+    auto heads = n.feed.headReads;
     tick();
-    n.expectWatch(false, 1, "bucket marker read failed");
-    n.store.errors.clear();
-    tick();
-    n.expectWatch(false, 1, "bucket marker read failed");
+    check(n.feed.headReads == heads, "a tick overlapped a poll");
     if (failed) n.feed.onHeads = [] { failStorage("discovery failed"); };
     held.fulfiller->fulfill();
-    check(!driver.poll(wait) && n.live.health().status() == AvailabilityStatus::DEGRADED,
-        "an old discovery healed a newer outage");
-    auto failures = failed ? 2u : 1u;
-    n.expectWatch(false, failures, "bucket marker read failed");
+    auto expected = failed ? AvailabilityStatus::DEGRADED : AvailabilityStatus::HEALTHY;
+    check(!driver.poll(wait) && n.live.health().status() == expected, "wrong status after a discovery");
+    n.expectWatch(!failed, failed, failed ? "change poll failed" : "");
     n.feed.onHeads = nullptr;
     tick();
-    n.expectWatch(true, failures);
+    n.expectWatch(true, failed);
     check(n.live.health().status() == AvailabilityStatus::HEALTHY, "fresh poll did not clear outage");
   }
 }
 
-// Both rounds count from their start, on the clock they are given, and
-// only if they succeeded as a whole.
+// The registrations of the control planes say how many notices there are. The
+// node reads them when that has changed, and nothing at all otherwise.
+void countedNotices(kj::WaitScope& wait) {
+  const auto system = key(TenantIdKey{"default", false});
+  Node n(wait);
+  double now = 1000;
+  auto rounds = std::make_shared<ControlRounds>([&] { return now; });
+  n.live.noteRounds(rounds);
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  auto driver = n.live.run(timer, 5, 8);
+  unsigned heads = n.feed.headReads;
+  auto stored = n.store.reads;
+  auto tick = [&](unsigned times = 1) {
+    while (times--) {
+      now += 5;
+      n.source.now += 5;
+      timer.advanceTo(timer.now() + 5 * kj::MILLISECONDS);
+      check(!driver.poll(wait), "driver stopped");
+    }
+  };
+  auto listed = [&](ControlRounds::Counts counts) {
+    rounds->announced(rounds->begin(ControlRounds::CHANGES), counts);
+    check(!driver.poll(wait), "driver stopped");
+  };
+  // A poll asks for the writers once or twice.
+  auto polls = [&] { return n.feed.headReads - std::exchange(heads, n.feed.headReads); };
+  auto verified = [&] {
+    auto before = stored[system];
+    stored = n.store.reads;
+    return stored[system] - before;
+  };
+  auto age = [&] { return rounds->ageMs(ControlRounds::CHANGES); };
+  tick(3);
+  check(polls() >= 3 && verified(), "without counts it polls, and rechecks its tenants");
+  // The first counts are read at once, before any tick. A control plane that
+  // is new here can stand for one that ended before its notice was out. So the
+  // tenants are verified, too, not sooner than by the clock.
+  listed(ChangeCounts{{"cp-a", {3}}});
+  check(polls() && !verified() && age() == 0, "news waited for the timer");
+  tick(2);
+  check(polls() && verified() == 1, "a new control plane left the tenants unverified");
+  const auto before = age();
+  tick(50);
+  check(!polls() && n.store.reads == stored, "something was read by the clock");
+  check(age() == before + 250, "the notices were fresh without a listing");
+  listed(ChangeCounts{{"cp-a", {3}}});
+  check(!polls() && n.store.reads == stored && age() == 0, "a listing with the same counts read the notices");
+  listed(ChangeCounts{{"cp-a", {4}}});
+  check(polls() && !verified() && age() == 0, "a new notice was not read at once, or a known control plane rechecked");
+
+  // A poll that failed is repeated by the timer until one succeeds.
+  n.feed.outage = true;
+  now += 100;
+  listed(ChangeCounts{{"cp-a", {5}}});
+  check(polls() && age() == 100, "a failed poll counted");
+  tick(2);
+  check(polls() >= 2, "a failed poll was not repeated");
+  listed(ChangeCounts{{"cp-a", {5}}});
+  check(age() == 110, "a listing vouched for notices that were not read");
+  n.feed.outage = false;
+  tick();
+  polls();
+  check(age() == 0 && rounds->since(rounds->begin(ControlRounds::CHANGES)), "the poll after an outage did not count");
+  tick(5);
+  check(!polls(), "went on polling after an outage");
+
+  // A count that arrives during a poll belongs to the next one.
+  auto held = kj::newPromiseAndFulfiller<void>();
+  n.feed.headGate = &held.promise;
+  listed(ChangeCounts{{"cp-a", {6}}});
+  listed(ChangeCounts{{"cp-a", {7}}});
+  check(polls() && age() > 0, "a listing vouched for a poll that began before it");
+  held.fulfiller->fulfill();
+  check(!driver.poll(wait), "driver stopped");
+  tick();
+  check(polls(), "a count that arrived during a poll was taken as read");
+  tick(5);
+  check(!polls(), "kept polling");
+
+  // A missing entry leaves nothing of the notices valid until all are read again.
+  n.feed.gapA = true;
+  listed(ChangeCounts{{"cp-a", {8}}});
+  check(polls() && rounds->changesMissed() == 1 && age() == -1, "a gap counted");
+  listed(ChangeCounts{{"cp-a", {8}}});
+  check(age() == -1 || polls(), "a listing vouched after a gap");
+  n.feed.gapA = false;
+  tick();
+  polls();
+  tick(5);
+  check(!polls() && age() >= 0 && !rounds->missing(), "the gap never ended");
+  verified();
+
+  // Another control plane, an edit that one of them gave up, and one that is
+  // gone: each time the tenants in memory are verified once.
+  for (auto& counts: {ChangeCounts{{"cp-a", {8}}, {"cp-b", {}}}, ChangeCounts{{"cp-a", {8, 1}}, {"cp-b", {}}},
+      ChangeCounts{{"cp-a", {8, 1}}}}) {
+    tick(5);
+    check(!polls() && !verified(), "something was read by the clock");
+    listed(counts);
+    check(polls() && verified() == 1, "the tenants were not verified");
+    tick(20);
+    check(!polls() && n.store.reads == stored, "verified more than once");
+  }
+
+  // The store is away just when they are due: that is made up for.
+  tick(5);
+  n.feed.outage = true;
+  listed(ChangeCounts{{"cp-a", {9, 2}}});
+  check(polls() && age() > 0, "a failed poll counted");
+  n.feed.outage = false;
+  verified();
+  tick(3);
+  check(polls() && verified() == 1, "an outage left the tenants unverified");
+  tick(20);
+  check(!polls() && n.store.reads == stored, "verified more than once");
+
+  // One that does not count: polling by the clock as before.
+  listed(std::nullopt);
+  polls();
+  tick(4);
+  check(polls() >= 4 && verified(), "did not go back to polling");
+}
+
+// A poll counts from its start, on the clock it is given, and only if it
+// succeeded as a whole.
 void controlRounds(kj::WaitScope& wait) {
-  const auto marker = key(Marker::BUCKET);
   Node n(wait);
   double now = 1000;
   auto rounds = std::make_shared<ControlRounds>([&] { return now; });
   n.live.noteRounds(rounds);
   using R = ControlRounds;
   auto age = [&](R::Kind kind) { return rounds->ageMs(kind); };
-  check(age(R::MARKER) < 0 && age(R::CHANGES) < 0 && n.live.controlRounds() == rounds, "a round nobody ran");
+  check(age(R::CHANGES) < 0 && n.live.controlRounds() == rounds, "a round nobody ran");
 
-  // A marker read that is answered 20 s after it was sent.
-  auto late = kj::newPromiseAndFulfiller<void>();
-  n.store.delay = marker;
-  n.store.gate = &late.promise;
-  auto check1 = n.live.checkMarker();
-  check(!check1.poll(wait) && !n.store.gate, "marker read did not suspend");
-  now += 20000;
-  // A newer check overtakes it, then the old one arrives.
-  n.live.checkMarker().wait(wait);
-  now += 100;
-  late.fulfiller->fulfill();
-  check1.wait(wait);
-  check(age(R::MARKER) == 100, "an older marker check moved the time");
-  n.store.errors[marker] = {503, {}};
-  now += 100;
-  refusedBucket([&] { n.live.checkMarker().wait(wait); });
-  check(age(R::MARKER) == 200, "a failed marker check counted");
-  n.store.errors.clear();
-  auto alone = kj::newPromiseAndFulfiller<void>();
-  n.store.gate = &alone.promise;
-  auto check2 = n.live.checkMarker();
-  check(!check2.poll(wait), "marker read did not suspend");
-  now += 20000;
-  alone.fulfiller->fulfill();
-  check2.wait(wait);
-  check(age(R::MARKER) == 20000, "a marker check aged from its answer");
-
-  // The same for the poll of the change notices.
+  // A poll that is answered 20 s after it was sent.
   auto held = kj::newPromiseAndFulfiller<void>();
   n.feed.headGate = &held.promise;
   auto poll = n.live.poll(8, true, false);
@@ -884,7 +975,7 @@ void controlRounds(kj::WaitScope& wait) {
   n.live.poll(8, true, false).wait(wait);
   check(age(R::CHANGES) == -1 && rounds->missing() && rounds->changesMissed() == 1, "a gap left old notices good");
 
-  // A drain ends both kinds, while the node goes on answering its peers.
+  // A drain ends the polls, while the node goes on answering its peers.
   Node leaving(wait);
   now = 1000;
   auto last = std::make_shared<ControlRounds>([&] { return now; });
@@ -899,10 +990,10 @@ void controlRounds(kj::WaitScope& wait) {
     check(!driver.poll(wait), "driver stopped");
   };
   for (int i = 0; i < 4; ++i) tick();
-  check(last->ageMs(R::MARKER) == 0 && last->ageMs(R::CHANGES) == 0, "the driver's rounds did not count");
+  check(last->ageMs(R::CHANGES) == 0, "the driver's rounds did not count");
   drain.fulfiller->fulfill();
   for (int i = 0; i < 4; ++i) tick();
-  check(last->ageMs(R::MARKER) == 20 && last->ageMs(R::CHANGES) == 20, "a drained driver went on with its rounds");
+  check(last->ageMs(R::CHANGES) == 20, "a drained driver went on with its rounds");
 }
 
 // The change list as a bucket holds it.
@@ -981,16 +1072,16 @@ void foreignNotices(kj::WaitScope& wait) {
   // One that cannot be decoded, until its writer prunes it.
   n.list.objects[key(Notices::at('a', 5))] = R"({"format":2})";
   check(!poll() && !fresh() && !poll() && !fresh() && n.rounds->changesMissed() == 4, "an unreadable entry was passed over");
-  // A renewal ends all the same, with the marker read. Once the entry is gone it has the notices, too.
-  auto renew = [&](ControlRounds::Kind kind) {
+  // A renewal ends all the same. Once the entry is gone it has the notices.
+  auto renew = [&] {
     n.now += 20000;
-    auto asked = n.rounds->begin(kind);
+    auto asked = n.rounds->begin(ControlRounds::CHANGES);
     n.rounds->renew().wait(wait);
     return n.rounds->since(asked);
   };
-  check(renew(ControlRounds::MARKER) && !renew(ControlRounds::CHANGES), "an unreadable entry held up a renewal");
+  check(!renew(), "a renewal passed over an unreadable entry");
   n.list.objects.clear();
-  check(renew(ControlRounds::CHANGES) && renew(ControlRounds::MARKER), "a renewal left something out");
+  check(renew(), "a renewal left something out");
 }
 
 // Once in a while every loaded tenant is checked again. Nothing was lost, so
@@ -1068,35 +1159,34 @@ void catalogTimer(kj::WaitScope& wait) {
       "poll before deadline");
   advance(1);
   check(!background.poll(wait) && n.feed.headReads == initial + 1 && !n.feed.headGate &&
-      n.store.reads[marker] == checks + 2 && n.store.reads[system] == reads, "missing first scheduled poll");
+      n.store.reads[system] == reads, "missing first scheduled poll");
   advance(5);
-  check(!background.poll(wait) && n.feed.headReads == initial + 1 && n.store.reads[system] > reads &&
-      n.store.reads[marker] == checks + 4, "discovery delayed checks or overlapped another poll");
-  n.store.errors[marker] = {503, {}};
-  advance(5);
-  check(!background.poll(wait) && n.live.health().status() == AvailabilityStatus::DEGRADED,
-      "marker outage ended scheduling or passed unnoticed");
-  n.expectWatch(false, 1, "bucket marker read failed");
+  check(!background.poll(wait) && n.feed.headReads == initial + 1 && n.store.reads[system] > reads,
+      "discovery delayed checks or overlapped another poll");
+  n.feed.onHeads = [] { failStorage("discovery failed"); };
   paused.fulfiller->fulfill();
   check(!background.poll(wait) && n.live.health().status() == AvailabilityStatus::DEGRADED &&
-      std::holds_alternative<RuntimeRequest>(n.route(wait)), "old poll healed a marker outage or lost warm service");
-  n.expectWatch(false, 1, "bucket marker read failed");
-  auto before = n.feed.headReads;
+      std::holds_alternative<RuntimeRequest>(n.route(wait)), "an outage passed unnoticed or lost warm service");
+  n.expectWatch(false, 1, "change poll failed");
   advance(5);
-  check(!background.poll(wait) && n.feed.headReads == before, "read changes without a verified bucket");
-  n.expectWatch(false, 2, "bucket marker read failed");
-  n.store.errors.clear();
+  check(!background.poll(wait) && n.live.health().status() == AvailabilityStatus::DEGRADED, "an outage ended scheduling");
+  n.expectWatch(false, 2, "change poll failed");
+  n.feed.onHeads = nullptr;
   reads = n.store.reads[system];
   advance(5);
-  check(!background.poll(wait) && n.feed.headReads > before && n.store.reads[system] > reads &&
-      n.live.health().status() == AvailabilityStatus::HEALTHY, "lost deferred full recheck or recovery");
+  check(!background.poll(wait) && n.live.health().status() == AvailabilityStatus::HEALTHY, "lost recovery");
+  advance(5);
+  check(!background.poll(wait) && n.store.reads[system] > reads, "lost the full recheck of a poll that failed");
   n.expectWatch(true, 2);
   auto late = kj::newPromiseAndFulfiller<void>();
   n.feed.headGate = &late.promise;
   advance(5);
   check(!background.poll(wait) && !n.feed.headGate, "did not resume discovery");
-  n.store.data[marker] = encodeBucket(newBucket(integration::FORMAT));
   advance(5);
+  check(!background.poll(wait) && n.store.reads[marker] == checks, "read the marker by the clock");
+  // Whoever checks the marker and finds another bucket ends the driver.
+  n.store.data[marker] = encodeBucket(newBucket(integration::FORMAT));
+  refusedBucket([&] { n.live.checkMarker().wait(wait); });
   check(background.poll(wait), "incompatible marker did not terminate scheduling");
   refusedBucket([&] { background.wait(wait); });
   check(!late.fulfiller->isWaiting() && n.bucket.stopped() &&
@@ -1160,7 +1250,7 @@ void markerChecks(kj::WaitScope& wait) {
   auto before = store.reads[marker];
   term();
   periodic();
-  check(store.reads[marker] == before + 4, "term or periodic check reused marker evidence");
+  check(store.reads[marker] == before + 2, "a term check reused marker evidence, or the periodic one asked for it");
   store.errors[marker] = {503, {}};
   refusedBucket(term);
   check(!n.bucket.stopped() && std::holds_alternative<RuntimeRequest>(n.route(wait)),
@@ -1169,7 +1259,7 @@ void markerChecks(kj::WaitScope& wait) {
   store.data[feature] = encodeFeature({"future", Feature::MAY_IGNORE, integration::FORMAT});
   term();
   store.data[feature] = encodeFeature({"future", Feature::MUST_UNDERSTAND, integration::FORMAT});
-  refusedBucket(periodic);
+  refusedBucket(term);
   store.data.erase(feature);
   refusedBucket(term);
   check(live.health().status() == AvailabilityStatus::STOPPED &&
@@ -1908,17 +1998,16 @@ void memberAdmission(kj::WaitScope& wait) {
 }
 
 void stopOnMismatch(kj::WaitScope& wait) {
-  for (bool duringCheck: {false, true}) {
+  for (bool duringPoll: {false, true}) {
     Node n(wait);
     kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
     auto driver = n.live.run(timer, 60000, 8);
     check(!driver.poll(wait), "failed to start driver");
     auto blocked = kj::newPromiseAndFulfiller<void>();
-    if (duringCheck) {
-      n.store.delay = key(Marker::BUCKET);
-      n.store.gate = &blocked.promise;
+    if (duringPoll) {
+      n.feed.headGate = &blocked.promise;
       timer.advanceTo(timer.now() + 60000 * kj::MILLISECONDS);
-      check(!driver.poll(wait) && !n.store.gate, "did not enter marker check");
+      check(!driver.poll(wait) && !n.feed.headGate, "did not begin a poll");
     }
     MembershipView view;
     view.backend = "objectStore";
@@ -1929,7 +2018,7 @@ void stopOnMismatch(kj::WaitScope& wait) {
     n.live.drain().wait(wait);
     check(driver.poll(wait), "foreign cluster did not interrupt the running node");
     refusedBucket([&] { driver.wait(wait); });
-    check(!duringCheck || !blocked.fulfiller->isWaiting(), "left a marker read after cluster mismatch");
+    check(!duringPoll || !blocked.fulfiller->isWaiting(), "left a poll after cluster mismatch");
   }
 }
 
@@ -2322,12 +2411,14 @@ void deploymentStartup(kj::WaitScope& wait) {
   check(!members.changed && !live.admittedNode(self), "late registration restored a grant");
   {
     auto driver = base.run();
-    auto& count = store.reads[key(Marker::BUCKET)];
-    auto before = count;
+    const auto markers = store.reads[key(Marker::BUCKET)];
+    auto polls = [&] { return std::ranges::count(store.directories, changesPrefix()); };
+    const auto before = polls();
     advance(99);
-    check(!driver.poll(wait) && count == before, "polled too soon");
+    check(!driver.poll(wait) && polls() == before, "polled too soon");
     advance(1);
-    check(!driver.poll(wait) && count == before + 2 && base.watchConnected(), "missed catalog check");
+    check(!driver.poll(wait) && polls() > before && base.watchConnected() &&
+        store.reads[key(Marker::BUCKET)] == markers, "missed catalog poll");
   }
   live.drain().wait(wait);
   check(!base.watchConnected() && !ingress.memberDeployment(0) &&
@@ -4924,6 +5015,7 @@ int main(int argc, char** argv) {
   markerChecks(wait);
   stoppedLookups(wait);
   discoveryWatch(wait);
+  countedNotices(wait);
   controlRounds(wait);
   foreignNotices(wait);
   routineRecheck(wait);

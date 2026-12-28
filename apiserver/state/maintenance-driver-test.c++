@@ -157,8 +157,22 @@ void periodic(kj::WaitScope& wait) {
       "live tenant visit did not stop after reporting");
   jobs.tick().wait(wait);
   check(!w.o.data.contains(late), "next tenant did not resume permanent cleanup");
+  // Nothing is due any more. That costs no request, however often it is asked.
+  auto pass = [&] { for (unsigned step = 0; step < 10; ++step) jobs.tick().wait(wait); };
   w.o.data[late] = "arrived after purge";
-  for (unsigned step = 0; step < 5; ++step) jobs.tick().wait(wait);
+  pass();
+  w.o.events.clear();
+  pass();
+  check(w.o.events.empty() && w.o.data.contains(late), "went on visiting without a reason");
+  jobs.observe("a");
+  pass();
+  check(w.o.count("list " + manifestsPrefix("a")) && w.o.data.contains(late), "a request brought no visit of its tenant, or another one");
+  w.timer.advanceTo(w.timer.now() + 9 * kj::SECONDS);
+  w.o.events.clear();
+  pass();
+  check(w.o.events.empty(), "visited before the rest was over");
+  w.timer.advanceTo(w.timer.now() + 1 * kj::SECONDS);
+  pass();
   check(!w.o.data.contains(late), "permanent mark was not revisited");
   for (auto prefix: {tenantIdsPrefix(), tenantsPrefix(), namespacesPrefix(), std::string("credentials/"),
            std::string("hostnames/"), std::string("do/")})
