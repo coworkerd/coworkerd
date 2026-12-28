@@ -57,7 +57,7 @@ struct RetainedOwner {
 // CONTROL. Read the live journal again after upload for Handover::read.
 class FrozenOwnerIndex {
 public:
-  FrozenOwnerIndex(const std::filesystem::path& stack, const OwnerIndexJob&);
+  FrozenOwnerIndex(const std::filesystem::path& stack, const OwnerIndexJob&, OwnerReceiptNames& names);
   Handover::Page page(const TermRecord&, size_t offset) const;
   bool contains(const OwnerIndexJob&) const;
 
@@ -98,7 +98,8 @@ struct OwnerIndexReply {
   std::shared_ptr<const FrozenOwnerIndex> index;
   std::optional<OwnerEvidence> evidence;
   std::vector<OwnerReceipt> receipts = {};
-  static OwnerIndexReply run(const std::filesystem::path&, const OwnerIndexJob&);
+  // `names` belongs to the caller's file worker.
+  static OwnerIndexReply run(const std::filesystem::path&, const OwnerIndexJob&, OwnerReceiptNames& names);
 };
 
 }  // namespace coworkerd::data
