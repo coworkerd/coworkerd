@@ -1435,7 +1435,9 @@ struct Uploader::State {
     checkWrite();
     for (const auto& file : covered) {
       // A log that replay still selects hides several shorter covers. The next
-      // snapshot takes it. Until then the plan stays as it is.
+      // snapshot takes it. Until then the plan stays as it is. The selected
+      // snapshot has no cover, and goes in no case.
+      if (plan.snapshot == file) continue;
       auto selected = std::ranges::lower_bound(plan.logs, file.end, {}, &File::end);
       if (selected != plan.logs.end() && *selected == file) continue;
       if (!source.remove({db, file})) {

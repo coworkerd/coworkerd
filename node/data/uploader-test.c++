@@ -572,6 +572,7 @@ struct Store final: UploadStore {
   std::string etag = "\"one\"";
   uint64_t modified = 1000000000, date = 1000000000, headDate = 1000000000;
   std::function<void(const PruningContext&, std::span<const ListedFile>, const CoverageState&)> onPrune;
+  std::optional<File> wronglyCovered;
   std::vector<File> readFiles;
   kj::Promise<void>* holdCreate = nullptr;
   std::function<kj::Promise<bool>(PruningContext, ListedFile, const CoverageState&, const ReplayCovers&)> onWide;
@@ -1773,6 +1774,16 @@ void physicalCovers(kj::WaitScope& wait) {
   f.uploader.firstOpen({}, ReadPlan{base, {}, {}, {}, {}, 4});
   f.uploader.tick(4096, 4, 0).wait(wait);
   KJ_REQUIRE(pages == 1);
+}
+
+void selectedSnapshot(kj::WaitScope& wait) {
+  // Whatever a proof says, the snapshot that replay starts from stays.
+  Fixture f;
+  for (auto file : {first, second, snapshot}) f.store.objects[name(file)] = "file";
+  f.store.wronglyCovered = snapshot;
+  f.uploader.firstOpen({}, ReadPlan{snapshot, {}, {}, {}, {}, 2});
+  f.uploader.tick(4096, 2, 0).wait(wait);
+  KJ_REQUIRE(f.store.objects.size() == 1 && f.store.objects.contains(name(snapshot)));
 }
 
 void wideProofs(kj::WaitScope& wait) {
@@ -4205,7 +4216,8 @@ std::vector<File> coveredVictims(const PruningContext& s, std::span<const Listed
     };
     if ((carry.snapshot && file.end <= carry.snapshot->file.end && file != carry.snapshot->file) ||
         (carry.merged && merged(*carry.merged)) ||
-        std::any_of(carry.replacements.begin(), carry.replacements.end(), merged)) result.push_back(file);
+        std::any_of(carry.replacements.begin(), carry.replacements.end(), merged) ||
+        file == store.wronglyCovered) result.push_back(file);
   }
   return result;
 }
@@ -4314,6 +4326,7 @@ int main() {
   manySnapshots(io.waitScope, true);
   wideProofs(io.waitScope);
   physicalCovers(io.waitScope);
+  selectedSnapshot(io.waitScope);
   planningLimit(io.waitScope);
   compaction(io.waitScope);
   snapshots(io.waitScope);
