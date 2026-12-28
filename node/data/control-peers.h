@@ -88,8 +88,8 @@ public:
     return installed && local && *local == member && mine(member.nodeEpoch);
   }
 
-  // The marker was read when this registration began. A bucket that was
-  // replaced since does not hold this node's heartbeat, which ends the lease.
+  // The marker was read when this registration began. It does not change
+  // under a node that runs (bucket-format.md §11).
   kj::Promise<void> check(Member member) const {
     KJ_REQUIRE(ready(member), "inactive data registration");
     co_return;

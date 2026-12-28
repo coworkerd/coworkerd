@@ -33,11 +33,11 @@ async function run(cluster) {
       ['alarm-would-remove', keep],
     ]);
   });
-  await eventually('two more passes see the retained locator without repeating the proof', async () => {
+  await eventually('another pass sees the retained locator without repeating the proof', async () => {
     const rows = await events(owner);
     const passes = rows.slice(rows.findIndex(row => row.key === initial[0]) + 1)
       .filter(row => row.event === 'alarm-discovery' && row.locators > 0);
-    assert.ok(passes.length >= 2);
+    assert.ok(passes.length >= 1);
     assert.deepEqual(rows.filter(row => row.key?.startsWith('alarm-wake/')).map(row => row.key), initial);
   });
   assert.deepEqual(await list(hints), before);

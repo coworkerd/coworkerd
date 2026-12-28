@@ -1199,8 +1199,10 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
   `cluster/format/do-root-1`) appears. With it, it reads the registered features and stops on a
   must-understand feature it does not know. A node checks again for each new registration of its membership, and a
   control plane before each change it makes. Nobody checks by the clock: the marker of a bucket in use never changes,
-  a bucket that was replaced does not hold a node's heartbeat, which ends its lease, and a feature is registered only
-  when every member knows it. For a valid marker compare the format number and cluster id.
+  and a feature is registered only when every member knows it. So stop every node and control plane before you clear
+  a bucket, put another one in its place or change its marker. If the bucket itself is gone, no heartbeat succeeds and
+  the nodes stop with their leases. Nodes that run while a bucket is emptied do not notice, and write their heartbeats
+  into it. They refuse it at their next start. For a valid marker compare the format number and cluster id.
   Changes to unknown fields alone leave the identity unchanged.
 - A feature is one object `cluster/features/<feature>`, created once, of one of two kinds: may-ignore or
   must-understand. Members list the features they know in their membership records.

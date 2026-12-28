@@ -148,7 +148,7 @@ async function run(cluster) {
 
   const reads = {};
   for (const node of cluster.nodes) {
-    // One pass a second after the last restart, until some have found nothing. Then no node looks again.
+    // Once the passes after the last restart find nothing, no node looks again.
     const passes = async () => (await events(node)).filter(row => row.event === 'alarm-discovery');
     reads[node] = await eventually('the last discovery pass on ' + node, async () => {
       const rows = await passes();

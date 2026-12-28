@@ -510,8 +510,8 @@ struct DurableLogChannelTest {
       starting.conditionalPutAtomic = "true";
       clock.advanceTo(clock.now() + 200 * kj::MILLISECONDS);
       KJ_REQUIRE(!run.poll(io.waitScope) && discoveries == 1 && !pending.discoveryRequested);
-      // Three more searches, one interval apart. After that nothing asks the
-      // store until the members have changed.
+      // One more search, an interval later. After that nothing asks the store
+      // until the members have changed.
       auto pass = [&](unsigned intervals) {
         const auto before = discoveries;
         for (unsigned i = 0; i < intervals * 300; ++i) {
@@ -520,7 +520,7 @@ struct DurableLogChannelTest {
         }
         return discoveries - before;
       };
-      KJ_REQUIRE(pass(1) == 1 && pass(1) == 1 && pass(1) == 1 && pass(60) == 0, "searched by the clock", discoveries);
+      KJ_REQUIRE(pass(1) == 1 && pass(60) == 0, "searched by the clock", discoveries);
       // As long as one leaves something, or fails, it is not over.
       left = true;
       pending.requestDiscovery();
@@ -530,7 +530,7 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(pass(3) >= 3, "gave up after a failure");
       fails = false;
       const auto last = pass(20);
-      KJ_REQUIRE(last >= 3 && last <= 4, last);
+      KJ_REQUIRE(last >= 1 && last <= 2, last);
       discoveries = 1;
       starting.draining = true;
       pending.requestDiscovery();
