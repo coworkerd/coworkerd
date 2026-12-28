@@ -667,7 +667,8 @@ struct WriterHost::Writer final: OwnerIO {
       };
     }
     hooks.latest = [this](Term term) { return latest(term, OwnerCheck::PUBLISH); };
-    hooks.removal = {[this](Term term) { return latest(term, OwnerCheck::SERVE); }, [this](const FileKey& file) {
+    hooks.owns = [this](Term term) { return latest(term, OwnerCheck::SERVE); };
+    hooks.removal = {[this](const FileKey& file) {
       return host.remove({opening->start.local.nodeEpoch, databasePrefix(file.database), key(file)});
     }, [this] { return host.obsolete.size() > OBSOLETE_BATCH; },
         [this](uint64_t listed, uint64_t removed, bool more) {

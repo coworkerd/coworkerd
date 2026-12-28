@@ -3624,6 +3624,7 @@ void nodePortTest(std::string_view mode) {
         {"latest", [](PublicationHooks& h) { h.latest = {}; }},
         {"hint", [](PublicationHooks& h) { h.hint = {}; }},
         {"removal", [](PublicationHooks& h) { h.removal = {}; }},
+        {"owns", [](PublicationHooks& h) { h.owns = {}; }},
         {"reconcile", [](PublicationHooks& h) { h.reconcile = {}; }},
         {nullptr, nullptr}}) {
       if (recordOnly && mode != "startup-hooks-record") continue;

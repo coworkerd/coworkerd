@@ -86,8 +86,14 @@ struct Disk final: OwnerIO {
     co_await check();
     registration = LiveFacet{db, term, binding};
   }
-  kj::Promise<void> send(std::string, const Commit&, bool) override { KJ_FAIL_REQUIRE("no peers"); }
-  void uploaded(std::string, const Database&, Term, uint64_t) override { KJ_FAIL_REQUIRE("no peers"); }
+  // A partner that takes everything and never answers.
+  bool silentPeer = false, voting = true;
+  bool mayConfirm() const override { return voting; }
+  kj::Promise<void> send(std::string, const Commit&, bool) override {
+    KJ_REQUIRE(silentPeer, "no peers");
+    return kj::READY_NOW;
+  }
+  void uploaded(std::string, const Database&, Term, uint64_t) override { KJ_REQUIRE(silentPeer, "no peers"); }
   PublicationHooks hooks() {
     PublicationHooks result{[&] { return registration; }, [&](uint64_t n) {
       KJ_REQUIRE(points.contains(n), "not admitted by the owner");
@@ -97,6 +103,7 @@ struct Disk final: OwnerIO {
         if (onLatest) onLatest();
         return highest && epoch == leasedTerm;
       }, {}};
+    result.owns = result.latest;
     result.compactionAllowed = [] { return true; };
     return result;
   }
@@ -929,7 +936,7 @@ struct LiveStore: ConditionalStore {
   // The node's queue, emptied at once.
   unsigned removed = 0;
   PublicationHooks::Removal removal() {
-    return {[](Term) -> kj::Promise<bool> { co_return true; }, [this](const FileKey& file) {
+    return {[this](const FileKey& file) {
       expect(files.erase(key(file)) == 1, "removed an absent file");
       ++removed;
       return true;
@@ -1699,9 +1706,9 @@ void maintenanceHistory(kj::WaitScope& wait, MaintenanceCase mode) {
   unsigned confirmations = 0;
   if (mode == MaintenanceCase::REMOVE) {
     hooks.removal = store.removal();
-    hooks.removal->owns = [&](Term epoch) -> kj::Promise<bool> {
-      KJ_REQUIRE(epoch == term && store.scans == 1);
-      ++confirmations;
+    hooks.owns = [&](Term epoch) -> kj::Promise<bool> {
+      KJ_REQUIRE(epoch == term);
+      if (store.scans) ++confirmations;
       co_return true;
     };
   }
@@ -3236,6 +3243,36 @@ void failedTransfer(kj::WaitScope& wait) {
   walk.wait(wait);
 }
 
+void answeredAtChange(kj::WaitScope& wait) {
+  // The partner is silent and the record is uploaded. That is no answer. When
+  // the shard changes partners it is one, without another upload.
+  Stream s;
+  s.disk.silentPeer = true;
+  auto partnered = record;
+  partnered.partners = {"partner"};
+  partnered.confirmations = 1;
+  OwnerLog owner(db, partnered, s.recovered, {512, {}}, defaultPendingLimits(10000), s.disk,
+      ltx::checksums(), *s.budget);
+  OwnerPublication source(db, partnered, binding, s.recovered, s.holder, owner, s.disk, s.disk.hooks());
+  Answers answers;
+  LiveStore store(answers);
+  Uploader writer(db, term, livePolicy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  source.firstOpen(writer, {}, plan);
+  auto input = Stream::payload(1);
+  auto ticket = std::get<Ticket>(owner.reserve(s.disk.recordBytes(input)));
+  auto reply = owner.append(std::move(ticket), std::move(input), s.disk.nowMs + 5000);
+  s.disk.flushes.back()->fulfill();
+  wait.poll();
+  answers.first.fulfiller->fulfill();
+  writer.upload(one, {}).wait(wait);
+  KJ_REQUIRE(!reply.poll(wait) && answers.sent == std::vector{one}, "an upload answered a write");
+  s.disk.voting = false;
+  source.publish(writer).wait(wait);
+  KJ_REQUIRE(reply.poll(wait) && reply.wait(wait) == Confirmation::CONFIRMED && answers.sent == std::vector{one});
+}
+
 void idleMerge(kj::WaitScope& wait) {
   // The merge of an idle database covers its small log. After that the
   // database asks the store for nothing, however long it stays open.
@@ -3245,6 +3282,10 @@ void idleMerge(kj::WaitScope& wait) {
   const FileKey merged{db, {File::MERGED_LOG, 1, 1, term}};
   auto hooks = s.disk.hooks();
   hooks.removal = store.removal();
+  // Uploads and merges in between go by the lease (§5, §6.1).
+  hooks.latest = [](Term) -> kj::Promise<bool> { KJ_FAIL_REQUIRE("a regular pass asked for the term"); };
+  unsigned asked = 0;
+  hooks.owns = [&](Term epoch) -> kj::Promise<bool> { ++asked; co_return epoch == term; };
   auto policy = livePolicy;
   policy.idleMs = 60000;
   OwnerPublication source(db, record, binding, s.recovered, s.holder, s.owner, s.disk, hooks);
@@ -3276,10 +3317,10 @@ void idleMerge(kj::WaitScope& wait) {
   expect(active && !task.active({merged, "active", 0}) && store.files.contains(key(merged)) &&
       !store.files.contains(key(one)) && store.removed == 1, "the merge left its input");
   const auto scans = store.scans, heads = store.heads;
-  unsigned checks = 0;
-  s.disk.onLatest = [&] { ++checks; };
+  KJ_REQUIRE(asked, "nobody confirmed the owner");
+  asked = 0;
   for (unsigned n = 0; n < 200; ++n) tick();
-  expect(store.scans == scans && store.heads == heads && !checks && !store.expiryLists,
+  expect(store.scans == scans && store.heads == heads && !asked && !store.expiryLists,
       "an idle database asked the store");
   task.stop();
   task.join().wait(wait);
@@ -3933,6 +3974,7 @@ int main(int argc, char** argv) {
   heldScratch(wait, UploadScratch::Operation::READ);
   failedTransfer(wait);
   deferMovingGap(wait);
+  answeredAtChange(wait);
   idleMerge(wait);
   recordedExpiry(wait, true);
   recordedExpiry(wait, false);
