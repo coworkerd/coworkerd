@@ -364,7 +364,14 @@ void PartnerFiles::reload() {
   directory.sync();
   // The fence of a later term is on the disk and says the same.
   for (auto& name: replaced) directory.tryRemove(kj::Path::parse(name.c_str()));
-  for (auto& [shard, term]: fences) dropFinished({shard.first, shard.second}, term);
+  // Any stream of a later term says that an earlier one is over, as a fence does.
+  auto latest = fences;
+  for (auto& [_, item]: streams) {
+    auto& pos = item.row.durable;
+    auto& term = latest[{pos.database.object.namespaceId, pos.shard}];
+    term = std::max(term, pos.term);
+  }
+  for (auto& [shard, term]: latest) dropFinished({shard.first, shard.second}, term);
   ready = true;
 }
 
@@ -375,18 +382,19 @@ PartnerFiles::Stream PartnerFiles::previous(const PartnerPosition& pos) const {
   return {{{pos.database, pos.shard, pos.term, 0}, 0, 0}, {}, {}};
 }
 
-void PartnerFiles::append(const Commit& entry, bool prefix, uint64_t nowMs) {
+std::vector<std::string> PartnerFiles::append(const Commit& entry, bool prefix, uint64_t nowMs) {
   PartnerPosition pos{entry.database, entry.shard, entry.term, entry.number};
   KJ_REQUIRE(pos.through && !admissionClosed() && !fenced({pos.database.object.namespaceId, pos.shard}, pos.term),
       "partner admission closed");
   auto id = stream(pos);
+  const bool first = !streams.contains(id);
   auto next = previous(pos);
   auto& row = next.row;
   KJ_REQUIRE(!row.closedThrough, "partner facet closed to append");
   auto prior = row;
   auto n = pos.through;
   if (n <= row.uploadedThrough) {
-    if (n < row.uploadedThrough) return;
+    if (n < row.uploadedThrough) return {};
     // A notice won the race with an admitted flush. Retain what that
     // record proves about the covered boundary without reviving a vote.
     auto size = entry.payload.pageSize;
@@ -405,7 +413,7 @@ void PartnerFiles::append(const Commit& entry, bool prefix, uint64_t nowMs) {
       --pos.through;
       trim(pos, false, nowMs);
     }
-    return;
+    return {};
   } else {
     advance(next, entry, prefix, nowMs);
     ready = false;
@@ -416,11 +424,20 @@ void PartnerFiles::append(const Commit& entry, bool prefix, uint64_t nowMs) {
   if (row.uploadedThrough != prior.uploadedThrough || row.uploadedChecksum != prior.uploadedChecksum ||
       row.uploadedPageSize != prior.uploadedPageSize) advanceBucket(id, row, prior);
   index(id, std::move(next));
+  std::vector<std::string> finished;
+  if (first) finished = dropFinished({pos.database.object.namespaceId, pos.shard}, pos.term);
   ready = true;
+  return finished;
 }
 
 PartnerRecovery PartnerFiles::trim(PartnerPosition pos, bool notice, uint64_t nowMs) {
   auto id = stream(pos);
+  if (gone(pos)) {
+    // It comes late, and leaves no file again.
+    PartnerRecovery row{pos, pos.through, 0};
+    if (notice) row.notifiedThrough = pos.through;
+    return row;
+  }
   auto next = previous(pos);
   auto& row = next.row;
   KJ_REQUIRE(!row.closedThrough, "partner facet closed to publication");
@@ -525,12 +542,13 @@ PartnerPage PartnerFiles::uploadedFor(Shard shard, Term term, std::string cursor
   return page;
 }
 
-// The term that is refused now began after every earlier one had been finished
-// here or by the other partners. So nobody asks for the databases of an earlier
-// one again, and the fence refuses its appends. What it still owes stays.
-std::vector<std::string> PartnerFiles::dropFinished(const Shard& shard, Term refused) {
+// The record of a term is created only when the one before it has been handed
+// over: its owner had all of it in the bucket, or enough of its partners have
+// answered. So once `latest` has begun, or is refused because it is over,
+// nobody needs this node's answer for an earlier term. What it still owes stays.
+std::vector<std::string> PartnerFiles::dropFinished(const Shard& shard, Term latest) {
   std::vector<std::string> gone;
-  auto first = streams.lower_bound(scope(shard, Term{1})), last = streams.lower_bound(scope(shard, refused));
+  auto first = streams.lower_bound(scope(shard, Term{1})), last = streams.lower_bound(scope(shard, latest));
   while (first != last) {
     if (pending.contains(first->first)) {
       ++first;
@@ -544,6 +562,18 @@ std::vector<std::string> PartnerFiles::dropFinished(const Shard& shard, Term ref
   }
   if (!gone.empty()) late.written();
   return gone;
+}
+
+bool PartnerFiles::gone(const PartnerPosition& pos) const {
+  KJ_REQUIRE(ready, "partner index requires recovery");
+  auto id = stream(pos);
+  if (streams.contains(id) || deleted.contains(id)) return false;
+  const Shard shard{pos.database.object.namespaceId, pos.shard};
+  if (auto it = fences.find({shard.namespaceId, shard.number}); it != fences.end() && it->second > pos.term) return true;
+  auto prefix = scope(shard, pos.term);
+  auto later = streams.upper_bound(prefix + "~");
+  prefix.resize(prefix.size() - termDigits(pos.term).size() - 1);
+  return later != streams.end() && later->first.starts_with(prefix);
 }
 
 std::vector<std::string> PartnerFiles::fence(const Shard& shard, Term term) {
@@ -688,10 +718,12 @@ void PartnerFileIndex::invalidate() {
   ready = false;
 }
 
-void PartnerFileIndex::publish(const PartnerFiles& files, const PartnerPosition& pos) {
+void PartnerFileIndex::publish(const PartnerFiles& files, const PartnerPosition& pos,
+    const std::vector<std::string>& gone) {
   auto id = stream(pos);
   auto row = files.lookup(pos);
   std::lock_guard lock(mutex);
+  for (auto& earlier: gone) rows.erase(earlier);
   if (row) rows.insert_or_assign(id, std::move(*row));
   else rows.erase(id);
 }

@@ -40,7 +40,12 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(PartnerFiles);
 
   void reload();
-  void append(const Commit&, bool prefixInBucket, uint64_t nowMs);
+  // The sender has shown that its term is the latest one in the bucket. So the
+  // first record of a database in a term says that the earlier terms of the
+  // shard are over. Returns their streams that are gone with it.
+  std::vector<std::string> append(const Commit&, bool prefixInBucket, uint64_t nowMs);
+  // Whether this stream has no files because a later term of its shard began.
+  bool gone(const PartnerPosition&) const;
   PartnerRecovery trim(PartnerPosition, bool ownerNotice, uint64_t nowMs);
   Commit read(const PartnerPosition&) const;
   std::optional<PartnerRecovery> lookup(const PartnerPosition&) const;
@@ -78,7 +83,7 @@ private:
   bool closed = false, ready = false;
 
   Stream previous(const PartnerPosition&) const;
-  std::vector<std::string> dropFinished(const Shard&, Term refused);
+  std::vector<std::string> dropFinished(const Shard&, Term latest);
   void advanceBucket(const std::string& id, const PartnerRecovery& row, const PartnerRecovery& prior);
   void replaceHead(const std::string& id, const PartnerRecovery& row, bool discarded = false);
   void removeLater(const std::string& id, const PartnerRecovery& prior, uint64_t covered);

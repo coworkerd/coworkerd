@@ -21,7 +21,7 @@ private:
   friend class PartnerWorker;
   void install(const PartnerFiles&);
   void invalidate();
-  void publish(const PartnerFiles&, const PartnerPosition&);
+  void publish(const PartnerFiles&, const PartnerPosition&, const std::vector<std::string>& gone = {});
   void publish(const PartnerScope&, const std::vector<std::string>& gone);
   void close();
 

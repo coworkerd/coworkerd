@@ -2655,6 +2655,8 @@ struct DurableLogChannelTest {
     part("doubt-quiet-answer", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::ANSWERED_IN_DOUBT); });
     part("doubt-quiet-partner", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::PARTNER_FIRST); });
     part("doubt-coverage", [&](auto root) { coverageInDoubt(io, root); });
+    part("late-after-orderly-change", [&](auto root) { lateAfterOrderlyChange(io, root, false); });
+    part("late-admitted-before-the-change", [&](auto root) { lateAfterOrderlyChange(io, root, true); });
     part("replaced-journal", [&](auto root) { replacedJournal(io, root, false); });
     part("replaced-journal-record", [&](auto root) { replacedJournal(io, root, true); });
     part("covered-journal", [&](auto root) { coveredJournal(io, root); });
@@ -3135,6 +3137,84 @@ struct DurableLogChannelTest {
         "the owner counted an append that was admitted before the fence", answer.c_str());
     KJ_REQUIRE(cluster.disk() == before, "an append that was admitted before the fence reached the disk after it");
     KJ_REQUIRE(cluster.journal().termOver == 1 && !cluster.held());
+  }
+
+  // The owner changes its partners in order: nobody asks this partner to refuse the earlier term. With the first record
+  // of the later term its files of the earlier one go, and no late record brings one back. Either the bucket refuses it,
+  // or it was admitted before the later term came and the journal does.
+  static void lateAfterOrderlyChange(kj::AsyncIoContext& io, const std::filesystem::path& root, bool admitted) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root);
+    FenceOwner owner(cluster);
+    auto& store = cluster.server.store;
+    auto& control = *cluster.b.port->dataControl;
+    data::Member self{"b", 9};
+    data::PartnerAuthority authority{{cluster.server.bucket, self, control.peers.ticket(self)},
+        data::listenerNamespace(), control.revocations};
+    const auto uploaded = [&](data::Term term, uint64_t through) {
+      duringSide(*cluster.b.port, [&](LogSide& side) -> kj::Promise<void> {
+        auto hold = side.partner().hold(authority);
+        co_await side.partner().journal().uploaded({cluster.db, cluster.scope.number, term, through}, 1);
+      }).wait(ws);
+    };
+    const auto files = [&](data::Term term) {
+      auto stem = cluster.scope.namespaceId + "-" + std::to_string(cluster.scope.number) + "-" + data::termDigits(term) + "-";
+      return std::ranges::count_if(cluster.disk(), [&](auto& file) { return file.first.starts_with(stem); });
+    };
+    KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED);
+    KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED && cluster.held() == 1);
+    uploaded(1, 2);
+    KJ_REQUIRE(files(1) == 1);
+
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    kj::Promise<void> late = kj::READY_NOW;
+    const auto again = [&] {
+      return owner.delivery.send("b", owner.sent.at(1).first, false).catch_([](kj::Exception&&) {}).eagerlyEvaluate(nullptr);
+    };
+    bool listed = false;
+    if (admitted) {
+      control.grants->endNode();
+      store.late = [&](const std::string& prefix) -> std::optional<kj::Promise<void>> {
+        if (listed || !prefix.ends_with("/terms/")) return std::nullopt;
+        listed = true;
+        return kj::mv(gate.promise);
+      };
+      late = again();
+      waitUntil(io, [&] { return listed; }, "the late append did not ask for the terms");
+    }
+
+    auto second = cluster.term;
+    second.number = 2;
+    second.nonce = std::string(32, 'b');
+    auto& format = cluster.server.bucket.format;
+    store.objects.emplace(cluster.ended, data::encodeEnd({cluster.scope, 1, {"a", 7}, data::EndMark::CONTINUED}, format));
+    store.objects.emplace(data::key(data::TermKey{cluster.scope, 2, data::TermKey::TERM}), data::encodeTerm(second, format));
+    data::OwnerDelivery later(cluster.db, second, cluster.server.bucket, {
+        [&](const std::string& id) -> kj::Promise<std::optional<data::PeerIdentity>> { co_return cluster.a.port->dataPeer(id); },
+        [](bool) { return true; },
+        [&](std::shared_ptr<const data::OwnerTransfer> job) { return owner.submit(std::move(job)); },
+        [](std::string, data::TransferReply::Kind, data::rpc::Position::Reader) {},
+        [] { return kj::Promise<void>(kj::NEVER_DONE); }});
+    auto first = owner.sent.at(1).first;
+    first.term = 2;
+    later.send("b", first, false).wait(ws);
+    KJ_REQUIRE(owner.answers.back() == "confirmed 1", owner.answers.back().c_str());
+    uploaded(2, 1);
+    const auto before = cluster.disk();
+    KJ_REQUIRE(files(1) == 0 && files(2) == 1 && !cluster.fenced(), "the files of the earlier term stayed");
+
+    const auto count = owner.answers.size();
+    if (admitted) gate.fulfiller->fulfill();
+    else late = again();
+    late.wait(ws);
+    std::cout << "[partner] late record of the earlier term, " << (admitted ? "admitted before" : "sent after") << ": owner got: "
+        << owner.answers.back() << std::endl;
+    KJ_REQUIRE(owner.answers.size() == count + 1 && owner.answers.back().find(
+        admitted ? "a later term of the shard has begun" : "superseded partner term") != std::string::npos,
+        owner.answers.back().c_str());
+    KJ_REQUIRE(cluster.disk() == before, "a late record of the earlier term left a file");
+    cluster.restartPartner();
+    KJ_REQUIRE(cluster.disk() == before, "the restart changed the journal");
   }
 
   // The worker that writes the partner's records stands still from the call until the returned hold goes away. It

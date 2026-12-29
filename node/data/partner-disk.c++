@@ -29,11 +29,16 @@ PartnerResult PartnerWorker::run(PartnerMutation mutation) {
     (void)files.lookup(barrier->position);
     return {};
   }
+  if (auto* write = std::get_if<PartnerWrite>(&mutation)) {
+    // It was admitted before the later term came, and is late.
+    const auto& c = write->entry;
+    KJ_REQUIRE(!files.gone({c.database, c.shard, c.term, c.number}), "a later term of the shard has begun");
+  }
   try {
     if (auto* write = std::get_if<PartnerWrite>(&mutation)) {
       const auto& c = write->entry;
-      files.append(c, write->prefix, write->now);
-      view->publish(files, {c.database, c.shard, c.term, c.number});
+      auto gone = files.append(c, write->prefix, write->now);
+      view->publish(files, {c.database, c.shard, c.term, c.number}, gone);
     } else if (auto* trim = std::get_if<PartnerTrim>(&mutation)) {
       auto row = files.trim(trim->position, trim->notice, trim->now);
       view->publish(files, trim->position);
