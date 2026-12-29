@@ -313,7 +313,9 @@ void preparationRpc() {
       const std::thread::id control = std::this_thread::get_id();
     } owner(produce, *table);
     auto mailbox = std::make_shared<SelectedIngressMailbox>();
-    auto policyMemory = std::make_shared<NativeExecutionByteBudget>(8 * INGRESS_CONTROL_BYTES);
+    // A reverse RPC can retain a handoff and its grant as well as a control.
+    auto policyMemory = std::make_shared<NativeExecutionByteBudget>(8 *
+        (INGRESS_CONTROL_BYTES + ExecutionGrantHandoff::RECORD_BYTES + sizeof(ExecutionGrantHandoff::Delivery)));
     capnp::TwoPartyServer server(newSelectedIngressGateway(owner, factory, mailbox, policyMemory));
     auto pipe = io.provider->newTwoWayPipe();
     server.accept(kj::mv(pipe.ends[0]));

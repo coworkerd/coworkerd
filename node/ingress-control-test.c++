@@ -679,7 +679,8 @@ void bindingMemoryRefusals() {
   capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
   auto headers = builder.build();
   TaskErrors errors; kj::TaskSet background(errors);
-  auto memory = std::make_shared<NativeExecutionByteBudget>(4096);
+  // The empty RPC dispatcher fits. Adding a selected request with its envelope does not.
+  auto memory = std::make_shared<NativeExecutionByteBudget>(sizeof(SelectedIngressRequest));
   auto sockets = std::make_shared<InvocationSocketBudget>(128);
   NativeExecutionOwner native(io.provider->getNetwork(), timer, background, 1, sockets, memory);
   auto gateway = kj::heap<Gateway>(); auto& observed = *gateway;
@@ -720,9 +721,10 @@ void bindingMemoryRefusals() {
   {
     kj::HttpHeaders inputHeaders(*headers); inputHeaders.add("X-Metadata", "owned-value");
     std::optional<BindingMemoryRefused> failure;
-    try { reserveBindingHttpMetadata(memory, "https://binding.test/", inputHeaders); }
+    auto headerOnly = std::make_shared<NativeExecutionByteBudget>(sizeof(kj::HttpHeaders));
+    try { reserveBindingHttpMetadata(headerOnly, "https://binding.test/", inputHeaders); }
     catch (const BindingMemoryRefused& error) { failure = error; }
-    KJ_REQUIRE(failure.has_value());
+    KJ_REQUIRE(failure.has_value() && headerOnly->snapshot() == NativeExecutionByteBudget::Totals{});
     HttpState state; TestResponse response(state);
     unsigned reported = 0, released = 0;
     sendBindingMemoryRefusal(*failure, kj::HttpMethod::GET, inputHeaders, response,
