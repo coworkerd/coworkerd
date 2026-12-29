@@ -263,10 +263,10 @@ are separate samples.
 [RustFS HTTP completion](https://github.com/rustfs/rustfs/blob/03c8a1733d57a6ffc3095f63f765d396f5d04a3a/rustfs/src/server/layer.rs#L671-L728) ·
 [Erasure-store span](https://github.com/rustfs/rustfs/blob/03c8a1733d57a6ffc3095f63f765d396f5d04a3a/crates/ecstore/src/set_disk/ops/object.rs#L4180-L4189)
 
-The [client receipt](object-storage-acceptance/rustfs-2026-11-30/client-redacted.json) and
-[RustFS receipt](object-storage-acceptance/rustfs-2026-11-30/rustfs-redacted.json) preserve the observed
+The [client receipt](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/object-storage-acceptance/rustfs-2026-11-30/client-redacted.json) and
+[RustFS receipt](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/object-storage-acceptance/rustfs-2026-11-30/rustfs-redacted.json) preserve the observed
 durations and hashed request IDs without credentials, raw headers or object bodies. Verify the retained
-files and recompute the table from the repository root.
+files and recompute the table from the root of a `v0.7.3` checkout.
 
 ```sh
 (cd docs/object-storage-acceptance/rustfs-2026-11-30 && shasum -a 256 -c SHA256SUMS)

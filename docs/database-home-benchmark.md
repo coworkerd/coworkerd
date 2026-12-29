@@ -117,7 +117,7 @@ The sides ran serially after the daemon builds. The other build containers were 
 memory are phase-boundary observations from `/proc`. The raw reports record each durable child PID and
 generation. Memory uses a later generation of the same durable slot.
 
-[Object raw samples](database-home-benchmark/object.jsonl) · [Native raw samples](database-home-benchmark/native.jsonl)
+[Object raw samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/object.jsonl) · [Native raw samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/native.jsonl)
 
 ### End-to-end latency in the original pair
 
@@ -167,10 +167,10 @@ Native run. In an earlier Object replay, the complete paced-new cell was 26.206 
 (200 opens), and the monitor sampled no active compiler in that paced-new window. The earlier
 run stopped when the collection check found 199 warm-copy rebuild log entries. Both paced-new
 cells give a similar p50, while the p99 varies across windows.
-[Earlier Object paced-new samples](database-home-benchmark/object-cold-follow-up-preflight.jsonl)
+[Earlier Object paced-new samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/object-cold-follow-up-preflight.jsonl)
 
-[Object follow-up samples](database-home-benchmark/object-cold-follow-up.jsonl) ·
-[Native follow-up samples](database-home-benchmark/native-cold-follow-up.jsonl)
+[Object follow-up samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/object-cold-follow-up.jsonl) ·
+[Native follow-up samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/native-cold-follow-up.jsonl)
 
 ### Durable-child CPU
 
@@ -230,8 +230,8 @@ database. Its 48-client setup started more requests in parallel and included ear
 throughput phases in the same child. The fresh staged sweep supplies the live count on a quieter
 path. [Initial status](https://github.com/coworkerd/coworkerd/issues/79#issuecomment-7155260041)
 
-[Object admission samples](database-home-benchmark/object-default-admission.jsonl) ·
-[Native admission samples](database-home-benchmark/native-default-admission.jsonl)
+[Object admission samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/object-default-admission.jsonl) ·
+[Native admission samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/native-default-admission.jsonl)
 
 ### Predeclared decision criteria
 
@@ -327,8 +327,8 @@ all 64 copies loaded around 10.56 seconds after the last read. In the subsequent
 observed loaded copies 310.49 seconds after the last read and saw them all gone at 310.71 seconds.
 The home starts the copy timer when the last tree closes.
 
-[Raw idle-window samples](database-home-benchmark/platform-database-idle-window.jsonl) ·
-[Raw default-timer samples](database-home-benchmark/platform-database-idle-default.jsonl)
+[Raw idle-window samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-idle-window.jsonl) ·
+[Raw default-timer samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-idle-default.jsonl)
 
 ### Admission with the default budget
 
@@ -358,13 +358,13 @@ The policy returns an exclusive database copy's reservation on the same home whe
 last tree closes, after queued and active reservations clear. Copies therefore give way
 on tree retirement. In this serial scan, earlier requests become eligible first.
 
-[Raw unpaced admission samples](database-home-benchmark/platform-database-admission-unpaced.jsonl) ·
-[Raw paced admission samples](database-home-benchmark/platform-database-admission-paced.jsonl)
+[Raw unpaced admission samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-admission-unpaced.jsonl) ·
+[Raw paced admission samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-admission-paced.jsonl)
 
 In a diagnostic on the same #90 kernel, a 2 ms common copy grace period let all 1,000 paced
 queries succeed with peak RSS of 592.27 MiB. The diagnostic elapsed time was 50.878 s.
 The paced baseline took 50.881 s and recorded 595 refusals. Both round to 50.88 s.
-[Raw short-timer diagnostic](database-home-benchmark/platform-database-admission-short-timer.jsonl)
+[Raw short-timer diagnostic](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-admission-short-timer.jsonl)
 
 ### Verification with patch 0174
 
@@ -406,8 +406,8 @@ In the patched profile, the 1–64 marginal slope was 2.88 MiB per open database
 RSS and PSS. The first release lowered cohort RSS by 30.27 MiB, approximately 0.47 MiB
 per database. RSS after release stayed above the pre-open sample.
 
-[Patched paced scan samples](database-home-benchmark/platform-database-admission-patched.jsonl) ·
-[Patched default-settings profile](database-home-benchmark/platform-database-idle-window-patched.jsonl)
+[Patched paced scan samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-admission-patched.jsonl) ·
+[Patched default-settings profile](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-idle-window-patched.jsonl)
 
 ### Reproduce the idle-window profile
 
@@ -485,13 +485,13 @@ The guest supplied the default memory budget.
 Across the three mixed probes, no competing request returned HTTP 200. The guest assigned
 2.33 GiB of admission memory to the single process and 1.87 GiB to each of the two processes.
 
-[Unpaced samples](database-home-benchmark/platform-database-admission-0177-unpaced.jsonl) ·
-[Memory samples](database-home-benchmark/platform-database-admission-0177-memory.jsonl) ·
-[Mixed homes samples](database-home-benchmark/platform-database-admission-0177-mixed.jsonl) ·
-[Mixed memory samples](database-home-benchmark/platform-database-admission-0177-mixed-memory.jsonl) ·
-[Mixed routing samples](database-home-benchmark/platform-database-admission-0177-mixed-resident.jsonl) ·
-[One process samples](database-home-benchmark/platform-database-admission-0177-busy-one.jsonl) ·
-[Two processes samples](database-home-benchmark/platform-database-admission-0177-busy-two.jsonl)
+[Unpaced samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-admission-0177-unpaced.jsonl) ·
+[Memory samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-admission-0177-memory.jsonl) ·
+[Mixed homes samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-admission-0177-mixed.jsonl) ·
+[Mixed memory samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-admission-0177-mixed-memory.jsonl) ·
+[Mixed routing samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-admission-0177-mixed-resident.jsonl) ·
+[One process samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-admission-0177-busy-one.jsonl) ·
+[Two processes samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/database-home-benchmark/platform-database-admission-0177-busy-two.jsonl)
 
 ### Reproduce admission
 

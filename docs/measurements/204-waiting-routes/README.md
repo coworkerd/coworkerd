@@ -124,7 +124,7 @@ process/PID evidence. All fixture revisions used the same runtime image.
 - Durable upstream exit receipt after recording the early plain-control refusal:
   `15806e158dcb2fdec2590ad196935899000f2c98`.
 
-[Run receipts, sample values and preserved failures](readings.json.gz)
+[Run receipts, sample values and preserved failures](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/measurements/204-waiting-routes/readings.json.gz)
 
 Use the [cluster requirements](../../../tests/cluster/README.md#requirements-and-commands)
 and its `COWORKERD_CLUSTER_RELEASE_IMAGE` override to reuse the product image.

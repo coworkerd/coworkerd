@@ -61,7 +61,7 @@ over minutes 3–10, a 21.5% decrease. Through ingress the corresponding rates w
 
 All 2,826 one-node calls and all 7,486 ingress calls returned valid replies through drain.
 The guest averaged 88.8% idle on one node and 69.4% idle through ingress.
-[Machine-readable readings and selected trace samples](hot-worker-sustained/arm64.jsonl)
+[Machine-readable readings and selected trace samples](https://github.com/coworkerd/coworkerd/blob/v0.7.3/docs/hot-worker-sustained/arm64.jsonl)
 
 
 ## Conditions and reproduction
