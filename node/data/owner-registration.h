@@ -121,6 +121,8 @@ public:
     return checksum;
   }
 
+  RecordReader records() const override { return disk.records(); }
+  kj::Promise<void> readFiles(std::function<void()> work) override { return disk.readFiles(std::move(work)); }
   uint64_t recordBytes(const CommitFrames& data) const override {
     return files ? ownerRecordBytes(data.frames.size()) : disk.recordBytes(data);
   }

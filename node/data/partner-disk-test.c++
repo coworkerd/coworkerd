@@ -700,6 +700,12 @@ void sendTakeoverHistory(kj::WaitScope& wait, DurableLogPort& prior, ObjectStore
       KJ_REQUIRE(through == 1 && n == 1);
       return before;
     }
+    RecordReader records() const override {
+      return [this](uint64_t number) -> std::shared_ptr<const Commit> {
+        auto entry = files.read(number);
+        return entry ? std::make_shared<const Commit>(std::move(*entry)) : nullptr;
+      };
+    }
     kj::Promise<void> flush(const Commit& commit) override {
       files.append(commit);
       return kj::READY_NOW;

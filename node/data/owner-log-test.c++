@@ -144,6 +144,21 @@ bool same(const Commit& a, const Commit& b) {
 }
 
 struct Disk : OwnerIO {
+  // What was flushed, in the place of the files.
+  std::shared_ptr<std::map<uint64_t, std::shared_ptr<const Commit>>> written =
+      std::make_shared<std::map<uint64_t, std::shared_ptr<const Commit>>>();
+  std::shared_ptr<unsigned> readBack = std::make_shared<unsigned>(0);
+  RecordReader records() const override {
+    return [files = written, count = readBack](uint64_t number) -> std::shared_ptr<const Commit> {
+      ++*count;
+      auto found = files->find(number);
+      return found == files->end() ? nullptr : found->second;
+    };
+  }
+  kj::Promise<void> readFiles(std::function<void()> work) override {
+    work();
+    return kj::READY_NOW;
+  }
   using Gate = kj::Own<kj::PromiseFulfiller<void>>;
   uint64_t now = 10;
   bool holdRegistration = false;
@@ -202,6 +217,7 @@ struct Disk : OwnerIO {
 
   kj::Promise<void> flush(const Commit& c) override {
     local.push_back(c);
+    (*written)[c.number] = std::make_shared<const Commit>(c);
     auto pair = kj::newPromiseAndFulfiller<void>();
     flushes.push_back(kj::mv(pair.fulfiller));
     return kj::mv(pair.promise);
@@ -294,9 +310,9 @@ void framesAndRecovery(kj::WaitScope& wait) {
   KJ_REQUIRE(log.pending().count == 0 && disk.sent.empty());
   auto entries = log.unuploaded(0, 3);
   KJ_REQUIRE(entries.size() == 3);
-  for (size_t i = 0; i < entries.size(); ++i) KJ_REQUIRE(same(entries[i], disk.local[i]));
+  for (size_t i = 0; i < entries.size(); ++i) KJ_REQUIRE(entries[i] == disk.local[i].number);
   log.uploaded(file(facet, first, 44, 43));
-  KJ_REQUIRE(log.unuploaded(0, 3).size() == 1 && log.unuploaded(0, 3)[0].number == 45);
+  KJ_REQUIRE(log.unuploaded(0, 3).size() == 1 && log.unuploaded(0, 3)[0] == 45);
 }
 
 void confirmations(kj::WaitScope& wait) {
@@ -567,7 +583,7 @@ void drain(kj::WaitScope& wait) {
     disk.registrations.at(0)->fulfill();
     wait.poll();
     auto page = log.unuploaded(0, 2);
-    KJ_REQUIRE(page.size() == 2 && same(page[1], disk.local[1]));
+    KJ_REQUIRE(page.size() == 2 && page[1] == disk.local[1].number);
     resume(log, "p", 0, facet);
     ack(log, "p", 2, facet);
     KJ_REQUIRE(disk.sent.empty() && !log.drained() && log.pending().count == 2);
@@ -1561,6 +1577,7 @@ void cancelCovered(kj::WaitScope& wait) {
     auto reply = append(log, writePage());
     disk.land(0, wait);
     resume(log, "p", 0, db);
+    wait.poll();  // It is read back first.
     KJ_REQUIRE(disk.sends.size() == 2 && !node->reserve(root, first, 1));
     log.uploaded(file(db, first, 1));
     KJ_REQUIRE(reply.wait(wait) == yes);
@@ -1581,11 +1598,12 @@ void uploadPages(kj::WaitScope& wait) {
   for (int i = 0; i < 3; ++i) disk.land(i, wait);
   KJ_REQUIRE(log.unuploaded(0, 0).empty() && log.unuploaded(UINT64_MAX, 1).empty());
   auto page = log.unuploaded(0, 2);
-  KJ_REQUIRE(page.size() == 2 && page[0].number == 1 && page[1].number == 2);
-  KJ_REQUIRE(page[0].payload.alarmDueUnixMs == 0 && !page[1].payload.alarmDueUnixMs);
-  auto last = log.unuploaded(page.back().number, 2);
-  KJ_REQUIRE(last.size() == 1 && last.front().number == 3);
-  KJ_REQUIRE(last.front().payload.alarmDueUnixMs == 123456);
+  KJ_REQUIRE(page.size() == 2 && page[0] == 1 && page[1] == 2);
+  auto written = [&](uint64_t n) { return disk.records()(n)->payload.alarmDueUnixMs; };
+  KJ_REQUIRE(written(1) == 0 && !written(2));
+  auto last = log.unuploaded(page.back(), 2);
+  KJ_REQUIRE(last.size() == 1 && last.front() == 3);
+  KJ_REQUIRE(written(3) == 123456);
   KJ_REQUIRE(disk.local[2].payload.alarmDueUnixMs == 123456);
   KJ_REQUIRE(log.unuploaded(3, UINT32_MAX).empty());
 
@@ -1599,7 +1617,7 @@ void uploadPages(kj::WaitScope& wait) {
   KJ_REQUIRE(!a.poll(wait) && disk.notices.empty() && log.pending().count == 3);
   log.uploaded(file(root, first, 1));
   KJ_REQUIRE(a.wait(wait) == yes && !b.poll(wait) && !c.poll(wait));
-  KJ_REQUIRE(log.unuploaded(0, 1).at(0).number == 2);
+  KJ_REQUIRE(log.unuploaded(0, 1).at(0) == 2);
   log.uploaded(file(root, first, 3, 3));
   KJ_REQUIRE(!b.poll(wait) && !c.poll(wait));
   log.uploaded(file(root, first, 2, 2));
@@ -1630,7 +1648,7 @@ void snapshotBeforeFirstLog(kj::WaitScope& wait) {
     // Fake the uploader at its two I/O boundaries. Its read transaction
     // fixes the snapshot end before the next write. No log has gone up.
     auto page = log.unuploaded(1, 1);
-    const auto& commit = page.at(0);
+    const auto commit = *disk.records()(page.at(0));
     KJ_REQUIRE(same(commit, disk.local[1]) && commit.payload.alarmDueUnixMs == 87654);
     const FileKey snapshot{commit.database, {File::SNAPSHOT, 1, commit.number, commit.term}};
     auto hint = kj::newPromiseAndFulfiller<void>();
@@ -1666,9 +1684,53 @@ void snapshotBeforeFirstLog(kj::WaitScope& wait) {
       KJ_REQUIRE(disk.notices.at("p") == std::vector<uint64_t>{2});
       KJ_REQUIRE(canAdmit(log, 2 * recordSize) && !canAdmit(log, 2 * recordSize + 1));
       auto rest = log.unuploaded(0, 3);
-      KJ_REQUIRE(rest.size() == 1 && same(rest.front(), disk.local[2]));
+      KJ_REQUIRE(rest.size() == 1 && rest.front() == disk.local[2].number);
     }
   }
+}
+
+// Once a record is in its file and was sent once, the log has no contents of it
+// any more, whether the partner answers or not. What comes later is read back.
+void contentsStayInTheFiles(kj::WaitScope& wait) {
+  Disk disk;
+  disk.holdSends = true;
+  auto log = makeLog(disk, record(2), root, 12);
+  auto a = append(log, writePage(), 5000);
+  auto b = append(log, writePage('b'), 5000);
+  // Not in its file yet. Then nobody else has it.
+  auto file13 = disk.written->at(13), file14 = disk.written->at(14);
+  KJ_REQUIRE(disk.sent["p"].empty());
+  disk.land(0, wait);
+  disk.land(1, wait);
+  auto& sent = disk.sent["p"];
+  KJ_REQUIRE(sent.size() == 2 && same(sent[0], *file13) && same(sent[1], *file14));
+  // Another content in the file shows where the next one comes from.
+  auto marked = *file13;
+  marked.payload.unixMs += 7;
+  (*disk.written)[13] = std::make_shared<const Commit>(marked);
+  resume(log, "p", 12);
+  disk.advance(1010);
+  wait.poll();
+  KJ_REQUIRE(sent.size() == 4 && same(sent[2], marked) && !same(sent[2], *file13) && same(sent[3], *file14));
+  KJ_REQUIRE(!a.poll(wait) && !b.poll(wait));
+  // The bucket has the first, and its file goes. The second goes on.
+  log.uploaded(file(root, first, 13, 13));
+  disk.written->erase(13);
+  for (auto& gate : disk.sends) gate->fulfill();
+  wait.poll();
+  resume(log, "p", 13);
+  wait.poll();
+  KJ_REQUIRE(sent.size() == 5 && same(sent.back(), *file14));
+  // A file that is gone before the bucket has its record is never taken for covered.
+  disk.written->erase(14);
+  disk.sends.back()->fulfill();
+  auto before = *disk.readBack;
+  disk.advance(2010);
+  wait.poll();
+  KJ_REQUIRE(*disk.readBack == before + 1 && sent.size() == 5);
+  KJ_REQUIRE(!b.poll(wait) && log.unuploaded(0, 3) == std::vector<uint64_t>{14});
+  ack(log, "p", 14);
+  KJ_REQUIRE(b.wait(wait) == yes);
 }
 
 void refusalAndProof(kj::WaitScope& wait) {
@@ -1703,6 +1765,7 @@ void refusalAndProof(kj::WaitScope& wait) {
   log.uploaded(file(root, first, 13, 13));
   KJ_REQUIRE(a.wait(wait) == yes && !b.poll(wait));
   resume(log, "p", 13);
+  wait.poll();
   KJ_REQUIRE(proof.size() == 6 && proof.back());
   KJ_REQUIRE(same(disk.sent["p"].back(), disk.local[1]));
   ack(log, "p", 14);
@@ -2416,6 +2479,7 @@ void facetRegistration(kj::WaitScope& wait) {
   wait.poll();
   KJ_REQUIRE(log.unuploaded(0, 3).size() == 2 && disk.sent["p"].size() == 2);
   resume(log, "p", 0, facet);
+  wait.poll();
   KJ_REQUIRE(disk.sent["p"].size() == 4 && same(disk.sent["p"][2], disk.local[0]));
   ack(log, "p", 2, facet);
   KJ_REQUIRE(second.wait(wait) == yes && log.pending().count == 0);
@@ -2445,7 +2509,7 @@ void facetRegistration(kj::WaitScope& wait) {
   KJ_REQUIRE(single.unuploaded(0, 3).empty() && solo.sent.empty());
   solo.registrations.at(0)->fulfill();
   wait.poll();
-  KJ_REQUIRE(single.unuploaded(0, 3).at(0).number == 10);
+  KJ_REQUIRE(single.unuploaded(0, 3).at(0) == 10);
 }
 
 // Store a conditional create independently of its acknowledgement. A
@@ -3060,7 +3124,7 @@ void coverageDuringDeletion(kj::WaitScope& wait) {
     disk.land(1, wait);
     KJ_REQUIRE(a.wait(wait) == yes && b.wait(wait) == yes);
     auto through = outcome == ABSENT || outcome == LOST_PERSIST ? 2u : 1u;
-    KJ_REQUIRE(log.unuploaded(0, through).back().number == through);
+    KJ_REQUIRE(log.unuploaded(0, through).back() == through);
     Settlement check({facet, first, 2});
     check.borrowed = check.holdProof = true;
     check.failRead = outcome == LOOKUP_ERROR;
@@ -3223,10 +3287,10 @@ void restartCoveredDeletion(kj::WaitScope& wait) {
         disk.land(0, wait);
         disk.land(1, wait);
         KJ_REQUIRE(a.wait(wait) == yes && b.wait(wait) == yes);
-        for (auto& entry : log.unuploaded(0, 2)) {
-          auto& row = journal.at(entry.number);
+        for (auto number : log.unuploaded(0, 2)) {
+          auto& row = journal.at(number);
           row.confirmed = row.exposed = true;
-          if (entry.number <= through) storage.bucket.insert(entry.number);
+          if (number <= through) storage.bucket.insert(number);
         }
         KJ_REQUIRE(journal.size() == 2 && storage.bucket.size() == through);
         check.evidence = &journal.at(2);
@@ -3542,7 +3606,7 @@ void competingCreate(kj::WaitScope& wait) {
   KJ_REQUIRE(reply.wait(wait) == yes && reopened.unuploaded(0, 1).empty());
   restart.registrations.back()->fulfill();
   wait.poll();
-  KJ_REQUIRE(reopened.unuploaded(0, 1).at(0).number == 2 && registry.entries.size() == 1);
+  KJ_REQUIRE(reopened.unuploaded(0, 1).at(0) == 2 && registry.entries.size() == 1);
 }
 
 void registrationProof(kj::WaitScope& wait) {
@@ -3739,7 +3803,7 @@ struct Stream {
     auto tail = log.unuploaded(0, 3);
     auto bucket = std::min(m.settled(), m.local());
     KJ_REQUIRE(tail.size() == m.local() - bucket);
-    for (size_t i = 0; i < tail.size(); ++i) KJ_REQUIRE(same(tail[i], disk.local[bucket + i]));
+    for (size_t i = 0; i < tail.size(); ++i) KJ_REQUIRE(tail[i] == disk.local[bucket + i].number);
     for (auto& [name, sent] : disk.sent) {
       for (auto& commit : sent) {
         KJ_REQUIRE(commit.number <= m.local() && same(commit, disk.local.at(commit.number - 1)));
@@ -4050,6 +4114,7 @@ int main() {
   nodeRecovery();
   uploadPages(wait);
   snapshotBeforeFirstLog(wait);
+  contentsStayInTheFiles(wait);
   refusalAndProof(wait);
   facetRegistration(wait);
   registrationProof(wait);

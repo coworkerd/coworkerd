@@ -507,12 +507,25 @@ struct Source final: UploadSource {
 
   uint64_t monotonicMs() const override { return now; }
   uint64_t nowUnixMs() const { return 1000000000 + now; }
-  void commits(const FileKey& file, const std::function<void(const Commit&)>& emit) override {
-    if (!released) return;
-    for (const auto& commit : history.commits) {
-      if (commit.number >= file.file.start && commit.number <= file.file.end) emit(commit);
+  RecordReader records(const FileKey& file) override {
+    return [this, end = file.file.end](uint64_t number) -> std::shared_ptr<const Commit> {
+      if (!released) return nullptr;
+      auto found = std::ranges::find(history.commits, number, &Commit::number);
+      if (number == end && afterCommits) afterCommits();
+      return found == history.commits.end() ? nullptr : std::make_shared<const Commit>(*found);
+    };
+  }
+  std::optional<AlarmHint> lastAlarm(const FileKey& file) override {
+    KJ_REQUIRE(released, "owner flush or registration pending");
+    std::optional<AlarmHint> result;
+    auto& db = file.database;
+    for (auto& commit : history.commits) {
+      if (commit.number < file.file.start || commit.number > file.file.end || !commit.payload.alarmDueUnixMs) continue;
+      result = AlarmHint{{db.object.namespaceId, commit.shard}, db.object.objectId, commit.term, commit.number,
+          *commit.payload.alarmDueUnixMs};
     }
     if (afterCommits) afterCommits();
+    return result;
   }
   std::optional<std::string> localLog(const FileKey& file) override {
     if (auto it = cache.find(key(file)); it != cache.end()) return it->second;
@@ -2235,6 +2248,22 @@ void unpublishedFacet(kj::WaitScope& wait) {
   f.source.prefixConfirmed = true;
   send();
   KJ_REQUIRE(f.source.uploadedThrough == 1 && f.store.objects.contains(key(target)));
+}
+
+// A record without its file that the bucket does not cover is an error. It is
+// never taken for uploaded, neither before the package is measured nor after.
+void goneBeforeUpload(kj::WaitScope& wait) {
+  Fixture f;
+  f.source.history.add(term, 1, 'a', 1);
+  auto send = [&] { f.uploader.upload({db, first}, {}).wait(wait); };
+  f.source.afterCommits = [&] { f.source.released = false; };
+  rejects(send);
+  f.source.afterCommits = {};
+  rejects(send);
+  KJ_REQUIRE(!f.store.creates && !f.source.uploadedThrough && f.source.publishedFiles.empty());
+  f.source.released = true;
+  send();
+  KJ_REQUIRE(f.store.creates == 1 && f.source.uploadedThrough == 1);
 }
 
 void coveredFacet(kj::WaitScope& wait) {
@@ -4343,6 +4372,7 @@ int main() {
   scratchBudget(io.waitScope);
   restoreFirstFile(io.waitScope);
   coveredRetry(io.waitScope);
+  goneBeforeUpload(io.waitScope);
   coveredFacet(io.waitScope);
   listedBeforeAnswer(io.waitScope);
   for (bool moved : {true, false}) {

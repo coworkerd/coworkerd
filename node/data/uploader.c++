@@ -974,15 +974,10 @@ struct Uploader::State {
       KJ_REQUIRE(source.prefixInBucket(db, term, through), "facet prefix not confirmed");
     }
     if (end <= plan.through) co_return;
-    std::vector<AlarmHint> hints;
-    source.commits({db, {File::SMALL_LOG, through + 1, end, term}}, [&](const Commit& commit) {
-      KJ_REQUIRE(commit.database == db && commit.term == term && commit.number <= end &&
-          commit.number == through + 1, "invalid publication tail");
-      through = commit.number;
-      addHint(hints, commit);
-    });
-    KJ_REQUIRE(through == end, "incomplete publication tail");
-    co_await ensureHints(std::move(hints));
+    if (auto hint = source.lastAlarm({db, {File::SMALL_LOG, through + 1, end, term}})) {
+      KJ_REQUIRE(!db.number && hint->commit > through && hint->commit <= end, "invalid publication tail");
+      co_await ensureHints({std::move(*hint)});
+    }
   }
 
   // A size change at a file boundary needs the same complete image as
@@ -1057,7 +1052,7 @@ struct Uploader::State {
   // never leave the waiting range pinned by the encoder.
   struct Batch {
     uint64_t first, limit;
-    UploadSource::Index index;
+    RecordReader read;
     SmallLogs logs{first - 1, limit};
     std::vector<uint64_t> ends;
     bool retired = false;
@@ -1065,10 +1060,10 @@ struct Uploader::State {
     UploadPagePeak usage = uploadPages;
 #endif
 
-    void visit(const FileKey& file, UploadSource* local, const std::function<void(const Commit&)>& sink) {
-      if (local) return local->commits(file, sink);
+    // One record at a time. One that is gone is in the bucket. The caller checks that.
+    void visit(const FileKey& file, const std::function<void(const Commit&)>& sink) {
       for (auto n = file.file.start;; ++n) {
-        auto commit = index.at(n - first).lock();
+        auto commit = read(n);
         if (!commit) {
           retired = true;
           return;
@@ -1078,10 +1073,10 @@ struct Uploader::State {
       }
     }
 
-    void measure(const FileKey& file, uint32_t width, const ltx::Codec& codec, UploadSource* local) {
+    void measure(const FileKey& file, uint32_t width, const ltx::Codec& codec) {
       Log check;
       check.header.pageSize = width;
-      visit(file, local, [&](const Commit& commit) {
+      visit(file, [&](const Commit& commit) {
         check.append(file, commit, true);
 #ifdef MEASURE_UPLOAD_PAGES
         usage.borrow(commit, check.pages);
@@ -1093,12 +1088,12 @@ struct Uploader::State {
       ends = logs.partition(codec);
     }
 
-    void pack(const FileKey& file, Packed& result, const ltx::Codec& codec, UploadSource* local) {
+    void pack(const FileKey& file, Packed& result, const ltx::Codec& codec) {
 #ifdef MEASURE_UPLOAD_PAGES
       uploadPages = usage;
 #endif
       SmallLogs::Request request(logs, file.file);
-      visit(file, local, [&](const Commit& commit) {
+      visit(file, [&](const Commit& commit) {
         result.add(file, commit);
         request.add(commit);
       });
@@ -1144,15 +1139,9 @@ struct Uploader::State {
       co_return;
     }
 
-    auto batch = std::make_shared<Batch>(file.file.start, policy.singleRequestBytes, source.uploadIndex(file));
+    auto batch = std::make_shared<Batch>(file.file.start, policy.singleRequestBytes, source.records(file));
     auto width = precedingSize(file.file.start);
-    if (batch->index.empty()) {
-      batch->measure(file, width, codec, &source);
-    } else {
-      co_await source.packLogs([batch, file, width, &codec = codec] {
-        batch->measure(file, width, codec, nullptr);
-      });
-    }
+    co_await source.packLogs([batch, file, width, &codec = codec] { batch->measure(file, width, codec); });
     if (batch->retired) {
       KJ_REQUIRE(plan.through >= file.file.start, "unconfirmed records retired");
       co_return;
@@ -1167,18 +1156,12 @@ struct Uploader::State {
       FileKey part{db, {File::SMALL_LOG, plan.through + 1, end, term}};
       auto result = std::make_shared<Packed>();
       result->log.header.pageSize = precedingSize(part.file.start);
-      if (batch->index.empty()) {
-        batch->pack(part, *result, codec, &source);
-      } else {
-        co_await source.packLogs([batch, part, result, &codec = codec] {
-          batch->pack(part, *result, codec, nullptr);
-        });
-        if (part.file.start <= plan.through) {
-          if (batch->retired) co_return;
-          if (end <= plan.through) continue;
-        }
-        KJ_REQUIRE(!batch->retired, "unconfirmed records retired");
+      co_await source.packLogs([batch, part, result, &codec = codec] { batch->pack(part, *result, codec); });
+      if (part.file.start <= plan.through) {
+        if (batch->retired) co_return;
+        if (end <= plan.through) continue;
       }
+      KJ_REQUIRE(!batch->retired, "unconfirmed records retired");
 #ifdef MEASURE_UPLOAD_PAGES
       uploadPages = batch->usage;
 #endif

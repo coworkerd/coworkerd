@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <variant>
 
@@ -243,7 +244,7 @@ void lateBorrow(kj::WaitScope& wait) {
   drained.wait(wait);
 }
 
-void records(const kj::Directory& dir) {
+void records(const std::filesystem::path& stack, const kj::Directory& dir) {
   const auto space = Reader{}.record;
   auto shard = shardOf(root.object.objectId, space.shards);
   auto at = [](const Database& db, File cut) {
@@ -343,8 +344,16 @@ void records(const kj::Directory& dir) {
   reject([&] { restarted.published({root, {File::SMALL_LOG, 2, 2, epoch}}, 0); });
   reject([&] { restarted.published(log, 1); });
   expect(restarted.read(1) && restarted.read(2), "trimmed without proof");
+  // Uploads and repeated sends read the same files, beside the worker.
+  auto reader = ownerRecordReader(stack, root, epoch, shard);
+  std::thread([&] {
+    auto one = reader(1), other = reader(2);
+    KJ_REQUIRE(one->number == 1 && one->payload.frames == first.payload.frames && one->payload.alarmDueUnixMs == 0 &&
+        one->postChecksum == 23 && other->number == 2 && other->payload.frames == second.payload.frames);
+  }).join();
   restarted.published(log, 0);
   restarted.published(log, 0);
+  expect(!reader(1) && reader(2), "the reader does not see that a file is gone");
   expect(!restarted.read(1) && restarted.read(2) && restarted.evidence().published == 1 &&
       restarted.evidence().exposed == 2, "publication crossed an endpoint");
   reject([&] { restarted.append(first); });
@@ -1628,7 +1637,8 @@ int main() {
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
   auto fs = kj::newDiskFilesystem();
   auto dir = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(temp.c_str()), kj::WriteMode::MODIFY);
-  records(*dir->openSubdir(kj::Path({"records"}), kj::WriteMode::CREATE));
+  records(std::filesystem::path(temp) / "records", *dir->openSubdir(kj::Path({"records", "owner-records"}),
+      kj::WriteMode::CREATE | kj::WriteMode::CREATE_PARENT));
   inspections(*dir->openSubdir(kj::Path({"inspections"}), kj::WriteMode::CREATE), wait);
   unwritten(*dir->openSubdir(kj::Path({"unwritten"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "unwritten");

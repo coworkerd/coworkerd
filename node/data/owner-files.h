@@ -41,6 +41,9 @@ private:
   kj::Path path(uint64_t number) const;
 };
 
+// The files of append() for one stream, see RecordReader. Without the worker.
+RecordReader ownerRecordReader(const std::filesystem::path& stack, Database, Term, uint32_t shard);
+
 struct OwnerCoverage {
   FileKey accepted;
   uint64_t previous;

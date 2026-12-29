@@ -33,6 +33,13 @@ public:
     return workers;
   }
 
+  // Packing must progress while all compaction slots wait on scratch. These
+  // also read back the records that an owner does not keep in memory.
+  static StagingWorkers& packers() {
+    static StagingWorkers workers(2);
+    return workers;
+  }
+
   void dispose(std::function<void()> work) {
     {
       std::lock_guard guard(lock);

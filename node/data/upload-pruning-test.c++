@@ -278,7 +278,8 @@ struct Fixture final: UploadStore, UploadSource, ReadRules, FacetOpenStore {
   uint64_t monotonicMs() const override { KJ_UNREACHABLE; }
   kj::Promise<void> ensureHint(AlarmHint) override { KJ_UNREACHABLE; }
   bool prefixInBucket(const Database&, Term, uint64_t) const override { KJ_UNREACHABLE; }
-  void commits(const FileKey&, const std::function<void(const Commit&)>&) override { KJ_UNREACHABLE; }
+  RecordReader records(const FileKey&) override { KJ_UNREACHABLE; }
+  std::optional<AlarmHint> lastAlarm(const FileKey&) override { KJ_UNREACHABLE; }
   std::optional<std::string> localLog(const FileKey&) override { KJ_UNREACHABLE; }
   void cacheLog(const FileKey&, std::string) override { KJ_UNREACHABLE; }
   void evictLog(const FileKey&) override { KJ_UNREACHABLE; }

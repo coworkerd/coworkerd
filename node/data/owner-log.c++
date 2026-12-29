@@ -1,5 +1,6 @@
 #include "owner-log.h"
 #include "owner-recovery.h"
+#include "upload-workers.h"
 
 #include <kj/debug.h>
 
@@ -721,7 +722,9 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     // Destroyed after the frames, so a hold that returns capacity on
     // teardown does so only once they are gone.
     std::unique_ptr<NodeUploadHold> writing;
+    // Only until it is in its file and was sent once. Then the file has it.
     std::shared_ptr<const Commit> commit;
+    ReleasedEnd end;
     kj::Own<kj::PromiseFulfiller<Confirmation>> reply;
     Ledger::Handle charge;
     uint64_t deadline;
@@ -773,6 +776,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   uint64_t bucket, confirmed, local;
   uint64_t lastWriteMs = io.monotonicMs();
   uint64_t flushed;
+  uint64_t inFiles;  // through here the tail has no contents any more
   std::weak_ptr<const ConfirmationWatch> observer;
   std::multimap<uint64_t, kj::Own<kj::PromiseFulfiller<void>>> waiters;
   // A store answer can end past the flushed prefix. A snapshot includes
@@ -796,7 +800,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
         sums(sums), io(io), node(node), limits(bound),
         cache(recover(recovered, term, std::move(sidecar), io, sums)),
         checksum(recovered.checksum), bucket(recovered.through), confirmed(bucket), local(bucket),
-        flushed(bucket), covered(bucket), bindingVerified(db.number == 0 || recovered.facetBindingVerified),
+        flushed(bucket), inFiles(bucket), covered(bucket), bindingVerified(db.number == 0 || recovered.facetBindingVerified),
         facetReady(db.number == 0) {
     if (term == 0 || record.shard.namespaceId != db.object.namespaceId ||
         record.confirmations > record.partners.size() ||
@@ -909,13 +913,13 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
 
   // Settle the bucket's coverage through the contiguous flushed prefix,
   // even while registration is pending: a facet's entry precedes its
-  // first upload (§2). Never pass a pending flush. Its frames stay in
+  // first upload (§2). Never pass a pending flush. Its entry stays in
   // the tail, so its node charge stays too.
   void settle(uint64_t from) {
     auto through = std::min(covered, flushed);
     from = std::min(from, bucket + 1);
     if (through > bucket) drop(through);
-    // Return capacity only now that no send borrows the frames and the
+    // Return capacity only now that no send borrows the records and the
     // tail has dropped them. The node settles exact positions, even those
     // it still charges below the bucket. A log range names them.
     if (from <= through) node.covered({db, {File::SMALL_LOG, from, through, term}});
@@ -945,6 +949,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       ++bucket;
     }
     local = std::max(local, bucket);
+    inFiles = std::max(inFiles, bucket);
     notify();
   }
 
@@ -971,15 +976,59 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     return prefix;
   }
 
+  // Records that are sent again. One job reads a whole window.
+  struct Reading {
+    struct Files {
+      RecordReader read;
+      std::vector<std::shared_ptr<const Commit>> records;
+    };
+    uint64_t first, last;
+    std::shared_ptr<Files> files;  // the job has it too
+    kj::ForkedPromise<void> done;
+  };
+  std::shared_ptr<Reading> read(uint64_t first, uint64_t last) {
+    auto files = std::make_shared<Reading::Files>(Reading::Files{io.records(), {}});
+    auto done = io.readFiles([files, first, last] {
+      for (auto n = first; n <= last; ++n) files->records.push_back(files->read(n));
+    });
+    return std::make_shared<Reading>(Reading{first, last, std::move(files), done.fork()});
+  }
+
+  kj::Promise<void> transmit(const std::string& name, std::shared_ptr<const Commit> commit) {
+    // The transport borrows the immutable bytes until completion or
+    // cancellation. Cancel covered operations before returning capacity.
+    // Evidence changes between attempts, the commit itself never does.
+    auto sending = kj::evalNow([&]() { return io.send(name, *commit, commit->number - 1 == bucket); });
+    return sending.attach(std::move(commit));
+  }
+
+  kj::Promise<void> transmit(std::string name, uint64_t number, std::shared_ptr<Reading> reading) {
+    try {
+      co_await reading->done.addBranch();
+    } catch (const kj::Exception& error) {
+      KJ_LOG(ERROR, "cannot read an owner record again", number, error);
+      co_return;
+    }
+    if (number <= bucket || !active()) co_return;
+    auto commit = reading->files->records.at(number - reading->first);
+    reading = nullptr;
+    if (!commit) {
+      KJ_LOG(ERROR, "an owner record is gone before the bucket has it", number, bucket);
+      co_return;
+    }
+    co_await transmit(name, std::move(commit));
+  }
+
   void send(const std::string& name, Partner& peer, Sends& operations, bool timer = false) {
     // Keep each destination moving independently. A returning partner
     // can be thousands of positions behind. Replaying that entire suffix
     // on every tick starves the live peer on the shared event loops.
     constexpr uint64_t window = 8;
+    std::shared_ptr<Reading> reading;
     auto base = std::max({peer.durable, bucket, peer.refused.value_or(0)});
     peer.sent = std::max(peer.sent, base);
     while (peer.sent < local && (base >= confirmed || peer.sent - base < window) && active()) {
-      auto commit = at(++peer.sent).commit;
+      auto number = ++peer.sent;
       auto* flight = &operations[peer.sent];
       if (flight->running) {
         // A refusal never cancels a healthy transfer or advances its
@@ -994,12 +1043,12 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       flight->ticks = 0;
       flight->refresh = 2;
       flight->running = true;
-      // The transport borrows the immutable bytes until completion or
-      // cancellation. Cancel covered operations before returning capacity.
-      // Evidence changes between attempts, the commit itself never does.
-      peer.highestSent = std::max(peer.highestSent, commit->number);
-      auto sending = kj::evalNow([&]() { return io.send(name, *commit, commit->number - 1 == bucket); });
-      auto attempt = sending.attach(std::move(commit)).catch_([](kj::Exception&&) {
+      peer.highestSent = std::max(peer.highestSent, number);
+      auto& commit = at(number).commit;
+      if (!commit && (!reading || number > reading->last))
+        reading = read(number, std::min(number + window - 1, inFiles));
+      auto sending = commit ? transmit(name, commit) : transmit(name, number, reading);
+      auto attempt = sending.catch_([](kj::Exception&&) {
         // A disconnect contributes no vote. Retry from the durable prefix.
       });
       flight->operation = attempt.then([flight]() { flight->running = false; }).eagerlyEvaluate(nullptr);
@@ -1064,8 +1113,14 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       notify();
       for (auto& [name, peer] : partners) send(name, peer, peer.sends);
     }
+    // Not even an absent partner keeps them here. It gets them from the files.
+    while (inFiles < local) at(++inFiles).commit = nullptr;
   }
 };
+
+kj::Promise<void> OwnerIO::readFiles(std::function<void()> work) {
+  return StagingWorkers::packers().submit(std::move(work));
+}
 
 OwnerLog::OwnerLog(Database database, TermRecord term, RecoveredDatabase recovered,
     ltx::Sidecar cache, PendingLimits limits, OwnerIO& io, const ltx::Checksums& sums,
@@ -1114,10 +1169,11 @@ Pending OwnerLog::unconfirmed() const {
   const auto now = s.io.monotonicMs();
   // Confirmed records may still be awaiting upload. Their ledger
   // charges have already been released, so stop at the confirmed prefix.
-  for (auto it = s.tail.rbegin(); it != s.tail.rend() && it->commit->number > s.confirmed; ++it) {
+  for (auto n = s.last(); n > s.confirmed; --n) {
+    auto& charge = *s.tail.at(n - s.bucket - 1).charge;
     ++result.count;
-    result.bytes += it->charge->bytes;
-    result.oldestAgeMs = std::max(result.oldestAgeMs, now - it->charge->since);
+    result.bytes += charge.bytes;
+    result.oldestAgeMs = std::max(result.oldestAgeMs, now - charge.since);
   }
   return result;
 }
@@ -1179,12 +1235,15 @@ kj::Promise<Confirmation> OwnerLog::append(Ticket ticket, CommitFrames frames, u
   auto written = s.io.monotonicMs();
   auto checksum = postChecksum(s.cache, s.checksum, delta, s.sums);
   auto n = s.last() + 1;
+  const auto pages = bigEndian(frames.frames.data() + frames.frames.size() -
+      (FRAME_HEADER + frames.pageSize) + 4);
+  const ReleasedEnd end{frames.pageSize, checksum, pages, frames.unixMs, frames.alarmDueUnixMs};
   auto commit = std::make_shared<const Commit>(Commit{
     s.db, s.shard, s.term, n, s.checksum, checksum, std::move(frames)});
   auto reply = kj::newPromiseAndFulfiller<Confirmation>();
   auto& cache = s.cache.checksums;
   if (delta.count > cache.capacity()) cache.reserve(std::max<size_t>(delta.count, cache.capacity() * 2));
-  s.tail.push_back({nullptr, commit, kj::mv(reply.fulfiller), hold->charge, deadlineMs});
+  s.tail.push_back({nullptr, commit, end, kj::mv(reply.fulfiller), hold->charge, deadlineMs});
   try {
     s.tail.back().writing = hold->consume(n, actual);
   } catch (...) {
@@ -1281,47 +1340,25 @@ OwnerLog::Publication OwnerLog::publication() const {
   return {s.local, s.confirmed, s.lastWriteMs, uint64_t{s.cache.pageSize} * s.cache.checksums.size()};
 }
 
-std::vector<std::weak_ptr<const Commit>> OwnerLog::uploadIndex(uint64_t first, uint64_t last) const {
-  auto& s = *state;
-  if (s.draining && s.diskFailed) throw std::runtime_error("cannot drain a failed local flush");
-  if (s.registrationError) kj::throwRecoverableException(s.registrationError->clone());
-  KJ_REQUIRE(first > s.bucket && last >= first && last <= s.local, "unreleased owner range");
-  uint64_t bytes = 0;
-  for (auto n = first - 1; n < last;) {
-    bytes += s.at(++n).commit->payload.frames.size();
-    if (bytes > 65536) break;
-  }
-  if (bytes <= 65536) return {};
-  std::vector<std::weak_ptr<const Commit>> result;
-  result.reserve(last - first + 1);
-  for (auto n = first - 1; n < last;) result.emplace_back(s.at(++n).commit);
-  return result;
-}
-
 OwnerLog::ReleasedEnd OwnerLog::releasedEnd(const Database& db, Term term, uint64_t position) const {
   auto& s = *state;
   if (s.draining && s.diskFailed) throw std::runtime_error("cannot drain a failed local flush");
   if (s.registrationError) kj::throwRecoverableException(s.registrationError->clone());
   KJ_REQUIRE(position > s.bucket && position <= s.local, "unreleased publication boundary");
-  auto& item = *s.at(position).commit;
-  KJ_REQUIRE(item.database == db && item.term == term && item.number == position,
-      "unrelated publication boundary");
-  auto& payload = item.payload;
-  const auto pages = bigEndian(payload.frames.data() + payload.frames.size() -
-      (FRAME_HEADER + payload.pageSize) + 4);
-  return {payload.pageSize, item.postChecksum, pages, payload.unixMs};
+  KJ_REQUIRE(s.db == db && s.term == term, "unrelated publication boundary");
+  return s.at(position).end;
 }
 
-std::vector<Commit> OwnerLog::unuploaded(uint64_t after, uint32_t limit) const {
+std::vector<uint64_t> OwnerLog::unuploaded(uint64_t after, uint32_t limit) const {
   auto& s = *state;
   if (s.draining && s.diskFailed) throw std::runtime_error("cannot drain a failed local flush");
   if (s.registrationError) kj::throwRecoverableException(s.registrationError->clone());
-  std::vector<Commit> result;
+  std::vector<uint64_t> result;
   auto cursor = std::max(s.bucket, after);
   if (cursor >= s.local) return result;
   auto count = std::min<uint64_t>(limit, s.local - cursor);
   result.reserve(count);
-  for (uint64_t i = 0; i < count; ++i) result.push_back(*s.at(++cursor).commit);
+  for (uint64_t i = 0; i < count; ++i) result.push_back(++cursor);
   return result;
 }
 

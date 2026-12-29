@@ -212,9 +212,9 @@ public:
   virtual void confirmed(const Database&, Term, uint64_t through) = 0;
   virtual void covered(const FileKey&) = 0;
   // A store answer proves its positions published at once, even past the
-  // owner's flushed prefix. Their bytes stay charged while the log keeps
-  // the frames. covered() returns them once the log has retired the sends
-  // and dropped the frames. A hold that ends on teardown returns them too,
+  // owner's flushed prefix. Their bytes stay charged while the log has
+  // them in its tail. covered() returns them once the log has retired the
+  // sends and dropped them there. A hold that ends on teardown returns them too,
   // unless a deletion fence still waits on borrows.
   virtual void published(const FileKey&) = 0;
   // Reattach each still-outstanding record once before reopening admission.
@@ -283,9 +283,18 @@ bool isFacetMismatch(const kj::Exception&);
 // Fake the local flush and each partner separately. Hold back or duplicate
 // replies, deliver the upload first, and reconnect from a durable position.
 // The log owns commit bytes until the outstanding operation completes.
+// Reads back one record that the owner has written to its file. Any thread may
+// call it, also after the owner is gone: such a file never changes, and it goes
+// only once the bucket has the record. Null if it is gone.
+using RecordReader = std::function<std::shared_ptr<const Commit>(uint64_t number)>;
+
 class OwnerIO {
 public:
   virtual ~OwnerIO() = default;
+  // The records of this stream that flush() has written.
+  virtual RecordReader records() const = 0;
+  // Runs work that reads them, and not on this loop.
+  virtual kj::Promise<void> readFiles(std::function<void()> work);
   // The complete recoverable record, including framing and metadata.
   virtual uint64_t recordBytes(const CommitFrames&) const = 0;
   virtual kj::Promise<void> flush(const Commit&) = 0;
@@ -408,23 +417,20 @@ public:
   // Repeated refusals on the same connection preserve in-flight sends.
   enum class ResumeReason { REFUSAL, RECONNECTED };
   void resume(std::string partner, rpc::Position::Reader, ResumeReason = ResumeReason::REFUSAL);
-  // At most limit consecutive records strictly after the cursor, skipping
-  // already uploaded history. Never expose an unregistered facet.
-  std::vector<Commit> unuploaded(uint64_t after, uint32_t limit) const;
+  // At most limit consecutive positions strictly after the cursor, skipping
+  // already uploaded history. Never expose an unregistered facet. The log does
+  // not keep the contents, OwnerIO::records() reads them.
+  std::vector<uint64_t> unuploaded(uint64_t after, uint32_t limit) const;
 
-  // Read the released position without copying or retaining its WAL payload.
+  // What the log keeps of a released position.
   struct ReleasedEnd {
     uint32_t pageSize;
     uint64_t checksum;
     uint32_t pageCount;
     int64_t unixMs;
+    std::optional<uint64_t> alarmDueUnixMs = std::nullopt;
   };
   ReleasedEnd releasedEnd(const Database&, Term, uint64_t position) const;
-
-  // A large periodic batch may be measured on a worker. Weak handles
-  // let a snapshot retire the suffix without pinning the whole backlog.
-  // An empty index selects inline packing for a small range.
-  std::vector<std::weak_ptr<const Commit>> uploadIndex(uint64_t first, uint64_t last) const;
 
   // A timer needs a prefix, not copies of all its WAL frames. The newest
   // admission sets the idle clock, but only contiguous released commits

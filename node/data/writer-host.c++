@@ -485,6 +485,10 @@ struct WriterHost::Writer final: OwnerIO {
     host.log.bytesTaken += recordBytes(entry.payload);
     return kj::READY_NOW;
   }
+  RecordReader records() const override {
+    return ownerRecordReader(host.log.settings.stackDirectory, opening->db(), opening->term(),
+        opening->winner.shard.number);
+  }
   void flushFailed(const Commit& entry, const kj::Exception& error) override {
     host.log.log("owner-flush-failed", "\"database\":" + json::quote(databasePrefix(entry.database)) +
         ",\"term\":" + std::to_string(entry.term) + ",\"number\":" + std::to_string(entry.number) +

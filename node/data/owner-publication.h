@@ -266,27 +266,27 @@ public:
     KJ_REQUIRE(!db.number && leaseValid(term));
     return hooks.hint(std::move(hint));
   }
-  Index uploadIndex(const FileKey& file) override {
+  void requireReleased(const FileKey& file) const {
     const auto& f = file.file;
     KJ_REQUIRE(f.kind == File::SMALL_LOG && f.start > through && f.end >= f.start &&
         prefixInBucket(file.database, f.term, f.start - 1), "unreleased owner range");
-    return log.uploadIndex(f.start, f.end);
+    auto ready = log.unuploaded(f.start - 1, f.end - f.start + 1);
+    KJ_REQUIRE(!ready.empty() && ready.front() == f.start && ready.back() == f.end,
+        "owner flush or registration pending");
+  }
+  RecordReader records(const FileKey& file) override {
+    requireReleased(file);
+    return io.records();
+  }
+  std::optional<AlarmHint> lastAlarm(const FileKey& file) override {
+    requireReleased(file);
+    for (auto n = file.file.end; n >= file.file.start; --n) {
+      if (auto due = log.releasedEnd(db, term, n).alarmDueUnixMs)
+        return AlarmHint{record.shard, db.object.objectId, term, n, *due};
+    }
+    return {};
   }
   kj::Promise<void> packLogs(std::function<void()> work) override;
-  void commits(const FileKey& file, const std::function<void(const Commit&)>& visit) override {
-    auto& f = file.file;
-    KJ_REQUIRE(f.kind == File::SMALL_LOG && f.start > through && f.end >= f.start &&
-        prefixInBucket(file.database, f.term, f.start - 1), "unreleased owner range");
-    for (auto cursor = f.start - 1; cursor < f.end;) {
-      // Bound the borrow to a single released record, even for large merges.
-      auto batch = log.unuploaded(cursor, 1);
-      KJ_REQUIRE(!batch.empty(), "owner flush or registration pending");
-      auto& item = batch.front();
-      KJ_REQUIRE(item.database == db && item.term == term && item.number == cursor + 1);
-      visit(item);
-      cursor = item.number;
-    }
-  }
   // A cache miss uses the store's pinned ranges. No entry outlives its
   // charge and a missing local log never supplies evidence of coverage.
   std::optional<std::string> localLog(const FileKey&) override { return {}; }

@@ -20,6 +20,19 @@ inline OpenEvent commitEvent(std::string operation, const Commit& commit, std::s
 // One actual kernel delivery in the isolated fixture. The
 // frame copy is private to the case and never goes on the event pipe.
 struct Delivery final: OwnerIO {
+  // What was flushed, in the place of the files.
+  std::shared_ptr<std::map<uint64_t, std::shared_ptr<const Commit>>> written =
+      std::make_shared<std::map<uint64_t, std::shared_ptr<const Commit>>>();
+  RecordReader records() const override {
+    return [files = written](uint64_t number) -> std::shared_ptr<const Commit> {
+      auto found = files->find(number);
+      return found == files->end() ? nullptr : found->second;
+    };
+  }
+  kj::Promise<void> readFiles(std::function<void()> work) override {
+    work();
+    return kj::READY_NOW;
+  }
   Disk& local;
   const kj::Directory& directory;
   const kj::ReadableFile& image;
@@ -41,6 +54,7 @@ struct Delivery final: OwnerIO {
   kj::Promise<void> waitUntil(uint64_t) override { return kj::NEVER_DONE; }
   kj::Promise<void> flush(const Commit& commit) override {
     KJ_REQUIRE(commit.database == prefix.image.database && commit.term == local.term);
+    (*written)[commit.number] = std::make_shared<const Commit>(commit);
     number = commit.number;
     before = commit.preChecksum;
     after = commit.postChecksum;

@@ -100,7 +100,8 @@ public:
             entry.term, entry.number, *entry.payload.alarmDueUnixMs}), "wrong recovered alarm");
     co_await owner.hint(std::move(hint));
   }
-  void commits(const FileKey&, const std::function<void(const Commit&)>&) override { KJ_UNREACHABLE; }
+  RecordReader records(const FileKey&) override { KJ_UNREACHABLE; }
+  std::optional<AlarmHint> lastAlarm(const FileKey&) override { KJ_UNREACHABLE; }
 
   uint64_t chainChecksum(const Database& db, uint64_t number) override {
     KJ_REQUIRE(db == stream.database);

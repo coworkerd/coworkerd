@@ -17,6 +17,19 @@ namespace coworkerd::data::probe {
 // completion, deadlines and partner answers. There are no timer races.
 inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const state::Bucket& bucket) {
   struct Disk final: OwnerIO {
+    // What was flushed, in the place of the files.
+    std::shared_ptr<std::map<uint64_t, std::shared_ptr<const Commit>>> written =
+        std::make_shared<std::map<uint64_t, std::shared_ptr<const Commit>>>();
+    RecordReader records() const override {
+      return [files = written](uint64_t number) -> std::shared_ptr<const Commit> {
+        auto found = files->find(number);
+        return found == files->end() ? nullptr : found->second;
+      };
+    }
+    kj::Promise<void> readFiles(std::function<void()> work) override {
+      work();
+      return kj::READY_NOW;
+    }
     kj::PromiseFulfillerPair<void> started = kj::newPromiseAndFulfiller<void>();
     kj::PromiseFulfillerPair<void> landed = kj::newPromiseAndFulfiller<void>();
     kj::PromiseFulfillerPair<void> expired = kj::newPromiseAndFulfiller<void>();
@@ -34,6 +47,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       return deadline.addBranch();
     }
     kj::Promise<void> flush(const Commit& row) override {
+      (*written)[row.number] = std::make_shared<const Commit>(row);
       if (peer) return kj::READY_NOW;
       KJ_REQUIRE(row.number == (continuing ? 2 : 1));
       started.fulfiller->fulfill();
@@ -919,13 +933,13 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     action(a, 9, le(a.id, 8) + le(1, 8) + le(512, 4) + le(1, 4) + std::string(16, 0), 1);
     KJ_REQUIRE(!running.poll(wait) && channel.ready() && channel.attached(b.route, b.id));
     auto rows = a.stream->owner().unuploaded(0, 2);
-    KJ_REQUIRE(rows.size() == 1 && rows.front().number == 1 &&
-        rows.front().payload.frames.size() == bytes && !budget->reserve(db, term, 1) &&
-        rows.front().payload.alarmDueUnixMs == (childFirst ? 0 : 1234));
+    KJ_REQUIRE(rows.size() == 1 && rows.front() == 1 && !budget->reserve(db, term, 1));
+    auto written = a.disk.records()(1);
+    KJ_REQUIRE(written->payload.frames.size() == bytes && written->payload.alarmDueUnixMs == (childFirst ? 0 : 1234));
     KJ_REQUIRE(!a.guard->history.writesPending() && channel.unconfirmed(a.route),
         "a late local flush must settle the history without reviving the request");
     auto other = b.stream->owner().unuploaded(0, 1);
-    KJ_REQUIRE(other.size() == 1 && !other.front().payload.alarmDueUnixMs);
+    KJ_REQUIRE(other.size() == 1 && !b.disk.records()(other.front())->payload.alarmDueUnixMs);
     a.stream->owner().uploaded({db, {File::SMALL_LOG, 1, 1, term}});
     KJ_REQUIRE(!budget->reserve(db, term, bytes + 1) && bool(budget->reserve(db, term, bytes)));
     // New capacity cannot make the failed opening eligible again.
