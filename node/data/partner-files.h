@@ -49,7 +49,8 @@ public:
 
   // Refuses this term and every earlier one of the shard. A term is fenced
   // only once a later one is to follow, and the earlier ones ended before it.
-  void fence(const Shard&, Term);
+  // Returns the streams of earlier terms that are gone with it.
+  std::vector<std::string> fence(const Shard&, Term);
   bool fenced(const Shard&, Term) const;
   void closeAdmission();
   bool admissionClosed() const;
@@ -77,6 +78,7 @@ private:
   bool closed = false, ready = false;
 
   Stream previous(const PartnerPosition&) const;
+  std::vector<std::string> dropFinished(const Shard&, Term refused);
   void advanceBucket(const std::string& id, const PartnerRecovery& row, const PartnerRecovery& prior);
   void replaceHead(const std::string& id, const PartnerRecovery& row, bool discarded = false);
   void removeLater(const std::string& id, const PartnerRecovery& prior, uint64_t covered);

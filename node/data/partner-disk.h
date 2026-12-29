@@ -22,7 +22,7 @@ private:
   void install(const PartnerFiles&);
   void invalidate();
   void publish(const PartnerFiles&, const PartnerPosition&);
-  void publish(const PartnerScope&);
+  void publish(const PartnerScope&, const std::vector<std::string>& gone);
   void close();
 
   mutable std::mutex mutex;

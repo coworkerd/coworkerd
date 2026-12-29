@@ -52,8 +52,7 @@ PartnerResult PartnerWorker::run(PartnerMutation mutation) {
       files.discard(discard->position, discard->status);
       view->publish(files, discard->position);
     } else if (auto* refusal = std::get_if<PartnerScope>(&mutation)) {
-      files.fence(refusal->first, refusal->second);
-      view->publish(*refusal);
+      view->publish(*refusal, files.fence(refusal->first, refusal->second));
     } else {
       KJ_REQUIRE(std::holds_alternative<PartnerClose>(mutation));
       files.closeAdmission();
