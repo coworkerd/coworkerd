@@ -277,16 +277,25 @@ void question() {
     see(side, "never");
     co_await kj::Promise<void>(kj::NEVER_DONE);
   };
+  unsigned cancelled = 0;
+  const auto sender = std::this_thread::get_id();
+  auto beforeStop = [&]() noexcept {
+    if (std::this_thread::get_id() != sender) ++misplaced;
+    ++cancelled;
+  };
+  here.end.askWithCancel<void>(here.other, beforeStop, [](Party&) {}).wait(f.wait);
+  KJ_REQUIRE(cancelled == 0);
   for (const bool early : {false, true}) {
     here.seen.clear();
     const auto before = alive.load();
     {
-      auto gone = here.ask<void>(never, here.keep());
+      auto gone = here.end.askWithCancel<void>(here.other, beforeStop, never, here.keep());
       if (!early) {
         seenThere(f);
         KJ_REQUIRE(!gone.poll(f.wait) && here.kept.size() == 1 && alive == before + 2);
       }
     }
+    KJ_REQUIRE(cancelled == (early ? 2 : 1) && misplaced == 0);
     KJ_REQUIRE(seenThere(f).back() == "never");
     while (!here.kept.empty()) here.timer.afterDelay(1 * kj::MILLISECONDS).wait(f.wait);
     KJ_REQUIRE(here.seen == Strings({"back unused"}) && alive == before);

@@ -309,9 +309,19 @@ public:
   // that has ended refuses the question.
   template <typename T, typename There, typename Func, typename... Args>
   kj::Promise<T> ask(const std::shared_ptr<LoopMailbox<There>>& there, Func, Args... args) {
+    return askWithCancel<T>(there, []() noexcept {}, Func{}, kj::mv(args)...);
+  }
+
+  // Cancellation can awaken the other loop before a suspended coroutine's local
+  // destructors run. Publish any local withdrawal state before posting Stop.
+  // This hook runs only on the asking loop, only for an unanswered question.
+  template <typename T, typename There, typename BeforeStop, typename Func, typename... Args>
+  kj::Promise<T> askWithCancel(const std::shared_ptr<LoopMailbox<There>>& there,
+      BeforeStop beforeStop, Func, Args... args) {
+    static_assert(std::is_nothrow_invocable_v<BeforeStop&>);
     KJ_IF_SOME(reason, questions->refused) { return reason.clone(); }
     auto paf = kj::newPromiseAndFulfiller<T>();
-    auto asker = kj::heap<Asker<There>>(questions, ++questions->last, there);
+    auto asker = kj::heap<Asker<There, BeforeStop>>(questions, ++questions->last, there, kj::mv(beforeStop));
     questions->open.emplace(asker->number, kj::heap<Asked<T>>(kj::mv(paf.fulfiller)));
     there->post(kj::heap<Question<There, T, Func, Args...>>(mailbox, asker->number, kj::mv(args)...));
     return paf.promise.attach(kj::mv(asker));
@@ -346,14 +356,19 @@ private:
     }
   };
   // Goes with the promise of the answer.
-  template <typename There>
+  template <typename There, typename BeforeStop>
   struct Asker {
-    Asker(std::shared_ptr<Questions> questions, uint64_t number, std::shared_ptr<LoopMailbox<There>> there)
-        : questions(kj::mv(questions)), number(number), there(kj::mv(there)),
+    Asker(std::shared_ptr<Questions> questions, uint64_t number, std::shared_ptr<LoopMailbox<There>> there,
+        BeforeStop beforeStop)
+        : beforeStop(kj::mv(beforeStop)), questions(kj::mv(questions)), number(number), there(kj::mv(there)),
           stop(kj::heap<typename LoopEnd<There>::Stop>(number)) {}
     ~Asker() noexcept(false) {
-      if (questions->take(number).get() != nullptr) there->post(kj::mv(stop));
+      if (questions->take(number).get() != nullptr) {
+        beforeStop();
+        there->post(kj::mv(stop));
+      }
     }
+    [[no_unique_address]] BeforeStop beforeStop;
     std::shared_ptr<Questions> questions;
     const uint64_t number;
     std::shared_ptr<LoopMailbox<There>> there;

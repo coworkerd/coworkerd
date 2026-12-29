@@ -2837,14 +2837,15 @@ public:
       v1::rpc::SelectedIngress::Client gateway)
       : queues(std::move(queues)), gateway(kj::mv(gateway)), end(*this, this->queues.ingress, timer, errors) {}
 
+  template <typename Release>
   kj::Promise<PublicResult> prepare(std::shared_ptr<const SelectedIngressRequest> selected,
-      const std::shared_ptr<AcceptingIngressAttempt>& attempt) {
+      const std::shared_ptr<AcceptingIngressAttempt>& attempt, Release release) {
     KJ_REQUIRE(selected->http.has_value() && !selected->isInternalCall() && !selected->grantReturn);
     KJ_REQUIRE(last != UINT64_MAX, "public request id exhausted");
     const auto id = ++last;
     attempts.emplace(id, attempt);
     KJ_DEFER(attempts.erase(id));
-    co_return co_await end.ask<PublicResult>(queues.control,
+    co_return co_await end.askWithCancel<PublicResult>(queues.control, release,
         [](PublicControl& control, uint64_t id, std::shared_ptr<const SelectedIngressRequest> request) {
       return control.prepare(id, std::move(request));
     }, id, std::move(selected));
@@ -3815,11 +3816,14 @@ public:
           background, memory, std::move(policyMemory), BindingPreparationOwner::Props{}, peerSessions, peerSent,
           peerReceived, nullptr, &socketReports);
       KJ_DEFER(if (attempt) attempt->releaseRequest());
-      auto pending = direct.prepare(selected, attempt);
-      // Publish the actual withdrawal time before cancelling preparation.
-      KJ_DEFER(selected->releasedAtNanos->store(
-          (timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS, std::memory_order_release));
-      auto [result, handle, grant] = co_await pending;
+      // Only this loop publishes the timestamp. A dropped preparation must
+      // publish before Stop, a completed one at actual request release.
+      auto release = [at = selected->releasedAtNanos, &timer = timer]() noexcept {
+        if (at->load(std::memory_order_relaxed) < 0)
+          at->store((timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS, std::memory_order_release);
+      };
+      KJ_DEFER(release());
+      auto [result, handle, grant] = co_await direct.prepare(selected, attempt, release);
       if (result == Preparation::OPENED_NATIVE) {
         KJ_REQUIRE(attempt->hasAccepted() && !handle && !grant);
         co_return co_await attempt->forward(method, url, headers, body, traced, socketOwnerFor(*selected), &connections);
