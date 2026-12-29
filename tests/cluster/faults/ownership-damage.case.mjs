@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { eventually, json, request } from '../cluster.mjs';
+import { durableAnswer, eventually, json, notReady, request } from '../cluster.mjs';
 import lookup from './owner-lookup.case.mjs';
 import { historyOf, readChains, termName, termsPrefix } from './ownership-chain.mjs';
 import { oxKeys } from './ox.mjs';
@@ -75,7 +75,9 @@ export async function coldShards(cluster, barriers) {
     await eventually('I3: damage state on ' + node, async () => {
       const { damaged } = (await cluster.state(node)).durableLog.data;
       assert.ok(Array.isArray(damaged), 'I3: missing damage diagnostics');
-      assert.equal(damaged.some(d => d.namespaceId === root.namespaceId && d.shard === root.shard), expected);
+      if (damaged.some(d => d.namespaceId === root.namespaceId && d.shard === root.shard) !== expected) {
+        notReady(`waiting for damage flag ${expected} on ${node}`);
+      }
     });
   }
 
@@ -83,7 +85,7 @@ export async function coldShards(cluster, barriers) {
     for (const host of root.order) {
       await eventually(label + ': empty on ' + host, async () => {
         const reply = await request(cluster.urls[host], root.route, { timeout: 20000 });
-        assert.deepEqual(json(reply, 200, label), { id: root.object });
+        assert.deepEqual(durableAnswer(reply, label, ['DO_SHARD_WAITING', 'DO_RECOVERING']), { id: root.object });
       });
     }
   }
@@ -130,10 +132,9 @@ async function run(cluster, barriers) {
 
     const restored = await eventually('I3 whole listing', async () => {
       const response = await request(cluster.urls[owner], root.route, { timeout: 20000 });
-      assert.notEqual(response.status, 503, 'I3/O4: ' + response.text);
-      return response;
+      return durableAnswer(response, 'I3 whole listing', ['DO_SHARD_WAITING', 'DO_RECOVERING']);
     });
-    assert.deepEqual(json(restored, 200, 'I3 whole listing'), { id: root.object });
+    assert.deepEqual(restored, { id: root.object });
     const write = await request(cluster.urls[owner], root.route, { method: 'POST', body: root.value, timeout: 20000 });
     barriers.clientResult(barriers.step(owner, 'client', 'O4 confirmed ' + variant, 1), write);
     const expected = { id: root.object, value: root.value };

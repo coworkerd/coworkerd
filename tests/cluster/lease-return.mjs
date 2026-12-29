@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
-import { eventually, json, request, waitForDurableMembership } from './cluster.mjs';
+import { durableAnswer, eventually, json, notReady, request, waitForDurableMembership } from './cluster.mjs';
 import { ownership, transition } from './ownership-chain.mjs';
 
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
@@ -48,19 +48,28 @@ export async function storePauseLeaseReturn(cluster, membership = defaultMembers
   `, { wrangler: { migrations: [{ tag: 'v1', new_sqlite_classes: ['Keeper'] }],
     durable_objects: { bindings: [{ name: 'KEEPER', class_name: 'Keeper' }] } } });
   const path = `/${tenant.name}/keeper`;
-  const readAll = async (label, expected) => {
+  const namespace = () => cluster.api(`${tenant.path}/workers/keeper/namespaces/Keeper`, { token: tenant.token });
+  const readAll = async (label, expected, waitingFor = []) => {
     for (const node of cluster.nodes) {
-      const body = json(await request(cluster.urls[node], path, { timeout: 8000 }), 200, `${label} via ${node}`);
-      if (body.v !== expected) throw new Error(`${label} via ${node}: ${JSON.stringify(body)}, expected ${expected}`);
+      const via = `${label} via ${node}`;
+      const reply = await request(cluster.urls[node], path, { timeout: 8000 });
+      const body = durableAnswer(reply, via, waitingFor);
+      if (body?.v !== expected) {
+        // Query the current term only for diagnostics. Never repeat the failed read.
+        const view = await namespace().catch(() => null);
+        const terms = view?.owners?.map(owner => `${owner.nodeId} term ${owner.epoch}`).join(', ');
+        throw new Error(`${via}, ${terms || 'term unavailable'}: HTTP 200 ${reply.text}, expected ${expected}`);
+      }
     }
   };
 
   const before = `before-${Date.now()}`;
   await eventually('the object accepts a write', async () => {
-    json(await request(cluster.urls[cluster.nodes[0]], `${path}/put?v=${before}`), 200, 'write before');
+    const reply = await request(cluster.urls[cluster.nodes[0]], `${path}/put?v=${before}`);
+    assert.equal(durableAnswer(reply, 'write before', ['DO_SHARD_WAITING', 'DO_RECOVERING']).v, before);
   }, { timeout: 60000 });
   await readAll('read before the outage', before);
-  const owners = (await cluster.api(`${tenant.path}/workers/keeper/namespaces/Keeper`, { token: tenant.token })).owners;
+  const { owners } = await namespace();
   if (owners?.length !== 1) throw new Error(`expected one shard owner, got ${JSON.stringify(owners)}`);
   const echo = async (label, expected) => {
     const url = new URL(path, cluster.urls[cluster.nodes[0]]);
@@ -83,7 +92,7 @@ export async function storePauseLeaseReturn(cluster, membership = defaultMembers
     // The object hibernates; the node keeps the client's connection parked.
     await eventually('the WebSocket hibernates', async () => {
       const { webSockets } = await cluster.state(owners[0].nodeId);
-      if (!(webSockets.parked >= 1)) throw new Error(`parked ${webSockets.parked}`);
+      if (!(webSockets.parked >= 1)) notReady(`parked ${webSockets.parked}`);
     }, { timeout: 60000, interval: 1000 });
   }
 
@@ -99,21 +108,13 @@ export async function storePauseLeaseReturn(cluster, membership = defaultMembers
   for (const node of pause === 'owner' ? [target] : cluster.nodes) {
     await eventually(`${node} registers a new epoch in the same process`, async () => {
       const logs = await cluster.compose(['logs', '--no-color', '--since', since, node]);
-      if (!logs.includes('"event":"re-registered"')) throw new Error('no re-registration yet');
+      if (!logs.includes('"event":"re-registered"')) notReady('no re-registration yet');
     }, { timeout: 90000, interval: 1000 });
   }
 
-  let last = '';
-  await eventually('every node serves the object again', async () => {
-    try {
-      await readAll('read after the outage', before);
-    } catch (error) {
-      last = error.message;
-      throw error;
-    }
-  }, { timeout: 60000, interval: 2000 }).catch(error => {
-    throw new Error(`${error.message}; last answer: ${last}`);
-  });
+  await eventually(`every node serves the object again after term ${owners[0].epoch}`, () =>
+    readAll('read after the outage', before, ['DO_OWNER_EXPIRED', 'DO_SHARD_WAITING', 'DO_RECOVERING']),
+  { timeout: 60000, interval: 2000 });
   // No node still waits for writers of an earlier registration.
   for (const node of cluster.nodes) {
     const { durableLog } = await cluster.state(node);
@@ -131,9 +132,10 @@ export async function storePauseLeaseReturn(cluster, membership = defaultMembers
     await readAll(`read round ${round}`, before);
   }
   const after = `after-${Date.now()}`;
-  json(await request(cluster.urls[cluster.nodes.at(-1)], `${path}/put?v=${after}`, { timeout: 8000 }), 200, 'write after');
+  const write = await request(cluster.urls[cluster.nodes.at(-1)], `${path}/put?v=${after}`, { timeout: 8000 });
+  assert.equal(json(write, 200, 'write after').v, after);
   await readAll('read the new write', after);
-  const view = await cluster.api(`${tenant.path}/workers/keeper/namespaces/Keeper`, { token: tenant.token });
+  const view = await namespace();
   console.log(`  owner before ${JSON.stringify(owners[0])}, after ${JSON.stringify(view.owners)}`);
   const { chain } = await ownership(cluster, view.namespaceId, owners[0].shard);
   const solo = cluster.nodes.length === 1;
