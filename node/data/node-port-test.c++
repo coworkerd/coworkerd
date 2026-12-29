@@ -1262,7 +1262,8 @@ struct EmptyWriter {
   struct Wal { uint32_t frames = 0, a = 0, b = 0; uint64_t attempts = 0; std::string header; };
   std::map<uint32_t, Wal> wals;
   static std::string pageAfter(uint32_t commits) { return std::string(4096, char(commits)); }
-  void commit(uint32_t facet, uint64_t request) {
+  // Without `finish` the write is admitted and stays open.
+  void commit(uint32_t facet, uint64_t request, bool finish = true) {
     auto& wal = wals[facet];
     auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
     auto be = [](uint32_t n) {
@@ -1296,6 +1297,7 @@ struct EmptyWriter {
     char granted[4 + 19];
     peer->read(kj::arrayPtr(granted, sizeof(granted)).asBytes()).wait(io.waitScope);
     KJ_REQUIRE(!granted[4 + 18], "commit not admitted");
+    if (!finish) return;
     send(action(6, attempt));
     auto ref = makeRootStorageRef(root.namespaceId, root.objectId, root.dataEpoch);
     auto name = durableHostName(root.namespaceId, root.objectId, root.dataEpoch);
@@ -3661,7 +3663,7 @@ void nodePortTest(std::string_view mode) {
     routeProbe.afterDispatch = &namespaces.probe;
     auto inputs = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
     test::observeListing = [&](const ObjectListing& listing) { return routeProbe.observe(listing); };
-    if (dropped || scenario == "drain") {
+    if (dropped || scenario == "drain" || scenario.starts_with("stop-")) {
       struct Directory final: state::NodeDirectory {
         state::NodeRegistration entry{"owner", "one", 1};
         std::optional<std::string> boundNodeId() const override { return entry.nodeId; }
@@ -3802,6 +3804,7 @@ void nodePortTest(std::string_view mode) {
   const bool slowFacet = lifetime && (scenario.starts_with("slow-facet") || scenario == "facet-eof");
   std::vector<DurableLog::ObjectIdentity> resets;
   bool lostClose = scenario == "slow-facet-reload-eof";
+  if (scenario == "stop-waiting") settings.config.confirmTimeoutMs = 1500;
   if (reload || (slowFacet && scenario != "facet-eof")) settings.config.confirmTimeoutMs = lostClose ? 15000 : 1500;
   auto instance = kj::heap<DurableLogPort>(std::move(settings),
       config, timer, membership, lease, DurableLogPort::PeerSessions{&auth});
@@ -4246,7 +4249,7 @@ void nodePortTest(std::string_view mode) {
         ltx::replacePage(0, 0, ltx::pageChecksum(1, page)),
         [&](const ltx::Page& emit) { emit(1, page); }, [&](std::string_view chunk) { log += chunk; });
     std::vector<DurableLog::ObjectIdentity> batch;
-    const bool cold = scenario.starts_with("cold-");
+    const bool stopping = scenario.starts_with("stop-"), cold = stopping || scenario.starts_with("cold-");
     for (int i = 0; i < (reload || cold ? 0 : scenario == "burst" ? 6 : 1); ++i) {
       auto& id = batch.emplace_back(object);
       if (scenario == "burst") id.objectId.back() = 'a' + i;
@@ -4286,6 +4289,43 @@ void nodePortTest(std::string_view mode) {
       phase("attached");
       writer.attach(false, 7);
       phase("facet");
+      if (stopping) {
+        // Two databases with a record that is confirmed and not uploaded yet. The parent sees what the stop asks.
+        writer.commit(0, 41);
+        writer.commit(7, 42);
+        char answers[2 * (4 + 10)];
+        timer.timeoutAfter(5 * kj::SECONDS, writer.peer->read(kj::arrayPtr(answers, sizeof(answers)).asBytes()))
+            .wait(wait);
+        KJ_REQUIRE(!answers[4 + 9] && !answers[14 + 4 + 9], "a write without partners was not confirmed");
+        const bool waiting = scenario == "stop-waiting";
+        if (waiting) writer.commit(0, 43, false);
+        else first.hold.finish();
+        if (scenario == "stop-ended") {
+          Shard held{object.namespaceId, object.shard};
+          auto grant = shards.dataGrant(held).wait(wait);
+          auto terms = grant->terms({});
+          auto tip = terms.tip(held).wait(wait);
+          KJ_REQUIRE(tip.term.has_value() && !tip.end);
+          // The store never answers, so the mark may exist. The node cannot rule out a later term any more.
+          phase("ending");
+          refused(terms.end(*tip.term, EndMark::RELEASED, true), wait);
+        }
+        if (scenario == "stop-old") roundsClock += 15001;
+        phase("written");
+        maintaining = true;
+        if (!waiting) finish(7);
+        auto leaving = shards.releaseAll(monotonicTimeMs() + 5000).eagerlyEvaluate(nullptr);
+        if (waiting) {
+          timer.afterDelay(200 * kj::MILLISECONDS).wait(wait);
+          // The stop waits for the request. It must not meet a process that is just ending.
+          finish(7);
+          first.hold.finish();
+        }
+        leaving.wait(wait);
+        phase("stopped");
+        KJ_REQUIRE(port.stop(0).wait(wait));
+        return;
+      }
       // A shard whose owner is gone.
       Shard lost{object.namespaceId, object.shard + 1};
       TermRecord prior{lost, 1, {"gone", 5}, "other", std::string(32, 'a'), {self.nodeId}, 1};

@@ -701,9 +701,11 @@ While a notice is missing or unreadable, the step reads the registration and
 the mark of its namespace itself. The list of members is read anew by every step
 that chooses partners. In doubt about the lease, the owner reads everything
 above again. A cut marker, the name of a new facet, an upload and a
-permanent mark of a facet each still follow a read of everything above. The
-removal of covered files needs no more than an answer does (section 5). The request to delete a facet does not need one before it: the
-read stands between the request and the permanent mark (2.1).
+permanent mark of a facet each still follow a read of everything above. One
+upload does not: the last one of a database on a node that stops, after the
+owner has ended its confirmations (6.4). The removal of covered files needs no
+more than an answer does (section 5). The request to delete a facet does not
+need one before it: the read stands between the request and the permanent mark (2.1).
 
 Keep open databases without another cut only when the same process held
 N continuously in the same unbroken membership epoch and read back its
@@ -1169,6 +1171,15 @@ read lowers the default enough.
 ### 6.4 Restart and leaving
 
 An ordinary stop drains the node and writes `released` after settlement.
+First it uploads what has not been uploaded. If a write still waits for its
+answer, the upload can confirm it, and follows the full read of 6.1. For
+every other database the owner has ended its confirmations before, so the store's
+answer confirms no write, whoever holds the shard by then. While the lease holds
+beyond doubt, the node's rounds are fresh or renewed once for all, and the node
+has not sent an end for the term, nothing is read before such an upload. If the
+node was declared lost and does not know, the file carries the old term. What
+lies beyond the next cut does not count, and what lies before it is the same
+history (6.5).
 One read of the local journals after the last writer serves the whole stop. An
 open term with no record left without the store's answer and no deletion of a
 facet left to compare needs only its mark, while the lease holds beyond doubt
@@ -1192,7 +1203,8 @@ re-registration rebuild the inventory and verify the directory before
 acting. Never serve under a dead epoch.
 
 Resolve each state-0 receipt before any other proposal for that shard.
-Read its exact key. Different bytes or any later key void the receipt.
+Read its exact key. Different bytes or any later key void the receipt. A node that
+holds the shard under a later term knows that without a read.
 So does proven namespace deletion (section 10) or loss of the restore
 reservation. Remove a void receipt. If absent, replay only the recorded
 bytes after checking the lease, marker, active namespace, own non-retirement

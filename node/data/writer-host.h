@@ -72,6 +72,9 @@ class WriterHost {
 public:
   using Opening = std::shared_ptr<const WriterOpening>;
   using Latest = std::function<kj::Promise<bool>(Opening, OwnerCheck)>;
+  // Whether this node is stopping and knows by itself that it still owns the
+  // shard. It reads nothing. Only for an upload that confirms no write.
+  using Settles = std::function<kj::Promise<bool>(Opening)>;
   using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
   using SelectFacet = std::function<kj::Promise<void>(Opening, uint32_t, std::string)>;
   using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
@@ -79,7 +82,7 @@ public:
   // Whether the scan at the start of the term saw a hint of this object.
   // Empty while it still runs.
   using Hinted = std::function<kj::Promise<std::optional<bool>>(Opening)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, SelectFacet, OpenFacet, StopFacet, Hinted,
+  WriterHost(DurableLog&, kj::Timer&, Latest, Settles, Measure, SelectFacet, OpenFacet, StopFacet, Hinted,
       OwnerDelivery::Lookup, OwnerDelivery::Submit, std::function<void(Opening)> reconsider,
       std::function<void(Opening)> resetHome);
   ~WriterHost() noexcept;
@@ -155,6 +158,7 @@ private:
   kj::Timer& timer;
   std::shared_ptr<NodeUploadBudget> budget;
   Latest latest;
+  Settles settles;
   Measure measure;
   SelectFacet selectFacet;
   OpenFacet openFacet;

@@ -1130,6 +1130,8 @@ void OwnerLog::stopConfirming() {
   }
 }
 
+bool OwnerLog::confirming() const { return !state->draining; }
+
 bool OwnerLog::answering() const {
   return std::ranges::any_of(state->tail, [](auto& entry) {
     return entry.reply.get() != nullptr && entry.reply->isWaiting();

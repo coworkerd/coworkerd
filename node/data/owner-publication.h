@@ -61,6 +61,8 @@ struct PublicationHooks {
   // optional: synchronous source for a caller with an explicit point index.
   std::function<void(const std::function<void(const ltx::Header&, const ltx::Pages&)>&)> snapshot;
   std::function<kj::Promise<bool>(Term)> latest;
+  // optional: the same question for an upload that confirms no write any more.
+  std::function<kj::Promise<bool>(Term)> settling;
   // optional: only a live writer removes covered files. It hands them to the
   // node's queue. `owns` answers without the store while the lease is beyond doubt.
   struct Removal {
@@ -164,7 +166,7 @@ public:
     if (last == through && log.drained() && cutAnswered(db, term)) co_return;
     KJ_REQUIRE(prefixInBucket(db, term, through) && last >= through);
     if (last > through) {
-      KJ_REQUIRE(co_await latest(term), "superseded owner before drain");
+      KJ_REQUIRE(co_await (log.confirming() ? latest(term) : settling(term)), "superseded owner before drain");
       // A concurrent upload may have settled part of this range.
       if (last > through)
         co_await writer.upload(FileKey{db, {File::SMALL_LOG, through + 1, last, term}}, {});
@@ -371,6 +373,12 @@ public:
   kj::Promise<bool> latest(Term epoch) override {
     if (!leaseValid(epoch)) co_return false;
     bool current = co_await hooks.latest(epoch);
+    co_return current && leaseValid(epoch);
+  }
+  kj::Promise<bool> settling(Term epoch) {
+    if (!hooks.settling) co_return co_await latest(epoch);
+    if (!leaseValid(epoch)) co_return false;
+    bool current = co_await hooks.settling(epoch);
     co_return current && leaseValid(epoch);
   }
   // The uploader calls this for a successful create or for an exact
