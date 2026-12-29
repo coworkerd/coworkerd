@@ -650,12 +650,11 @@ void finishedTerms(const kj::Directory& stack) {
   files.trim(at(2, owing), false, 9);
   files.settleDeleted(at(1, closed));
   KJ_REQUIRE(head(owing, term) && head(closed, term));
-  put(dir, kj::Path(".kj-tmp.1.2.x"), "cut short");
   put(dir, kj::Path("some.head~"), "cut short");
   files.reload();
   KJ_REQUIRE(!head(owing, term) && !head(closed, term) && head(db, next) && files.fenced(shard, term));
   for (auto& name: dir.listNames())
-    KJ_REQUIRE(!name.endsWith(".superseded") && !name.endsWith("~") && !name.startsWith(".kj-tmp"), name);
+    KJ_REQUIRE(!name.endsWith(".superseded") && !name.endsWith("~"), name);
   KJ_REQUIRE(files.lookup({db, other.number, term, 1}).has_value());
   // A late notice of the owner leaves one again. The next refusal takes it.
   files.trim(at(1), true, 10);

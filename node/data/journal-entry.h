@@ -82,6 +82,9 @@ struct LateDisk {
   // Waits until all of the above is on the disk. Who reads the directory
   // again would see a position from before it otherwise.
   std::function<void()> finish = [] {};
+  // Before the file of a record is made. Afterwards, with `there`, if it was
+  // there already.
+  std::function<void(const kj::Path&, bool there)> record = [](const kj::Path&, bool) {};
   // For a new record that this disk alone has. Whoever sets it settles it.
   RecordGroup* together = nullptr;
 };

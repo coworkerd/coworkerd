@@ -304,6 +304,7 @@ std::vector<ReplacedRecords::Older> ReplacedRecords::take() {
         records.contains(std::hash<std::string>()(file.stream + termDigits(file.term)));
   });
   records.clear();
+  for (auto& file: older) file.later = latest.at(std::hash<std::string>()(file.stream) ^ (file.suffix == ".holder"));
   std::ranges::sort(older, {}, &Older::term);
   return std::exchange(older, {});
 }
@@ -317,9 +318,14 @@ bool ReplacedRecords::removable(const kj::Directory& directory, const Older& fil
   if (file.later <= file.term || !directory.exists(name) || !directory.exists(path(file.later, file.suffix)))
     return false;
   if (file.suffix == ".holder") {
-    // One that is not used yet belongs to a proposal. R1 settles it.
-    kj::byte state = 0;
-    if (directory.openFile(name)->read(0, kj::arrayPtr(&state, 1)) != 1 || state != '1') return false;
+    // One that is not used yet belongs to a proposal. R1 settles it. A later
+    // one of that kind says nothing about the earlier term either: the proposal
+    // can be lost, and then the shard has no receipt of a term that served.
+    auto used = [&](Term term) {
+      kj::byte state = 0;
+      return directory.openFile(path(term, file.suffix))->read(0, kj::arrayPtr(&state, 1)) == 1 && state == '1';
+    };
+    if (!used(file.term) || !used(file.later)) return false;
   } else {
     auto saved = identify(directory, stem(file.term));
     if (!saved.registered || saved.settled || saved.exposed > saved.published ||

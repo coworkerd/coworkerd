@@ -1574,6 +1574,8 @@ void replaced(const kj::Directory& stack, const std::filesystem::path& path) {
   put(receipt(3, next), "0proposed");
   put(receipt(3, last), "1used");
   put(receipt(4, term), "1used");
+  put(receipt(5, term), "1used");
+  put(receipt(5, next), "0proposed");
   // The later file was there for the walk and is gone since.
   for (auto [name, suffix]: {std::pair(ownerStem(alone, term), ".recovery"),
       std::pair(std::string(receipt(4, term).toString().cStr()), ".holder")}) {
@@ -1599,6 +1601,8 @@ void replaced(const kj::Directory& stack, const std::filesystem::path& path) {
       dir->exists(file(alone, term)) && dir->exists(file(owing, term)), "removed a journal that is still needed");
   expect(!dir->exists(receipt(3, term)) && dir->exists(receipt(3, next)) && dir->exists(receipt(3, last)) &&
       dir->exists(receipt(4, term)), "wrong receipts removed");
+  // The proposal can be lost. Then this is the receipt of the last term that served.
+  expect(dir->exists(receipt(5, term)) && dir->exists(receipt(5, next)), "a proposal replaced a used receipt");
   dir->remove(file(unready, next));
   expect(!sweep(), "removed something later");
   // The record reaches the bucket. Its file goes before the journal does.

@@ -990,8 +990,11 @@ struct DurableLogChannelTest {
         saved.registered({first, "tenant", state::NamespaceRegistration::CLASS, 1, 1});
         saved.published({db, {data::File::SMALL_LOG, 1, 1, term}});
       }
-      duringLog(port, [](DurableLog& log) { return log.dropReplaced(); }).wait(io.waitScope);
-      KJ_REQUIRE(!std::filesystem::exists(journal(3)) && std::filesystem::remove(journal(4)));
+      for (auto& directory: {owner, partner}) std::ofstream(directory / ".kj-tmp.1.2.x") << "cut short";
+      duringLog(port, [](DurableLog& log) { return log.restoreJournals().ignoreResult(); }).wait(io.waitScope);
+      for (int i = 0; i < 400 && std::filesystem::exists(journal(3)); ++i) ::usleep(5000);
+      KJ_REQUIRE(!std::filesystem::exists(journal(3)) && std::filesystem::exists(journal(4)) &&
+          !std::filesystem::exists(owner / ".kj-tmp.1.2.x") && !std::filesystem::exists(partner / ".kj-tmp.1.2.x"));
     }
 
     KJ_REQUIRE(!running.poll(io.waitScope));
@@ -2502,8 +2505,9 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(c.owner.records() == 0);
   }
   // When a database is opened under a later term, its journal of the earlier one goes, and only after the records of
-  // that term. One that the bucket still lacks a record of stays until the next start.
-  static void replacedJournal(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+  // that term. One that the bucket still lacks a record of stays until the next start. So does one whose record is on
+  // the disk although the journal says that the bucket has it. Without the journal the next start would fail.
+  static void replacedJournal(kj::AsyncIoContext& io, const std::filesystem::path& root, bool unremoved) {
     DoubtCase c(io, root);
     auto journal = [&](data::Term term) {
       return std::filesystem::exists(root / "a" / "owner-records" / (data::ownerStem(c.cluster.db, term) + ".recovery"));
@@ -2515,18 +2519,37 @@ struct DurableLogChannelTest {
       }
       return !journal(term);
     };
+    if (unremoved) {
+      auto fs = kj::newDiskFilesystem();
+      auto directory = fs->getRoot().openSubdir(
+          kj::Path::parse((root / "a" / "owner-records").string().substr(1).c_str()), kj::WriteMode::MODIFY);
+      data::RecoveryJournal(*directory, c.cluster.db, 1).published({c.cluster.db, {data::File::SMALL_LOG, 1, 1, 1}});
+    }
     c.owner.open(2);
     c.owner.open(3);
-    KJ_REQUIRE(gone(2) && journal(1) && journal(3) && c.owner.records() == 1);
-    c.owner.persist(data::OwnerCoverage{{c.cluster.db, {data::File::SMALL_LOG, 1, 1, 1}}, 0}).wait(io.waitScope);
+    KJ_REQUIRE(gone(2) && journal(3) && c.owner.records() == 1);
+    // Every later opening makes rounds, and none of them takes it.
     c.owner.open(4);
-    KJ_REQUIRE(gone(3) && journal(1) && journal(4));
-    auto look = [&] {
-      onSide(*c.cluster.a.port, [](LogSide& side) { side.log.tasks.add(side.log.dropReplaced()); });
-    };
+    KJ_REQUIRE(gone(3) && journal(1), "removed the journal of a record that is on the disk");
+    if (unremoved) return;
+    c.owner.persist(data::OwnerCoverage{{c.cluster.db, {data::File::SMALL_LOG, 1, 1, 1}}, 0}).wait(io.waitScope);
     for (int i = 0; i < 400 && c.owner.records(); ++i) ::usleep(5000);
-    look();
-    KJ_REQUIRE(gone(1) && journal(4) && !c.owner.records());
+    KJ_REQUIRE(journal(1) && journal(4) && !c.owner.records());
+  }
+  // The bucket has everything of the earlier term, but its record leaves the disk only now.
+  static void coveredJournal(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    DoubtCase c(io, root);
+    auto journal = root / "a" / "owner-records" / (data::ownerStem(c.cluster.db, 1) + ".recovery");
+    for (int i = 0; i < 2; ++i) {
+      c.owner.persist(data::OwnerCoverage{{c.cluster.db, {data::File::SMALL_LOG, 1, 1, 1}}, 0}).wait(io.waitScope);
+    }
+    c.owner.open(2);
+    for (int i = 0; i < 400 && std::filesystem::exists(journal); ++i) {
+      bool record = c.owner.records();
+      KJ_REQUIRE(!record || std::filesystem::exists(journal), "a record without its journal");
+      ::usleep(1000);
+    }
+    KJ_REQUIRE(!std::filesystem::exists(journal) && !c.owner.records());
   }
   template <typename T>
   static kj::Promise<T> timerLimit(kj::Timer& timer, kj::Promise<T> promise) {
@@ -2632,7 +2655,9 @@ struct DurableLogChannelTest {
     part("doubt-quiet-answer", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::ANSWERED_IN_DOUBT); });
     part("doubt-quiet-partner", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::PARTNER_FIRST); });
     part("doubt-coverage", [&](auto root) { coverageInDoubt(io, root); });
-    part("replaced-journal", [&](auto root) { replacedJournal(io, root); });
+    part("replaced-journal", [&](auto root) { replacedJournal(io, root, false); });
+    part("replaced-journal-record", [&](auto root) { replacedJournal(io, root, true); });
+    part("covered-journal", [&](auto root) { coveredJournal(io, root); });
     part("doubt-partner-task", [&](auto root) { partnerTaskInDoubt(io, root); });
     part("doubt-keeps-without-getting", [&](auto root) { keepsWithoutGetting(io, root); });
     part("switched-off", [&](auto root) { grantsSwitchedOff(io, root); });

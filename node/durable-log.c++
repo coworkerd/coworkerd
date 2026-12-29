@@ -1,4 +1,5 @@
 #include "durable-log.h"
+#include <unordered_map>
 #include "data/replay-job.h"
 #include "data/upload-test-policy.h"
 #include "data/writer-host.h"
@@ -210,19 +211,9 @@ public:
 
   using Replaced = std::vector<data::ReplacedRecords::Older>;
 
-  // Reads the names of the owner's files, the only time in this run.
-  auto replacedAtStart(std::filesystem::path stack) {
-    return submit([this, stack = std::move(stack)] {
-      auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
-      if (auto path = kj::Path({"owner-records"}); root->exists(path)) {
-        auto directory = root->openSubdir(path, kj::WriteMode::MODIFY);
-        for (auto& name: directory->listNames()) {
-          if (name.startsWith(".kj-tmp.")) directory->tryRemove(kj::Path({name}));  // of a run that ended there
-          else ownerRecords.observe({name.begin(), name.size()});
-        }
-      }
-      return std::make_shared<const Replaced>(ownerRecords.take());
-    });
+  // What the start has found. From then on this worker knows its own files.
+  auto replacedAtStart() {
+    return submit([this] { return std::make_shared<const Replaced>(std::exchange(atStart, {})); });
   }
 
   auto removeReplaced(std::filesystem::path stack, std::shared_ptr<const Replaced> files, size_t first, size_t count) {
@@ -250,11 +241,10 @@ public:
       if (directory->exists(kj::Path::parse(receipt.c_str()))) ownerRecords.observe(receipt);
       for (auto& file: ownerRecords.take()) {
         if (!data::ReplacedRecords::removable(*directory, file)) continue;
+        // The next round removes the last records, and the one after it begins
+        // with a flush. What is still there then stays, and the journal too.
         std::lock_guard lock(mutex);
-        // The next round removes the records and the one after it begins with
-        // a flush. If a round fails, some of them can stay.
-        if (roundsMissed) return;
-        replaced.push_back({file.name(), rounds + 2});
+        replaced.push_back({file.name(), hash(file.stream + data::termDigits(file.term)), rounds + 3});
         written = true;
       }
       dirty.notify_one();
@@ -274,6 +264,17 @@ public:
       root->sync();
       finishRound();
       auto inventory = std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
+      for (auto folder: {"owner-records", "partner-records"}) removeCutShort(stack / folder);
+      // The only time in this run that somebody asks the directory for them.
+      if (auto path = kj::Path({"owner-records"}); root->exists(path)) {
+        auto records = root->openSubdir(path, kj::WriteMode::MODIFY);
+        for (auto& name: records->listNames()) {
+          ownerRecords.observe({name.begin(), name.size()});
+          std::lock_guard lock(mutex);
+          if (auto stream = recordStream({name.begin(), name.size()})) ++recordFiles[*stream];
+        }
+        atStart = ownerRecords.take();
+      }
       partners = std::make_unique<data::PartnerWorker>(kj::mv(root), kj::mv(directory), partnerView,
           late("partner-records"));
       partnerStack = std::move(stack);
@@ -295,7 +296,24 @@ public:
     }, [this, folder](const kj::Directory&, kj::Path name, std::string body) {
       std::lock_guard lock(mutex);
       replacements.insert_or_assign(std::string(folder) + "/" + name.toString().cStr(), std::move(body));
-    }, [this] { finishRound(); }};
+    }, [this] { finishRound(); }, [this, owner = std::string_view(folder) == "owner-records"](const kj::Path& name, bool there) {
+      if (!owner) return;
+      std::lock_guard lock(mutex);
+      auto& count = recordFiles[recordStream(name.basename()[0].cStr()).value()];
+      if (there) --count;
+      else ++count;
+    }};
+  }
+
+  // What a run that ended in the middle of a write has left under a temporary
+  // name. kj::Directory does not show these.
+  static void removeCutShort(const std::filesystem::path& directory) {
+    attempt([&] {
+      if (!std::filesystem::is_directory(directory)) return;
+      for (auto& entry: std::filesystem::directory_iterator(directory)) {
+        if (entry.path().filename().string().starts_with(".kj-tmp.")) std::filesystem::remove(entry.path());
+      }
+    });
   }
 
   // From a job that has set records aside. Those of more than a week ago go,
@@ -332,6 +350,14 @@ private:
   std::shared_ptr<data::PartnerFileIndex> partnerView;
   std::unique_ptr<data::PartnerWorker> partners;
   std::filesystem::path partnerStack;
+
+  static size_t hash(std::string_view text) { return std::hash<std::string_view>()(text); }
+  // The stream of a record's file, nothing for any other file.
+  static std::optional<size_t> recordStream(std::string_view name) {
+    auto at = name.rfind('-');
+    if (!name.ends_with(".commit") || at == name.npos) return {};
+    return hash(name.substr(0, at));
+  }
 
   static kj::Own<const kj::Directory> ownerDirectory(const std::filesystem::path& stack) {
     return kj::newDiskDirectory(KJ_SYSCALL_FD(
@@ -375,6 +401,7 @@ private:
 #endif
     };
     std::vector<kj::String> done;
+    std::vector<size_t> removed, emptied;  // streams, by `recordFiles`
     for (;;) {
       std::map<std::string, std::string> next;
       {
@@ -397,28 +424,47 @@ private:
         for (auto& [name, _]: next)
           KJ_SYSCALL(::renameat(root, temporary(name).c_str(), root, name.c_str()));
         if (!next.empty()) flush();
-        for (auto& name: done) ::unlinkat(root, name.cStr(), 0);
+        for (auto& name: done) {
+          if (::unlinkat(root, name.cStr(), 0)) continue;  // Also one that was counted before.
+          constexpr std::string_view OWNER = "owner-records/";
+          std::string_view path(name.begin(), name.size());
+          if (!path.starts_with(OWNER)) continue;
+          if (auto stream = recordStream(path.substr(OWNER.size()))) removed.push_back(*stream);
+        }
         done.clear();
       });
       std::lock_guard lock(mutex);
+      // Those of an earlier round are gone for good: this one began with a flush.
+      if (error == kj::none) {
+        for (auto stream: emptied) {
+          if (auto it = recordFiles.find(stream); it != recordFiles.end() && !it->second) recordFiles.erase(it);
+        }
+        emptied.clear();
+      }
+      for (auto stream: removed) {
+        if (auto it = recordFiles.find(stream); it != recordFiles.end() && it->second && !--it->second)
+          emptied.push_back(stream);
+      }
+      removed.clear();
       roundFailed = error != kj::none;
       KJ_IF_SOME(e, error) {
         // A later round that succeeds says nothing about this one. Write the
         // positions again and leave the files that they cover to the next start.
         KJ_LOG(ERROR, "cannot write the Durable Object records back to the disk", e);
         done.clear();
-        roundsMissed = true;
-        replaced.clear();
         replacements.merge(next);  // A newer one of the same file stays.
       }
       finishedRounds = rounds;
       ended.notify_all();
       if (replaced.empty() || finished) continue;
       std::vector<std::string> gone;
-      while (!replaced.empty() && replaced.front().second <= finishedRounds) {
-        gone.push_back(std::move(replaced.front().first));
-        replaced.pop_front();
-      }
+      std::erase_if(replaced, [&](auto& file) {
+        bool free = !recordFiles.contains(file.stream);
+        if (free) gone.push_back(std::move(file.name));
+        else if (file.until <= finishedRounds) KJ_LOG(WARNING, "a record outlives its journal's term", file.name.c_str());
+        else return false;
+        return true;
+      });
       written |= !replaced.empty();
       if (gone.empty()) continue;
       // Only the worker removes them, never beside one of its walks.
@@ -465,9 +511,19 @@ private:
   std::condition_variable dirty;
   std::vector<kj::String> covered;
   std::map<std::string, std::string> replacements;  // By path, the last one of each.
-  data::ReplacedRecords ownerRecords;  // only its jobs use it
-  std::deque<std::pair<std::string, uint64_t>> replaced;  // with the round that has to be over
-  bool roundsMissed = false;
+  data::ReplacedRecords ownerRecords;  // only its jobs use it, and the next one
+  Replaced atStart;
+  // How many files of records each stream of an owner has on this disk. A
+  // record without its journal would stop the next start. So a journal goes
+  // only when its stream is not in here: its last file is gone, and a flush came
+  // behind that. A file that is removed by another way is still counted.
+  std::unordered_map<size_t, uint32_t> recordFiles;
+  struct ReplacedFile {
+    std::string name;
+    size_t stream;
+    uint64_t until;  // the last round to wait for
+  };
+  std::vector<ReplacedFile> replaced;
   std::condition_variable ended;
   uint64_t rounds = 0, finishedRounds = 0;
   bool written = false, finished = false, roundFailed = false;
@@ -894,7 +950,7 @@ kj::Promise<void> DurableLog::waitForPeerAckGateForTest() {
 // What an earlier version of the node, or a run that ended at once, has left.
 // In small steps: every write of this node waits for the same file worker.
 kj::Promise<void> DurableLog::dropReplaced() {
-  auto files = co_await logWorker->replacedAtStart(settings.stackDirectory);
+  auto files = co_await logWorker->replacedAtStart();
   uint64_t removed = 0;
   for (size_t first = 0; first < files->size() && !stopped; first += 32)
     removed += co_await logWorker->removeReplaced(settings.stackDirectory, files, first, 32);
@@ -937,7 +993,6 @@ void DurableLog::reportUploadsBehind(uint64_t bytes) {
 kj::Promise<void> DurableLog::run() {
   if (!enabled()) co_await kj::Promise<void>(kj::NEVER_DONE);
   tasks.add(usageLoop());
-  tasks.add(dropReplaced());
   co_await kj::Promise<void>(kj::NEVER_DONE);
 }
 
@@ -967,7 +1022,10 @@ data::PartnerQueue DurableLog::partnerQueue() {
 
 kj::Promise<std::shared_ptr<const data::OwnerInventory>> DurableLog::restoreJournals() {
   KJ_REQUIRE(!stopped && logWorker, "journal recovery before log startup");
-  return logWorker->restoreJournals(settings.stackDirectory);
+  return logWorker->restoreJournals(settings.stackDirectory).then([this](auto inventory) {
+    tasks.add(dropReplaced());
+    return inventory;
+  });
 }
 
 kj::Promise<std::shared_ptr<const data::OwnerInventory>> DurableLog::rescanOwners() {

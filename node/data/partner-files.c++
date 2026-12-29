@@ -259,7 +259,7 @@ void PartnerFiles::reload() {
   std::vector<std::string> replaced;
   for (auto& item: directory.listNames()) {
     std::string name(item.begin(), item.size());
-    if (name.starts_with(".kj-tmp.") || name.ends_with(".head~")) {
+    if (name.ends_with(".head~")) {
       replaced.push_back(std::move(name));  // a run that ended in the middle of it
     } else if (name == "closed") {
       load(directory, name);

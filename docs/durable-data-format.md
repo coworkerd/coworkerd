@@ -1475,13 +1475,17 @@ admitted a database for this term. A consumed receipt still requires a journal.
 On return in a higher epoch with no journals, only an exact receipt in state `0` can prove
 an empty roster. This file is private to the holder.
 
-The node removes a receipt in state `1` once it has one of a later term of the
-shard: the term it belongs to has ended. A receipt in state `0` goes only by the
-rules of 6.4. In the same way it removes the `.recovery` file of a database once a
-later term of the same database has one, if all records of the earlier term are
-in the bucket and none is on the disk any more. A stream with a settlement keeps
-its file. The node reads the names of these files once, when it starts, and keeps
-them from then on. So it removes such a file as soon as the later one is there.
+The node removes a receipt in state `1` once it has one in state `1` of a later
+term of the shard: the term it belongs to has ended. A later one in state `0` is
+not enough, its proposal can be lost. A receipt in state `0` goes only by the
+rules of 6.4. In the same way it removes the `.recovery` file of a database once
+a later term of the same database has one, if all records of the earlier term
+are in the bucket and none is on the disk any more. A record without its
+`.recovery` file would stop the next start. So the node counts the record files
+of each stream, and removes the `.recovery` file only after the last one is gone
+and a flush has followed. A stream with a settlement keeps its file. The node
+reads the names of these files once, when it starts, and keeps them from then
+on. So it removes such a file as soon as the later one is there.
 
 **Local owner commit records**
 
@@ -1579,10 +1583,15 @@ determines placement. A name alone cannot establish that registration.
 
 When the node refuses a term of a shard, every earlier term of the shard has
 been finished: the refused one could only begin after that. Nobody asks for the
-databases of an earlier term again, and the refusal covers its appends. So the
-node then removes the heads of the earlier terms whose records are all in the
-bucket by lines 3 and 4, and whose closed facets are settled. A stream that still
-owes a record keeps its files. At its start the node does the same for all
+databases of an earlier term again, and the refusal covers its appends. A node
+of 0.7.14 or older reads each fence as the refusal of its own term only. It is
+safe to go back to one: a partner that starts anew takes the first append of an
+owner in a term only after it has read in the bucket that the term is the latest
+and has no end mark.
+
+The node then removes the heads of the earlier terms whose records are all in
+the bucket by lines 3 and 4, and whose closed facets are settled. A stream that
+still owes a record keeps its files. At its start the node does the same for all
 shards, and there also removes the settlements of earlier terms and what a run
 that ended in the middle of a write has left (`.kj-tmp.*`, `*.head~`).
 
