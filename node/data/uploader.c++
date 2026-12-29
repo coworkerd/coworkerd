@@ -1047,12 +1047,13 @@ struct Uploader::State {
     }
   };
 
-  // Only immutable released records cross the loop boundary. A worker
-  // locks one weak reference at a time, so retirement and cancellation
-  // never leave the waiting range pinned by the encoder.
+  // A worker reads the released records from their files. begin() keeps those
+  // of the first request until it is packed, and waits for nothing meanwhile.
+  // So usually each is read once, and no waiting upload holds any.
   struct Batch {
     uint64_t first, limit;
     RecordReader read;
+    std::vector<std::shared_ptr<const Commit>> held;
     SmallLogs logs{first - 1, limit};
     std::vector<uint64_t> ends;
     bool retired = false;
@@ -1060,15 +1061,18 @@ struct Uploader::State {
     UploadPagePeak usage = uploadPages;
 #endif
 
-    // One record at a time. One that is gone is in the bucket. The caller checks that.
-    void visit(const FileKey& file, const std::function<void(const Commit&)>& sink) {
+    // A record that is gone is in the bucket. The caller checks that.
+    void visit(const FileKey& file, const std::function<void(const Commit&)>& sink, uint64_t hold = 0) {
       for (auto n = file.file.start;; ++n) {
-        auto commit = read(n);
+        auto known = n - first < held.size();
+        auto commit = known ? held[n - first] : read(n);
         if (!commit) {
           retired = true;
           return;
         }
         sink(*commit);
+        hold -= std::min<uint64_t>(hold, commit->payload.frames.size());
+        if (hold && !known) held.push_back(std::move(commit));
         if (n == file.file.end) break;
       }
     }
@@ -1082,10 +1086,19 @@ struct Uploader::State {
         usage.borrow(commit, check.pages);
 #endif
         logs.measure(commit);
-      });
+      }, limit);
       if (retired) return;
       KJ_REQUIRE(check.header.last == file.file.end, "missing last commit");
       ends = logs.partition(codec);
+    }
+
+    void begin(const FileKey& file, Packed& result, const ltx::Codec& codec) {
+      KJ_DEFER(held = {});
+      measure(file, result.log.header.pageSize, codec);
+      if (retired) return;
+      auto part = file;
+      part.file.end = ends.front();
+      pack(part, result, codec);
     }
 
     void pack(const FileKey& file, Packed& result, const ltx::Codec& codec) {
@@ -1140,8 +1153,9 @@ struct Uploader::State {
     }
 
     auto batch = std::make_shared<Batch>(file.file.start, policy.singleRequestBytes, source.records(file));
-    auto width = precedingSize(file.file.start);
-    co_await source.packLogs([batch, file, width, &codec = codec] { batch->measure(file, width, codec); });
+    auto result = std::make_shared<Packed>();
+    result->log.header.pageSize = precedingSize(file.file.start);
+    co_await source.packLogs([batch, file, result, &codec = codec] { batch->begin(file, *result, codec); });
     if (batch->retired) {
       KJ_REQUIRE(plan.through >= file.file.start, "unconfirmed records retired");
       co_return;
@@ -1154,18 +1168,21 @@ struct Uploader::State {
       if (end <= plan.through) continue;
       checkWrite();
       FileKey part{db, {File::SMALL_LOG, plan.through + 1, end, term}};
-      auto result = std::make_shared<Packed>();
-      result->log.header.pageSize = precedingSize(part.file.start);
-      co_await source.packLogs([batch, part, result, &codec = codec] { batch->pack(part, *result, codec); });
-      if (part.file.start <= plan.through) {
-        if (batch->retired) co_return;
-        if (end <= plan.through) continue;
+      if (!result || part.file.start != file.file.start) {
+        result = std::make_shared<Packed>();
+        result->log.header.pageSize = precedingSize(part.file.start);
+        co_await source.packLogs([batch, part, result, &codec = codec] { batch->pack(part, *result, codec); });
+        if (part.file.start <= plan.through) {
+          if (batch->retired) co_return;
+          if (end <= plan.through) continue;
+        }
+        KJ_REQUIRE(!batch->retired, "unconfirmed records retired");
       }
-      KJ_REQUIRE(!batch->retired, "unconfirmed records retired");
 #ifdef MEASURE_UPLOAD_PAGES
       uploadPages = batch->usage;
 #endif
       co_await putSmall(part, std::move(*result), periodic);
+      result = nullptr;
     }
   }
 

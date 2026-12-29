@@ -473,6 +473,7 @@ struct Source final: UploadSource {
   bool corrupt = false, largeImage = false;
   bool cut = true, failHint = false;
   std::optional<Term> heldCut;
+  unsigned recordsRead = 0;
   bool released = true, prefixConfirmed = true;
   uint64_t uploadedThrough = 0;
   std::optional<uint64_t> liveBytes;
@@ -509,6 +510,7 @@ struct Source final: UploadSource {
   uint64_t nowUnixMs() const { return 1000000000 + now; }
   RecordReader records(const FileKey& file) override {
     return [this, end = file.file.end](uint64_t number) -> std::shared_ptr<const Commit> {
+      ++recordsRead;
       if (!released) return nullptr;
       auto found = std::ranges::find(history.commits, number, &Commit::number);
       if (number == end && afterCommits) afterCommits();
@@ -2253,17 +2255,38 @@ void unpublishedFacet(kj::WaitScope& wait) {
 // A record without its file that the bucket does not cover is an error. It is
 // never taken for uploaded, neither before the package is measured nor after.
 void goneBeforeUpload(kj::WaitScope& wait) {
-  Fixture f;
+  auto p = policy;
+  p.singleRequestBytes = 64 + pageSize;
+  Fixture f(p);
   f.source.history.add(term, 1, 'a', 1);
-  auto send = [&] { f.uploader.upload({db, first}, {}).wait(wait); };
-  f.source.afterCommits = [&] { f.source.released = false; };
-  rejects(send);
-  f.source.afterCommits = {};
+  f.source.history.add(term, 2, 'b', 2);
+  auto send = [&] { f.uploader.upload({db, {File::SMALL_LOG, 1, 2, term}}, {}).wait(wait); };
+  f.source.released = false;
   rejects(send);
   KJ_REQUIRE(!f.store.creates && !f.source.uploadedThrough && f.source.publishedFiles.empty());
+  // The first package was read with the measuring. The second is read again.
+  f.source.released = true;
+  f.source.afterCommits = [&] { f.source.released = false; };
+  rejects(send);
+  KJ_REQUIRE(f.store.creates == 1 && f.source.uploadedThrough == 1);
+  f.source.afterCommits = {};
   f.source.released = true;
   send();
-  KJ_REQUIRE(f.store.creates == 1 && f.source.uploadedThrough == 1);
+  KJ_REQUIRE(f.store.creates == 2 && f.source.uploadedThrough == 2);
+}
+
+// Measuring and packing share one reading of a record, up to one request.
+void readsOnce(kj::WaitScope& wait) {
+  for (bool split : {false, true}) {
+    auto p = policy;
+    if (split) p.singleRequestBytes = 64 + pageSize;
+    Fixture f(p);
+    for (uint32_t n = 1; n <= 5; ++n) f.source.history.add(term, n, 'a' + n, n);
+    f.uploader.upload({db, {File::SMALL_LOG, 1, 5, term}}, {}).wait(wait);
+    KJ_REQUIRE(f.source.uploadedThrough == 5 && f.store.creates == (split ? 5 : 1));
+    auto read = f.source.recordsRead;
+    KJ_REQUIRE(read == (split ? 9 : 5), split, read);
+  }
 }
 
 void coveredFacet(kj::WaitScope& wait) {
@@ -4373,6 +4396,7 @@ int main() {
   restoreFirstFile(io.waitScope);
   coveredRetry(io.waitScope);
   goneBeforeUpload(io.waitScope);
+  readsOnce(io.waitScope);
   coveredFacet(io.waitScope);
   listedBeforeAnswer(io.waitScope);
   for (bool moved : {true, false}) {
