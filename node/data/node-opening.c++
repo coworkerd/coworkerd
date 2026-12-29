@@ -771,6 +771,23 @@ kj::Promise<void> NodeControl::authorizeDeparture(const std::shared_ptr<const Wr
   KJ_REQUIRE(current(), "expired departure writer");
 }
 
+kj::Promise<bool> NodeControl::settles(std::shared_ptr<const WriterOpening> opening) {
+  const auto& term = opening->winner;
+  const std::pair where{term.shard.namespaceId, term.shard.number};
+  auto session = departure.lock();
+  // Nobody opens a later term of the shard while the lease holds beyond doubt
+  // and this node has not ended the present one.
+  auto ours = [&] {
+    auto held = openings.find(where);
+    auto sent = ending.find(where);
+    return session && session == departure.lock() && held != openings.end() && held->second->draining &&
+        held->second->winner == term && (sent == ending.end() || !sent->second.pending) &&
+        opening->admission.expired() && opening->owns() && peers.owns(opening->start) &&
+        peers.ready(opening->start.local);
+  };
+  co_return ours() && co_await session->undisputed(term) && ours();
+}
+
 kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
   auto captured = openings;
   auto session = departure.lock();

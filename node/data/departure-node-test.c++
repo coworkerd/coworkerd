@@ -564,6 +564,122 @@ void writerFence(Fence fence) {
   }
 }
 
+// A stopping node whose rounds are fresh and whose lease holds. Somebody else
+// can hold a later term all the same, or the node was declared lost or replaced
+// and does not know. An upload whose answer can confirm a write asks, and is
+// refused. One that confirms nothing goes by what the node knows.
+void confirmingUpload() {
+  enum Rival { NOBODY, LATER_TERM, LOST, REPLACED };
+  for (auto rival: {NOBODY, LATER_TERM, LOST, REPLACED}) {
+    Fixture f;
+    f.informed = true;
+    auto publish = kj::newPromiseAndFulfiller<void>(), started = kj::newPromiseAndFulfiller<void>();
+    f.publicationGate = kj::mv(publish.promise);
+    f.entered = kj::mv(started.fulfiller);
+    auto disk = f.scratch.load();
+    VoluntaryDepartureController local(self.nodeId, *disk);
+    f.wait(local.recover());
+    DepartureSession io(local, *f.retirement);
+    auto pending = io.run({self, StopReason::MAINTENANCE, {}, {}}, f.authority, f.work(false)).eagerlyEvaluate(nullptr);
+    f.wait(kj::mv(started.promise));
+    auto& files = f.bucket.files;
+    if (rival == LATER_TERM) {
+      files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::CONTINUED}, FORMAT));
+      files.emplace(key(TermKey{shard, successor().number, TermKey::TERM}), encodeTerm(successor(), FORMAT));
+    } else if (rival == LOST) {
+      files.emplace(retirementKey, encodeRetirement({self.nodeId, "operator", "operator", 1}, FORMAT));
+    } else if (rival == REPLACED) {
+      ++f.directory.newestRegistration.epoch;
+    }
+    auto known = [&](TermRecord term) {
+      auto before = f.bucket.requests;
+      bool result = io.undisputed(std::move(term)).wait(f.io.waitScope);
+      KJ_REQUIRE(f.bucket.requests == before, "asked the store for an upload that confirms nothing");
+      return result;
+    };
+    KJ_REQUIRE(known(open), unsigned(rival));
+    auto foreign = open;
+    foreign.owner.nodeEpoch = 1;
+    KJ_REQUIRE(!known(foreign), "went by another registration's term");
+    f.informed = false;
+    KJ_REQUIRE(!known(open), "went by old rounds");
+    f.informed = true;
+    auto result = kj::runCatchingExceptions([&] { f.wait(io.authorizePublication(open)); });
+    KJ_REQUIRE((result == kj::none) == (rival == NOBODY), "a write could be confirmed under a later term", unsigned(rival));
+    // A term that was taken meanwhile gets a second pass.
+    f.publicationGate = kj::READY_NOW;
+    publish.fulfiller->fulfill();
+    (void)kj::runCatchingExceptions([&] { f.wait(kj::mv(pending)); });
+  }
+  // A departure for good keeps asking.
+  Fixture f;
+  f.informed = true;
+  auto publish = kj::newPromiseAndFulfiller<void>(), started = kj::newPromiseAndFulfiller<void>();
+  f.publicationGate = kj::mv(publish.promise);
+  f.entered = kj::mv(started.fulfiller);
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  DepartureSession io(local, *f.retirement);
+  auto pending = io.run(plan(), f.authority, f.work()).eagerlyEvaluate(nullptr);
+  f.wait(kj::mv(started.promise));
+  KJ_REQUIRE(!io.undisputed(open).wait(f.io.waitScope));
+  publish.fulfiller->fulfill();
+  f.wait(kj::mv(pending));
+}
+
+// The node took each shard alone once and has gone on with it under a later
+// term. The receipt of the first one is void by that, and nobody is asked.
+// Without a later term the receipt still has to be resolved in the bucket.
+void voidReceipts() {
+  Fixture f;
+  f.informed = true;
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  constexpr uint32_t count = 40;
+  std::vector<TermRecord> held;
+  for (uint32_t n = 1; n <= count; ++n) {
+    auto term = open;
+    term.shard.number = n;
+    term.number = 3;
+    f.bucket.files[key(TermKey{term.shard, term.number, TermKey::TERM})] = encodeTerm(term, FORMAT);
+    held.push_back(std::move(term));
+  }
+  auto work = f.work(false);
+  work.stopConfirming = [&](const TermRecord&) { KJ_REQUIRE(f.ownersStopped); };
+  work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
+    DepartureInventory inventory;
+    for (auto& term: held) {
+      inventory.owned.push_back(term);
+      inventory.settled.insert({term.shard, term.number});
+      auto earlier = term;
+      earlier.number = 1;
+      inventory.rosters.push_back({earlier, true});
+    }
+    inventory.rosters.push_back({open, true});
+    f.bucket.requests = 0;
+    co_return inventory;
+  };
+  work.handover = [](TermRecord term) -> kj::Promise<Handover> {
+    KJ_REQUIRE(term == open, "a void receipt became an obligation");
+    return Handover{1, [](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+      return std::optional{Handover::Page{0, {}}};
+    }, {}, {}};
+  };
+  work.hints = {};
+  work.publish = [](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send) {
+    return kj::Promise<void>(kj::READY_NOW);
+  };
+  unsigned beforeMarks = 0;
+  work.released = [&](const TermRecord& term) { if (term != open && !beforeMarks) beforeMarks = f.bucket.requests; };
+  DepartureSession session(local, *f.retirement);
+  f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}}, f.authority, std::move(work)));
+  for (auto& term: held) KJ_REQUIRE(f.bucket.files.contains(key(TermKey{term.shard, 3, TermKey::END})));
+  KJ_REQUIRE(f.bucket.files.contains(releaseKey), "left an unresolved receipt behind");
+  KJ_REQUIRE(beforeMarks < count, "asked about void receipts before the first mark", beforeMarks);
+}
+
 // Remove the heartbeat after LIST, before its GET. A second complete
 // observation must pick up a replacement epoch and its drain marker.
 void memberExit() {
@@ -961,6 +1077,8 @@ int main(int argc, char** argv) try {
   else if (selected == "writer-replaced") writerFence(Fence::TERM);
   else if (selected == "writer-epoch") writerFence(Fence::EPOCH);
   else if (selected == "writer-released") writerFence(Fence::RELEASE);
+  else if (selected == "confirming-upload") confirmingUpload();
+  else if (selected == "void-receipts") voidReceipts();
   else if (selected == "inventory") inventory();
   else if (selected == "roster") roster();
   else KJ_FAIL_REQUIRE("unknown departure test");
