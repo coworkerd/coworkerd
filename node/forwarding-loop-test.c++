@@ -168,7 +168,19 @@ void metadataOwnership() {
     KJ_REQUIRE(!captureIngressRequest(&reader, tiny, kj::HttpMethod::POST, url, headers));
     KJ_REQUIRE(!captureIngressRequest(nullptr, tiny, kj::HttpMethod::POST, url, headers));
     KJ_REQUIRE(tiny->snapshot() == NativeExecutionByteBudget::Totals{});
-    selected = captureIngressRequest(&reader, memory, kj::HttpMethod::POST, url, headers);
+    {
+      auto large = kj::str(kj::repeat('b', 8192));
+      kj::HttpHeaders upgrade(*table);
+      upgrade.setPtr(fixture, large);
+      upgrade.setPtr(kj::HttpHeaderId::UPGRADE, "websocket");
+      upgrade.setPtr(kj::HttpHeaderId::CONNECTION, "Upgrade");
+      auto file = captureIngressRequest(&reader, memory, kj::HttpMethod::GET, url, upgrade);
+      KJ_REQUIRE(file != nullptr && file->http->webSocket && file->http->headers.empty());
+      KJ_REQUIRE(upgrade.get(fixture).orDefault("").size() == large.size());
+      auto small = std::make_shared<NativeExecutionByteBudget>(4096);
+      KJ_REQUIRE(!captureIngressRequest(&reader, small, kj::HttpMethod::GET, url, upgrade));
+    }
+    selected = captureIngressRequest(nullptr, memory, kj::HttpMethod::POST, url, headers);
     KJ_REQUIRE(selected != nullptr);
     host[0] = 'x'; value[0] = 'x'; url[0] = 'x';
   }

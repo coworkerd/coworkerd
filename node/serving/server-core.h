@@ -326,6 +326,8 @@ public:
 
   // Common to direct roots and every local placement attempt. An admitted
   // catalog closure already owns the verified bytes, including private pins.
+  bool prepareResidentCode(const VersionDefinition& version, AdmissionSlot& slot,
+      const std::shared_ptr<const WorkerSource>& source);
   kj::Promise<std::string> prepareWorkerCode(const VersionDefinition& version, double deadline,
       AdmissionSlot& slot, const std::shared_ptr<const WorkerSource>& source);
 
@@ -693,6 +695,11 @@ public:
     std::optional<InvocationRejection> refused;
     std::shared_ptr<AdmissionSlot> slot;
   };
+  Admission reserveLocal(const std::string& worker, bool root, double deadline, bool preferIdle);
+  std::optional<Admission> tryAdmitResident(const VersionDefinition& version, const std::string& entrypoint,
+      bool root, double deadline, const std::shared_ptr<AdmissionSlot>& slot, bool preferIdle);
+  Admission finishAdmission(const std::string& worker, bool root, bool record, bool forwardedRoot,
+      std::shared_ptr<AdmissionSlot> slot, std::optional<InvocationRejection> failure);
   kj::Promise<Admission> admit(const std::string& worker, bool root, double deadline,
       bool record = true, bool forwardedRoot = false, const DurableTarget* durable = nullptr,
       std::shared_ptr<AdmissionSlot> slot = {}, bool preferIdle = false);
@@ -805,6 +812,8 @@ public:
   kj::Promise<LoadProbe> loadProbe(const VersionDefinition& version, std::shared_ptr<coworkerd::ProcessCall> process,
       const std::string& entrypoint, double deadline, const std::string& forInvocation,
       std::shared_ptr<const WorkerSource> source);
+  bool loadConfirmedNow(const VersionDefinition& version, const std::string& entrypoint,
+      const WorkerSource* source);
   kj::Promise<LoadCheck> loadCheck(std::shared_ptr<const VersionDefinition> version, std::string entrypoint,
       double deadline, bool root, std::optional<uint64_t> replacementSequence = std::nullopt,
       std::shared_ptr<const WorkerSource> source = {});

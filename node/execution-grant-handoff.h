@@ -31,6 +31,26 @@ private:
   };
 public:
   static constexpr uint64_t RECORD_BYTES = sizeof(State);
+  // A placement attempt already has a ticketed mailbox. It needs the
+  // same charge for the queued grant, without a second waiting receiver.
+  static std::unique_ptr<NativeExecutionByteCredit> chargeDelivery(
+      const std::shared_ptr<NativeExecutionByteBudget>& budget, const ExecutionGrant& grant) {
+    uint64_t bytes = sizeof(Delivery);
+    for (const auto* text: {&grant.invocationId, &grant.processId,
+        &grant.definitionHash, &grant.descriptor}) {
+      KJ_REQUIRE(text->capacity() < UINT64_MAX - bytes, "grant handoff size overflow");
+      bytes += text->capacity() + 1;
+    }
+    // Charge even a shared definition while queued. A grant can be its
+    // last owner after an eviction, including across a version switch.
+    const auto& load = grant.ordinaryLoad;
+    if (load.definition) {
+      bytes += load.definition->capacity() + load.secrets.capacity() + load.route.capacity() + 3;
+    }
+    return std::make_unique<NativeExecutionByteCredit>(
+        budget, NativeExecutionBytes::INGRESS, bytes);
+  }
+
   class Sender {
   public:
     bool isWaiting() const {
@@ -45,20 +65,7 @@ public:
       KJ_REQUIRE(!grant.direct, "CONTROL-local execution cannot cross owners");
       auto shared = state.lock();
       if (!shared) return Published::CANCELLED;
-      uint64_t bytes = sizeof(Delivery);
-      for (const auto* text: {&grant.invocationId, &grant.processId,
-          &grant.definitionHash, &grant.descriptor}) {
-        KJ_REQUIRE(text->capacity() < UINT64_MAX - bytes, "grant handoff size overflow");
-        bytes += text->capacity() + 1;
-      }
-      // Charge even a shared definition while queued. A grant can be its
-      // last owner after an eviction, including across a version switch.
-      const auto& load = grant.ordinaryLoad;
-      if (load.definition) {
-        bytes += load.definition->capacity() + load.secrets.capacity() + load.route.capacity() + 3;
-      }
-      auto memory = std::make_unique<NativeExecutionByteCredit>(
-          shared->budget, NativeExecutionBytes::INGRESS, bytes);
+      auto memory = chargeDelivery(shared->budget, grant);
       std::lock_guard lock(shared->mutex);
       if (shared->phase == Phase::CANCELLED) return Published::CANCELLED;
       if (shared->phase != Phase::WAITING) return Published::ALREADY_SETTLED;

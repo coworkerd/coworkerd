@@ -1279,7 +1279,6 @@ public:
         memory(std::move(memory)), peerEnabled(peerEnabled), ownsCallerLease(ownsCallerLease) {}
   kj::Promise<void> open(PreparedIngressExecution execution) override {
     KJ_REQUIRE(selected->grantReturn->isWaiting(), "ingress placement caller cancelled");
-    auto receiver = ExecutionGrantHandoff::reserve(memory);
     kj::Maybe<v1::rpc::CallerLease::Client> callerLease;
     CallerLeaseSnapshot callerState;
     if (!ownsCallerLease) {
@@ -1287,11 +1286,8 @@ public:
       callerState = execution.policy->callerLeaseSnapshot();
     }
     auto control = newIngressExecutionControl(kj::mv(execution.policy), factory, memory);
-    KJ_REQUIRE(receiver.has_value() && control.has_value(), "node ingress attempt memory");
-    auto sender = receiver->sender();
-    KJ_REQUIRE(sender.publish(std::move(execution.grant)) == ExecutionGrantHandoff::Published::ACCEPTED,
-        "node ingress attempt delivery memory");
-    const auto ticket = selected->attempts->put(std::move(*receiver));
+    KJ_REQUIRE(control.has_value(), "node ingress attempt memory");
+    const auto ticket = selected->attempts->put(std::move(execution.grant), memory);
     KJ_DEFER(selected->attempts->cancel(ticket));
     auto request = transport.openAttemptRequest();
     request.setTicket(ticket); request.setControl(kj::mv(*control));
@@ -1318,8 +1314,9 @@ public:
     }
     const auto memberIdentity = attempt.memberIdentity;
     const auto startedAt = monotonicTimeMs();
-    const auto ticket = selected->peerAttempts->put(std::move(attempt));
-    KJ_DEFER(selected->peerAttempts->cancel(ticket));
+    auto& peerAttempts = selected->peerAttempts();
+    const auto ticket = peerAttempts.put(std::move(attempt));
+    KJ_DEFER(peerAttempts.cancel(ticket));
     auto request = transport.openPeerAttemptRequest();
     if (receipt) request.setReceipt(kj::mv(*receipt));
     request.setTicket(ticket);
@@ -1329,7 +1326,7 @@ public:
     request.setCallerDeadlineNanos(callerState.deadlineNanos);
     auto failure = co_await request.send().ignoreResult().then(
         [] { return std::string(); }, [](kj::Exception&& error) { return std::string(error.getDescription().cStr()); });
-    auto result = selected->peerAttempts->takeResult(ticket);
+    auto result = peerAttempts.takeResult(ticket);
     if (!result) {
       co_return RemotePeerAttemptResult{
           RemotePeerAttemptResult::Outcome::UNCERTAIN, std::nullopt,
@@ -1743,14 +1740,15 @@ public:
     KJ_REQUIRE(peerSessions != nullptr, "peer sessions not configured on this forwarding loop");
     opening = true;
     KJ_DEFER(opening = false);
-    auto attempt = selected->peerAttempts->take(ticket);
+    auto& peerAttempts = selected->peerAttempts();
+    auto attempt = peerAttempts.take(ticket);
     KJ_REQUIRE(attempt.has_value(), "ingress peer attempt cancelled, stale or already consumed");
 
     const auto attemptStartedAtMs = monotonicTimeMs();
     if (attempt->expiresAtMonotonicMs <= attemptStartedAtMs) {
       InvocationRejection expired{410, "LEASE_EXPIRED", "lease expired before forwarding"};
       expired.notExecuted = expired.retryable = true;
-      selected->peerAttempts->complete(ticket, RemotePeerAttemptResult{
+      peerAttempts.complete(ticket, RemotePeerAttemptResult{
           RemotePeerAttemptResult::Outcome::REJECTED, std::move(expired), {},
           attemptStartedAtMs, 0, attempt->memberIdentity});
       co_return;
@@ -1758,7 +1756,7 @@ public:
 
     if (!reserved) reserved = IngressExecutionHttp::tryReserve(memory);
     if (reserved == nullptr) {
-      selected->peerAttempts->complete(ticket, RemotePeerAttemptResult{
+      peerAttempts.complete(ticket, RemotePeerAttemptResult{
           RemotePeerAttemptResult::Outcome::LOCAL_OVERLOAD, std::nullopt,
           "node ingress attempt client memory", attemptStartedAtMs, 0, attempt->memberIdentity});
       co_return;
@@ -1837,7 +1835,7 @@ public:
         remote.setRemainingMs(remaining);
         if (callerLease) writeCallerLeaseState(timer,
             snapshotCallerLease(timer, *callerLease), remote.getCallerLeaseState());
-        sentOpen = selected->peerAttempts->beginSend(ticket);
+        sentOpen = peerAttempts.beginSend(ticket);
         KJ_REQUIRE(sentOpen, "peer attempt was withdrawn before submission");
         return true;
       };
@@ -1946,7 +1944,7 @@ public:
 
     syncPeerCounters();
     const bool openedPeer = outcome.outcome == RemotePeerAttemptResult::Outcome::ACCEPTED;
-    const bool completionWon = selected->peerAttempts->complete(ticket, std::move(outcome));
+    const bool completionWon = peerAttempts.complete(ticket, std::move(outcome));
     if (openedPeer && completionWon) {
       accepted = true;
       acceptedPeer = true;
@@ -2037,8 +2035,9 @@ public:
       }
       co_return;
     }
-    auto hooks = policy->hooks();
+    HttpRelayHooks hooks;
     if (bindingUpgrade) {
+      hooks = policy->hooks();
       hooks.webSocket = [this, &response, outcome = opened.httpEvents.outcome,
                             finish = opened.httpEvents.requestFinished](
                             kj::HttpHeaders headers, kj::Own<kj::WebSocket> worker, HttpRelayUpgrade&) -> kj::Promise<void> {

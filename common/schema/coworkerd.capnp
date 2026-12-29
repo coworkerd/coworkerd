@@ -317,7 +317,9 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
            # cancel(attempt) through drain. The receiver may return http without
            # a dispatcher or a reverse whenEnded call. A missing flag retains
            # both legacy behaviours. No handler runs until the HTTP request.
-           ingressHttp :Bool)
+           ingressHttp :Bool,
+           # The ordinary HTTP callback accepts NativeHttpReply for fixed bodies.
+           fixedResponse :Bool)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)
@@ -343,6 +345,15 @@ interface NativeWebSocket @0xcb9b494aff84a76f extends (import "/capnp/compat/htt
 
 interface NativeMessageReceipt @0xb368f1a846b7cbd9 {
   abort @0 ();
+}
+
+# Only when fixedResponse was offered. Headers are delivered immediately.
+# The body can arrive in several acknowledged writes. The final write also
+# ends the downstream body. Cancellation travels independently of that write.
+interface NativeHttpReply @0xce34467e8e3b31a1 extends (import "/capnp/compat/http-over-capnp.capnp".HttpService.ClientRequestContext) {
+  startFixed @0 (response :import "/capnp/compat/http-over-capnp.capnp".HttpResponse)
+      -> (receipt :NativeMessageReceipt);
+  writeFixed @1 (bytes :Data) -> () $Cxx.allowCancellation;
 }
 
 interface NativeBodyStream @0xc7a29de2a4807355 extends (import "/capnp/compat/byte-stream.capnp".ByteStream) {

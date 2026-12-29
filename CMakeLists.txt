@@ -668,6 +668,10 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
       "${CMAKE_CURRENT_SOURCE_DIR}/node/ordinary-endpoint.test.mjs" "$<TARGET_FILE:coworkerd-platform-test>"
       "${COWORKERD_TEST_THREADED_PATH}")
     set_tests_properties(node-ordinary-websocket-endpoint PROPERTIES TIMEOUT 100)
+    add_test(NAME node-ordinary-admission-after-load COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/ordinary-endpoint.test.mjs" "$<TARGET_FILE:coworkerd-platform-test>"
+      "${COWORKERD_TEST_THREADED_PATH}" --admission)
+    set_tests_properties(node-ordinary-admission-after-load PROPERTIES TIMEOUT 30)
     add_test(NAME node-threaded-durable-storage-lifecycle COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-storage-lifecycle.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}")

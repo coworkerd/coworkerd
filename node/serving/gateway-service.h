@@ -99,11 +99,9 @@ public:
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       coworkerd::IngressAttemptOpener* opener) {
     KJ_REQUIRE(selected != nullptr && selected->http.has_value());
-    kj::HttpHeaders headers(headerTable);
-    for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
     // Decide compatibility before any admission side effects. The catalog
     // only knows whether it needs a placement callback after selection.
-    const bool needsSocketHandoff = headers.isWebSocket() && !selected->socketReports;
+    const bool needsSocketHandoff = selected->http->webSocket && !selected->socketReports;
     if (tenantIngress) {
       if (needsSocketHandoff || selected->path.starts_with("/__coworkerd/") ||
           (!opener && server.placementConfig().ingressPlacement))
@@ -122,7 +120,7 @@ public:
     selected->http->wait.finish();
     life->releasedAtNanos = selected->releasedAtNanos;
     try {
-      co_return co_await prepareLocalIngress(std::move(selected), life, opener, headers).exclusiveJoin(
+      co_return co_await prepareLocalIngress(std::move(selected), life, opener).exclusiveJoin(
           server.ingressCutoff().then([]() -> std::optional<coworkerd::PreparedIngressResult> {
         KJ_FAIL_REQUIRE("drain cutoff resolved without rejection");
       }));
@@ -336,8 +334,7 @@ private:
 
   kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareLocalIngress(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
-      std::shared_ptr<PreparedIngressLifetime> life, coworkerd::IngressAttemptOpener* opener,
-      const kj::HttpHeaders& headers) {
+      std::shared_ptr<PreparedIngressLifetime> life, coworkerd::IngressAttemptOpener* opener) {
     const auto deadline = selected->assetRouteDeadline.value_or(server.rootDeadline());
     const auto reject = [&](const InvocationRejection& failure) {
       server.observeLocalRefusal(failure, "localIngress");
@@ -359,6 +356,8 @@ private:
       co_return reject(server.nodeResourceRefusal("node descriptors", true));
     std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
     if (tenantIngress) {
+      kj::HttpHeaders headers(headerTable);
+      for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
       auto resolved = co_await tenantIngress->resolve(
           selected->http->method, selected->http->url.c_str(), headers, deadline);
       using Reply = kj::Own<coworkerd::PreparedHttpReply>;

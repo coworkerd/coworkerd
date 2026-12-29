@@ -10,7 +10,8 @@ namespace coworkerd {
 
 // One accepting-loop client. All captured KJ objects and callbacks belong to
 // this loop; CONTROL's mutable policy is reached only through its capability.
-class IngressExecutionHttp final: public std::enable_shared_from_this<IngressExecutionHttp> {
+class IngressExecutionHttp final: public std::enable_shared_from_this<IngressExecutionHttp>,
+    public ExecutionHttpService::Policy {
 public:
   static const uint64_t CLIENT_BYTES;
 
@@ -45,7 +46,7 @@ public:
     return kj::mv(ready).exclusiveJoin(exit.addBranch());
   }
 
-  kj::Promise<void> whenExited() { return exit.addBranch(); }
+  kj::Promise<void> whenExited() override { return exit.addBranch(); }
   v1::rpc::IngressExecutionControl::Client socketControl() { return kj::cp(control); }
   kj::Promise<kj::Own<kj::HttpService>> handoffUpgrade(kj::Own<kj::HttpService> native,
       v1::rpc::ManagedSocketOutput::Client output) {
@@ -108,20 +109,17 @@ public:
   kj::Own<kj::HttpService> wrap(kj::Own<kj::HttpService> service) {
     KJ_REQUIRE(!wrapped && !classified && !completed, "execution HTTP wrapper already consumed");
     wrapped = true;
-    return kj::heap<Service>(shared_from_this(), kj::mv(service));
+    return kj::heap<ExecutionHttpService>(kj::mv(service), ExecutionHttpCallbacks{}, timer, nullptr,
+        std::function<void()>{}, shared_from_this());
   }
 
   kj::Own<kj::HttpService> wrapNative(kj::Own<kj::HttpService> service, OpenEvent& opened,
       std::shared_ptr<RequestLease> lease) {
-    // Native lifecycle accounting belongs inside classification. A platform
-    // refusal response must not be reported as headers produced by workerd,
-    // and waiting for CONTROL must not retain an already-finished native call.
-    if (opened.httpEvents.requestFinished) {
-      service = kj::heap<ExecutionHttpService>(kj::mv(service), std::move(opened.httpEvents), timer, std::move(lease),
-          std::move(opened.sqlClientDisconnected));
-      opened.httpEvents = {};
-    }
-    return wrap(kj::mv(service));
+    if (!opened.httpEvents.requestFinished) return wrap(kj::mv(service));
+    KJ_REQUIRE(!wrapped && !classified && !completed, "execution HTTP wrapper already consumed");
+    wrapped = true;
+    return kj::heap<ExecutionHttpService>(kj::mv(service), std::exchange(opened.httpEvents, {}), timer,
+        std::move(lease), std::move(opened.sqlClientDisconnected), shared_from_this());
   }
 
   HttpRelayHooks hooks() {
@@ -179,45 +177,15 @@ private:
       if (released || (count == rpcCalls && !rpcReleased && rpcFailures.empty() && rpcPlainFailures == 0)) co_return;
     }
   }
-  class Service final: public kj::HttpService {
-  public:
-    Service(std::shared_ptr<IngressExecutionHttp> owner, kj::Own<kj::HttpService> inner)
-        : owner(std::move(owner)), inner(kj::mv(inner)) {}
-    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-        kj::AsyncInputStream& body, Response& response) override {
-      KJ_REQUIRE(!used, "execution HTTP service already consumed"); used = true;
-      NativeExecutionResponse tracked(response, method == kj::HttpMethod::GET && headers.isWebSocket());
-      kj::Maybe<kj::Exception> failure;
-      try {
-        co_await inner->request(method, url, headers, body, tracked).exclusiveJoin(owner->exit.addBranch());
-        if (tracked.status == 101) {
-          if (auto* handoff = tracked.webSocketCall()) {
-            KJ_IF_SOME(result, handoff->terminal) {
-              result = kj::mv(result).exclusiveJoin(owner->exit.addBranch());
-            }
-          }
-        }
-        co_return;
-      } catch (const kj::Exception& error) { failure = error.clone(); }
-      auto& error = KJ_ASSERT_NONNULL(failure);
-      if (tracked.status == 101) co_return co_await kj::Promise<void>(error.clone());
-      // After a complete response the relay reports this as a late result;
-      // neither failure classification nor a second response is permitted.
-      if (owner->completed) {
-        owner->lateResponseStatus = tracked.status;
-        co_return co_await kj::Promise<void>(error.clone());
-      }
-      auto resolution = co_await owner->classify(false, tracked.status, error);
-      if (resolution.refusal.get() != nullptr && tracked.status == 0 && !owner->completed) {
-        co_return co_await resolution.refusal->request(method, url, headers, body, tracked);
-      }
-      co_return co_await kj::Promise<void>(error.clone());
+  kj::Promise<kj::Own<kj::HttpService>> refusal(uint16_t status, const kj::Exception& error) override {
+    if (completed) {
+      lateResponseStatus = status;
+      co_return kj::Own<kj::HttpService>();
     }
-  private:
-    std::shared_ptr<IngressExecutionHttp> owner;
-    kj::Own<kj::HttpService> inner;
-    bool used = false;
-  };
+    auto resolution = co_await classify(false, status, error);
+    if (completed || status != 0) co_return kj::Own<kj::HttpService>();
+    co_return kj::mv(resolution.refusal);
+  }
 
   static v1::rpc::IngressExecutionControl::FailureType failureType(kj::Exception::Type type) {
     using Type = v1::rpc::IngressExecutionControl::FailureType;

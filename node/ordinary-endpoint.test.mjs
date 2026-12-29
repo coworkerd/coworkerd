@@ -13,6 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const binary = resolve(process.argv[2]);
 const threaded = resolve(process.argv[3]);
 const strict = process.argv.includes('--require-pins');
+const admissionOnly = process.argv.includes('--admission');
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 assert.equal(process.platform, 'linux');
 assert.equal(typeof WebSocket, 'function');
@@ -33,6 +34,7 @@ export class Echo extends DurableObject {
 }
 export default {async fetch(req,env) {
   const [,op,name]=new URL(req.url).pathname.split('/').slice(-3);
+  if(op==='probe')return new Response('ok');
   if(op==='ws'){
     const [client,ws]=Object.values(new WebSocketPair());
     const original=crypto.randomUUID();
@@ -106,6 +108,7 @@ async function run(name) {
     management: { token },
     sandbox: { mode: 'off', syscalls: { mode: 'off' } },
   };
+  const daemonSample = join(root, 'daemon-sample');
   const compatibilityDate = '2026-10-01';
   const signal = AbortSignal.timeout(140_000);
   let proc,
@@ -136,7 +139,8 @@ async function run(name) {
     await writeFile(manifestPath, JSON.stringify(manifest));
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(COWORKERD_|WORKERD_)/.test(k)));
     proc = spawn(binary, [manifestPath, threaded, addr, '127.0.0.1:0', '127.0.0.1:0', configPath], {
-      env: { ...env, TMPDIR: root, COWORKERD_TEST_CONTROL_GATE: root },
+      env: { ...env, TMPDIR: root, COWORKERD_TEST_CONTROL_GATE: root,
+        ...(admissionOnly ? { COWORKERD_TEST_DAEMON_MEMORY_SAMPLE: daemonSample } : {}) },
       cwd: dir,
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
@@ -258,6 +262,60 @@ async function run(name) {
     assert.equal(r.status, 200, op + ' returned ' + r.status + ' ' + text.slice(0, 180));
     return text;
   }
+  async function checkAdmissionAfterLoad() {
+    const before = await state();
+    assert.equal(before.ingressPlacement, true);
+    assert.equal(before.loadCheck.enabled, true);
+    const worker = before.processes.entries.find((entry) => entry.processClass === 'ordinary');
+    const waitFor = async (condition, description) => {
+      const until = performance.now() + 4000;
+      do {
+        const current = await state();
+        if (condition(current)) return current;
+        await delay(25);
+      } while (performance.now() < until);
+      assert.fail(description);
+    };
+    // Hold the first load in the real process, after acquiring the slot but
+    // before starting the handler. Change the daemon sample during the wait.
+    let pending;
+    process.kill(worker.pid, 'SIGSTOP');
+    try {
+      pending = fetch(base + path + 'probe/' + object, { signal: AbortSignal.timeout(10000) });
+      pending.catch(() => {});
+      await waitFor((current) => current.placement.inFlight.roots === 1 &&
+          current.processes.entries.some((entry) => entry.pid === worker.pid && entry.inFlight === 1) &&
+          current.executions.length === 0, 'cold load never reached the suspended process');
+      await writeFile(daemonSample, String(before.memory.daemonBudgetBytes));
+      await waitFor((current) => current.memory.daemonOrdinaryRefusal === 'node memory',
+          'daemon sample did not cross the watermark');
+    } finally {
+      process.kill(worker.pid, 'SIGCONT');
+    }
+    const rejected = await pending;
+    const body = await rejected.text();
+    assert.equal(rejected.status, 503, body);
+    const failure = JSON.parse(body);
+    assert.equal(failure.code, 'PLACEMENT_EXHAUSTED', body);
+    assert.equal(failure.dispatched, false);
+    assert.ok(failure.attempts.some(({ failure }) =>
+        failure.code === 'OVERLOADED' && failure.reason === 'node memory'), body);
+    const after = await waitFor((current) => current.placement.inFlight.total === 0 &&
+        current.leaseCount === 0, 'rejected preparation kept its slot or lease');
+    assert.equal(after.loadCheck.checks, before.loadCheck.checks + 1);
+    assert.equal(after.loadCheck.confirmed, before.loadCheck.confirmed + 1);
+    assert.equal(after.executions.length, 0);
+    await rm(daemonSample);
+    await waitFor((current) => current.memory.daemonOrdinaryRefusal === null,
+        'daemon did not resume admission');
+    assert.equal(await request('probe'), 'ok');
+    assert.equal(await request('probe'), 'ok');
+    const warm = await waitFor((current) => current.placement.inFlight.total === 0 &&
+        current.leaseCount === 0, 'warm calls kept their slots or leases');
+    assert.equal(warm.loadCheck.checks, after.loadCheck.checks, 'warm calls repeated the load');
+    assert.equal(warm.executions.length, 2);
+    assert.ok(warm.executions.every((entry) => entry.dispatched));
+  }
   async function open(label) {
     const ws = new WebSocket('ws://' + addr + path + 'ws/' + object);
     sockets.add(ws);
@@ -332,6 +390,11 @@ async function run(name) {
         migrations: [{ new_sqlite_classes: ['Echo'] }],
       },
     });
+    if (admissionOnly) {
+      await checkAdmissionAfterLoad();
+      console.log('PASS admission rechecked after cold load and reused on warm dispatch');
+      return;
+    }
     assert.match(await request('init'), /^[0-9a-f-]{36}$/i);
     assert.equal(await request('read'), 'ok');
     const a = await open('a'),

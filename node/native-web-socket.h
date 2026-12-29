@@ -18,6 +18,7 @@ namespace coworkerd::native {
 using WireSocket = v1::rpc::NativeWebSocket;
 using MessageReceipt = v1::rpc::NativeMessageReceipt;
 using WireBodyStream = v1::rpc::NativeBodyStream;
+using WireReply = v1::rpc::NativeHttpReply;
 
 // Only the native hop uses this bridge. The ordinary HTTP and peer WebSocket
 // adapters still exchange complete logical messages with each other locally.
@@ -468,6 +469,16 @@ struct BodyDestination {
     target = nullptr;
   }
 
+  kj::Maybe<kj::Promise<capnp::Capability::Client>> shortenPath() {
+    // Keep the accounting on this hop while propagating a broken downstream.
+    auto broken = target.whenResolved().then([]() -> kj::Promise<capnp::Capability::Client> {
+      return kj::NEVER_DONE;
+    });
+    return kj::mv(broken).exclusiveJoin(onStop.addBranch().then([]() -> kj::Promise<capnp::Capability::Client> {
+      return kj::NEVER_DONE;
+    }));
+  }
+
   capnp::ByteStream::Client target;
   kj::PromiseFulfillerPair<void> stopped = kj::newPromiseAndFulfiller<void>();
   kj::ForkedPromise<void> onStop = stopped.promise.fork();
@@ -477,7 +488,13 @@ struct BodyDestination {
 
 class BodyAbort final: public MessageReceipt::Server {
 public:
-  explicit BodyAbort(std::shared_ptr<BodyDestination> body): body(std::move(body)) {}
+  explicit BodyAbort(std::shared_ptr<BodyDestination> body, bool observeDisconnect = false)
+      : body(std::move(body)), observeDisconnect(observeDisconnect) {}
+
+  kj::Maybe<kj::Promise<capnp::Capability::Client>> shortenPath() override {
+    if (observeDisconnect) return body->shortenPath();
+    return kj::none;
+  }
 
   kj::Promise<void> abort(AbortContext) override {
     body->abort();
@@ -486,6 +503,7 @@ public:
 
 private:
   std::shared_ptr<BodyDestination> body;
+  const bool observeDisconnect;
 };
 
 class BodyReceiver final: public WireBodyStream::Server {
@@ -519,13 +537,7 @@ public:
   }
 
   kj::Maybe<kj::Promise<capnp::Capability::Client>> shortenPath() override {
-    // Keep the accounting on this hop while propagating a broken downstream.
-    auto broken = destination->target.whenResolved().then([]() -> kj::Promise<capnp::Capability::Client> {
-      return kj::NEVER_DONE;
-    });
-    return kj::mv(broken).exclusiveJoin(destination->onStop.addBranch().then([]() -> kj::Promise<capnp::Capability::Client> {
-      return kj::NEVER_DONE;
-    }));
+    return destination->shortenPath();
   }
 
 private:
@@ -603,7 +615,7 @@ struct HttpReplyStart {
   kj::Maybe<kj::ForkedPromise<void>> bodyless;
 };
 
-class SocketContext final: public capnp::HttpService::ClientRequestContext::Server {
+class SocketContext final: public WireReply::Server {
 public:
   SocketContext(capnp::HttpService::ClientRequestContext::Client target,
       std::shared_ptr<BulkTransport> transport, HttpSide side, bool headRequest,
@@ -611,7 +623,61 @@ public:
       : target(kj::mv(target)), transport(std::move(transport)), side(side), headRequest(headRequest),
         reply(std::move(reply)) {}
 
+  ~SocketContext() noexcept(false) {
+    if (fixed) fixed->abort();
+  }
+
+  kj::Promise<void> startFixed(StartFixedContext context) override {
+    auto metadata = context.getParams().getResponse();
+    auto size = metadata.getBodySize();
+    auto status = metadata.getStatusCode();
+    KJ_REQUIRE(side == HttpSide::DIALER && !headRequest && !reply->started && status >= 200 &&
+        status != 204 && status != 205 && status != 304 && size.isFixed() &&
+        size.getFixed() > 0 && size.getFixed() <= BulkTransport::BODY_WRITE_BYTES,
+        "invalid fixed native response");
+    reply->started = true;
+    remaining = size.getFixed();
+    auto request = target.startResponseRequest();
+    request.setResponse(metadata);
+    auto started = request.send();
+    fixed = std::make_shared<BodyDestination>(started.getBody());
+    // A delayed downstream must still be cancellable before the first write.
+    MessageReceipt::Client receipt = kj::heap<BodyAbort>(fixed, true);
+    capnp::PipelineBuilder<WireReply::StartFixedResults> pipeline;
+    pipeline.setReceipt(kj::cp(receipt));
+    context.setPipeline(pipeline.build());
+    context.getResults().setReceipt(kj::mv(receipt));
+    return started.ignoreResult();
+  }
+
+  kj::Promise<void> writeFixed(WriteFixedContext context) override {
+    auto bytes = context.getParams().getBytes();
+    KJ_REQUIRE(fixed != nullptr && !fixed->ended && !writing && bytes.size() <= remaining,
+        "invalid fixed native write");
+    auto credit = transport->reserveBodyWrite(bytes.size());
+    writing = true;
+    // A failed or interrupted write may already have reached the client.
+    // Do not reuse the remaining length or synthesize a successful end.
+    bool delivered = false;
+    KJ_DEFER({
+      writing = false;
+      if (!delivered) fixed->abort();
+    });
+    auto request = fixed->target.writeRequest();
+    request.setBytes(bytes);
+    co_await fixed->writes.wrap(request.send());
+    KJ_REQUIRE(!fixed->ended, "fixed native body closed during write");
+    remaining -= bytes.size();
+    if (remaining == 0) {
+      co_await fixed->writes.wrap(fixed->target.endRequest().send().ignoreResult());
+      fixed->ended = true;
+      fixed->target = nullptr;
+    }
+    delivered = true;
+  }
+
   kj::Promise<void> startResponse(StartResponseContext context) override {
+    KJ_REQUIRE(!reply->started, "duplicate native response");
     auto metadata = context.getParams().getResponse();
     auto req = target.startResponseRequest();
     req.setResponse(metadata);
@@ -635,6 +701,7 @@ public:
   }
 
   kj::Promise<void> startWebSocket(StartWebSocketContext context) override {
+    KJ_REQUIRE(!reply->started, "duplicate native response");
     reply->started = true;
     auto params = context.getParams();
     auto req = target.startWebSocketRequest();
@@ -667,6 +734,9 @@ private:
   const HttpSide side;
   const bool headRequest;
   std::shared_ptr<HttpReplyStart> reply;
+  std::shared_ptr<BodyDestination> fixed;
+  size_t remaining = 0;
+  bool writing = false;
 };
 
 // Only lend the reply destination to one upgrade. Data endpoints do not

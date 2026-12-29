@@ -829,6 +829,112 @@ private:
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>>& acknowledge;
 };
 
+void exerciseNativeFixedReply() {
+  namespace native = coworkerd::native;
+  auto io = kj::setupAsyncIo();
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  struct State {
+    uint starts = 0;
+    uint ends = 0;
+    size_t charged = 0;
+    std::string received;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pending;
+  };
+  struct Body final: capnp::ByteStream::Server {
+    explicit Body(State& state): state(state) {}
+    kj::Promise<void> write(WriteContext context) override {
+      auto bytes = context.getParams().getBytes();
+      state.received.append(reinterpret_cast<const char*>(bytes.begin()), bytes.size());
+      return pause();
+    }
+    kj::Promise<void> end(EndContext) override {
+      KJ_REQUIRE(state.pending == kj::none);
+      ++state.ends;
+      return pause();
+    }
+    kj::Promise<void> pause() {
+      auto pair = kj::newPromiseAndFulfiller<void>();
+      state.pending = kj::mv(pair.fulfiller);
+      return pair.promise.attach(kj::defer([&state = state] { state.pending = kj::none; }));
+    }
+    State& state;
+  };
+  struct Response final: capnp::HttpService::ClientRequestContext::Server {
+    explicit Response(State& state): state(state) {}
+    kj::Promise<void> startResponse(StartResponseContext context) override {
+      auto metadata = context.getParams().getResponse();
+      KJ_REQUIRE(metadata.getStatusCode() == 201 && metadata.getBodySize().getFixed() == 3);
+      ++state.starts;
+      context.getResults().setBody(kj::heap<Body>(state));
+      return kj::READY_NOW;
+    }
+    State& state;
+  };
+  enum class Outcome { COMPLETE, ABORT, DROP, DOWNSTREAM_ERROR };
+  for (auto outcome: {Outcome::COMPLETE, Outcome::ABORT, Outcome::DROP, Outcome::DOWNSTREAM_ERROR}) {
+    State state;
+    auto bulk = std::make_shared<native::BulkTransport>(kj::none,
+        [&state](size_t amount, bool outgoing) -> kj::Own<void> {
+      KJ_REQUIRE(!outgoing);
+      state.charged += amount;
+      return kj::heap<size_t>(amount).attach(kj::defer([&state, amount] { state.charged -= amount; }));
+    });
+    auto started = std::make_shared<native::HttpReplyStart>();
+    rpc::NativeHttpReply::Client reply = kj::heap<native::SocketContext>(
+        capnp::HttpService::ClientRequestContext::Client(kj::heap<Response>(state)),
+        bulk, native::HttpSide::DIALER, false, started);
+    auto start = reply.startFixedRequest();
+    auto metadata = start.initResponse();
+    metadata.setStatusCode(201);
+    metadata.getBodySize().setFixed(3);
+    auto receipt = start.send().wait(wait).getReceipt();
+    KJ_REQUIRE(state.starts == 1 && started->started && state.received.empty());
+    auto write = [&](kj::StringPtr bytes) {
+      auto request = reply.writeFixedRequest();
+      request.setBytes(bytes.asBytes());
+      return request.send().ignoreResult();
+    };
+    auto expectFailure = [&](kj::Promise<void> result) {
+      auto failure = kj::runCatchingExceptions([&] {
+        timer.timeoutAfter(2 * kj::SECONDS, kj::mv(result)).wait(wait);
+      });
+      auto& error = KJ_REQUIRE_NONNULL(failure);
+      KJ_REQUIRE(error.getType() != kj::Exception::Type::OVERLOADED, error);
+    };
+    for (auto part: {kj::StringPtr("a"), kj::StringPtr("bc")}) {
+      auto writing = write(part);
+      KJ_REQUIRE(!writing.poll(wait) && state.pending != kj::none && state.ends == 0);
+      KJ_REQUIRE(state.charged == 2 * part.size() + 4096);
+      if (outcome != Outcome::COMPLETE) {
+        if (outcome == Outcome::DROP) {
+          // No separate abort is possible if the RPC peer disappears.
+          writing = nullptr;
+          kj::Promise<void> idle = kj::NEVER_DONE;
+          KJ_REQUIRE(!idle.poll(wait));
+        } else {
+          if (outcome == Outcome::ABORT) receipt.abortRequest().send().wait(wait);
+          else KJ_ASSERT_NONNULL(state.pending)->reject(KJ_EXCEPTION(DISCONNECTED, "closed"));
+          expectFailure(kj::mv(writing));
+        }
+        KJ_REQUIRE(state.ends == 0 && state.charged == 0 && state.pending == kj::none &&
+            state.received == "a");
+        break;
+      }
+      KJ_ASSERT_NONNULL(state.pending)->fulfill();
+      if (part.size() == 2) {
+        KJ_REQUIRE(!writing.poll(wait) && state.ends == 1 && state.pending != kj::none);
+        KJ_REQUIRE(state.charged == 2 * part.size() + 4096);
+        KJ_ASSERT_NONNULL(state.pending)->fulfill();
+      }
+      timer.timeoutAfter(2 * kj::SECONDS, kj::mv(writing)).wait(wait);
+      KJ_REQUIRE(state.charged == 0 && state.ends == (part.size() == 2 ? 1u : 0u));
+    }
+    expectFailure(write("x"));
+    KJ_REQUIRE(state.starts == 1 && (outcome != Outcome::COMPLETE || state.received == "abc"));
+  }
+}
+
 void exerciseNativeBodyWindow() {
   namespace native = coworkerd::native;
   int pair[2];
@@ -1065,6 +1171,7 @@ int main() {
   run("maximum native WebSocket", [] {
     exerciseNativeWebSocket(32u << 20, 32u << 20, 30 * kj::SECONDS);
   });
+  run("native fixed reply", exerciseNativeFixedReply);
   run("native body window", exerciseNativeBodyWindow);
   run("large native JS value", exerciseLargeNativeJsValue);
 }

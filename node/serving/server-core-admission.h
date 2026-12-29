@@ -334,14 +334,24 @@ std::optional<coworkerd::catalog::BoundTarget> ServerCore::loopbackTarget(
       std::shared_ptr<const VersionDefinition>(source, &source->version()), source, nullptr};
 }
 
+bool ServerCore::prepareResidentCode(const VersionDefinition& version, AdmissionSlot& slot,
+    const std::shared_ptr<const WorkerSource>& source) {
+  if (!workerLoads) {
+    KJ_REQUIRE(!source, "catalog source on file deployment");
+    return desiredState.hasResidentCode(version);
+  }
+  if (!source || &source->version() != &version) return false;
+  slot.workerSource = source;
+  return true;
+}
+
 kj::Promise<std::string> ServerCore::prepareWorkerCode(const VersionDefinition& version, double deadline,
     AdmissionSlot& slot, const std::shared_ptr<const WorkerSource>& source) {
   if (!workerLoads) {
     KJ_REQUIRE(!source, "catalog source on file deployment");
     return ensureCode(version, deadline);
   }
-  if (!source || &source->version() != &version) return std::string("missing admitted Worker source");
-  slot.workerSource = source;
+  if (!prepareResidentCode(version, slot, source)) return std::string("missing admitted Worker source");
   return std::string();
 }
 
@@ -601,16 +611,42 @@ kj::Promise<ServerCore::Admission> ServerCore::admit(const std::string& worker, 
       }
     }
   }
+  co_return finishAdmission(worker, root, record, forwardedRoot, std::move(slot), std::move(failure));
+}
+
+ServerCore::Admission ServerCore::reserveLocal(const std::string& worker, bool root, double deadline,
+    bool preferIdle) {
+  // A first reservation has no selected source and cannot wait for a pool change.
+  return finishAdmission(worker, root, false, false, {},
+      admission(worker, root, deadline, false, false, nullptr, true, preferIdle));
+}
+
+std::optional<ServerCore::Admission> ServerCore::tryAdmitResident(const VersionDefinition& version,
+    const std::string& entrypoint, bool root, double deadline, const std::shared_ptr<AdmissionSlot>& slot,
+    bool preferIdle) {
+  const auto* source = slot->workerSource.get();
+  if (!loadConfirmedNow(version, entrypoint, source)) return std::nullopt;
+  // No event-loop turn separates this cache hit from dispatch. Keep the final
+  // pressure and lease checks. A pool change may invalidate the generation, so
+  // any wait goes through ordinary admission followed by a fresh load check.
+  auto failure = admission(version.workerId, root, deadline, false, false, nullptr, true, preferIdle);
+  const auto needed = requiredMemory(source);
+  if (!failure && needed && !runtime.available(version.workerId, needed)) return std::nullopt;
+  return finishAdmission(version.workerId, root, false, false, slot, std::move(failure));
+}
+
+ServerCore::Admission ServerCore::finishAdmission(const std::string& worker, bool root, bool record,
+    bool forwardedRoot, std::shared_ptr<AdmissionSlot> slot, std::optional<InvocationRejection> failure) {
   if (!failure) {
-    if (slot) co_return Admission{std::nullopt, std::move(slot)};
+    if (slot) return Admission{std::nullopt, std::move(slot)};
     auto reserved = reserve(root, worker);
-    if (reserved.slot) co_return reserved;
+    if (reserved.slot) return reserved;
     failure = std::move(reserved.refused);
   }
   if (coworkerd::placementSaturationRefusal(failure->code)) failure->avoidMs = 0;
   else if (failure->category != "process-capacity") failure->category.clear();
   if (record) observeRefusal(*failure, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
-  co_return Admission{std::move(failure), {}};
+  return Admission{std::move(failure), {}};
 }
 
 ServerCore::Admission ServerCore::reserve(bool root, const std::string& worker) {
@@ -722,18 +758,25 @@ kj::Promise<ServerCore::LoadProbe> ServerCore::loadProbe(const VersionDefinition
   co_return probe;
 }
 
-kj::Promise<LoadCheck> ServerCore::loadCheck(std::shared_ptr<const VersionDefinition> version, std::string entrypoint,
-    double deadline, bool root, std::optional<uint64_t> replacementSequence,
-    std::shared_ptr<const WorkerSource> source) {
-  if (!serverConfig.loadCheck || !version->hasCode()) co_return LoadCheck{};
-  const auto memoryMiB = requiredMemory(source.get());
-  if (const auto hint = runtime.threadedGenerationHint(version->workerId, memoryMiB)) {
-    const auto key = loadKey(hint->first, hint->second, loadRevision(*version, source.get()), entrypoint);
+bool ServerCore::loadConfirmedNow(const VersionDefinition& version, const std::string& entrypoint,
+    const WorkerSource* source) {
+  if (!serverConfig.loadCheck || !version.hasCode()) return true;
+  const auto memoryMiB = requiredMemory(source);
+  if (const auto hint = runtime.threadedGenerationHint(version.workerId, memoryMiB)) {
+    const auto key = loadKey(hint->first, hint->second, loadRevision(version, source), entrypoint);
     // A cached check sends nothing to the process. It must not acquire and
     // immediately release a call ticket, which would wake its tenant queue.
     if (const auto found = loadConfirmed.find(key); found != loadConfirmed.end() &&
-        monotonicTimeMs() - found->second <= loadCheckFreshMs()) co_return LoadCheck{};
+        monotonicTimeMs() - found->second <= loadCheckFreshMs()) return true;
   }
+  return false;
+}
+
+kj::Promise<LoadCheck> ServerCore::loadCheck(std::shared_ptr<const VersionDefinition> version, std::string entrypoint,
+    double deadline, bool root, std::optional<uint64_t> replacementSequence,
+    std::shared_ptr<const WorkerSource> source) {
+  if (loadConfirmedNow(*version, entrypoint, source.get())) co_return LoadCheck{};
+  const auto memoryMiB = requiredMemory(source.get());
   // The process the dispatch will select (the same selection, made again there); none: the
   // dispatch refuses.
   auto process = runtime.select(version->workerId, memoryMiB);

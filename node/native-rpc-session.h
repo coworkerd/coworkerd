@@ -327,6 +327,7 @@ public:
     if (ingressHttp) {
       KJ_REQUIRE(!execution->durable && request.hasLease(), "HTTP delivery requires an ordinary request lease");
       request.setIngressHttp(true);
+      request.setFixedResponse(bulk != nullptr);
     }
     request.setOrdinaryCpuHeadroom(ordinaryCpuHeadroom);
     request.setOrdinaryReselected(ordinaryReselected);
