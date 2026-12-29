@@ -8,6 +8,20 @@ has its own loop and peer sessions. [#439](https://github.com/coworkerd/coworker
 forwarding loop rollout and the removal of the zero-loop ingress path. Private adapters still serve the
 compatibility paths that require the control loop.
 
+Each accepting loop has one pair of local mailboxes with the control loop. On a public native request,
+the accepting loop sends the selected request snapshot. Control chooses a destination and sends a
+one-use grant. The accepting loop reports whether opening succeeded, and control finishes placement.
+Only control can authorize another attempt. The accepting loop posts response completion and releases
+the handle separately because backend work and late failures can outlive the response. Cancellation
+publishes the client's release time before withdrawing the pending operation. Each loop destroys its
+own promises, streams and policy objects.
+
+For a local ordinary WebSocket, control keeps the socket registration and retires the HTTP policy
+when setup has finished and the exit watch is gone. Frames do not pass through these mailboxes.
+The private capability channel still carries prepared HTTP services, failure services and sockets
+requiring transfer. Binding calls and peer protocols retain their own ownership rules. The native
+transport to the separate execution process remains in place.
+
 With one forwarding loop per CPU, a comparable four-vCPU node is expected to serve **1,000–1,400 one-row reads/s from one warm database**. In #94 a single forwarding thread capped this path at about 740 reads/s. Removing that shared cap exposes the database's own home as the next single-database limit. Its busiest thread took 0.631 ms CPU per read in #151, equivalent to about 1,580 reads/s at one full core. The lower estimated product range allows for CPU shared with forwarding and the ordinary process. [Database throughput study](database-throughput.md) · [Product profile](node-main-thread-profile.md#dispatch-descriptor-cpu) · [Separate home profile #195](https://github.com/coworkerd/coworkerd/issues/195)
 
 The sections below record the original design, performance estimates and implementation steps for

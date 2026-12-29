@@ -165,13 +165,13 @@ private:
 
 // This CONTROL registration owns policy and the node-wide place. Neither
 // end of the upgraded connection is present here.
-class AcceptingSocketRegistration: public WebSocketRegistry::Relay {
+class AcceptingSocketRegistration: public WebSocketRegistry::Relay, public coworkerd::PublicSocketRegistration {
 public:
   using Reports = coworkerd::WebSocketPolicyReports;
   using Owner = rpc::IngressExecutionControl::AcceptingWebSocket::Client;
   virtual ~AcceptingSocketRegistration() noexcept(false) = default;
 
-  void consume(coworkerd::WebSocketPolicyReports::Progress progress) {
+  void consume(coworkerd::WebSocketPolicyReports::Progress progress) override {
     const bool execution = role == WebSocketRegistry::Role::EXECUTION;
     if (execution && !settlementObserved) {
       using End = coworkerd::WebSocketPolicyReports::WorkerEnd;
@@ -193,6 +193,13 @@ public:
   }
   void goAway(const std::string& cause) override {
     if (!registered || closeCommand != kj::none) return;
+    if (localClose) {
+      if (!localClosing) {
+        localClosing = true;
+        localClose(cause);
+      }
+      return;
+    }
     auto request = owner.goAwayRequest();
     request.setCause(cause.c_str());
     closeCommand = request.send().ignoreResult().eagerlyEvaluate([](kj::Exception&&) {});
@@ -200,7 +207,7 @@ public:
   const coworkerd::DurableLog::ObjectIdentity* durableIdentity() const override { return nullptr; }
   // Only a registration which retired its admission owns the process watch.
   virtual kj::Promise<void> onExit() const { KJ_UNREACHABLE; }
-  virtual std::string limitAfterFailure() const { KJ_UNREACHABLE; }
+  std::string limitAfterFailure() const override { KJ_UNREACHABLE; }
 
 protected:
   AcceptingSocketRegistration(ServerCore& server, const AdmissionSlot* slot,
@@ -317,6 +324,8 @@ protected:
   InvocationLeaseGeneration leaseGeneration;
   double startedAt = 0;
   Owner owner = nullptr;
+  std::function<void(std::string)> localClose;
+  bool localClosing = false;
   kj::Maybe<kj::Promise<void>> closeCommand;
   bool registered = false;
 
@@ -345,7 +354,8 @@ public:
   ~OrdinarySocketRegistration() override { finish(releasedAtNanos); }
 
   coworkerd::OpenedAcceptingWebSocket open(AdmissionSlot& slot, PreparedIngressLifetime& life,
-      kj::StringPtr protocol, Owner nextOwner) {
+      kj::StringPtr protocol, Owner nextOwner, std::function<void(std::string)> close = {}) {
+    localClose = std::move(close);
     WebSocketRelay::Identity identity;
     KJ_DEFER(worker = std::move(identity.workerId); version = std::move(identity.versionId);
         tree = std::move(identity.treeId));
@@ -860,22 +870,24 @@ public:
     }).attach(kj::cp(lease)));
     return exit;
   }
+  std::optional<coworkerd::OpenedAcceptingWebSocket> tryOpenOrdinary(
+      kj::StringPtr protocol, std::function<void(std::string)> close) override {
+    KJ_REQUIRE(socketReports != nullptr && !socket);
+    server.drainExecutionReports();
+    if (!life || !slot || !OrdinarySocketRegistration::eligible(*slot, *life, {})) return {};
+    return openOrdinary(protocol, nullptr, std::move(close));
+  }
+  std::unique_ptr<coworkerd::PublicSocketRegistration> takeOrdinary() override {
+    if (slot || life) return {};
+    return std::move(socket);
+  }
   coworkerd::OpenedAcceptingWebSocket openWebSocket(kj::StringPtr protocol,
       rpc::IngressExecutionControl::AcceptingWebSocket::Client owner, std::string_view handoffNonce) override {
     KJ_REQUIRE(socketReports != nullptr && (!life || life->socket != nullptr) && socket == nullptr,
         "ingress has no reserved WebSocket preparation");
     server.drainExecutionReports();
     if (life && slot && OrdinarySocketRegistration::eligible(*slot, *life, handoffNonce)) {
-      auto registration = std::make_unique<OrdinarySocketRegistration>(server, *slot, *life, socketReports);
-      auto opened = registration->open(*slot, *life, protocol, kj::mv(owner));
-      socket = std::move(registration);
-      // Native reports still carry the exact HTTP terminal timestamps.
-      // Neither the registration nor this policy owns the preparation now.
-      slot.reset();
-      life.reset();
-      peerOutput.reset();
-      std::string().swap(target);
-      return opened;
+      return openOrdinary(protocol, kj::mv(owner), {});
     }
     auto registration = std::make_unique<TransferableSocketRegistration>(server, slot, life, socketReports, preparedAt);
     auto opened = registration->open(protocol, kj::mv(owner), handoffNonce, std::move(peerOutput));
@@ -949,6 +961,18 @@ public:
     server.lateBackendFailure(target, error, completedAt);
   }
 private:
+  coworkerd::OpenedAcceptingWebSocket openOrdinary(kj::StringPtr protocol,
+      rpc::IngressExecutionControl::AcceptingWebSocket::Client owner, std::function<void(std::string)> close) {
+    auto registration = std::make_unique<OrdinarySocketRegistration>(server, *slot, *life, socketReports);
+    auto opened = registration->open(*slot, *life, protocol, kj::mv(owner), std::move(close));
+    socket = std::move(registration);
+    // Only the socket registration survives the transfer.
+    slot.reset();
+    life.reset();
+    peerOutput.reset();
+    std::string().swap(target);
+    return opened;
+  }
   std::string limitCode() const {
     const auto& process = slot->process;
     if (process->processMemoryPressure()) return "PROCESS_MEMORY_PRESSURE";

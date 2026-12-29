@@ -8,8 +8,23 @@
 
 namespace coworkerd {
 
-// One accepting-loop client. All captured KJ objects and callbacks belong to
-// this loop; CONTROL's mutable policy is reached only through its capability.
+// Owned by the accepting loop. Each watch belongs to HTTP alone. The socket
+// can keep its handle after that watch and the HTTP client are gone.
+class PublicExecution {
+public:
+  virtual ~PublicExecution() noexcept(false) = default;
+  virtual kj::Promise<void> watchExit() = 0;
+  virtual void complete(int64_t at, uint64_t wall) = 0;
+  virtual void late(IngressExecutionFailure failure, uint64_t wall) = 0;
+  virtual kj::Promise<std::optional<OpenedAcceptingWebSocket>> tryOpen(
+      std::string protocol, std::function<void(std::string)> close) = 0;
+  virtual void decline() = 0;
+  virtual kj::Promise<void> progress(WebSocketPolicyReports::Progress) = 0;
+  virtual kj::Promise<std::string> limit() = 0;
+  // Lazily import a capability for a transferable socket or failure service.
+  virtual v1::rpc::IngressExecutionControl::Client capability() = 0;
+};
+
 class IngressExecutionHttp final: public std::enable_shared_from_this<IngressExecutionHttp>,
     public ExecutionHttpService::Policy {
 public:
@@ -34,9 +49,11 @@ public:
 
   IngressExecutionHttp(v1::rpc::IngressExecutionControl::Client control,
       capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,
-      std::unique_ptr<Reservation> memory)
-      : memory(requireReservation(std::move(memory))), control(kj::mv(control)), factory(factory), timer(timer), background(background),
-        exit(this->control.watchExitRequest().send().then([](auto&&) -> kj::Promise<void> {
+      std::unique_ptr<Reservation> memory, std::shared_ptr<PublicExecution> local = {})
+      : memory(requireReservation(std::move(memory))), control(kj::mv(control)), local(std::move(local)),
+        factory(factory), timer(timer), background(background),
+        exit((this->local ? this->local->watchExit() : this->control.watchExitRequest().send().ignoreResult())
+            .then([]() -> kj::Promise<void> {
           return KJ_EXCEPTION(DISCONNECTED, "execution exit watch ended without a failure");
         }).fork()) {}
 
@@ -47,6 +64,7 @@ public:
   }
 
   kj::Promise<void> whenExited() override { return exit.addBranch(); }
+  std::shared_ptr<PublicExecution> publicExecution() { return local; }
   v1::rpc::IngressExecutionControl::Client socketControl() { return kj::cp(control); }
   kj::Promise<kj::Own<kj::HttpService>> handoffUpgrade(kj::Own<kj::HttpService> native,
       v1::rpc::ManagedSocketOutput::Client output) {
@@ -131,6 +149,10 @@ public:
       const auto at = (self->timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS;
       self->completedAt = std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::system_clock::now().time_since_epoch()).count();
+      if (self->local) {
+        self->local->complete(at, self->completedAt);
+        return self->completedAt;
+      }
       auto request = self->control.responseDoneRequest();
       request.setObservedAtNanos(at); request.setCompletedAtUnixMs(self->completedAt);
       // Completion releases the client writer without waiting for CONTROL.
@@ -140,6 +162,11 @@ public:
     };
     result.lateFailure = [self](const kj::Exception& error, uint64_t at) {
       KJ_REQUIRE(self->completed && at == self->completedAt);
+      if (self->local) {
+        self->local->late({false, self->lateResponseStatus, error.getType(),
+            boundedDetail(error).cStr(), rpcFailureCode(error)}, at);
+        return;
+      }
       auto request = self->control.lateFailureRequest();
       request.setType(failureType(error.getType()));
       request.setCode(rpcFailureCode(error).c_str());
@@ -203,6 +230,7 @@ private:
   kj::Promise<IngressFailureResolution> classify(bool opening, uint16_t status, const kj::Exception& error) {
     KJ_REQUIRE(!classified && !completed, "execution failure already classified or completed");
     classified = true;
+    if (local) control = local->capability();
     auto request = control.failureRequest();
     request.setOpening(opening); request.setResponseStatus(status);
     request.setType(failureType(error.getType()));
@@ -222,6 +250,7 @@ private:
   // Outstanding reports retain this owner and its reservation until settled.
   std::unique_ptr<Reservation> memory;
   v1::rpc::IngressExecutionControl::Client control;
+  std::shared_ptr<PublicExecution> local;
   capnp::HttpOverCapnpFactory& factory;
   kj::Timer& timer;
   kj::TaskSet& background;

@@ -7,6 +7,7 @@
 #include <capnp/compat/http-over-capnp.h>
 #include <kj/compat/http.h>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -37,8 +38,17 @@ struct OpenedAcceptingWebSocket {
   bool waitForPeerPump = false;
 };
 
-// Implemented and destroyed only on CONTROL. Transport owners hold its private
-// RPC client, never an AdmissionSlot, ProcessCall, timer or callback from here.
+// After a local upgrade the socket needs only reports, closing and limit
+// lookup. It has no way to submit another invocation or finish an HTTP call.
+class PublicSocketRegistration {
+public:
+  virtual ~PublicSocketRegistration() noexcept(false) = default;
+  virtual void consume(WebSocketPolicyReports::Progress progress) = 0;
+  virtual std::string limitAfterFailure() const = 0;
+};
+
+// Implemented and destroyed only on CONTROL. Transport owners refer to it by a
+// local handle or a private capability, never by an AdmissionSlot or ProcessCall.
 class IngressExecutionPolicy {
 public:
   virtual ~IngressExecutionPolicy() noexcept(false) = default;
@@ -61,6 +71,12 @@ public:
   }
   virtual void withdrawUpgrade() { KJ_FAIL_REQUIRE("this preparation has no upgrade handoff"); }
   virtual kj::Maybe<kj::Function<void()>> upgradeResponseComplete() { return kj::none; }
+  // No transfer protocol is needed to drain an ordinary local socket.
+  // Declining this offer has no side effects. Managed/peer sockets need
+  // the full bidirectional ownership protocol below.
+  virtual std::optional<OpenedAcceptingWebSocket> tryOpenOrdinary(
+      kj::StringPtr, std::function<void(std::string)>) { return {}; }
+  virtual std::unique_ptr<PublicSocketRegistration> takeOrdinary() { return {}; }
   virtual OpenedAcceptingWebSocket openWebSocket(kj::StringPtr, v1::rpc::IngressExecutionControl::AcceptingWebSocket::Client,
       std::string_view) {
     KJ_FAIL_REQUIRE("this preparation has no accepting WebSocket owner");

@@ -1636,6 +1636,10 @@ interface SelectedIngress {
   # HTTP capability on which to send the frame body back to CONTROL.
   socketEvent @6 (ticket :UInt64, transport :IngressExecutionTransport)
       -> (opened :Bool, terminalCode :Text, delivery :SocketDelivery) $Cxx.allowCancellation;
+  # Private to one forwarding loop. A local handoff can return a one-shot
+  # service (e.g. a prepared refusal), or need the transferable WebSocket
+  # protocol. Only these cases import a capability across the private channel.
+  claim @7 (id :UInt64) -> (http :HttpService, control :IngressExecutionControl);
   # Each opened frame has one completion on CONTROL. The upload owner waits
   # for settlement before issuing another frame. Dropping it cancels delivery.
   interface SocketDelivery {

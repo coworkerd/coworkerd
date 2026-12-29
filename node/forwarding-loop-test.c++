@@ -814,8 +814,9 @@ void stalledControl(unsigned count, bool descriptors = false, AssetExercise exer
     for (unsigned i = 0; i < INGRESS_REFUSAL_DESCRIPTORS; ++i) sockets->close(InvocationSocket::INGRESS);
     KJ_REQUIRE(!sockets->pauseIngressAccept());
   }
-  const auto selectedBytes = sizeof(SelectedIngressRequest) + IngressExecutionHttp::CLIENT_BYTES +
-      ExecutionGrantHandoff::RECORD_BYTES;
+  // A queued public request owns a snapshot and an HTTP client reservation.
+  // There is no grant-return cell until an actual grant exists.
+  const auto selectedBytes = sizeof(SelectedIngressRequest) + IngressExecutionHttp::CLIENT_BYTES;
   // Enough for one complete request including the test path and headers.
   auto memory = std::make_shared<NativeExecutionByteBudget>(selectedBytes + 512);
   class TestAssets final: public AssetReader {
@@ -1175,7 +1176,7 @@ void test(unsigned count) {
     // Exercise the real listener's native branch without launching a kernel:
     // invalid local port syntax fails before a native connection/submission.
     // CONTROL must see the unused grant returns before classifying that error.
-    struct State { unsigned failures = 0, completions = 0, destroyed = 0; } state;
+    struct State { unsigned failures = 0, completions = 0, destroyed = 0, watched = 0, stopped = 0; } state;
     coworkerd::NativeStartReports starts(memory);
     coworkerd::ExecutionBudgetReturns budgets(memory);
     class Refusal final: public kj::HttpService {
@@ -1190,8 +1191,18 @@ void test(unsigned count) {
     public:
       Policy(State& state, coworkerd::NativeStartReports& starts, coworkerd::ExecutionBudgetReturns& budgets)
           : state(state), starts(starts), budgets(budgets), thread(std::this_thread::get_id()) {}
-      ~Policy() noexcept(false) { KJ_REQUIRE(thread == std::this_thread::get_id()); ++state.destroyed; }
-      kj::Promise<void> watchExit() override { return kj::NEVER_DONE; }
+      ~Policy() noexcept(false) {
+        KJ_REQUIRE(thread == std::this_thread::get_id() && state.stopped > state.destroyed);
+        ++state.destroyed;
+      }
+      kj::Promise<void> watchExit() override {
+        KJ_REQUIRE(thread == std::this_thread::get_id());
+        ++state.watched;
+        return kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([this] {
+          KJ_REQUIRE(thread == std::this_thread::get_id());
+          ++state.stopped;
+        }));
+      }
       kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure failure) override {
         KJ_REQUIRE(thread == std::this_thread::get_id() && failure.opening && failure.responseStatus == 0);
         auto start = starts.take(); auto budget = budgets.take();
@@ -1210,7 +1221,8 @@ void test(unsigned count) {
       std::thread::id thread;
     };
     owner.prepareNative = [&](auto selected) -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
-      KJ_REQUIRE(selected->http->url == "/native-refused");
+      KJ_REQUIRE(selected->http->url == "/native-refused" && !selected->grantReturn,
+          "the public handoff must not allocate a second grant receiver");
       coworkerd::ExecutionGrant grant("fixture", 1, 2, "fixture", 3, "hash", "{}", false);
       grant.nativeStart = starts.reserve(1, 2, 3); grant.budgetReturn = budgets.reserve("fixture", 1, 2, 3);
       grant.destination = std::make_shared<coworkerd::ExecutionDestination>("fixture", 3, "127.0.0.1:invalid");
@@ -1252,6 +1264,7 @@ void test(unsigned count) {
     while (state.destroyed < 3 && timer.now() < retriesEnd) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
     KJ_REQUIRE(attempts == 2 && state.destroyed == 3 && state.failures == 1 && state.completions == 1,
         "placement retries belong to CONTROL, not the per-attempt HTTP failure classifier");
+    KJ_REQUIRE(state.watched == 3 && state.stopped == 3, "one independently cancelled watch per attempt");
     unsigned placing = 0, placementCancelled = 0;
     owner.prepareAttempts = [&](auto selected, coworkerd::IngressAttemptOpener&)
         -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
@@ -1412,15 +1425,21 @@ void test(unsigned count) {
       "draining must close all public listeners");
   KJ_REQUIRE(!loopFailure.poll(io.waitScope), "the loops should stay available to drain until shutdown");
   {
-    // A native registration is still awaiting its peer while the CONTROL RPC
-    // client exports the attempt. Loop shutdown must release those exports
-    // before the native registry and deferred-delete task set are destroyed.
+    // A native registration is still waiting for its peer. Exercise exit
+    // notification and loop teardown with the grant already in flight.
     coworkerd::NativeStartReports starts(memory);
     coworkerd::ExecutionBudgetReturns budgets(memory);
     auto nativeListener = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+    auto exit = kj::newPromiseAndFulfiller<void>();
+    unsigned stopped = 0;
     class PendingPolicy final: public coworkerd::IngressExecutionPolicy {
     public:
-      kj::Promise<void> watchExit() override { return kj::NEVER_DONE; }
+      PendingPolicy(kj::Promise<void> exit, unsigned& stopped): exit(kj::mv(exit)), stopped(stopped) {}
+      kj::Promise<void> watchExit() override {
+        return exit.attach(kj::defer([this] { ++stopped; }));
+      }
+      kj::Promise<void> exit;
+      unsigned& stopped;
       kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure) override {
         return coworkerd::IngressFailureResolution{};
       }
@@ -1441,18 +1460,38 @@ void test(unsigned count) {
           "127.0.0.1:" + std::to_string(nativeListener->getPort()));
       auto epoch = std::make_shared<coworkerd::ExecutionIncarnationPublication>(); epoch->publish("fixture");
       grant.nodeIncarnation = epoch;
-      co_await opener.open({std::move(grant), kj::heap<PendingPolicy>()});
-      co_return std::nullopt;
+      try {
+        co_await opener.open({std::move(grant), kj::heap<PendingPolicy>(kj::mv(exit.promise), stopped)});
+      } catch (const kj::Exception& e) {
+        KJ_REQUIRE(e.getType() == kj::Exception::Type::DISCONNECTED &&
+            e.getDescription().contains("fixture process exited"));
+        co_return std::nullopt;
+      }
+      KJ_FAIL_REQUIRE("unresponsive process accepted a grant");
     };
     auto stopping = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, owner, factory,
         routing, std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"),
         count, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory);
     auto endpoint = network.parseAddress("127.0.0.1", stopping->port()).wait(io.waitScope);
+    {
+      auto socket = endpoint->connect().wait(io.waitScope);
+      auto client = kj::newHttpClient(*table, *socket);
+      auto waiting = client->request(kj::HttpMethod::GET, "/plain", headers).response;
+      auto peer = timer.timeoutAfter(3 * kj::SECONDS, nativeListener->accept()).wait(io.waitScope);
+      exit.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "fixture process exited"));
+      auto response = timer.timeoutAfter(3 * kj::SECONDS, kj::mv(waiting)).wait(io.waitScope);
+      KJ_REQUIRE(response.statusCode == 200 && stopped == 1);
+      KJ_REQUIRE(response.body->readAllText(64).wait(io.waitScope) == "ready");
+      auto report = starts.take();
+      KJ_REQUIRE(report.has_value() && report->terminal && budgets.take().has_value());
+    }
+    exit = kj::newPromiseAndFulfiller<void>();
     auto socket = endpoint->connect().wait(io.waitScope);
     auto client = kj::newHttpClient(*table, *socket);
     auto pending = client->request(kj::HttpMethod::GET, "/stop-opening", headers).response;
     auto peer = timer.timeoutAfter(3 * kj::SECONDS, nativeListener->accept()).wait(io.waitScope);
     stopping.reset();
+    KJ_REQUIRE(stopped == 2 && !exit.fulfiller->isWaiting());
     KJ_REQUIRE(kj::runCatchingExceptions([&] {
       timer.timeoutAfter(3 * kj::SECONDS, kj::mv(pending)).wait(io.waitScope);
     }) != kj::none);
