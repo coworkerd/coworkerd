@@ -1253,7 +1253,7 @@ public:
 
 private:
   const coworkerd::PlatformDefinitions platformDefinitions = coworkerd::loadPlatformDefinitions();
-  kj::String encodeDescriptor(
+  std::string encodeDescriptor(
       const VersionDefinition& version,
       const std::string& invocationId,
       const std::string& treeId,
@@ -1267,7 +1267,7 @@ private:
       const DurableTarget* durable = nullptr, const coworkerd::RootDispatch* root = nullptr,
       const std::string& dispatchReceipt = {}, const coworkerd::DurableLogPort* durableLog = nullptr,
       const coworkerd::WorkerLimits* trialLimits = nullptr, const WorkerSource* source = nullptr,
-      coworkerd::OrdinaryLoad* ordinaryLoad = nullptr) const;
+      coworkerd::ExecutionLoad* load = nullptr) const;
 
   void debitBinding(coworkerd::InvocationBudget& budget, bool database,
       const std::string& treeId, const std::string& invocationId,

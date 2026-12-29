@@ -9,6 +9,7 @@
 
 #include <kj/debug.h>
 
+#include <algorithm>
 #include <sstream>
 
 namespace coworkerd {
@@ -173,20 +174,18 @@ PlainPlanCache::Plan plainDispatch(const Catalog& catalog, const VersionDefiniti
 }
 
 template <typename Catalog>
-std::optional<RootDispatch> rootDispatch(const Catalog& catalog,
-    const VersionDefinition& version, uint32_t cpuLimitMs, uint32_t memoryLimitMib,
-    const std::string& namespaceId, const std::string& objectId, uint64_t dataEpoch,
-    uint64_t alarmAtUnixMs, uint32_t alarmFacetId) {
+DurablePlan rootPlan(const Catalog& catalog,
+    const VersionDefinition& version, uint32_t cpuLimitMs, uint32_t memoryLimitMib) {
   using json::quote;
   std::ostringstream namespaceRevision;
-  bool selected = false;
-  for (const auto& name : version.declaredClasses) {
+  std::vector<std::string> active;
+  auto namespaces = ordinaryNamespaceList(version.declaredClasses, [&](const std::string& name) {
     const auto* space = catalog.durableNamespace(version.workerId, name);
     const auto id = space && space->status == "active" ? space->id : "";
-    selected |= !id.empty() && id == namespaceId;
+    if (!id.empty()) active.push_back(id);
     namespaceRevision << quote(name) << ':' << quote(id) << ',';
-  }
-  if (!selected) return std::nullopt;
+    return id;
+  });
 
   std::ostringstream plan;
   plan << "{\"kind\":\"tenant\",\"durableObjects\":[";
@@ -207,15 +206,43 @@ std::optional<RootDispatch> rootDispatch(const Catalog& catalog,
       std::to_string(cpuLimitMs) + '\n' + std::to_string(memoryLimitMib) + '\n' +
       plainEnvironmentRevision(catalog, version));
   plan << ",\"versionFingerprint\":" << quote(fingerprint) << '}';
+  return {plan.str(), std::move(fingerprint), std::move(namespaces), std::move(active)};
+}
+
+std::optional<std::string> rootSelection(const DurablePlan& plan,
+    const std::string& namespaceId, const std::string& objectId, uint64_t dataEpoch,
+    uint64_t alarmAtUnixMs, uint32_t alarmFacetId) {
+  using json::quote;
+  if (std::find(plan.namespaces.begin(), plan.namespaces.end(), namespaceId) == plan.namespaces.end())
+    return std::nullopt;
   std::ostringstream selection;
   selection << "{\"namespaceId\":" << quote(namespaceId) << ",\"objectId\":" << quote(objectId)
       << ",\"dataEpoch\":" << quote(std::to_string(dataEpoch)) << ",\"dispatchChecked\":true";
   if (alarmAtUnixMs) selection << ",\"alarmFacetId\":" << alarmFacetId;
   selection << '}';
-  return {RootDispatch{plan.str(), selection.str(), std::move(fingerprint)}};
+  return selection.str();
+}
+
+template <typename Catalog>
+std::optional<RootDispatch> rootDispatch(const Catalog& catalog,
+    const VersionDefinition& version, uint32_t cpuLimitMs, uint32_t memoryLimitMib,
+    const std::string& namespaceId, const std::string& objectId, uint64_t dataEpoch,
+    uint64_t alarmAtUnixMs, uint32_t alarmFacetId) {
+  auto plan = rootPlan(catalog, version, cpuLimitMs, memoryLimitMib);
+  auto selection = rootSelection(plan, namespaceId, objectId, dataEpoch, alarmAtUnixMs, alarmFacetId);
+  if (!selection) return std::nullopt;
+  return RootDispatch{std::move(plan.plan), std::move(*selection), std::move(plan.fingerprint)};
 }
 
 }  // namespace
+
+std::optional<RootDispatch> selectRoot(std::shared_ptr<const DurablePlan> plan,
+    const std::string& namespaceId, const std::string& objectId, uint64_t dataEpoch,
+    uint64_t alarmAtUnixMs, uint32_t alarmFacetId) {
+  auto selection = rootSelection(*plan, namespaceId, objectId, dataEpoch, alarmAtUnixMs, alarmFacetId);
+  if (!selection) return std::nullopt;
+  return RootDispatch{{}, std::move(*selection), plan->fingerprint, std::move(plan)};
+}
 
 void PlainPlanCache::sync(const DeploymentState& view) {
   const auto current = std::tuple{view.generation(), view.revision(), view.namespaceEpoch()};
@@ -240,13 +267,14 @@ template <typename Catalog, typename Lookup>
 PlainPlanCache::Prepared PlainPlanCache::acquire(const Catalog& view, const VersionDefinition& version,
     uint32_t cpuLimitMs, uint32_t memoryLimitMib, const std::shared_ptr<const catalog::RuntimeRevision>& tenant,
     Lookup&& lookup) {
-  const auto key = std::tie(version.workerId, version.versionId, version.definitionHash, cpuLimitMs, memoryLimitMib);
+  constexpr auto kind = Kind::PLAIN;
+  const auto key = std::tie(version.workerId, version.versionId, version.definitionHash, cpuLimitMs, memoryLimitMib, kind);
   auto found = plans.find(key);
   // Two call trees on the same publication can pin different versions of
   // a service. Check every declared edge, including missing pins in trials.
   // An asset edge always points to the admitted definition itself.
   auto matches = [&](const Entry& entry) {
-    if (entry.tenant.has_value() != bool(tenant) || (tenant && entry.tenant->lock() != tenant)) return false;
+    if (!entry.matches(tenant)) return false;
     for (const auto& binding: version.bindings) {
       if (binding.assets) continue;
       const auto* requested = lookup(binding.workerId);
@@ -266,19 +294,45 @@ PlainPlanCache::Prepared PlainPlanCache::acquire(const Catalog& view, const Vers
       plainDispatch(view, version, services, cpuLimitMs, memoryLimitMib));
   // Retain just one selection per version and limit pair. No closure, secret
   // value or request is held. Eviction cannot change an already borrowed plan.
-  size_t amount = sizeof(Plans::value_type) + sizeof(Plan) + dispatch->plan.capacity() +
+  size_t amount = sizeof(Plan) + dispatch->plan.capacity() +
       dispatch->nativeNamespaces.capacity() + dispatch->route.capacity() +
-      dispatch->selection.capacity() + dispatch->fingerprint.capacity() + version.workerId.size() +
-      version.versionId.size() + version.definitionHash.size();
+      dispatch->selection.capacity() + dispatch->fingerprint.capacity();
   for (const auto& [name, pin]: services) {
     amount += sizeof(VersionPins::value_type) + name.capacity() + pin.workerId.capacity() +
         pin.versionId.capacity() + pin.definitionHash.capacity() + pin.contentHash.capacity();
   }
-  if (amount > MAX_BYTES) return dispatch;
-  Entry entry{dispatch, {}, std::move(services), amount};
+  Entry entry{dispatch, {}, {}, std::move(services), amount};
   if (tenant) entry.tenant.emplace(tenant);
+  remember(found, key, std::move(entry));
+  return dispatch;
+}
+
+template <typename Catalog>
+std::shared_ptr<const DurablePlan> PlainPlanCache::acquireRoot(const Catalog& view,
+    const VersionDefinition& version, uint32_t cpuLimitMs, uint32_t memoryLimitMib,
+    const std::shared_ptr<const catalog::RuntimeRevision>& tenant) {
+  constexpr auto kind = Kind::DURABLE;
+  const auto key = std::tie(version.workerId, version.versionId, version.definitionHash, cpuLimitMs, memoryLimitMib, kind);
+  auto found = plans.find(key);
+  if (found != plans.end() && found->second.matches(tenant)) return found->second.durable;
+  auto plan = std::make_shared<const DurablePlan>(rootPlan(view, version, cpuLimitMs, memoryLimitMib));
+  size_t amount = sizeof(DurablePlan) + plan->plan.capacity() + plan->fingerprint.capacity() +
+      plan->nativeNamespaces.capacity() + plan->namespaces.capacity() * sizeof(std::string);
+  for (const auto& id: plan->namespaces) amount += id.capacity();
+  Entry entry{{}, plan, {}, {}, amount};
+  if (tenant) entry.tenant.emplace(tenant);
+  remember(found, key, std::move(entry));
+  return plan;
+}
+
+// A single eviction order and byte bound cover both kinds of plan.
+void PlainPlanCache::remember(Plans::iterator found, Key key, Entry entry) {
+  entry.bytes += sizeof(Plans::value_type) + std::get<0>(key).capacity() +
+      std::get<1>(key).capacity() + std::get<2>(key).capacity();
+  const auto amount = entry.bytes;
+  if (amount > MAX_BYTES) return;
   if (found == plans.end()) {
-    auto it = plans.emplace(key, std::move(entry)).first;
+    auto it = plans.emplace(std::move(key), std::move(entry)).first;
     try {
       insertionOrder.push_back(it);
     } catch (...) {
@@ -296,7 +350,18 @@ PlainPlanCache::Prepared PlainPlanCache::acquire(const Catalog& view, const Vers
     bytes -= victim->second.bytes;
     plans.erase(victim);
   }
-  return dispatch;
+}
+
+std::shared_ptr<const DurablePlan> PlainPlanCache::prepareRoot(const DeploymentState& view,
+    const VersionDefinition& version, uint32_t cpuLimitMs, uint32_t memoryLimitMib) {
+  sync(view);
+  return acquireRoot(view, version, cpuLimitMs, memoryLimitMib, {});
+}
+
+std::shared_ptr<const DurablePlan> PlainPlanCache::prepareRoot(const catalog::RuntimeClosure& closure,
+    const VersionDefinition& version, uint32_t cpuLimitMs, uint32_t memoryLimitMib) {
+  return acquireRoot(TenantPlan(closure.revision->view()->manifest, version), version,
+      cpuLimitMs, memoryLimitMib, closure.revision);
 }
 
 PlainPlanCache::Prepared PlainPlanCache::prepare(const DeploymentState& view, const VersionDefinition& version,
@@ -349,7 +414,7 @@ std::string RootDispatch::descriptor(std::string encoded) const {
   KJ_REQUIRE(!encoded.empty() && encoded.back() == '}', "an invocation descriptor is a JSON object");
   encoded.pop_back();
   encoded += ",\"rootPlan\":";
-  encoded += plan;
+  encoded += encodedPlan();
   encoded += ",\"rootSelection\":";
   encoded += selection;
   encoded += '}';

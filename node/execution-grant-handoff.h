@@ -43,8 +43,9 @@ public:
     }
     // Charge even a shared definition while queued. A grant can be its
     // last owner after an eviction, including across a version switch.
-    const auto& load = grant.ordinaryLoad;
-    if (load.definition) {
+    if (auto* durable = std::get_if<DurableOpen>(&grant.load)) {
+      bytes += durable->key.capacity() + 1;
+    } else if (const auto& load = std::get<OrdinaryLoad>(grant.load); load.definition) {
       bytes += load.definition->capacity() + load.secrets.capacity() + load.route.capacity() + 3;
     }
     return std::make_unique<NativeExecutionByteCredit>(

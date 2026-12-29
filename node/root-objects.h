@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <vector>
 
 namespace coworkerd {
 
@@ -44,11 +45,24 @@ std::string rootNamespaceUniqueKey(const std::string& namespaceId);
 // Empty local data is initialized once; existing unmarked data is never changed.
 void checkRootStorageFormat(const std::filesystem::path& stack, bool initialize);
 
+// The admitted definition fixes the bindings and the set of live namespaces.
+// The selected object, storage epoch and alarm belong to one event only.
+struct DurablePlan {
+  std::string plan, fingerprint, nativeNamespaces;
+  std::vector<std::string> namespaces;
+};
+
 struct RootDispatch {
   std::string plan, selection;
   std::string fingerprint;
+  std::shared_ptr<const DurablePlan> durablePlan = {};
+  const std::string& encodedPlan() const { return durablePlan ? durablePlan->plan : plan; }
   std::string descriptor(std::string encoded) const;
 };
+
+std::optional<RootDispatch> selectRoot(std::shared_ptr<const DurablePlan> plan,
+    const std::string& namespaceId, const std::string& objectId, uint64_t dataEpoch,
+    uint64_t alarmAtUnixMs, uint32_t alarmFacetId);
 
 // CONTROL only. A plan is reusable through load checks and dispatch. File
 // publications are fenced by their generation, revision and apply epoch.
@@ -64,6 +78,10 @@ public:
       const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib);
   Prepared prepare(const catalog::RuntimeClosure& closure, const VersionDefinition& version,
       uint32_t cpuLimitMs, uint32_t memoryLimitMib);
+  std::shared_ptr<const DurablePlan> prepareRoot(const DeploymentState& catalog, const VersionDefinition& version,
+      uint32_t cpuLimitMs, uint32_t memoryLimitMib);
+  std::shared_ptr<const DurablePlan> prepareRoot(const catalog::RuntimeClosure& closure,
+      const VersionDefinition& version, uint32_t cpuLimitMs, uint32_t memoryLimitMib);
   std::string loadRevision(const DeploymentState& catalog, const VersionDefinition& version);
 
   PlainPlanCache() = default;
@@ -72,12 +90,17 @@ public:
 private:
   static constexpr size_t MAX_BYTES = 4u << 20;
   static constexpr size_t MAX_ENTRIES = 16384;
-  using Key = std::tuple<std::string, std::string, std::string, uint32_t, uint32_t>;
+  enum class Kind { PLAIN, DURABLE };
+  using Key = std::tuple<std::string, std::string, std::string, uint32_t, uint32_t, Kind>;
   struct Entry {
     Prepared dispatch;
+    std::shared_ptr<const DurablePlan> durable;
     std::optional<std::weak_ptr<const catalog::RuntimeRevision>> tenant;
     VersionPins services;
     size_t bytes;
+    bool matches(const std::shared_ptr<const catalog::RuntimeRevision>& revision) const {
+      return tenant.has_value() == bool(revision) && (!revision || tenant->lock() == revision);
+    }
   };
   using Plans = std::map<Key, Entry, std::less<>>;
   Plans plans;
@@ -86,6 +109,10 @@ private:
   std::optional<std::tuple<uint64_t, uint64_t, uint64_t>> publication;
   std::map<std::string, std::string> fileRevisions;
   void sync(const DeploymentState& catalog);
+  void remember(Plans::iterator found, Key key, Entry entry);
+  template <typename Catalog>
+  std::shared_ptr<const DurablePlan> acquireRoot(const Catalog& view, const VersionDefinition& version,
+      uint32_t cpuLimitMs, uint32_t memoryLimitMib, const std::shared_ptr<const catalog::RuntimeRevision>& tenant);
   template <typename Catalog, typename Lookup>
   Prepared acquire(const Catalog& view, const VersionDefinition& version, uint32_t cpuLimitMs,
       uint32_t memoryLimitMib, const std::shared_ptr<const catalog::RuntimeRevision>& tenant, Lookup&& lookup);

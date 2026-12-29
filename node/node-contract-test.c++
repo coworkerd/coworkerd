@@ -37,6 +37,7 @@
 #include "node-cpu.h"
 #include "placement-contract-test.h"
 #include "json.h"
+#include "invocation-json.h"
 #include "process-culprit.h"
 
 #include <algorithm>
@@ -1375,7 +1376,7 @@ void executionGrantHandoff() {
     auto sender = receiver->sender();
     KJ_REQUIRE(!receiver->take(), "pending take must not consume a future delivery");
     auto initial = grant();
-    initial.ordinaryLoad.definition = std::make_shared<const std::string>(32768, 'x');
+    std::get<OrdinaryLoad>(initial.load).definition = std::make_shared<const std::string>(32768, 'x');
     auto before = memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)];
     KJ_REQUIRE(sender.publish(std::move(initial)) == Handoff::Published::ACCEPTED);
     KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] >= before + 32768);
@@ -4435,6 +4436,58 @@ void compactInvocationJson() {
   const auto expected = capnp::JsonCodec().encodeRaw(value);
   const auto actual = json::encodeCompact(value);
   KJ_REQUIRE(actual == std::string_view(expected.begin(), expected.size()));
+  // Exercise the public descriptor, including optional/default/null fields,
+  // numeric spelling, embedded NULs and non-ASCII text, against the old codec.
+  for (uint mask = 0; mask < 64; ++mask) {
+    capnp::MallocMessageBuilder storage;
+    auto call = storage.initRoot<v1::rpc::InvocationDescriptor>();
+    call.setOrderSequence(UINT64_MAX - mask);
+    call.setProcessGeneration((uint64_t(1) << 53) + mask);
+    call.setDepth(UINT16_MAX);
+    call.setCpuLimitMs(UINT32_MAX);
+    if (mask & 1) {
+      call.setVersionId("");
+      call.setWorkerId(label);
+      auto lease = call.initLease();
+      lease.setExpiresAtMonotonicMs(98765432.123456789 + mask);
+      lease.setRemainingSubrequests(mask);
+    }
+    if (mask & 2) {
+      auto target = call.initDurableObject();
+      target.setActorName(kj::StringPtr(text.c_str(), text.size()));
+      target.setNamespaceId(label);
+      target.setObjectId("x");
+      target.setDatabase("");
+    }
+    if (mask & 4) {
+      auto policy = call.initOutboundPolicy();
+      policy.setParamsJson("{\"ok\":true}");
+      policy.initSource().setVersion(label);
+    }
+    if (mask & 8) {
+      auto flags = call.initCompatibilityFlags(2);
+      flags.set(0, label);
+      flags.set(1, "nodejs_compat");
+      call.initVariables(1)[0].setValue(kj::StringPtr(text.c_str(), text.size()));
+      call.initSecrets(1)[0].setName("x");
+    }
+    if (mask & 16) {
+      call.setTrial(true);
+      call.setLoadCheck(true);
+      call.initDurableObjectClasses(0);
+      call.setSourceInvocationId("probe");
+    }
+    if (mask & 32) {
+      call.setColdLoaded(true);
+      call.setRequiresChildSequence(true);
+      call.setFormat("v2");
+      call.setEntrypoint("entry");
+    }
+    capnp::MallocMessageBuilder intermediate(128);
+    auto old = intermediate.initRoot<capnp::JsonValue>();
+    capnp::JsonCodec().encode(call.asReader(), old);
+    KJ_REQUIRE(encodeInvocation(call.asReader()) == json::encodeCompact(old.asReader()), mask);
+  }
 }
 
 void runtimeRootFormat() {

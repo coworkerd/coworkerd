@@ -4387,7 +4387,7 @@ OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionG
     auto result = call->process->runtime->open(std::move(grant.descriptor), std::move(nativeProps),
         kj::mv(budgetLifetime), [owner] { owner->submitted(); },
         [owner](PreExecutionRefusal reason, kj::StringPtr message) { owner->refused(reason, message); },
-        false, std::move(requestLease), std::move(operation), {}, {}, std::move(grant.ordinaryLoad));
+        false, std::move(requestLease), std::move(operation), {}, {}, std::move(grant.load));
     result.httpEvents = {[owner] { owner->httpResponseStarted(); },
         [owner] { owner->httpRequestFinished(); },
         [owner](uint status, kj::StringPtr code) { owner->httpOutcome(status, code); }};
@@ -4408,7 +4408,7 @@ OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionG
   KJ_REQUIRE(!grant.budgetReturn, "durable grant cannot carry an ordinary budget return");
   return openOwned(std::move(call), std::move(grant.descriptor),
       std::move(nativeProps), kj::mv(budgetLifetime), grant.threadedSql,
-      std::move(requestLease), std::move(pendingDurableAdmission));
+      std::move(requestLease), std::move(pendingDurableAdmission), std::move(grant.load));
 }
 OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr descriptor, const std::string& hash,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
@@ -4439,7 +4439,8 @@ void ProcessPool::beginExecutionTracking(const std::shared_ptr<ProcessCall>& cal
 OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string descriptor,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
     kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
-    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
+    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission,
+    ExecutionLoad load) {
   KJ_REQUIRE(call->executionTracked && !call->finished && !call->nativeOpened,
       "native open must consume a live tracked operation exactly once");
   call->nativeOpened = true;
@@ -4452,7 +4453,7 @@ OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string 
   auto result = call->process->runtime->open(std::move(descriptor), std::move(nativeProps), kj::mv(budgetLifetime),
       [call] { call->noteNativeSubmitted(); },
       [call](PreExecutionRefusal reason, kj::StringPtr message) { call->noteNativeRefused(reason, message); },
-      threadedSql, std::move(requestLease), std::move(operation), std::move(pendingDurableAdmission));
+      threadedSql, std::move(requestLease), std::move(operation), std::move(pendingDurableAdmission), {}, std::move(load));
   result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_([call](kj::Exception&& error) -> kj::Promise<void> {
     return call->rejectAfterCrash(kj::mv(error));
   }).attach(std::shared_ptr<ProcessCall>(call));

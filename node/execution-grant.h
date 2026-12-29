@@ -9,8 +9,22 @@
 #include <cstdint>
 #include <string>
 #include <utility>
+#include <variant>
 
 namespace coworkerd {
+
+// One route decision, made while the checked object and storage identity
+// are still in scope. The registration payload is the last member of the
+// descriptor. Keep an offset into the owned bytes, never a borrowed view.
+struct DurableOpen {
+  std::string key;
+  size_t routeBegin;
+  double expiresAtMonotonicMs;
+  bool alarm;
+  bool socketEvent;
+};
+
+using ExecutionLoad = std::variant<OrdinaryLoad, DurableOpen>;
 
 class ProcessCall;
 template <typename Call> class ControlNativeExecution;
@@ -26,7 +40,7 @@ struct ExecutionGrant {
   uint64_t processGeneration;
   std::string definitionHash;
   std::string descriptor;
-  OrdinaryLoad ordinaryLoad;
+  ExecutionLoad load;
   bool threadedSql;
   bool ordinaryCpuHeadroom = false;
   // Binding transports own a local lease, but may not end their parent's

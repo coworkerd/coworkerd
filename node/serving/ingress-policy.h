@@ -169,6 +169,10 @@ class AcceptingSocketRegistration: public WebSocketRegistry::Relay, public cowor
 public:
   using Reports = coworkerd::WebSocketPolicyReports;
   using Owner = rpc::IngressExecutionControl::AcceptingWebSocket::Client;
+  using LocalClose = std::function<void(std::string)>;
+  // A local registration owns its one close notification. Only a remote
+  // or transferable registration needs a capability to the accepting loop.
+  using Target = kj::OneOf<LocalClose, Owner>;
   virtual ~AcceptingSocketRegistration() noexcept(false) = default;
 
   void consume(coworkerd::WebSocketPolicyReports::Progress progress) override {
@@ -193,14 +197,11 @@ public:
   }
   void goAway(const std::string& cause) override {
     if (!registered || closeCommand != kj::none) return;
-    if (localClose) {
-      if (!localClosing) {
-        localClosing = true;
-        localClose(cause);
-      }
+    KJ_IF_SOME(local, closeTarget.tryGet<LocalClose>()) {
+      if (auto close = std::exchange(local, {})) close(cause);
       return;
     }
-    auto request = owner.goAwayRequest();
+    auto request = remoteOwner().goAwayRequest();
     request.setCause(cause.c_str());
     closeCommand = request.send().ignoreResult().eagerlyEvaluate([](kj::Exception&&) {});
   }
@@ -216,7 +217,7 @@ protected:
         leaseGeneration(slot ? slot->leaseGeneration : InvocationLeaseGeneration{}) {}
 
   void activate(AdmissionSlot* slot, PreparedIngressLifetime* life, double preparedAt,
-      WebSocketRelay::Identity& identity, kj::StringPtr protocol, Owner nextOwner) {
+      WebSocketRelay::Identity& identity, kj::StringPtr protocol, Target nextOwner) {
     KJ_REQUIRE(!registered && (life ? life->socket != nullptr : slot != nullptr) && !server.draining() &&
         !requestLeaseEnded(life ? life->lease : slot->requestLease),
         "accepting WebSocket preparation is no longer live");
@@ -243,7 +244,7 @@ protected:
       identity.forwarded = true;
       identity.peerNodeId = ingress.executingNodeId;
     }
-    owner = kj::mv(nextOwner);
+    closeTarget = kj::mv(nextOwner);
     startedAt = monotonicTimeMs();
     identity.protocol = protocol.cStr();
     identity.handshakeMs = startedAt - (life ? life->socket->receivedAtMonotonicMs : preparedAt);
@@ -323,9 +324,8 @@ protected:
   std::string invocation;
   InvocationLeaseGeneration leaseGeneration;
   double startedAt = 0;
-  Owner owner = nullptr;
-  std::function<void(std::string)> localClose;
-  bool localClosing = false;
+  Owner& remoteOwner() { return closeTarget.get<Owner>(); }
+  Target closeTarget;
   kj::Maybe<kj::Promise<void>> closeCommand;
   bool registered = false;
 
@@ -354,8 +354,7 @@ public:
   ~OrdinarySocketRegistration() override { finish(releasedAtNanos); }
 
   coworkerd::OpenedAcceptingWebSocket open(AdmissionSlot& slot, PreparedIngressLifetime& life,
-      kj::StringPtr protocol, Owner nextOwner, std::function<void(std::string)> close = {}) {
-    localClose = std::move(close);
+      kj::StringPtr protocol, Target nextOwner) {
     WebSocketRelay::Identity identity;
     KJ_DEFER(worker = std::move(identity.workerId); version = std::move(identity.versionId);
         tree = std::move(identity.treeId));
@@ -463,7 +462,7 @@ private:
   }
   kj::Promise<bool> waitForChange(kj::Promise<void> local,
       std::optional<coworkerd::WebSocketHandoffWatermark> position, double expires, bool deferred) {
-    auto change = owner.awaitChangeRequest();
+    auto change = remoteOwner().awaitChangeRequest();
     if (position) {
       change.setHasPosition(true);
       change.setToWorker(position->toWorker);
@@ -532,11 +531,11 @@ private:
       // If one RPC fails, an already prepared leg resumes on its own
       // two-second offer timer even if cancellation misses the reply.
       registry.recordHandoffPrepare();
-      auto paused = co_await kj::joinPromisesFailFast(kj::arr(pauseLeg(owner, token), pauseLeg(binding, token)));
+      auto paused = co_await kj::joinPromisesFailFast(kj::arr(pauseLeg(remoteOwner(), token), pauseLeg(binding, token)));
       const bool matched = coworkerd::matchingWebSocketHandoff(paused[0], paused[1]);
       if (released && matched && current()) {
         const auto position = *paused[0];
-        auto client = co_await commitLeg(owner, token, position);
+        auto client = co_await commitLeg(remoteOwner(), token, position);
         if (client.getCommitted()) {
           auto output = kj::heap<coworkerd::ManagedSocketOutput>(std::move(outputSlot), client.getOwner());
           // Once the client has committed it cannot fall back to the old
@@ -567,7 +566,7 @@ private:
           co_return;
         }
       }
-      co_await kj::joinPromisesFailFast(kj::arr(resumeLeg(owner, token), resumeLeg(binding, token)));
+      co_await kj::joinPromisesFailFast(kj::arr(resumeLeg(remoteOwner(), token), resumeLeg(binding, token)));
       if (!current()) co_return;
       if (matched) {
         if (released) {
@@ -582,7 +581,7 @@ private:
       }
       // Subscribe with the positions observed before resuming. A write
       // completed in between satisfies the wait immediately.
-      auto change = changedLeg(owner, paused[0]).exclusiveJoin(changedLeg(binding, paused[1]));
+      auto change = changedLeg(remoteOwner(), paused[0]).exclusiveJoin(changedLeg(binding, paused[1]));
       if (!deferred) {
         auto deadline = beforeDeadline(kj::NEVER_DONE, attempt->expiresAt, false).then([] { return true; });
         change = change.exclusiveJoin(kj::mv(deadline));
@@ -615,7 +614,7 @@ private:
         deferred = true;
       }
       registry.recordHandoffPrepare();
-      auto prepare = owner.prepareHandoffRequest();
+      auto prepare = remoteOwner().prepareHandoffRequest();
       prepare.setOffer(token);
       auto paused = co_await prepare.send();
       if (!paused.getReady()) {
@@ -630,7 +629,7 @@ private:
       if (triedCommit) {
         auto resume = attempt->binding->pausePeerBinding();
         KJ_DEFER(if (resume->isWaiting()) resume->fulfill());
-        auto commit = owner.commitHandoffRequest();
+        auto commit = remoteOwner().commitHandoffRequest();
         commit.setOffer(token);
         commit.setToWorker(position.toWorker);
         commit.setToClient(position.toClient);
@@ -683,7 +682,7 @@ private:
       const bool releaseHome = !released && matches();
       auto changed = attempt->binding && !triedCommit
           ? attempt->binding->onHandoffProgress() : kj::Promise<void>(kj::NEVER_DONE);
-      auto cancel = owner.cancelHandoffRequest();
+      auto cancel = remoteOwner().cancelHandoffRequest();
       cancel.setOffer(token);
       co_await cancel.send();
       if (!current() || !attempt->binding || !attempt->binding->handoffLegsOpen()) co_return;
@@ -728,7 +727,7 @@ private:
         continue;
       }
       registry.recordHandoffPrepare();
-      auto prepare = owner.prepareHandoffRequest();
+      auto prepare = remoteOwner().prepareHandoffRequest();
       prepare.setOffer(token);
       auto paused = co_await prepare.send();
       // The managed relay can disappear while prepare is in flight.
@@ -736,7 +735,7 @@ private:
       if (!mayTransfer() || !current || current->tenant != tenant ||
           !kj::downcast<WebSocketRelay>(*current).canAcceptLocalHandoff(true)) {
         if (paused.getReady()) {
-          auto cancel = owner.cancelHandoffRequest();
+          auto cancel = remoteOwner().cancelHandoffRequest();
           cancel.setOffer(token);
           co_await cancel.send();
         }
@@ -751,7 +750,7 @@ private:
       kj::Maybe<kj::Promise<void>> changed;
       if (auto input = target.pauseForIngress(position)) {
         KJ_DEFER(input->switching.reset());
-        auto commit = owner.commitHandoffRequest();
+        auto commit = remoteOwner().commitHandoffRequest();
         commit.setOffer(token);
         commit.setToWorker(paused.getToWorker());
         commit.setToClient(paused.getToClient());
@@ -779,7 +778,7 @@ private:
       } else {
         changed = target.onHandoffProgress();
       }
-      auto cancel = owner.cancelHandoffRequest();
+      auto cancel = remoteOwner().cancelHandoffRequest();
       cancel.setOffer(token);
       co_await cancel.send();
       KJ_IF_SOME(progress, changed) {
@@ -875,7 +874,7 @@ public:
     KJ_REQUIRE(socketReports != nullptr && !socket);
     server.drainExecutionReports();
     if (!life || !slot || !OrdinarySocketRegistration::eligible(*slot, *life, {})) return {};
-    return openOrdinary(protocol, nullptr, std::move(close));
+    return openOrdinary(protocol, std::move(close));
   }
   std::unique_ptr<coworkerd::PublicSocketRegistration> takeOrdinary() override {
     if (slot || life) return {};
@@ -887,7 +886,7 @@ public:
         "ingress has no reserved WebSocket preparation");
     server.drainExecutionReports();
     if (life && slot && OrdinarySocketRegistration::eligible(*slot, *life, handoffNonce)) {
-      return openOrdinary(protocol, kj::mv(owner), {});
+      return openOrdinary(protocol, kj::mv(owner));
     }
     auto registration = std::make_unique<TransferableSocketRegistration>(server, slot, life, socketReports, preparedAt);
     auto opened = registration->open(protocol, kj::mv(owner), handoffNonce, std::move(peerOutput));
@@ -962,9 +961,9 @@ public:
   }
 private:
   coworkerd::OpenedAcceptingWebSocket openOrdinary(kj::StringPtr protocol,
-      rpc::IngressExecutionControl::AcceptingWebSocket::Client owner, std::function<void(std::string)> close) {
+      AcceptingSocketRegistration::Target owner) {
     auto registration = std::make_unique<OrdinarySocketRegistration>(server, *slot, *life, socketReports);
-    auto opened = registration->open(*slot, *life, protocol, kj::mv(owner), std::move(close));
+    auto opened = registration->open(*slot, *life, protocol, kj::mv(owner));
     socket = std::move(registration);
     // Only the socket registration survives the transfer.
     slot.reset();

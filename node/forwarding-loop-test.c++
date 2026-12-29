@@ -3,6 +3,7 @@
 #include "catalog/gateway-ingress.h"
 #include "log-cleaning.h"
 #include "ingress-execution-http.h"
+#include "native-web-socket.h"
 
 #include <capnp/compat/http-over-capnp.h>
 #include <capnp/compat/json.h>
@@ -1130,6 +1131,17 @@ struct LocalReceipt {
   uint64_t wall = 0;
   std::shared_ptr<coworkerd::IngressAttemptMailbox> revoke;
 
+  using SocketOwner = coworkerd::v1::rpc::IngressExecutionControl::AcceptingWebSocket::Client;
+  struct Upgrade {
+    bool useRpc;
+    std::function<void(std::string)> close;
+    kj::Maybe<SocketOwner> owner;
+    std::shared_ptr<coworkerd::WebSocketPolicyReports> reports;
+    bool closed = false;
+  };
+  std::optional<Upgrade> upgrade;
+  std::shared_ptr<coworkerd::native::BulkTransport> bulk;
+
   struct Policy final: coworkerd::IngressExecutionPolicy {
     explicit Policy(LocalReceipt& state): state(state) {}
     ~Policy() noexcept(false) override { ++state.retired; }
@@ -1146,6 +1158,21 @@ struct LocalReceipt {
       KJ_REQUIRE(state.completions == 1 && wall == state.wall && value.responseStatus == 204);
       ++state.failures;
     }
+    std::optional<coworkerd::OpenedAcceptingWebSocket> tryOpenOrdinary(
+        kj::StringPtr, std::function<void(std::string)> close) override {
+      KJ_REQUIRE(state.upgrade.has_value() && !state.upgrade->close);
+      if (state.upgrade->useRpc) return {};
+      state.upgrade->close = std::move(close);
+      return coworkerd::OpenedAcceptingWebSocket{"stop-fixture"};
+    }
+    coworkerd::OpenedAcceptingWebSocket openWebSocket(kj::StringPtr, SocketOwner owner, std::string_view) override {
+      KJ_REQUIRE(state.upgrade.has_value() && state.upgrade->useRpc && !state.upgrade->close);
+      state.upgrade->owner = kj::mv(owner);
+      return {"stop-fixture"};
+    }
+    void webSocketProgress(coworkerd::WebSocketPolicyReports::Progress progress) override {
+      if (progress.closed) state.upgrade->closed = true;
+    }
     LocalReceipt& state;
   };
   struct Http final: kj::HttpService {
@@ -1153,6 +1180,17 @@ struct LocalReceipt {
     kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
         kj::AsyncInputStream&, Response& response) override {
       ++state.calls;
+      if (state.upgrade) {
+        auto socket = response.acceptWebSocket(kj::HttpHeaders(state.table));
+        auto message = co_await socket->receive();
+        KJ_REQUIRE(message.is<kj::String>());
+        co_await socket->send(message.get<kj::String>().asPtr());
+        auto stop = co_await socket->receive();
+        KJ_REQUIRE(stop.is<kj::WebSocket::Close>());
+        auto& close = stop.get<kj::WebSocket::Close>();
+        co_await socket->close(close.code, close.reason);
+        co_return;
+      }
       response.send(204, "No Content", kj::HttpHeaders(state.table), uint64_t(0));
       co_await state.backend.promise;
       KJ_FAIL_REQUIRE("fixture late backend failure");
@@ -1169,7 +1207,11 @@ struct LocalReceipt {
       }
       auto result = context.getResults().initResult();
       result.setAttempt(context.getParams().getAttempt());
-      result.initPrepared().setHttp(state.factory.kjToCapnp(kj::heap<Http>(state)));
+      auto http = state.factory.kjToCapnp(kj::heap<Http>(state));
+      // A typed Upgrade uses the native message protocol on both socket legs.
+      if (state.upgrade) http = kj::heap<coworkerd::native::HttpBridge>(
+          kj::mv(http), state.bulk, coworkerd::native::HttpSide::EXECUTOR);
+      result.initPrepared().setHttp(kj::mv(http));
       return kj::READY_NOW;
     }
     kj::Promise<void> observeDrain(ObserveDrainContext) override { return kj::NEVER_DONE; }
@@ -1198,6 +1240,8 @@ struct LocalReceipt {
     endpoint.setSessionIncarnation(3);
     co_await stream->write(kj::StringPtr("A").asBytes());
     co_await capnp::writeMessage(*stream, reply);
+    if (upgrade) bulk = std::make_shared<coworkerd::native::BulkTransport>(stream->getFd(),
+        [](size_t bytes, bool) -> kj::Own<void> { return kj::heap<size_t>(bytes); });
     capnp::TwoPartyServer server(rpc::NativeExecutionSession::Client(kj::heap<Session>(*this)));
     co_await server.accept(*stream);
   }
@@ -1594,6 +1638,49 @@ void test(unsigned count) {
         KJ_REQUIRE(state.failures == 1 && state.calls == 1);
       }
       KJ_REQUIRE(state.retired == 1);
+      owner.prepareAttempts = {};
+      while (starts.take()) {}
+      while (budgets.take()) {}
+    }
+    // The accepting loop either keeps the local route or imports the
+    // compatibility capability. Both must still honor an owner-initiated drain.
+    for (bool useRpc: {false, true}) {
+      LocalReceipt state{factory, *table};
+      auto& upgrade = state.upgrade.emplace(LocalReceipt::Upgrade{useRpc});
+      auto listener = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+      auto serving = state.serve(*listener).eagerlyEvaluate(nullptr);
+      owner.prepareAttempts = [&](auto request, coworkerd::IngressAttemptOpener& opener)
+          -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
+        upgrade.reports = request->socketReports;
+        co_await opener.open({grantFor(listener->getPort()), kj::heap<LocalReceipt::Policy>(state)});
+        co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressOpened{});
+      };
+      auto socket = endpoint->connect().wait(io.waitScope);
+      TestEntropy entropy;
+      auto client = kj::newHttpClient(*table, *socket, {.entropySource = entropy});
+      const auto wait = [&](auto promise) { return timer.timeoutAfter(3 * kj::SECONDS, kj::mv(promise)).wait(io.waitScope); };
+      auto response = wait(client->openWebSocket("/upgrade", headers));
+      KJ_REQUIRE(response.statusCode == 101 && bool(upgrade.close) == !useRpc && (upgrade.owner != kj::none) == useRpc);
+      auto& ws = *response.webSocketOrBody.get<kj::Own<kj::WebSocket>>();
+      wait(ws.send(kj::StringPtr("echo").asArray()));
+      auto echo = wait(ws.receive());
+      KJ_REQUIRE(echo.is<kj::String>() && echo.get<kj::String>() == "echo");
+      if (useRpc) {
+        auto stop = KJ_ASSERT_NONNULL(upgrade.owner).goAwayRequest();
+        stop.setCause("drain");
+        wait(stop.send());
+      } else {
+        upgrade.close("drain");
+      }
+      auto terminal = wait(ws.receive());
+      KJ_REQUIRE(terminal.is<kj::WebSocket::Close>());
+      auto& close = terminal.get<kj::WebSocket::Close>();
+      KJ_REQUIRE(close.code == 1001 && close.reason == "the node is draining");
+      wait(ws.close(close.code, close.reason));
+      waitForSettlement(state.retired);
+      auto end = upgrade.reports->publishedEnd();
+      KJ_REQUIRE(state.calls == 1 && !state.completions && state.retired == 1 && upgrade.closed);
+      KJ_REQUIRE(end && end->code == 1001 && end->toWorker == 1 && end->toClient == 1);
       owner.prepareAttempts = {};
       while (starts.take()) {}
       while (budgets.take()) {}

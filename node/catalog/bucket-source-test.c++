@@ -4877,6 +4877,22 @@ void dispatchPlans() {
   };
   checkRoute(source, reused);
   auto next = std::make_shared<RuntimeClosure>(*bound);
+  auto durable = source.preparedRoot(cache, 7, 128);
+  auto event = selectRoot(durable, ns, object, 12, 44, 3);
+  const std::string other(64, 'f');
+  auto different = selectRoot(durable, sibling, other, 13, 0, 3);
+  check(WorkerSource(next, selected).preparedRoot(cache, 7, 128) == durable &&
+      durable->nativeNamespaces == reused->nativeNamespaces &&
+      event && event->durablePlan == durable && event->descriptor(base) == root->descriptor(base) &&
+      event->fingerprint == root->fingerprint && !durable->plan.contains(object) &&
+      !durable->plan.contains("first-sealed-value") && !durable->plan.contains("original") &&
+      different && different->durablePlan == durable &&
+      different->descriptor(base) == source.rootDispatch(7, 128, sibling, other, 13, 0, 3)->descriptor(base) &&
+      !different->selection.contains("alarmFacetId") && !selectRoot(durable, db, object, 12, 0, 0),
+      "Durable Object plan retained a previous event or selected an undeclared namespace");
+  check(source.preparedRoot(cache, 8, 128)->fingerprint != durable->fingerprint &&
+      source.preparedRoot(cache, 7, 256)->fingerprint != durable->fingerprint &&
+      source.preparedRoot(cache, 7, 128) == durable, "shared object plan across limits");
   check(reused->descriptor(base) == wire && source.loadRevision(cache) == plainPlanFingerprint(plain.plan) &&
       WorkerSource(next, selected).preparedDispatch(cache, 7, 128) == reused,
       "separate admissions did not share an identical plan");
@@ -4904,6 +4920,9 @@ void dispatchPlans() {
 
   w.secrets.at("CONFIG").value.ciphertext = "second-sealed-value";
   WorkerSource updated(bind(), selected);
+  check(updated.preparedRoot(cache, 7, 128)->fingerprint != durable->fingerprint &&
+      updated.preparedRoot(cache, 7, 128)->plan == updated.rootDispatch(7, 128, ns, object, 12, 0, 0)->plan,
+      "same-time secret change reused a Durable Object plan");
   check(source.loadRevision() != updated.loadRevision() && updated.loadRevision(cache) != reused->fingerprint &&
       updated.loadRevision(cache) == updated.loadRevision() &&
       plainPlanFingerprint(plain.plan) != plainPlanFingerprint(updated.plainDispatch(7, 128).plan) &&
@@ -4917,6 +4936,11 @@ void dispatchPlans() {
   check(changed->route != reused->route && !changed->nativeNamespaces.contains(ns),
       "a deleted namespace still routes to the previous copy");
   auto siblingRoot = removed.rootDispatch(7, 128, sibling, object, 12, 0, 0);
+  auto removedPlan = removed.preparedRoot(cache, 7, 128);
+  check(!selectRoot(removedPlan, ns, object, 12, 0, 0) &&
+      removedPlan->nativeNamespaces == changed->nativeNamespaces && siblingRoot &&
+      removedPlan->plan == siblingRoot->plan && event->descriptor(base) == root->descriptor(base),
+      "namespace deletion reused an object plan or changed an already admitted event");
   check(removed.preparedDispatch(cache, 7, 128)->descriptor(base) == remaining.descriptor(base) &&
       removed.loadRevision() != updated.loadRevision() && !remaining.plan.contains("\"OBJECT\"") &&
       !remaining.selection.contains("\"OBJECT\"") && remaining.selection.contains(sibling) &&
@@ -4938,6 +4962,7 @@ void dispatchPlans() {
     auto temporary = bind();
     retired = temporary->revision;
     WorkerSource(temporary, selected).preparedDispatch(cache, 7, 128);
+    WorkerSource(temporary, selected).preparedRoot(cache, 7, 128);
   }
   check(retired.expired(), "a cached dispatch retained a tenant revision");
   auto refuse = [](auto action) {
@@ -4990,6 +5015,19 @@ void dispatchPlans() {
   auto beforeApply = legacy();
   files.apply({{deploymentSecretKey(version.workerId, "CONFIG"), secretRecordJson("again", 21)}}, false, 2);
   check(legacy()->fingerprint != beforeApply->fingerprint, "same-counter update retained a file plan");
+  auto fileRoot = [&] { return cache.prepareRoot(files, version, 7, 128); };
+  const auto key = deploymentNamespacesKey(version.workerId);
+  files.apply({{key, namespacesStateJson({{"Owner", {ns, "active"}}})}}, false, 2);
+  auto activeRoot = fileRoot();
+  auto admitted = selectRoot(activeRoot, ns, object, 12, 44, 3);
+  check(fileRoot() == activeRoot && admitted &&
+      admitted->descriptor(base) == prepareRootDispatch(files, version, 7, 128, ns, object, 12, 44, 3)->descriptor(base),
+      "file catalog did not share the object plan");
+  files.apply({{deploymentSecretKey(version.workerId, "CONFIG"), secretRecordJson("latest", 22)}}, false, 2);
+  check(fileRoot()->fingerprint != activeRoot->fingerprint, "object plan ignored a file secret change");
+  files.apply({{key, namespacesStateJson({{"Owner", {ns, "deleting"}}})}}, false, 2);
+  check(!selectRoot(fileRoot(), ns, object, 12, 0, 0) && selectRoot(activeRoot, ns, object, 12, 0, 0),
+      "same-counter namespace change retained a file object plan or broke an admitted event");
   describe(version, &source, nullptr, "original", source.loaderPin().contentHash);
   describe(updated.version(), &updated, nullptr, "replacement", source.loaderPin().contentHash);
   auto bad = std::make_shared<RuntimeClosure>(*bound);

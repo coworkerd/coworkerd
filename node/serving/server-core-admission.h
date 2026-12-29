@@ -702,7 +702,7 @@ kj::Promise<ServerCore::LoadProbe> ServerCore::loadProbe(const VersionDefinition
     KJ_REQUIRE(workerLoads.has_value(), "missing Worker catalog");
     load.emplace(*workerLoads, probe.checkId, forInvocation, probe.processId, probe.generation, deadline, source);
   }
-  kj::String descriptor;
+  std::string descriptor;
   try {
     descriptor = encodeDescriptor(version, probe.checkId, probe.checkId, 0, 0, 0, deadline, std::make_shared<const VersionPins>(),
         *process, serverConfig.serverId, entrypoint, true, true, source ? std::string() : forInvocation,
@@ -714,7 +714,7 @@ kj::Promise<ServerCore::LoadProbe> ServerCore::loadProbe(const VersionDefinition
     co_return probe;
   }
   const auto started = monotonicTimeMs();
-  auto opened = runtime.open(process, descriptor, version.definitionHash);
+  auto opened = runtime.open(process, descriptor.c_str(), version.definitionHash);
   // Kept until the probe ends: dropping it would cancel the dispatch.
   auto ready = kj::mv(opened.ready);
   auto remaining = [deadline]() { return static_cast<int64_t>(std::max(0.0, deadline - monotonicTimeMs()) * 1000) * kj::MICROSECONDS; };
@@ -1106,7 +1106,7 @@ OpenEvent ServerCore::openTrial(const VersionDefinition& version, const std::sha
       false, {}, false, nullptr, nullptr, {}, nullptr, limits, source.get());
   process->workerId = version.workerId; process->versionId = version.versionId;
   process->invocationId = invocationId; process->treeId = invocationId;
-  return runtime.open(process, descriptor, version.definitionHash);
+  return runtime.open(process, descriptor.c_str(), version.definitionHash);
 }
 
 void ServerCore::recordTrial(const std::string& category, bool dispatched, bool coldLoad, std::string record) {

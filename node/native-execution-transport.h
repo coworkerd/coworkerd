@@ -92,14 +92,14 @@ public:
       kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
       bool threadedSql, std::shared_ptr<RequestLease> lease,
       std::shared_ptr<NativeExecutionState> operation,
-      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {}, OrdinaryLoad load = {});
+      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {}, ExecutionLoad load = {});
   kj::Own<kj::NetworkAddress> address;
   OpenEvent open(std::string descriptor, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
       kj::Maybe<capnp::Capability::Client> budgetLifetime, std::function<void()> onDispatched,
       std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused, bool threadedSql,
       std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation,
       std::shared_ptr<void> pendingDurableAdmission,
-      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {}, OrdinaryLoad load = {}) {
+      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {}, ExecutionLoad load = {}) {
     auto ready = kj::newPromiseAndFulfiller<void>();
     auto refusal = threadedDurable ? kj::newPromiseAndFulfiller<PreExecutionRefusal>()
         : kj::PromiseFulfillerPair<PreExecutionRefusal>{PreExecutionRefusal::NONE, {}};

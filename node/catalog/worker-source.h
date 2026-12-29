@@ -165,6 +165,9 @@ public:
   PlainPlanCache::Prepared preparedDispatch(PlainPlanCache& cache, uint32_t cpuMs, uint32_t memoryMiB) const {
     return cache.prepare(*closure, version(), cpuMs, memoryMiB);
   }
+  std::shared_ptr<const DurablePlan> preparedRoot(PlainPlanCache& cache, uint32_t cpuMs, uint32_t memoryMiB) const {
+    return cache.prepareRoot(*closure, version(), cpuMs, memoryMiB);
+  }
   std::string loadRevision(PlainPlanCache& cache) const {
     const auto& limits = bound().limits;
     return preparedDispatch(cache, std::min(limits.cpuMs, 300000u), limits.memoryMiB)->fingerprint;

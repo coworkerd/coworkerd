@@ -3277,6 +3277,7 @@ private:
 class AcceptingIngressWebSocket final: public std::enable_shared_from_this<AcceptingIngressWebSocket>,
     public NativeSocketEndpoint, private OrdinaryWebSocketTransport::Completion {
   using Control = v1::rpc::IngressExecutionControl;
+  using Local = std::shared_ptr<PublicExecution>;
   using Reports = WebSocketPolicyReports;
   friend class SocketCommands<AcceptingIngressWebSocket>;
   void commit(uint64_t token, WebSocketHandoffWatermark position,
@@ -3290,12 +3291,16 @@ class AcceptingIngressWebSocket final: public std::enable_shared_from_this<Accep
     results.setCommitted(true);
   }
 public:
-  AcceptingIngressWebSocket(Control::Client control, std::shared_ptr<PublicExecution> local,
-      std::shared_ptr<Reports> reports, kj::Timer& timer,
+  AcceptingIngressWebSocket(IngressExecutionHttp& policy, std::shared_ptr<Reports> reports, kj::Timer& timer,
       kj::TaskSet& background, std::shared_ptr<NativeExecutionByteBudget> memory,
       AcceptingWebSocketReports* socketReports, CreateManagedOwner createOwner)
-      : control(kj::mv(control)), local(std::move(local)), reports(std::move(reports)), timer(timer), background(background),
-        memory(std::move(memory)), socketReports(socketReports), createOwner(std::move(createOwner)) {}
+      : reports(std::move(reports)), timer(timer), background(background),
+        memory(std::move(memory)), socketReports(socketReports), createOwner(std::move(createOwner)) {
+    // Keep only the selected path. A Cap'n Proto Client(nullptr) owns a
+    // broken capability and its exception, even if no RPC is ever sent.
+    if (auto local = policy.publicExecution()) route = std::move(local);
+    else route = policy.socketControl();
+  }
 
   // A Worker can finish its fetch handler before CONTROL and the public 101
   // have completed. Never acknowledge the transfer until both have committed.
@@ -3323,8 +3328,8 @@ public:
   void decline() {
     // The reservation belongs to CONTROL. Do not wait for the HTTP body or
     // end the request lease when only the upgrade decision is final.
-    if (local) return local->decline();
-    background.add(control.declineWebSocketRequest().send().ignoreResult());
+    KJ_IF_SOME(local, route.tryGet<Local>()) { return local->decline(); }
+    background.add(route.get<Control::Client>().declineWebSocketRequest().send().ignoreResult());
   }
 
   kj::Promise<void> run(kj::HttpService::Response& response, kj::HttpHeaders headers, kj::Own<kj::WebSocket> worker,
@@ -3348,17 +3353,15 @@ public:
       publicHeaders.addPtrPtr(name, value);
     });
     std::optional<OpenedAcceptingWebSocket> opened;
-    if (local && !handoffNonce) {
-      opened = co_await local->tryOpen(protocol, [weak = weak_from_this()](std::string cause) {
+    if (route.is<Local>() && !handoffNonce) {
+      opened = co_await route.get<Local>()->tryOpen(protocol, [weak = weak_from_this()](std::string cause) {
         if (auto self = weak.lock()) self->goAway(std::move(cause));
       });
     }
     if (!opened) {
-      if (local) {
-        control = local->capability();
-        local.reset();
-      }
-      auto open = control.openWebSocketRequest();
+      // Import only for a transferable socket or a non-local registration.
+      KJ_IF_SOME(local, route.tryGet<Local>()) { route = local->capability(); }
+      auto open = route.get<Control::Client>().openWebSocketRequest();
       open.setOwner(kj::heap<SocketCommands<AcceptingIngressWebSocket>>(weak_from_this()));
       open.setProtocol(protocol.c_str());
       if (handoffNonce && validWebSocketHandoffNonce(*handoffNonce)) {
@@ -3565,8 +3568,8 @@ private:
     transport = std::make_unique<OrdinaryWebSocketTransport>(timer, gateway, worker, execution, !execution,
         OrdinaryWebSocketTransport::Hooks{.message = [this](WebSocketFrameObservation event) { publish(event); },
           .lookupLimit = [this]() -> kj::Promise<std::string> {
-            if (local) co_return co_await local->limit();
-            const auto reply = co_await control.webSocketLimitRequest().send();
+            KJ_IF_SOME(local, route.tryGet<Local>()) { co_return co_await local->limit(); }
+            const auto reply = co_await route.get<Control::Client>().webSocketLimitRequest().send();
             co_return reply.getCode().cStr();
           },
           .propagateAbruptClose = true, .receiveBudget = std::move(memory), .budgetWorkerReceive = true,
@@ -3629,10 +3632,10 @@ private:
       auto snapshot = reports->acceptingSnapshot();
       for (;;) {
         const auto workerEnd = reports->workerEnd();
-        if (local) {
+        KJ_IF_SOME(local, route.tryGet<Local>()) {
           co_await local->progress(snapshot);
         } else {
-          auto request = control.webSocketProgressRequest();
+          auto request = route.get<Control::Client>().webSocketProgressRequest();
           request.setThrough(snapshot.latest.sequence);
           request.setObservedAtNanos((snapshot.latest.observedAt - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS);
           request.setClosed(snapshot.closed);
@@ -3682,8 +3685,7 @@ private:
     if (reports->close(terminal)) notify();
   }
 
-  Control::Client control;
-  std::shared_ptr<PublicExecution> local;
+  kj::OneOf<Local, Control::Client> route;
   std::shared_ptr<Reports> reports;
   kj::Timer& timer;
   kj::TaskSet& background;
@@ -3711,8 +3713,7 @@ HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEve
   auto hooks = policy.hooks();
   if (requestHeaders.isWebSocket()) {
     KJ_REQUIRE(reports != nullptr, "native preparation has no WebSocket observation window");
-    auto socket = std::make_shared<AcceptingIngressWebSocket>(policy.socketControl(), policy.publicExecution(),
-        reports, timer, background,
+    auto socket = std::make_shared<AcceptingIngressWebSocket>(policy, reports, timer, background,
         memory, socketReports, std::move(createOwner));
     if (connections) {
       if (auto attempt = opened.ordinary.lock()) {

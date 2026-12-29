@@ -74,7 +74,7 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
   auto result = open(std::move(grant.descriptor), std::move(localProps),
       kj::none, std::move(submitted), std::move(refused),
       grant.threadedSql, localLease, std::move(operation), {}, std::move(transferred),
-      std::move(grant.ordinaryLoad));
+      std::move(grant.load));
   result.ordinary = ordinary;
   if (sqlLifetime) result.sqlClientDisconnected = [sqlLifetime] { sqlLifetime->sqlClientDisconnected(); };
   result.httpEvents.responseStarted = [source, flush] { source->httpResponseStarted(); flush(); };
@@ -411,11 +411,20 @@ struct OpenMetadata {
   bool checkingLoad = false, preparation = false, alarm = false, socketEvent = false;
 };
 
-// Keep the compatibility decoder synchronous. Probes and durable calls need
-// their own route, but the decoded document never belongs to a pending open.
+// Normal calls carry the route issued by CONTROL. The compatibility decoder
+// is only for descriptor-only inputs (including trials and load probes).
 OpenMetadata openMetadata(kj::StringPtr descriptor, bool durable,
-    const std::string& invocationId, OrdinaryLoad& load) {
-  if (load.definition) {
+    const std::string& invocationId, ExecutionLoad& prepared) {
+  if (auto* object = std::get_if<DurableOpen>(&prepared)) {
+    KJ_REQUIRE(durable && !invocationId.empty() && !object->key.empty() &&
+        object->routeBegin < descriptor.size() && descriptor.size() - object->routeBegin >= 3 &&
+        descriptor[object->routeBegin] == '{' && descriptor[descriptor.size() - 2] == '}' &&
+        descriptor[descriptor.size() - 1] == '}', "invalid durable registration");
+    auto route = kj::str(descriptor.slice(object->routeBegin, descriptor.size() - 1));
+    return {object->expiresAtMonotonicMs, kj::str(invocationId.c_str()), std::move(object->key),
+        kj::mv(route), false, false, object->alarm, object->socketEvent};
+  }
+  if (auto& load = std::get<OrdinaryLoad>(prepared); load.definition) {
     KJ_REQUIRE(!durable && load.prefixBytes < descriptor.size() && !invocationId.empty() && !load.route.empty(),
         "invalid ordinary load fallback");
     auto route = kj::str(load.route.c_str());
@@ -455,7 +464,7 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
     std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
     kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
     bool threadedSql, std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation,
-    std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget, OrdinaryLoad load) {
+    std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget, ExecutionLoad input) {
   auto cancelled = kj::defer([operation] {
     if (operation->openFinished) operation->openFinished(false);
   });
@@ -490,7 +499,9 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
   });
   try {
     auto [expiry, invocationId, sharedKey, sharedRoute, checkingLoad, preparation, alarm, socketEvent] =
-        openMetadata(descriptor, threadedDurable, operation->invocationId, load);
+        openMetadata(descriptor, threadedDurable, operation->invocationId, input);
+    const auto* load = std::get_if<OrdinaryLoad>(&input);
+    if (load && !load->definition) load = nullptr;
     KJ_REQUIRE(std::isfinite(expiry) && expiry > 0 && expiry < double(INT64_MAX) / 1000000,
         "invalid native invocation deadline");
     const auto remaining = std::max(expiry - mono(), 0.0);
@@ -583,7 +594,7 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
     const bool sharedSql = threadedSql;
     {
       waitingBytes = kj::heap<NativeExecutionByteCredit>(sharedMemory, NativeExecutionBytes::WAITER,
-          sizeof(NativeExecutionByteCredit) + envelopeBytes + load.additionalBytes() +
+          sizeof(NativeExecutionByteCredit) + envelopeBytes + (load ? load->additionalBytes() : 0) +
               sharedKey.size() + sharedRoute.size());
       if (!waitingBytes->isAcquired()) {
         if (threadedDurable) recordAdmissionRefusal("node-waiter-memory");
@@ -652,9 +663,9 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
       // Bound the envelope actually submitted, including a fenced resubmission.
       // A pre-execution fence may reselect once. Always send a complete
       // definition on that path. An ambiguous submission is never repeated.
-      const auto resident = load.definition && !reselected ? connection->residentInstance(sharedKey) : 0;
+      const auto resident = load && !reselected ? connection->residentInstance(sharedKey) : 0;
       std::string full;
-      if (load.definition && !resident) full = load.full(ownedDescriptor);
+      if (load && !resident) full = load->full(ownedDescriptor);
       const auto wire = full.empty() ? descriptor : kj::StringPtr(full.c_str(), full.size());
       const auto openBytes = envelopeBytes - descriptor.size() + wire.size() + sizeof(NativeRpcSession::OpenWriteCredit);
       std::shared_ptr<NativeRpcSession::OpenWriteCredit> openCredit;
@@ -951,7 +962,7 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
             : "shared execution owner refused before dispatch");
       }
       auto& prepared = opened.get<NativeExecutionPrepared>();
-      if (load.definition) {
+      if (load) {
         connection->noteResident(sharedKey, sequence, prepared.residentInstance);
       }
       KJ_REQUIRE(budgetTicket == 0 || prepared.budgetAccepted, "durable execution did not accept its budget ticket");
