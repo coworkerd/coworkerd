@@ -4317,8 +4317,9 @@ void nodePortTest(std::string_view mode) {
         auto leaving = shards.releaseAll(monotonicTimeMs() + 5000).eagerlyEvaluate(nullptr);
         if (waiting) {
           timer.afterDelay(200 * kj::MILLISECONDS).wait(wait);
-          first.hold.finish();
+          // The stop waits for the request. It must not meet a process that is just ending.
           finish(7);
+          first.hold.finish();
         }
         leaving.wait(wait);
         phase("stopped");
