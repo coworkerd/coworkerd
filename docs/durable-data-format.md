@@ -1591,13 +1591,13 @@ and has no end mark.
 
 The node then removes the heads of the earlier terms whose records are all in
 the bucket by lines 3 and 4, and whose closed facets are settled. An orderly
-change of terms asks for no refusal. There the first record of a database in the
-later term does the same, after the node has read in the bucket that this term
-is the latest: the record of a term is created only when the one before it has
-been handed over (6.3). Its owner had all of it in the bucket, or enough of its
+change of terms asks for no refusal. There the first record or notice of a
+database in the later term does the same, after the node has read the record of
+that term in the bucket: it is created only when the term before it has been
+handed over (6.3). Its owner had all of it in the bucket, or enough of its
 partners have answered. So nobody needs the answer of this node for an earlier
 term any more. A stream that still owes a record keeps its files until the next
-such record or start. For a stream that is gone the node takes neither a record
+such message or start. For a stream that is gone the node takes neither a record
 nor a notice again. At its start the node keeps the heads of the latest term of
 each shard, by its fences and its streams, and removes the earlier ones in the
 same way. There it also removes the settlements of earlier terms and what a run

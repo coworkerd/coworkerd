@@ -712,6 +712,21 @@ void orderlyTerms(const kj::Directory& stack) {
     write(record(1, sibling, next), true);
     KJ_REQUIRE(!view->lookup(at(2, owing)) && heads() == 2);
   }
+  {
+    // An owner that opens a database with a history tells first what the bucket
+    // has, and sends its record then.
+    auto notices = stack.openSubdir(kj::Path({"notices"}), kj::WriteMode::CREATE);
+    auto known = std::make_shared<PartnerFileIndex>();
+    PartnerWorker worker(stack.clone(), notices->clone(), known);
+    worker.run(PartnerWrite{record(1), true, 1});
+    worker.run(PartnerTrim{at(1), true, 1});
+    worker.run(PartnerWrite{record(1, sibling), true, 1});
+    worker.run(PartnerTrim{at(1, sibling), true, 1});
+    worker.run(PartnerTrim{at(1, db, next), true, 2});
+    KJ_REQUIRE(!known->lookup(at(1)) && !known->lookup(at(1, sibling)) && notices->listNames().size() == 1);
+    worker.run(PartnerWrite{record(2, db, next), false, 2});
+    KJ_REQUIRE(known->lookup(at(2, db, next))->lastRetained == 2 && notices->listNames().size() == 2);
+  }
   // An older version has left them. They go at the start, but for the latest
   // term of each shard and for those that owe a record.
   for (auto& [database, epoch, uploaded]: std::initializer_list<std::tuple<Database, Term, bool>>{

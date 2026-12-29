@@ -2656,6 +2656,7 @@ struct DurableLogChannelTest {
     part("doubt-quiet-partner", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::PARTNER_FIRST); });
     part("doubt-coverage", [&](auto root) { coverageInDoubt(io, root); });
     part("late-after-orderly-change", [&](auto root) { lateAfterOrderlyChange(io, root, false); });
+    part("late-after-a-notice", [&](auto root) { lateAfterOrderlyChange(io, root, false, true); });
     part("late-admitted-before-the-change", [&](auto root) { lateAfterOrderlyChange(io, root, true); });
     part("replaced-journal", [&](auto root) { replacedJournal(io, root, false); });
     part("replaced-journal-record", [&](auto root) { replacedJournal(io, root, true); });
@@ -3142,7 +3143,9 @@ struct DurableLogChannelTest {
   // The owner changes its partners in order: nobody asks this partner to refuse the earlier term. With the first record
   // of the later term its files of the earlier one go, and no late record brings one back. Either the bucket refuses it,
   // or it was admitted before the later term came and the journal does.
-  static void lateAfterOrderlyChange(kj::AsyncIoContext& io, const std::filesystem::path& root, bool admitted) {
+  // `noticed`: the owner opened a database with a history. It tells first what the bucket has.
+  static void lateAfterOrderlyChange(kj::AsyncIoContext& io, const std::filesystem::path& root, bool admitted,
+      bool noticed = false) {
     auto& ws = io.waitScope;
     FenceCluster cluster(io, root);
     FenceOwner owner(cluster);
@@ -3195,11 +3198,16 @@ struct DurableLogChannelTest {
         [&](std::shared_ptr<const data::OwnerTransfer> job) { return owner.submit(std::move(job)); },
         [](std::string, data::TransferReply::Kind, data::rpc::Position::Reader) {},
         [] { return kj::Promise<void>(kj::NEVER_DONE); }});
+    if (noticed) {
+      uploaded(2, 1);
+      waitUntil(io, [&] { return files(1) == 0; }, "the files of the earlier term stayed after a notice");
+      KJ_REQUIRE(files(2) == 1);
+    }
     auto first = owner.sent.at(1).first;
     first.term = 2;
     later.send("b", first, false).wait(ws);
     KJ_REQUIRE(owner.answers.back() == "confirmed 1", owner.answers.back().c_str());
-    uploaded(2, 1);
+    if (!noticed) uploaded(2, 1);
     const auto before = cluster.disk();
     KJ_REQUIRE(files(1) == 0 && files(2) == 1 && !cluster.fenced(), "the files of the earlier term stayed");
 

@@ -40,8 +40,9 @@ PartnerResult PartnerWorker::run(PartnerMutation mutation) {
       auto gone = files.append(c, write->prefix, write->now);
       view->publish(files, {c.database, c.shard, c.term, c.number}, gone);
     } else if (auto* trim = std::get_if<PartnerTrim>(&mutation)) {
-      auto row = files.trim(trim->position, trim->notice, trim->now);
-      view->publish(files, trim->position);
+      std::vector<std::string> gone;
+      auto row = files.trim(trim->position, trim->notice, trim->now, &gone);
+      view->publish(files, trim->position, gone);
       return row;
     } else if (auto* closure = std::get_if<PartnerClosure>(&mutation)) {
       files.closeDeleted(closure->position);

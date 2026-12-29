@@ -430,7 +430,8 @@ std::vector<std::string> PartnerFiles::append(const Commit& entry, bool prefix, 
   return finished;
 }
 
-PartnerRecovery PartnerFiles::trim(PartnerPosition pos, bool notice, uint64_t nowMs) {
+PartnerRecovery PartnerFiles::trim(PartnerPosition pos, bool notice, uint64_t nowMs,
+    std::vector<std::string>* finished) {
   auto id = stream(pos);
   if (gone(pos)) {
     // It comes late, and leaves no file again.
@@ -438,6 +439,7 @@ PartnerRecovery PartnerFiles::trim(PartnerPosition pos, bool notice, uint64_t no
     if (notice) row.notifiedThrough = pos.through;
     return row;
   }
+  const bool first = !streams.contains(id);
   auto next = previous(pos);
   auto& row = next.row;
   KJ_REQUIRE(!row.closedThrough, "partner facet closed to publication");
@@ -467,6 +469,10 @@ PartnerRecovery PartnerFiles::trim(PartnerPosition pos, bool notice, uint64_t no
   ready = false;
   advanceBucket(id, row, prior);
   index(id, std::move(next));
+  if (first) {
+    auto earlier = dropFinished({pos.database.object.namespaceId, pos.shard}, pos.term);
+    if (finished) *finished = std::move(earlier);
+  }
   ready = true;
   return streams.at(id).row;
 }

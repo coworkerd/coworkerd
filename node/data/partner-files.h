@@ -40,13 +40,15 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(PartnerFiles);
 
   void reload();
-  // The sender has shown that its term is the latest one in the bucket. So the
-  // first record of a database in a term says that the earlier terms of the
-  // shard are over. Returns their streams that are gone with it.
+  // The sender has shown that the bucket has the record of its term. So the
+  // first record or notice of a database in a term says that the earlier terms
+  // of the shard are over. Both tell which of their streams are gone with it.
   std::vector<std::string> append(const Commit&, bool prefixInBucket, uint64_t nowMs);
   // Whether this stream has no files because a later term of its shard began.
   bool gone(const PartnerPosition&) const;
-  PartnerRecovery trim(PartnerPosition, bool ownerNotice, uint64_t nowMs);
+  // An owner that opens a database with a history sends a notice first.
+  PartnerRecovery trim(PartnerPosition, bool ownerNotice, uint64_t nowMs,
+      std::vector<std::string>* finished = nullptr);
   Commit read(const PartnerPosition&) const;
   std::optional<PartnerRecovery> lookup(const PartnerPosition&) const;
   RecoveryPage recover(const std::optional<PartnerScope>&, std::string cursor, uint32_t limit) const;
