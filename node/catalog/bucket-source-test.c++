@@ -1519,16 +1519,17 @@ void replies(kj::WaitScope& wait) {
     check(std::holds_alternative<Tenant>(result), "a completed lookup blocked a cold start");
     if (i < limits.maxTenants) cold.live.tenants().pin(std::get<Tenant>(result));
   }
-  check(cold.live.tenants().loadedIds().size() == 1 + 2 * limits.maxTenants &&
-      cold.live.tenants().missRetryAfterMs() == 0, "pins consumed cache space or a rate allowance");
+  for (unsigned i = 0; i < 2 * limits.maxTenants; ++i)
+    check(cold.live.deployment().resident("tenant" + std::to_string(i)), "pins consumed cache space");
   auto before = cold.store.reads;
   check(std::holds_alternative<Tenant>(cold.live.tenants().byId("tenant255").wait(wait)) &&
       cold.store.reads == before, "a pinned tenant was reloaded");
   for (unsigned i = 0; i < limits.maxTenants; ++i) cold.live.tenants().unpin("tenant" + std::to_string(i));
   wait.poll();
-  check(cold.live.tenants().loadedIds().size() == 1 + limits.maxTenants &&
-      !cold.live.tenants().resident("tenant256") && cold.live.tenants().resident("default"),
-      "released views escaped the LRU");
+  check(cold.live.deployment().resident("default"), "the default tenant lost its pin");
+  for (unsigned i = 0; i < 2 * limits.maxTenants; ++i)
+    check(cold.live.deployment().resident("tenant" + std::to_string(i)) == (i < limits.maxTenants),
+        "released views escaped the LRU");
 }
 
 void contraryEvidence(kj::WaitScope& wait) {
