@@ -175,6 +175,10 @@ async function exercise(singleNode) {
     assert.equal(await checked(primary, 'binding'), 'child');
     for (const kind of ['sql', 'do']) assert.equal(await checked(primary, kind), '0');
   });
+  if (singleNode) {
+    await cluster.deploy(tenant, 'growth', growth);
+    await checkGrowth(cluster, old);
+  }
   console.log('ready', bucket);
   await roll(cluster, tenant, url, checked, boot, control);
   if (singleNode) {
@@ -313,11 +317,51 @@ async function roll(cluster, tenant, url, checked, boot, control) {
     await stop('api');
     await control(bin);
     if (bin === candidate) {
+      if (cluster.nodes.length === 1) await checkGrowth(cluster, candidate);
       await applicationChanges(cluster, tenant, checked);
       await storageFaults(cluster, tenant, checked);
       await verify(primary);
     }
   }
+}
+
+// Run before raising any Worker limit. The old process cap could
+// reject a growth before the isolate allocator saw it.
+const growth = `
+export default { fetch(request) {
+  const path = new URL(request.url).pathname.split('/').pop();
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: path === 'declared' ? 2048 : 65536 });
+  try {
+    memory.grow(path === 'within' ? 1536 : 2048);
+  } catch (err) {
+    if (!(err instanceof RangeError)) throw err;
+    memory.grow(15);
+  }
+  return new Response(String(memory.buffer.byteLength));
+} };`;
+
+async function checkGrowth(cluster, bin) {
+  const node = cluster.nodes[0];
+  const { configuration, entries } = (await cluster.state(node)).processes;
+  assert.equal(configuration.memoryLimitMiB, 128);
+  const cap = bin === old ? 128 : configuration.v8Sandbox?.mode === 'guard-regions' ? 1024 : 4096;
+  assert.equal(entries.find(p => p.processId === 'p0').sandbox.wasmMemoryCapMiB, cap);
+  const run = path => request(cluster.urls[node], '/upgrade/growth/' + path);
+  const fallback = { status: 200, text: '1048576' };
+  const over = await run('over');
+  if (bin === old) assert.deepEqual(over, fallback);
+  else {
+    assert.equal(over.status, 503);
+    assert.equal(JSON.parse(over.text).code, 'MEMORY_LIMIT_EXCEEDED');
+  }
+  const declared = await run('declared');
+  assert.deepEqual(declared, fallback);
+  const within = await run('within');
+  assert.deepEqual(within, { status: 200, text: String(1537 * 65536) });
+  const pids = list => list.map(p => [p.processId, p.pid, p.generation]);
+  assert.deepEqual(pids((await cluster.state(node)).processes.entries), pids(entries));
+  console.log('Wasm growth', JSON.stringify({ cap, over: bin === old ? over.text : JSON.parse(over.text).code,
+    declared: declared.text, within: within.text }));
 }
 
 async function applicationChanges(cluster, tenant, checked) {

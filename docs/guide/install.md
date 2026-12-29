@@ -1677,6 +1677,11 @@ Keep the old package and configuration. If you set an explicit process memory bu
 within the old per-process share for rollback. [Sizing and rollback](../releases/0.7.17.md)
 includes examples.
 
+Check Workers that catch `RangeError` from `WebAssembly.Memory.grow()`. With the fixed
+process ceiling, an attempt to exceed the Worker's memory limit can end the invocation
+with `503 MEMORY_LIMIT_EXCEEDED` before the fallback runs. See the
+[Wasm upgrade note](../releases/0.7.17.md#upgrade-from-0716).
+
 Keep the bucket and the node directories. Upgrade one node at a time, then the control plane. The format of the bucket and the
 calls between nodes stay the same, so nodes of both versions work together during the upgrade.
 
