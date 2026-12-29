@@ -38,8 +38,9 @@ A durable object's namespace and object id select one durable slot; it is not mo
 ## 3. Child supervision
 
 The node checks the generation's identity, role and protocol before marking it ready. With
-`processPool.watchdog` enabled, it polls ready and draining generations every
-`processPool.probeIntervalMs` (50 ms). `processPool.stuckTimeoutMs` (3 seconds) caps each
+`processPool.watchdog` enabled, it starts probes only for ready generations, every
+`processPool.probeIntervalMs` (50 ms). A probe already in flight can finish during drain.
+Its result cannot restore dispatch. `processPool.stuckTimeoutMs` (3 seconds) caps each
 probe and is the minimum stable uptime before the restart backoff resets. The state endpoint
 reports probe failures and delays separately from process exits.
 
@@ -110,12 +111,21 @@ receive a call. Deploying or rolling back an application switches Worker version
 limits changes the Worker load identity. For a platform change, [drain and replace the node](guide/install.md#from-074-to-0716-to-0717)
 with its matching kernel, launcher and syscall allowlists. An ordinary WebSocket must reconnect.
 
-A crash, a failed CPU termination or exhaustion of the cumulative thread-start budget can take
-a slot out of service. A missing WAL channel, an unconfirmed storage close or an old object
-definition that fails to drain can do the same for a durable slot. The node fences dispatch
-for the affected generation. It kills an unsafe CPU offender immediately. Where drain is safe,
-the process has up to 30 seconds to finish admitted work and release storage, then five seconds
-after SIGTERM before SIGKILL. These deadlines are independent of the node's `drainTimeoutMs`.
+The node stops dispatch to a recovering generation. A confirmed failure to terminate a CPU
+offender causes an immediate SIGKILL. Other recovery paths allow time for admitted work.
+
+- A thread-start warning leaves a reserve before the kernel's hard limit. Ordinary and
+  quarantine processes have up to 305 seconds to drain. The kernel still enforces its hard
+  limit. With one ordinary slot, new ordinary requests can receive 503 until the successor
+  is ready, even while a long request on the old child finishes.
+- A missing WAL channel, an unconfirmed storage close or an old object definition that
+  fails to drain triggers durable recovery. The child has up to 30 seconds for local work
+  and storage close. A live writer must acknowledge close. If the WAL receiver confirms
+  channel loss, the node waits for local work to settle and can then terminate the child
+  without that acknowledgement. The slot still waits for storage release after reap.
+
+A completed drain leads to SIGTERM with a five-second grace period. Exceeding either the drain
+deadline or the termination grace leads to SIGKILL. Node shutdown has its own `drainTimeoutMs`.
 
 The supervisor records exit and reap, waits for any WAL handoff, and applies restart backoff.
 A failed storage handoff keeps the slot unavailable. Exit 78 needs an operator to correct the

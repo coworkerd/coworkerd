@@ -84,6 +84,7 @@
   "node-peer-sessions-ingress-peer-forward": 1.1,
   "node-peer-sessions-peer-object-dispatch-races": 0.6,
   "node-process-supervision": 6.0,
+  "node-thread-start-recovery": 34.0,
   "node-relayed-body-outbound-call-never-ends": 0.6,
   "node-relayed-body-outbound-pause": 0.5,
   "node-relayed-body-outbound-pause-length": 0.5,

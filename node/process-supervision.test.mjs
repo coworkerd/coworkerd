@@ -4,13 +4,14 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { get } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const [daemon, kernel, api] = process.argv.slice(2).map(path => resolve(path));
+const [daemon, kernel, api] = process.argv.slice(2, 5).map(path => resolve(path));
 const retired = spawnSync(api, ['tool', 'rotate', '--all'], { encoding: 'utf8' });
 assert.equal(retired.status, 2);
 assert.match(retired.stderr, /removed.*one node at a time/i);
@@ -43,7 +44,7 @@ function lifetimes(log, mode) {
   }
   assert.deepEqual([...slots.keys()].sort(), ['d0', 'p0', 'q0']);
   for (const [id, runs] of slots) {
-    const expected = failed ? 3 : mode === 'cpu' && id !== 'p0' ? 1 : 2;
+    const expected = failed ? 3 : mode !== 'crash' && id !== 'p0' ? 1 : 2;
     assert.equal(runs.length, expected, id);
     for (const run of runs) {
       assert.ok(run.reap >= run.exit && run.exit >= run.spawn);
@@ -53,8 +54,34 @@ function lifetimes(log, mode) {
   }
 }
 
+// Freeze the lifecycle writer for one observation. Change only the warning
+// in its last published JSON and keep the kernel's separate drain counters.
+async function publishThreadWarning(lifecycle, pid) {
+  process.kill(pid, 'SIGSTOP');
+  const stopped = async () => /^State:\s+T/m.test(await readFile('/proc/' + pid + '/status', 'utf8'));
+  for (let n = 0; n < 200 && !await stopped(); ++n) await delay(5);
+  assert.ok(await stopped());
+  const header = Buffer.alloc(16);
+  await lifecycle.read(header, 0, header.length, 0);
+  const published = header.readBigUInt64LE();
+  const offset = 64 + Number(published % 2n) * (16 + header.readUInt32LE(12));
+  assert.ok(published > 0n);
+  const slot = Buffer.alloc(16);
+  await lifecycle.read(slot, 0, slot.length, offset);
+  const json = Buffer.alloc(slot.readUInt32LE(8));
+  await lifecycle.read(json, 0, json.length, offset + 16);
+  const key = '"rotateForThreadStarts":';
+  assert.ok(json.includes(key + 'false'));
+  await lifecycle.write('true ', offset + 16 + json.indexOf(key) + key.length);
+  // Wake a reader that already sampled this buffer. Keep the buffer index.
+  header.writeBigUInt64LE(published + 2n);
+  await lifecycle.write(header, 0, 8, 0);
+}
+
 async function run(mode) {
   const failed = mode === 'failed';
+  const warning = mode.startsWith('thread-starts');
+  const stuck = mode === 'thread-starts-stuck';
   const dir = await mkdtemp(join(tmpdir(), 'cow-supervise-'));
   const bin = join(dir, 'child');
   const config = join(dir, 'node.json');
@@ -64,7 +91,7 @@ async function run(mode) {
   const address = '127.0.0.1:' + listen.address().port;
   listen.close();
   await once(listen, 'close');
-  let child, closed, log = '';
+  let child, closed, lifecycle, paused, log = '';
   try {
     if (failed) {
       await writeFile(bin, `#!/bin/sh
@@ -72,6 +99,22 @@ case "$3" in
   *:1|*:2) exit 1 ;;
   q0:3) exit 78 ;;
 esac
+exec "$COWORKERD_TRACE_PROGRAM" "$@"
+`, { mode: 0o755 });
+    } else if (warning) {
+      // Retain a handle before the kernel maps and closes its descriptor.
+      await writeFile(bin, `#!/bin/sh
+set -e
+if [ "$3" = p0:1 ]; then
+  dir=$(dirname "$(readlink -f "$0")")
+  ln -s "/proc/$$/fd/$COWORKERD_LIFECYCLE_FD" "$dir/lifecycle"
+  n=0
+  while [ ! -e "$dir/opened" ]; do
+    n=$((n + 1))
+    [ "$n" -le 600 ] || exit 1
+    sleep 0.01
+  done
+fi
 exec "$COWORKERD_TRACE_PROGRAM" "$@"
 `, { mode: 0o755 });
     } else if (mode === 'cpu') {
@@ -91,7 +134,14 @@ exec "$COWORKERD_TRACE_PROGRAM" "$@"
       await copyFile(kernel, bin);
     }
     const workerId = 'test';
-    const source = 'export default { async fetch(r) { await r.text(); return new Response("alive") } };';
+    const source = warning ? `
+      let calls = 0;
+      export default { async fetch(r) {
+        if (new URL(r.url).pathname !== '/long') return new Response("alive");
+        console.log("admitted-long", ++calls);
+        await scheduler.wait(33000);
+        return new Response("done:" + calls);
+      } };` : 'export default { async fetch(r) { await r.text(); return new Response("alive") } };';
     const version = {versionId: 'v1', mainModule: 'index.js', bindings: [],
       contentHash: createHash('sha256').update(source).digest('hex')};
     await mkdir(join(dir, 'workers/test/v1'), { recursive: true });
@@ -105,6 +155,7 @@ exec "$COWORKERD_TRACE_PROGRAM" "$@"
       sandbox: { mode: 'off', syscalls: { mode: 'off' } }, management: { allowWithoutToken: true },
       peerListenAddress: '127.0.0.1:0', hostCheck: { intervalMs: 0 } }));
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(COWORKERD_|WORKERD_)/.test(k)));
+    if (warning && process.env.COWORKERD_LEASE_TTL_MS) env.COWORKERD_LEASE_TTL_MS = process.env.COWORKERD_LEASE_TTL_MS;
     child = spawn(daemon, [manifest, bin, address, '127.0.0.1:0', '127.0.0.1:0', config],
       { env: { ...env, TMPDIR: dir, COWORKERD_TRACE_PROGRAM: kernel }, stdio: ['ignore', 'pipe', 'pipe'] });
     closed = once(child, 'close');
@@ -123,10 +174,73 @@ exec "$COWORKERD_TRACE_PROGRAM" "$@"
       }
       assert.fail(JSON.stringify(last) + log.slice(-3500));
     };
+    if (warning) {
+      for (let n = 0; n < 500 && !lifecycle; ++n) {
+        try { lifecycle = await open(join(dir, 'lifecycle'), 'r+'); }
+        catch (e) { if (e.code !== 'ENOENT') throw e; }
+        if (!lifecycle) await delay(10);
+      }
+      assert.ok(lifecycle, log.slice(-1500));
+      await writeFile(join(dir, 'opened'), '');
+    }
     const before = await wait(p => failed ? p.generation === 3 &&
       (p.processId === 'q0' ? p.pid === 0 && p.lastExitCategory === 'configuration' : p.state === 'ready') :
       p.state === 'ready' && p.generation === 1);
-    if (mode === 'cpu') {
+    if (warning) {
+      const start = performance.now();
+      // Use node:http so the optional stuck case can wait over five minutes.
+      const pending = new Promise(resolve => {
+        const signal = AbortSignal.timeout(stuck ? 320000 : 45000);
+        get('http://' + address + '/long', { signal }, response => {
+          let text = '';
+          response.on('data', chunk => { text += chunk; });
+          response.on('end', () => resolve({ status: response.statusCode, text }));
+        }).on('error', e => resolve({ error: e.message }));
+      });
+      const stack = (await readdir(dir)).find(name => name.startsWith('coworkerd-durable-test-'));
+      const workerLog = () => readFile(join(dir, stack, 'logs/workerd.log'), 'utf8');
+      for (let n = 0; n < 400 && !(await workerLog()).includes('admitted-long'); ++n) await delay(20);
+      assert.match(await workerLog(), /admitted-long/);
+      const slots = await wait(p => p.processId !== 'p0' ||
+        (p.inFlight === 1 && p.lifecycle?.rotateForThreadStarts === false));
+      const active = slots.find(p => p.processId === 'p0');
+      paused = active.pid;
+      await publishThreadWarning(lifecycle, paused);
+      await wait(p => p.processId !== 'p0' || (p.state === 'draining' && p.lastReason === 'thread-starts'));
+      if (!stuck) {
+        process.kill(paused, 'SIGCONT');
+        paused = undefined;
+      }
+      assert.equal((await request('/__coworkerd/ready')).status, 503);
+      const refused = await request('/');
+      assert.equal(refused.status, 503);
+      const draining = (await state()).entries.find(p => p.processId === 'p0');
+      assert.equal(draining.pid, active.pid);
+      const extraDispatches = draining.dispatchedCount - active.dispatchedCount;
+      assert.equal(extraDispatches, 0);
+      const result = await pending;
+      const elapsedMs = Math.round(performance.now() - start);
+      console.log(JSON.stringify({ mode, result, elapsedMs, refused: refused.status, extraDispatches }));
+      if (stuck) {
+        assert.equal(result.status, 503);
+        assert.equal(JSON.parse(result.text).code, 'RESULT_UNCERTAIN');
+        paused = undefined;
+        const kill = (await state()).recentKills[0];
+        assert.equal(kill.reason, 'thread-starts: drain timeout');
+        assert.ok(kill.stuckDurationMs >= 305000 && kill.stuckDurationMs < 310000);
+        console.log(JSON.stringify({ reason: kill.reason, drainMs: kill.stuckDurationMs }));
+      } else {
+        assert.deepEqual(result, { status: 200, text: 'done:1' });
+        assert.ok(elapsedMs >= 33000);
+      }
+      const after = await wait(p => p.state === 'ready' && (p.processId === 'p0'
+        ? p.generation === 2 && p.lastReason === (stuck ? 'thread-starts: drain timeout' : 'thread-starts')
+        : p.pid === before.find(row => row.processId === p.processId).pid));
+      assert.equal(after.find(p => p.processId === 'p0').dispatchedCount, 0);
+      assert.equal((await workerLog()).match(/admitted-long/g).length, 1);
+      assert.equal((await request('/__coworkerd/ready')).status, 200);
+      assert.equal(await (await request('/')).text(), 'alive');
+    } else if (mode === 'cpu') {
       assert.equal(await (await request('/')).text(), 'alive');
       let call;
       for (let i = 0; i < 100 && !call; ++i) {
@@ -203,14 +317,23 @@ exec "$COWORKERD_TRACE_PROGRAM" "$@"
     assert.deepEqual(await closed, [0, null]);
     lifetimes(log, mode);
   } finally {
+    if (paused) {
+      try { process.kill(paused, 'SIGCONT'); } catch (e) { if (e.code !== 'ESRCH') throw e; }
+    }
     if (child && child.exitCode === null && child.signalCode === null) {
       child.kill('SIGKILL');
       await closed;
     }
+    await lifecycle?.close();
     await rm(dir, { recursive: true, force: true });
   }
 }
 
-await run('crash');
-await run('failed');
-await run('cpu');
+if (process.argv[5]) {
+  assert.ok(['thread-starts', 'thread-starts-stuck'].includes(process.argv[5]));
+  await run(process.argv[5]);
+} else {
+  await run('crash');
+  await run('failed');
+  await run('cpu');
+}

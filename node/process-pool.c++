@@ -87,6 +87,9 @@ constexpr double CONTEXT_RETENTION_MS = 600000;
 constexpr size_t CONTEXT_CAP = 65536;
 constexpr double RECOVERY_DRAIN_MS = 30000;
 constexpr double TERMINATION_GRACE_MS = 5000;
+// The kernel warns while it still has a reserve. Preserve the previous
+// ordinary drain allowance for requests admitted before the warning.
+constexpr double THREAD_START_DRAIN_MS = 300000 + TERMINATION_GRACE_MS;
 double mono() { return std::chrono::duration<double, std::milli>(
     std::chrono::steady_clock::now().time_since_epoch()).count(); }
 uint64_t wall() { return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -852,7 +855,7 @@ struct ProcessGeneration {
   std::shared_ptr<DurableBudgetRegistry> durableBudgets;
   std::string state = "starting", lastReason;
   bool closing = false, plannedExit = false;
-  double recoveryStarted = 0, terminatedAt = 0;
+  double recoveryStarted = 0, recoveryDrainMs = RECOVERY_DRAIN_MS, terminatedAt = 0;
   // After waitpid, a persistent slot stays unavailable until LOG settles its last writer.
   bool handoffPending = false;
   std::string exitStatus;
@@ -3167,10 +3170,11 @@ public:
   }
   // Stop dispatch immediately. Only the supervisor can fill the slot, after
   // waitpid, any durable handoff, and the normal restart backoff.
-  bool recover(ProcessGeneration& p, const std::string& reason) {
+  bool recover(ProcessGeneration& p, const std::string& reason, double drainMs = RECOVERY_DRAIN_MS) {
     if (shuttingDown || closingAll || (p.durable && durableClosed) || p.pid <= 0 || p.state != "ready") return false;
     p.state = "draining";
     p.recoveryStarted = mono();
+    p.recoveryDrainMs = drainMs;
     p.lastReason = reason;
     p.retireExecution();
     if (p.runtime && !requestExecutionDrain(p)) p.runtime->retireSharedSessions();
@@ -3191,17 +3195,18 @@ public:
       if (!p->durable && checkThreads) {
         // The 0.7.16 kernel signals the thread ID reserve with this wire field.
         const auto snapshot = p->lifecycle.read(&p->lastThreadStartPublication);
-        if (snapshot.find("\"rotateForThreadStarts\":true") != std::string::npos) recover(*p, "thread-starts");
+        if (snapshot.find("\"rotateForThreadStarts\":true") != std::string::npos)
+          recover(*p, "thread-starts", THREAD_START_DRAIN_MS);
       }
     }
     if (p->state == "draining") {
-      if (now - p->recoveryStarted >= RECOVERY_DRAIN_MS) {
+      if (now - p->recoveryStarted >= p->recoveryDrainMs) {
         killProcess(*p, p->lastReason + ": drain timeout", now - p->recoveryStarted);
         return;
       }
       uint64_t cleared = 0;
       if (p->probePending || (p->runtime && p->runtime->awaitingSharedDrain()) ||
-          !generationDrained(*p, p->recoveryStarted, now, RECOVERY_DRAIN_MS, p->drainLifecycleCheck, cleared) ||
+          !generationDrained(*p, p->recoveryStarted, now, p->recoveryDrainMs, p->drainLifecycleCheck, cleared) ||
           !canTerminateWriter(p)) return;
       p->closing = true;
       p->state = "closing";

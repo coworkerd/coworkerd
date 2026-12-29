@@ -653,6 +653,10 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
       "${CMAKE_CURRENT_SOURCE_DIR}/node/process-supervision.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}" "$<TARGET_FILE:coworkerd-apiserver>")
     set_tests_properties(node-process-supervision PROPERTIES TIMEOUT 45)
+    add_test(NAME node-thread-start-recovery COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/process-supervision.test.mjs" "$<TARGET_FILE:coworkerd>"
+      "${COWORKERD_TEST_THREADED_PATH}" "$<TARGET_FILE:coworkerd-apiserver>" thread-starts)
+    set_tests_properties(node-thread-start-recovery PROPERTIES TIMEOUT 60)
     add_test(NAME node-shared-application-cold-placement COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}" shared-application-cold-placement)
