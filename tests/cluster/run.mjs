@@ -15,7 +15,7 @@ import projectSeconds from './project-seconds.mjs';
 import { addFaultCases } from './faults/register.mjs';
 import { firstSmokeOptions, runFirstSmoke } from './faults/first-smoke.mjs';
 import { partitionOptions, runPartition } from './faults/partition.mjs';
-import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
+import { fixedNodeDescriptors } from './descriptor-budget.mjs';
 import { configureControlPlaneAddresses, controlPlaneAddresses } from './control-plane-addresses.mjs';
 import { configureNodeAddresses, nodeAddresses } from './node-addresses.mjs';
 import { configureNodeStateSummary, nodeStateSummary } from './node-state-summary.mjs';
@@ -832,7 +832,9 @@ function defaultSuites() {
         nodeComposeResources: (_node, environment) => {
           const override = environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST;
           const loops = Number(override ?? 1);
-          const limit = (resource === 'memory' ? 775 : 771) + forwardingFixedDescriptors(loops);
+          // Reserve one ordinary session and two descriptors per WebSocket.
+          const sockets = resource === 'memory' ? 3 : 1;
+          const limit = fixedNodeDescriptors(loops, { count: 1 }) + 1 + 2 * sockets;
           return { ...(override === undefined && { cpus: 1 }), ulimits: { nofile: { soft: limit, hard: limit } } };
         },
         // After the trial drains, a load check could open another CONTROL session during warmup.

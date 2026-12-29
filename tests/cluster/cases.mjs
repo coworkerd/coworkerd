@@ -12,7 +12,7 @@ import { crashChild, assertStatus, eventually, json, request, waitForDurableMemb
 import { drainFinish, drainTraffic } from './drain-continuity.mjs';
 import { changePartners, continuation, oldDirectory, retainedFacets, rollingRelease, soleReturn } from './ownership-cases.mjs';
 import { ownership, refusedWrite, transition } from './ownership-chain.mjs';
-import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
+import { fixedNodeDescriptors } from './descriptor-budget.mjs';
 import { directTrial } from './direct-trial.mjs';
 import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } from './version-upload-limits.mjs';
 import { nodeModuleVerdicts } from './node-module-verdicts.mjs';
@@ -306,11 +306,8 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     const [soft, hard] = await descriptorLimits(otherNode, otherState);
     const { count, quarantineProcesses } = otherState.processes.configuration;
     const fixedDescriptors = async (member, state) => {
-      const { count, quarantineProcesses, durableProcesses } = state.processes.configuration;
       const loops = await cluster.forwardingLoopCount(member);
-      const forwarding = forwardingFixedDescriptors(loops);
-      // A durable generation owns both ends of its cross-owner parent wake pipe.
-      return 512 + 128 * (count + quarantineProcesses + durableProcesses) + 2 * durableProcesses + forwarding;
+      return fixedNodeDescriptors(loops, state.processes.configuration);
     };
     const fixed = await fixedDescriptors(otherNode, otherState);
     assert.equal(otherState.webSockets.limitPerNode, Math.floor((hard - fixed - count - quarantineProcesses) / 2));
