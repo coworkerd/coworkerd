@@ -38,7 +38,4 @@ struct Caller {
 };
 struct Authenticated { std::optional<Caller> caller; ApiAnswer refusal; std::string kind; };
 
-// ---- rotation-tool.c++ ----
-int runRotationTool(int argc, char** argv);
-
 }  // namespace coworkerd

@@ -36,10 +36,10 @@
 
 namespace {
 
-// Budget the active and replacement generations, other ingress traffic, and the open WebSockets together.
+// Budget the configured slots, other ingress traffic, and the open WebSockets together.
 void applyNodeDescriptorLimit(ServerConfig& config, unsigned forwardingLoops, uint64_t listenerDescriptors) {
   const auto& pool = config.processPool;
-  const auto nativeGenerations = uint64_t(pool.count) + pool.quarantineProcesses + 1;
+  const auto nativeGenerations = uint64_t(pool.count) + pool.quarantineProcesses;
   const auto poolDescriptors = coworkerd::poolDescriptors(nativeGenerations, pool.durableProcesses);
   const auto listenerFixed = coworkerd::forwardingFixedDescriptors(forwardingLoops) + listenerDescriptors;
   rlimit limits;
@@ -116,9 +116,6 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
       << ",\"stuckTimeoutMs\":" << p.stuckTimeoutMs << ",\"restartBackoffMs\":" << p.restartBackoffMs << ",\"restartMaxMs\":" << p.restartMaxMs
       << ",\"watchdog\":" << b(p.watchdog) << ",\"idleEvictMs\":" << p.idleEvictMs
       << "},\"limits\":{\"cpuLimitMs\":" << p.cpuLimitMs << ",\"memoryLimitMiB\":" << p.memoryLimitMiB
-      << "},\"rotation\":{\"drainTimeoutMs\":" << p.rotationDrainTimeoutMs << ",\"termGraceMs\":" << p.rotationTermGraceMs
-      << ",\"binaryCheckMs\":" << p.rotationBinaryCheckMs
-      << ",\"retryMs\":" << p.rotationRetryMs
       << "},\"sandbox\":{\"mode\":" << q(p.sandboxMode) << ",\"launcherPath\":" << q(p.launcherPath)
       << ",\"protectionKeys\":" << q(p.protectionKeys)
       << ",\"v8Sandbox\":" << (p.sandboxPlanJson.empty() ? std::string("null") : p.sandboxPlanJson)

@@ -23,7 +23,7 @@ Each loop owns its KJ event loop and its network clients. File workers return re
 
 - At startup, `bindWriterChannels` binds the admitted directory, the catalog, namespace revocations and the writer receiver. `start` checks the bucket marker for the registration and restores local records before exposing the peer listener. A change of node epoch invalidates previous registration tickets. Each new term requires another marker check.
 - For a request or alarm, `openObject` checks the registered root. `reserveObject` selects the installation for the actual process generation and returns a hold. An earlier successful open alone grants no dispatch rights.
-- The process pool sends the channel, generation and pid on spawn. It asks for a drain on rotation and reports each reaped generation. The log loop also receives changes of membership, shard authority and catalog state.
+- The process pool sends the channel, generation and pid on spawn. It asks for a drain during slot recovery and reports each reaped generation. The log loop also receives changes of membership, shard authority and catalog state.
 - Recovery can ask for file work, a local partner page or a remote finish page. A finish request names the original term. Its cursor belongs to that partner and request.
 
 ### 2.2 What the log tells and asks the control loop

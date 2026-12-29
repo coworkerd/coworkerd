@@ -1359,7 +1359,7 @@ async function node(args) {
       const c = m.configuration ?? {};
       console.log(`  last known${ageText}: coworkerd ${m.version?.server ?? "?"}  ${c.count ?? "?"} processes + ${c.quarantineProcesses ?? "?"} quarantine, ` +
         `limits ${c.cpuLimitMs ?? "?"} ms / ${c.memoryLimitMiB ?? "?"} MiB, sandbox ${m.sandbox?.mode ?? "?"}${m.sandbox?.active ? " (on)" : ""}`);
-      for (const p of m.processes ?? []) console.log(`  ${p.processId} ${p.processClass} ${p.state} pid ${p.pid} generation ${p.generation} rotations ${p.rotationCount ?? 0}`);
+      for (const p of m.processes ?? []) console.log(`  ${p.processId} ${p.processClass} ${p.state} pid ${p.pid} generation ${p.generation} restarts ${p.restartCount ?? 0}`);
       if (m.suspects === null) console.log("  suspects: unavailable");
       else for (const s of m.suspects ?? []) console.log(`  suspect: tenant ${s.tenant} (${s.workerId}) until ${new Date(s.expiresAtUnixMs).toISOString()}`);
       continue;
@@ -1367,7 +1367,7 @@ async function node(args) {
     const c = m.configuration ?? {};
     console.log(`${m.nodeId}  ${m.state}  coworkerd ${m.version?.server ?? "?"}  ${c.count ?? "?"} processes + ${c.quarantineProcesses ?? "?"} quarantine, ` +
       `limits ${c.cpuLimitMs ?? "?"} ms / ${c.memoryLimitMiB ?? "?"} MiB, sandbox ${m.sandbox?.mode ?? "?"}${m.sandbox?.active ? " (on)" : ""}${ageText}`);
-    for (const p of m.processes ?? []) console.log(`  ${p.processId} ${p.processClass} ${p.state} pid ${p.pid} generation ${p.generation} rotations ${p.rotationCount ?? 0}`);
+    for (const p of m.processes ?? []) console.log(`  ${p.processId} ${p.processClass} ${p.state} pid ${p.pid} generation ${p.generation} restarts ${p.restartCount ?? 0}`);
     if (m.suspects === null) console.log("  suspects: unavailable");
     else for (const s of m.suspects ?? []) console.log(`  suspect: tenant ${s.tenant} (${s.workerId}) until ${new Date(s.expiresAtUnixMs).toISOString()}`);
   }

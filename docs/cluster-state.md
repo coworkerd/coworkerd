@@ -68,7 +68,7 @@ term record's nonce in 32 lowercase hexadecimal digits.
 | `members/<node>/<epoch:10 decimal>` | The epoch's heartbeat: the node's id, epoch, advertised address, start time, state (`active` or `draining`), the process's instance and the time written | That node |
 | `members/<node>/<epoch:10 decimal>.draining` | Empty marker for the draining epoch | That node |
 | `members/<node>/<epoch:10 decimal>.suspects` | The suspects this node identified (section 9) | That node |
-| `members/<node>/<epoch:10 decimal>.summary` | Bounded node state summary (version, deployment progress, drain state, deployment counts, processes, configuration, sandbox, rotation; no per-tenant maps), written on change and refreshed every 30 s | That node |
+| `members/<node>/<epoch:10 decimal>.summary` | Bounded node state summary (version, deployment progress, drain state, deployment counts, processes, configuration, sandbox, legacy empty `rotation` field; no per-tenant maps), written on change and refreshed every 30 s | That node |
 | `nodes/<node>/probe/<run:12>-<round>` | Startup measurement of create-if-absent and node policy check (round 0), removed afterwards | That node |
 | `members/control-plane-<id>` | A control plane's own addresses (`instance` and `addresses`) and how many change notices it has published (`changes`) or given up (`abandoned`), renewed every 10 s, written at once when a count changes and removed on clean shutdown; single-segment so no node's `members/<nodeId>/` write policy covers it, while nodes read it in their existing listing of `members/` | That control plane (`deploy` identity) |
 | `do/<namespace>/shards/<shard>/terms/<term:8>` | Immutable owner and membership epoch, partners and confirmation count | The winner of a conditional create |

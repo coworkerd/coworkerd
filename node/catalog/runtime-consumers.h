@@ -82,14 +82,12 @@ public:
   // revision. On CONTROL, where requests are bound. Null for a package that
   // this revision does not hold.
   SharedDirectory directory(const state::CodeKey&) const;
-  uint32_t maxMemoryMiB() const { return maximum; }
 
 private:
   Tenant tenant;
   std::map<std::pair<state::CodeKey::Kind, std::string>, size_t> objects;
   std::map<std::pair<std::string, std::string>, VersionDefinition> versions;
   mutable std::map<std::string, SharedDirectory> directories;
-  uint32_t maximum = 0;
 };
 
 using OpenSecret = std::function<std::optional<std::string>(
@@ -175,12 +173,10 @@ public:
   RuntimeExecution bind(const RuntimeRequest&, WorkerLimits node, const OpenSecret&,
       const state::ReadContent& read = {}) const;
   bool finish(const RuntimeTicket&, std::optional<std::string> error, bool retry);
-  uint32_t maxNamedMemoryMiB() const;
 
 private:
   std::map<std::string, RuntimeTicket> loaded;
   std::set<std::string> gone;  // deleted; an id is not used again
-  std::multiset<uint32_t> maxima;
   void refresh(std::vector<RuntimeTicket>& work, const std::string& id,
       std::span<const std::string> callers);
 };
@@ -233,26 +229,6 @@ kj::Promise<std::optional<std::variant<RuntimeRequest, Refusal>>> prepareRuntime
   co_return std::move(result);
 }
 
-// Zero means uncapped. The pool records this value at spawn and reports
-// that same value for the rest of the generation's life.
-uint32_t generationCap(uint32_t nodeMiB, uint32_t maximumMiB, uint32_t sandboxMiB);
-
-enum class Placement { COVERED, REQUEST_ROTATION, WAIT, REFUSE };
-
-// One per pool slot, owned by the placement loop. Use the pool's automatic
-// rotation retry interval. The pool also deduplicates queued and running
-// rotations. The gate never queues a request or extends a deadline.
-class GenerationGate {
-public:
-  explicit GenerationGate(uint32_t retryMs);
-  Placement check(uint64_t nowMs, uint64_t deadlineMs, uint32_t requiredMiB,
-      std::span<const uint32_t> eligibleCaps, uint32_t nextCap, bool rotating);
-
-private:
-  uint32_t interval;
-  std::optional<uint64_t> last;
-};
-
 // TenantAccess outlives all pending placements and ownerships.
 class Residency {
 public:
@@ -272,10 +248,6 @@ public:
   // resident may have left the catalog while resolving the pair.
   static std::unique_ptr<PendingPlacement> admit(TenantAccess&, RuntimeRequest);
   const RuntimeRequest& request() const { return prepared; }
-  uint32_t requiredMiB(uint32_t nodeMiB, uint32_t sandboxMiB) const;
-  // Use both when requesting a rotation and at spawn while this placement
-  // is pending. Only a trial adds private demand to the published maximum.
-  uint32_t nextCap(const RuntimeConsumers&, uint32_t nodeMiB, uint32_t sandboxMiB) const;
 
 private:
   PendingPlacement(TenantAccess&, RuntimeRequest);

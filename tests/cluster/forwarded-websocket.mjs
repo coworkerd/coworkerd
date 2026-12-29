@@ -136,12 +136,12 @@ export async function forwardedWebSocket(cluster) {
       console.log(`Native completion on ${direction} close for ${invocation.invocationId}`);
     }
 
-    const rotating = await open();
+    const client = await open();
     await checkRelays(1);
-    const stream = on(rotating, 'message', { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(30000)]) });
+    const stream = on(client, 'message', { signal: AbortSignal.any([cluster.signal, AbortSignal.timeout(30000)]) });
     try {
-      rotating.send('one');
-      rotating.send('two');
+      client.send('one');
+      client.send('two');
       for (const expected of ['1:one', '2:two']) {
         const { value: [reply] } = await stream.next();
         assert.equal(reply.toString(), expected);
@@ -150,16 +150,14 @@ export async function forwardedWebSocket(cluster) {
       await stream.return();
     }
     for (const number of [3, 4]) {
-      const reply = next(rotating, 'message');
-      rotating.send('budget');
+      const reply = next(client, 'message');
+      client.send('budget');
       assert.deepEqual(JSON.parse((await reply)[0]), [number, 'child', 'SUBREQUEST_BUDGET_EXHAUSTED']);
     }
     assert.deepEqual(await ready(), { status: 200, text: execution });
-    const rotatingClose = next(rotating, 'close');
-    assert.equal((await request(cluster.urls[execution], '/__coworkerd/rotate?process=p0', {
-      method: 'POST', token: cluster.management,
-    })).status, 200);
-    await checkClose(rotatingClose, 1001, 'the process is being replaced');
+    const clientClose = next(client, 'close');
+    client.close(1001, 'client reconnect');
+    await checkClose(clientClose, 1001, 'client reconnect');
     await checkRelays(0, 1001);
 
     const lost = await open();

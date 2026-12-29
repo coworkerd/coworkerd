@@ -675,43 +675,12 @@ private:
           co_await server.stateJson(peerForwarder.stateJson(), peerForwarder.avoidanceJson(), peerForwarder.connectBudgetJson()), "application/json");
     }
     {
-      // Process rotation. POST /__coworkerd/rotate?all=1 or ?process=p0&process=p1;
-      // GET /__coworkerd/rotation[?requests=1,2].
-      std::string target = url.cStr(), query;
-      if (auto mark = target.find('?'); mark != std::string::npos) { query = target.substr(mark + 1); target.resize(mark); }
-      if (target == "/__coworkerd/rotate" || target == "/__coworkerd/rotation") {
-        std::vector<std::string> processes;
-        std::vector<uint64_t> requests;
-        bool all = false, valid = true;
-        std::istringstream fields(query);
-        for (std::string field; std::getline(fields, field, '&');) {
-          if (field.empty()) continue;
-          if (field == "all=1") all = true;
-          else if (field.starts_with("process=") && safeName(field.substr(8))) processes.push_back(field.substr(8));
-          else if (field.starts_with("requests=")) {
-            std::istringstream ids(field.substr(9));
-            for (std::string id; std::getline(ids, id, ',');) {
-              valid = valid && !id.empty() && id.size() <= 18 && std::all_of(id.begin(), id.end(), [](char c) { return c >= '0' && c <= '9'; });
-              if (valid) requests.push_back(std::stoull(id));
-            }
-          } else valid = false;
-        }
-        const bool rotate = target == "/__coworkerd/rotate";
-        uint status = 200;
-        std::string body;
-        if (rotate && method != kj::HttpMethod::POST) {
-          status = 405; body = "{\"code\":\"METHOD_NOT_ALLOWED\",\"reason\":\"rotate requires POST\"}";
-        } else if (!valid || (rotate && (all == !processes.empty() || !requests.empty())) || (!rotate && (all || !processes.empty()))) {
-          status = 400; body = "{\"code\":\"INVALID_ROTATION_REQUEST\",\"reason\":\"use ?all=1 or ?process=ID (repeatable) to rotate, ?requests=N,... to follow\"}";
-        } else {
-          try {
-            body = rotate ? server.requestRotation(all ? std::vector<std::string>() : processes) : server.rotationJson(requests);
-          } catch (const kj::Exception& error) {
-            status = 400;
-            body = "{\"code\":\"INVALID_ROTATION_REQUEST\",\"reason\":\"" + jsonEscape(error.getDescription().cStr()) + "\"}";
-          }
-        }
-        co_return co_await sendText(response, status, statusText(status), body, "application/json");
+      const std::string_view target(url.cStr());
+      const auto path = target.substr(0, target.find('?'));
+      if (path == "/__coworkerd/rotate" || path == "/__coworkerd/rotation") {
+        co_return co_await sendText(response, 410, "Gone",
+            R"({"code":"ROTATION_REMOVED","reason":"Drain and replace one node at a time with its matching release."})",
+            "application/json");
       }
     }
     if (url == "/__coworkerd/reload") {

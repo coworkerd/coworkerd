@@ -44,9 +44,9 @@ kj::ForkedPromise<T> forkedFulfiller(kj::Own<kj::PromiseFulfiller<T>>& fulfiller
 }
 
 // The Server's exit: announce (readiness off, new roots and invocations from other
-// Servers refused, member value draining), drain the in-flight call trees (a rotation's drain
-// criterion; at the deadline what is left is lost with its process), close every process (a
-// rotation's close, no new generation), revoke the lease, exit 0. The first SIGTERM or SIGINT, or
+// Servers refused, member value draining), drain the in-flight call trees,
+// close the children without restarting them, revoke the lease and exit.
+// The first SIGTERM or SIGINT, or
 // POST /__coworkerd/drain, starts it; the next signal exits at once after killing every process
 // (exit code 2). A drain period of 0 stops serving, revokes the lease and exits without draining.
 // Every step is a [server-drain] line and part of the record the state endpoint shows.
@@ -99,6 +99,9 @@ public:
   void begin(std::string trigger) {
     if (begun) return;
     begun = true;
+    // The supervisor still runs while the node closes outbound TCP tunnels,
+    // even when the operator disabled the graceful drain.
+    runtime.beginShutdown();
     if (timeoutMs == 0) {
       // The drain is off: stop serving, revoke the lease and exit.
       auto& r = server.drainRecord();
@@ -112,7 +115,6 @@ public:
     // A held shard can serve admitted calls, but an alarm would start
     // a new invocation. Fence scheduling and pending dispatches now.
     alarmSchedule.stop();
-    runtime.beginShutdown();
     startFulfiller->fulfill();
     tasks.add(announce());
     shardRelease = releaseShards().fork();

@@ -1014,7 +1014,7 @@ kj::Promise<void> WriterHost::reaped(std::string channel) {
   children.erase(channel);
 }
 
-kj::Promise<void> WriterHost::rotate(const std::string& channel) {
+kj::Promise<void> WriterHost::drainChannel(const std::string& channel) {
   auto found = children.find(channel);
   if (found == children.end()) return kj::READY_NOW;
   auto& child = *found->second;
@@ -1126,7 +1126,7 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
   auto stale = [] {
     return DurableLog::ObjectReady{false, 409, "DO_SHARD_EPOCH_MISMATCH", "the selected root changed before dispatch"};
   };
-  // An unrelated dispatch must never rotate an entire shared child.
+  // An unrelated dispatch must never stop an entire shared child.
   if (!writer.matches(object) || !writer.leased()) return stale();
   // A refused SELECT can make the child close the parent before
   // the retry. Join the bind before detaching any part of that tree.
@@ -1938,6 +1938,10 @@ bool DurableLogPort::writerCurrent(const std::string& processId, uint64_t genera
   return dataControl && dataControl->serving->current(processId, generation);
 }
 
+bool DurableLogPort::writerLost(const std::string& processId, uint64_t generation) const {
+  return dataControl && dataControl->serving->lost(processId, generation);
+}
+
 void DurableLogPort::writerStarted(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd nodeEnd) {
   KJ_REQUIRE(writerChannels);
   dataControl->serving->started(channel, generation);
@@ -1947,7 +1951,7 @@ void DurableLogPort::writerStarted(std::string channel, uint64_t generation, uin
     // when EOF arrives. Wake those callers too, before process exit.
     auto lost = [&side, channel] {
       side.shared.toControl->send([](DurableLogPort& port, std::string id) {
-        if (port.dataControl) port.dataControl->serving->ended(id);
+        if (port.dataControl) port.dataControl->serving->ended(id, /*channelLost=*/true);
       }, channel);
     };
     side.commands.add(side.writerHost().launch(std::move(channel), generation, pid, kj::mv(fd), std::move(lost)));

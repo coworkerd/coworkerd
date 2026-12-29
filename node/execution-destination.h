@@ -27,7 +27,7 @@ public:
   // or CONTROL capability table. Its identity cannot change under a grant.
   const std::shared_ptr<DurableParentControl> durableControl;
 
-  // Called by the control owner before rotation, death, or teardown. Retirement
+  // Called by the control owner before recovery, death, or teardown. Retirement
   // is irreversible. Existing submitted work still uses its receipt protocol;
   // this flag must never turn a possibly submitted operation into a safe retry.
   void retire() noexcept { retired.store(true, std::memory_order_release); }

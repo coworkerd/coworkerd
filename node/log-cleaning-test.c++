@@ -678,16 +678,16 @@ void secretShare() {
 }
 
 // A Durable Object tenant whose 64 KiB secret changes every minute: past
-// 512 KiB the first time the node rotates the process; the second time within
-// the hour it rotates nothing and refuses that tenant's Durable Object calls
+// 512 KiB the first time the node restarts the process; the second time within
+// the hour it restarts nothing and refuses that tenant's Durable Object calls
 // with secrets instead (its stateless calls, and another tenant's Durable
-// Object calls, go on); after the hour the next trigger rotates again and the
+// Object calls, go on); after the hour the next trigger restarts again and the
 // tenant recovers.
-void secretRotationCooldown() {
+void secretRecoveryCooldown() {
   SecretDictionary::Limits limits;
   std::vector<std::pair<std::string, uint64_t>> requests;
   SecretDictionary::Sink sink = sharedSink();
-  sink.rotate = [&](const std::string& process, uint64_t generation, const std::string&) { requests.emplace_back(process, generation); };
+  sink.recover = [&](const std::string& process, uint64_t generation, const std::string&) { requests.emplace_back(process, generation); };
   SecretDictionary dictionary(limits, sink);
   const auto calm = longValue(1024);
   double now = 0;
@@ -712,7 +712,7 @@ void secretRotationCooldown() {
     if (dictionary.admit("fast", {token}, now, now + 30000, false)) ++statelessRefused;
     if (dictionary.admit("calm", {calm}, now, now + 30000, true)) ++calmRefused;
     else KJ_REQUIRE(dictionary.sent("calm", {calm}, "d0", generation, "", false, now, now + 30000));
-    // The node's rotation: the requested generation goes a minute later.
+    // The node's recovery: the requested generation goes a minute later.
     if (!retireAt && !requests.empty() && requests.back().second == generation) retireAt = now + 60000;
     std::vector<SecretDictionary::Residents> live{{"d0", generation, false, {}, true}};
     if (retireAt && now >= *retireAt) {
@@ -727,21 +727,21 @@ void secretRotationCooldown() {
   const auto state = dictionary.json(now);
   const bool cooled = requests.size() == 3 && fastRefused > 0 && reason.find("grow too fast") != std::string::npos &&
       calmRefused == 0 && statelessRefused == 0 && lastAdmitted > firstRefused &&
-      state.find("\"rotationsSuppressed\":") != std::string::npos;
-  KJ_REQUIRE(cooled, "one tenant must not rotate a durable process more than once an hour", requests.size(), fastRefused,
+      state.find("\"recoveriesSuppressed\":") != std::string::npos;
+  KJ_REQUIRE(cooled, "one tenant must not restart a durable process more than once an hour", requests.size(), fastRefused,
       calmRefused, statelessRefused, firstRefused, lastAdmitted);
 }
 
 // A Durable Object tenant that changes a 1 KiB token every hour, on a process
 // that names no isolates: its earlier values pile up in that generation. Past
-// rotateEarlierBytes the node rotates the generation, its values go after the
-// grace, and the tenant is never refused (without the rotation it would be,
+// recoveryThresholdBytes the node restarts the generation, its values go after the
+// grace, and the tenant is never refused (without the recovery it would be,
 // for good, after about 1,000 hours).
-void secretPinnedRotation() {
-  SecretDictionary::Limits limits;  // the defaults: 1 MiB of earlier values per tenant, rotation past 512 KiB
+void secretPinnedRecovery() {
+  SecretDictionary::Limits limits;  // the defaults: 1 MiB of earlier values per tenant, recovery past 512 KiB
   std::vector<std::pair<std::string, uint64_t>> requests;
   SecretDictionary::Sink sink = sharedSink();
-  sink.rotate = [&](const std::string& process, uint64_t generation, const std::string&) { requests.emplace_back(process, generation); };
+  sink.recover = [&](const std::string& process, uint64_t generation, const std::string&) { requests.emplace_back(process, generation); };
   SecretDictionary dictionary(limits, sink);
   double now = 0;
   uint64_t generation = 1, refused = 0;
@@ -752,7 +752,7 @@ void secretPinnedRotation() {
     dictionary.setCurrent({{"durable", {token}}});
     if (dictionary.admit("durable", {token}, now, now + 30000)) ++refused;
     else KJ_REQUIRE(dictionary.sent("durable", {token}, "d0", generation, "", false, now, now + 30000));
-    // Ten minutes of collections each hour: the node's rotation lets the old generation go a minute after it starts.
+    // Ten minutes of collections each hour: the node's recovery lets the old generation go a minute after it starts.
     for (int minute = 0; minute < 10; ++minute) {
       now += 60000;
       if (!retireAt && !requests.empty() && requests.back().second == generation) retireAt = now + 60000;
@@ -767,7 +767,7 @@ void secretPinnedRotation() {
   const auto state = dictionary.json(now);
   KJ_REQUIRE(refused == 0 && !requests.empty() && requests.size() <= 6 && largest <= limits.tenantEarlierBytes,
       "a tenant pinned in a process that names no isolates must never be refused for good", refused, requests.size(), largest);
-  KJ_REQUIRE(state.find("\"rotationsRequested\":" + std::to_string(requests.size())) != std::string::npos);
+  KJ_REQUIRE(state.find("\"recoveriesRequested\":" + std::to_string(requests.size())) != std::string::npos);
 }
 
 // A stuck sink: the lines queued meanwhile wait longer than LOG_LINE_STALE_MS
@@ -1050,8 +1050,8 @@ int main(int argc, char** argv) {
     else if (argc == 2 && std::string_view(argv[1]) == "secret-rotations") coworkerd::secretRotations();
     else if (argc == 2 && std::string_view(argv[1]) == "secret-limits") coworkerd::secretLimits();
     else if (argc == 2 && std::string_view(argv[1]) == "secret-share") coworkerd::secretShare();
-    else if (argc == 2 && std::string_view(argv[1]) == "secret-pinned-rotation") coworkerd::secretPinnedRotation();
-    else if (argc == 2 && std::string_view(argv[1]) == "secret-rotation-cooldown") coworkerd::secretRotationCooldown();
+    else if (argc == 2 && std::string_view(argv[1]) == "secret-pinned-recovery") coworkerd::secretPinnedRecovery();
+    else if (argc == 2 && std::string_view(argv[1]) == "secret-recovery-cooldown") coworkerd::secretRecoveryCooldown();
     else if (argc == 2 && std::string_view(argv[1]) == "stale-lines") coworkerd::staleLines();
     else { KJ_REQUIRE(argc == 2); coworkerd::workerDiagnostics(argv[1]); }
     return 0;

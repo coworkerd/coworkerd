@@ -8,11 +8,11 @@ import { createRequire } from 'node:module';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { assertStatus, eventually, json, request, waitForDurableMembership } from './cluster.mjs';
+import { crashChild, assertStatus, eventually, json, request, waitForDurableMembership } from './cluster.mjs';
 import { drainFinish, drainTraffic } from './drain-continuity.mjs';
 import { changePartners, continuation, oldDirectory, retainedFacets, rollingRelease, soleReturn } from './ownership-cases.mjs';
 import { ownership, refusedWrite, transition } from './ownership-chain.mjs';
-import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
+import { fixedNodeDescriptors } from './descriptor-budget.mjs';
 import { directTrial } from './direct-trial.mjs';
 import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } from './version-upload-limits.mjs';
 import { nodeModuleVerdicts } from './node-module-verdicts.mjs';
@@ -306,11 +306,8 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     const [soft, hard] = await descriptorLimits(otherNode, otherState);
     const { count, quarantineProcesses } = otherState.processes.configuration;
     const fixedDescriptors = async (member, state) => {
-      const { count, quarantineProcesses, durableProcesses } = state.processes.configuration;
       const loops = await cluster.forwardingLoopCount(member);
-      const forwarding = forwardingFixedDescriptors(loops);
-      // A durable generation owns both ends of its cross-owner parent wake pipe.
-      return 512 + 128 * (count + quarantineProcesses + 1 + durableProcesses) + 2 * durableProcesses + forwarding;
+      return fixedNodeDescriptors(loops, state.processes.configuration);
     };
     const fixed = await fixedDescriptors(otherNode, otherState);
     assert.equal(otherState.webSockets.limitPerNode, Math.floor((hard - fixed - count - quarantineProcesses) / 2));
@@ -532,17 +529,19 @@ export async function webSocketLocalPlacement(cluster) {
     }
     assert.deepEqual(await ready(), { status: 200, text: 'ready' });
     const closed = next(socket, 'close');
-    await rotationRequest(cluster, node, 'p0');
-    const [code, reason] = await closed;
-    assert.equal(code, 1001);
-    assert.equal(reason.toString(), 'the process is being replaced');
-    await eventually('rotation returns the place and both role counts', async () => {
+    const removed = await request(cluster.urls[node], '/__coworkerd/rotate?process=p0', {
+      method: 'POST', token: cluster.management,
+    });
+    assert.equal(removed.status, 410);
+    socket.close(1000, 'done');
+    assert.equal((await closed)[0], 1000);
+    await eventually('closing returns the place and both role counts', async () => {
       const { webSockets } = await cluster.state(node);
       assert.equal(webSockets.open, 0);
       assert.equal(webSockets.inUse, 0);
       for (const role of [webSockets.ingress, webSockets.execution]) {
         assert.equal(role.open, 0);
-        assert.equal(role.closeCodes['1001'], 1);
+        assert.equal(role.closeCodes['1000'], 2);
         assert.deepEqual(role.messages, { toWorker: 4, toClient: 4 });
       }
       assert.deepEqual(await ready(), { status: 200, text: 'ready' });
@@ -628,7 +627,7 @@ export async function threadedDatabaseRelease(cluster) {
   const owner = await databaseShardOwner(cluster, database);
   await cluster.compose(['exec', '-T', owner, 'test', '!', '-e', '/opt/coworkerd/bin/workerd']);
   const state = await cluster.state(owner);
-  assert.equal(state.processes.rotation.binary.path, '/opt/coworkerd/bin/coworkerd-threaded');
+  assert.ok(!('rotation' in state.processes));
   const binary = createHash('sha256').update(await readFile(join(cluster.kernel, 'coworkerd-threaded'))).digest('hex');
   const process = await eventually('the owner runs the pinned threaded executable with default settings', async () => {
     const generation = await durableGeneration(cluster, owner);
@@ -857,8 +856,7 @@ async function threadedDatabaseAlarm(cluster) {
     assert.equal(cleared.fired, before.fired, 'an absent handler does not run');
     assert.equal(await alarm(), null, `${db.owner} cleared the alarm in storage`);
 
-    const rotation = await rotationRequest(cluster, db.owner, process.processId);
-    await waitForDurableRotation(cluster, db.owner, process, rotation, 'drained');
+    await crashChild(cluster, db.owner, process);
     const read = await query({ sql: 'SELECT value FROM records' });
     assert.deepEqual(read.results, [{ value: db.name }], `${db.owner} reopens with the saved row`);
     assert.equal(await alarm(), null, `${db.owner} reopens with the alarm still cleared`);
@@ -5270,31 +5268,6 @@ async function durableGeneration(cluster, node) {
   return durable[0];
 }
 
-async function rotationRequest(cluster, node, slot) {
-  const { requests: [rotation] } = json(await request(cluster.urls[node], `/__coworkerd/rotate?process=${slot}`, {
-    method: 'POST', token: cluster.management,
-  }), 200, 'durable rotation request');
-  return rotation.requestId;
-}
-
-async function rotationStatus(cluster, node, requestId) {
-  return json(await request(cluster.urls[node], `/__coworkerd/rotation?requests=${requestId}`, {
-    token: cluster.management,
-  }), 200, 'durable rotation status');
-}
-
-async function waitForDurableRotation(cluster, node, before, requestId, drainOutcome) {
-  await eventually(`durable generation ${before.generation} rotates after ${drainOutcome}`, async () => {
-    const { requests: [status], records: [record] } =
-      await rotationStatus(cluster, node, requestId);
-    assert.equal(status.status, 'completed');
-    assert.equal(record.oldGeneration, before.generation);
-    assert.equal(record.drainOutcome, drainOutcome);
-    const after = await durableGeneration(cluster, node);
-    assert.ok(after.generation > before.generation && after.pid !== before.pid);
-  }, { timeout: 45000 });
-}
-
 async function durableUnconfirmedClose(cluster) {
   const [owner, ...peers] = cluster.nodes;
   await waitForDurableMembership(cluster);
@@ -5313,7 +5286,6 @@ async function durableUnconfirmedClose(cluster) {
     }
     export default { async fetch(request, env) {
       const url = new URL(request.url);
-      if (url.searchParams.has('upload')) return new Response(await request.text());
       return env.RECORDS.getByName(url.searchParams.get('object')).fetch(request);
     } };
   `, { wrangler: {
@@ -5342,7 +5314,6 @@ async function durableUnconfirmedClose(cluster) {
   await waitForWalPeers(cluster, owner);
   const report = generation => writeFile(join(cluster.durableLifecycleGate,
     `unconfirmed-close-${generation.processId}-${generation.generation}`), '');
-  const rotation = async () => (await cluster.state(owner)).processes.rotation;
   const old = await durableGeneration(cluster, owner);
   assert.equal(old.lifecycle.durableAdmission.unconfirmedCloseIdentities, 0);
   const confirmed = 'confirmed during recovery drain';
@@ -5351,13 +5322,12 @@ async function durableUnconfirmedClose(cluster) {
     reportedAt = performance.now();
     await report(old);
     await eventually('the close report drains the old generation while peer acknowledgements are held', async () => {
-      const { inProgress } = await rotation();
-      assert.equal(inProgress?.reason, 'unconfirmed-close');
-      assert.equal(inProgress.oldGeneration, old.generation);
-      assert.equal(inProgress.phase, 'draining');
-      assert.ok(inProgress.inFlightAtSwitch > 0);
-      assert.equal(inProgress.oldExitedAtUnixMs, 0);
-      assert.equal(inProgress.newGeneration, 0);
+      const slot = (await cluster.state(owner)).processes.entries.find(p => p.processId === old.processId);
+      assert.equal(slot.lastReason, 'unconfirmed-close');
+      assert.equal(slot.generation, old.generation);
+      assert.equal(slot.pid, old.pid);
+      assert.equal(slot.state, 'draining');
+      assert.ok(slot.inFlight > 0);
     }, { timeout: 2500, interval: 25 });
     const refusal = json(await request(cluster.urls[owner], target), 503, 'read during close recovery');
     assert.equal(refusal.code, 'DO_UNAVAILABLE');
@@ -5366,91 +5336,27 @@ async function durableUnconfirmedClose(cluster) {
   }), false, 'the old generation waits for write confirmation before it exits');
 
   const recovered = await eventually('the reported generation exits and its successor reads the confirmed write', async () => {
-    const { recent } = await rotation();
-    const record = recent.find(row => row.reason === 'unconfirmed-close');
-    assert.equal(record?.outcome, 'completed');
-    assert.equal(record.oldGeneration, old.generation);
-    assert.ok(record.queuedMs >= 0);
-    assert.equal(record.drainOutcome, 'drained');
-    assert.equal(record.sigkill, false);
-    assert.ok(record.terminatedAtUnixMs > 0 && record.oldExitedAtUnixMs >= record.terminatedAtUnixMs);
     const successor = await durableGeneration(cluster, owner);
     assert.equal(successor.generation, old.generation + 1);
-    assert.equal(successor.generation, record.newGeneration);
-    assert.equal(successor.pid, record.newPid);
-    assert.ok(successor.spawnedAtUnixMs >= record.oldExitedAtUnixMs);
+    assert.equal(successor.lastExitedGeneration, old.generation);
+    assert.equal(successor.lastReason, 'unconfirmed-close');
+    assert.notEqual(successor.pid, old.pid);
+    assert.ok(successor.spawnedAtUnixMs >= successor.lastExitAtUnixMs);
     assert.equal(json(await request(cluster.urls[owner], target), 200, 'confirmed value after exit'), confirmed);
-    return { record, successor, reportToReadMs: Math.round(performance.now() - reportedAt) };
+    return successor;
   }, { interval: 25 });
-  const { record, successor, reportToReadMs } = recovered;
-  console.log(`Unconfirmed close recovery ${JSON.stringify({
-    reportToReadMs, queuedMs: record.queuedMs, drainMs: record.drainMs, closeMs: record.closeMs,
-    exitToReadyMs: record.readyAtUnixMs - record.oldExitedAtUnixMs,
-  })}`);
-  assert.equal((await rotation()).requestedByReason['unconfirmed-close'], 1);
-
-  // Keep a separate rotation active until the next reported generation has exited on its own.
-  const ordinary = (await cluster.state(owner)).processes.entries.find(row => row.processClass === 'ordinary');
-  let upload;
-  const held = fetch(`${cluster.urls[owner]}${path}?upload`, {
-    method: 'POST', duplex: 'half', signal: AbortSignal.timeout(15000),
-    body: new ReadableStream({
-      start(controller) {
-        upload = controller;
-        upload.enqueue(new TextEncoder().encode('held'));
-      },
-      cancel() { upload = undefined; },
-    }),
-  }).catch(error => ({ error }));
-  let queued;
-  let replacement;
-  let heldResponse;
-  try {
-    await eventually('the ordinary generation holds the upload', async () => {
-      const entry = (await cluster.state(owner)).processes.entries.find(row => row.processId === ordinary.processId);
-      assert.ok(entry.inFlight > 0);
-    });
-    const blocker = await rotationRequest(cluster, owner, ordinary.processId);
-    await eventually('the upload holds the ordinary rotation in drain', async () => {
-      const { records: [current] } = await rotationStatus(cluster, owner, blocker);
-      assert.equal(current?.phase, 'draining');
-    });
-    await report(successor);
-    queued = await eventually('the second report queues against the still-live generation', async () => {
-      const { queue } = await rotation();
-      const rows = queue.filter(row => row.reason === 'unconfirmed-close');
-      assert.equal(rows.length, 1);
-      assert.equal(rows[0].requestIds.length, 1);
-      return rows[0].requestIds[0];
-    }, { interval: 25 });
-    await cluster.compose(['exec', '-T', owner, 'sh', '-c', 'kill -TERM "$1"', 'sh', String(successor.pid)]);
-    replacement = await eventually('the regular reaper replaces the generation while its report is queued', async () => {
-      const generation = await durableGeneration(cluster, owner);
-      assert.equal(generation.generation, successor.generation + 1);
-      const row = (await rotation()).queue.find(row => row.requestIds.includes(queued));
-      assert.deepEqual(row?.requestIds, [queued]);
-      return generation;
-    }, { interval: 25 });
-  } finally {
-    upload?.close();
-    heldResponse = await held;
-  }
-  if (heldResponse.error) throw heldResponse.error;
-  assert.equal(heldResponse.status, 200);
-  assert.equal(await heldResponse.text(), 'held');
-  await eventually('the stale report is skipped without retiring the ready successor', async () => {
-    const { requests: [status] } = await rotationStatus(cluster, owner, queued);
-    assert.equal(status.status, 'skipped');
-  }, { interval: 25 });
-  assert.equal((await durableGeneration(cluster, owner)).pid, replacement.pid);
-  assert.equal(json(await request(cluster.urls[owner], target), 200, 'confirmed value after a stale report'), confirmed);
-  assert.equal((await rotation()).requestedByReason['unconfirmed-close'], 2);
+  console.log('Unconfirmed close to first read (ms)', Math.round(performance.now() - reportedAt));
+  await report(old);
+  await delay(1000);
+  assert.equal((await durableGeneration(cluster, owner)).pid, recovered.pid);
+  assert.equal(json(await request(cluster.urls[owner], target, { method: 'POST', body: 'next' }),
+    200, 'write after stale report'), 'next');
 }
 
-async function durableRotationRecovery(cluster) {
+async function durableProcessRecovery(cluster) {
   const [threaded, ingress, other] = cluster.nodes;
   const peers = [ingress, other];
-  const tenant = await cluster.tenant('durable-rotation-test');
+  const tenant = await cluster.tenant('durable-recovery-test');
   const worker = `
     import { DurableObject } from 'cloudflare:workers';
     export class Record extends DurableObject {
@@ -5553,18 +5459,10 @@ async function durableRotationRecovery(cluster) {
     return io;
   });
   console.log(`Threaded home I/O for the isolated workload ${JSON.stringify(io)}`);
-  let rotation;
-  const confirmed = 'committed-during-drain';
-  assert.equal(await heldPeerWrite(cluster, peers, cluster.urls[ingress] + target.path(''), confirmed, async () => {
-    rotation = await rotationRequest(cluster, threaded, first.processId);
-    await eventually('rotation waits in its drain phase while the write is unconfirmed', async () => {
-      const { requests: [status], records: [record] } = await rotationStatus(cluster, threaded, rotation);
-      assert.equal(status.status, 'active');
-      assert.equal(record.phase, 'draining');
-    }, { timeout: 1500, interval: 25 });
-  }), false);
-  await waitForDurableRotation(cluster, threaded, first, rotation, 'drained');
-  assert.equal((await target.read()).value, confirmed, 'clean child rotation reopens the value committed during drain');
+  const confirmed = 'committed before crash';
+  assert.equal(await write('', confirmed), confirmed);
+  await crashChild(cluster, threaded, first);
+  assert.equal((await target.read()).value, confirmed, 'the new child reopens the confirmed write');
 
   const beforeLoss = await durableGeneration(cluster, threaded);
   const loss = join(cluster.peerAckGate, `loss-${threaded}`);
@@ -5587,8 +5485,16 @@ async function durableRotationRecovery(cluster) {
 
   const stalled = await durableGeneration(cluster, threaded);
   await cluster.compose(['exec', '-T', threaded, '/bin/sh', '-c', 'kill -STOP "$1"', 'sh', String(stalled.pid)]);
-  const stalledRotation = await rotationRequest(cluster, threaded, stalled.processId);
-  await waitForDurableRotation(cluster, threaded, stalled, stalledRotation, 'timeout');
+  await writeFile(loss, stalled.processId + '-' + stalled.generation);
+  try {
+    await eventually('a stopped child cannot block WAL handoff indefinitely', async () => {
+      const recovered = await durableGeneration(cluster, threaded);
+      assert.equal(recovered.lastExitedGeneration, stalled.generation);
+      assert.match(recovered.lastReason, /channel.*(timeout|expired)/);
+    }, { timeout: 50000 });
+  } finally {
+    await unlink(loss);
+  }
   assert.equal((await target.read()).value, confirmed, 'unresponsive generation exits before the image reopens');
 
   const localAlarm = Date.now() + 500;
@@ -6820,9 +6726,9 @@ export const durableGatedCases = {
     test: durableSlowHolder, delayRecoveryPeers: true,
     membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3500, listIntervalMs: 200 },
   },
-  // Recovery rotates a child, cuts its durable channel and kills the successor node.
-  'durable-threaded-rotation-recovery': { test: durableRotationRecovery, nodes: ['node-1', 'node-2', 'node-3'] },
-  // The alarm probe needs the database alarm fixture and rotates the owner process.
+  // Crash a child, cut its durable channel and kill the successor node.
+  'durable-threaded-process-recovery': { test: durableProcessRecovery, nodes: ['node-1', 'node-2', 'node-3'] },
+  // The alarm probe needs the database alarm fixture and crashes the owner process.
   'durable-threaded-database-alarm': {
     test: threadedDatabaseAlarm, nodes: ['node-1', 'node-2', 'node-3'],
     databaseAlarmFixture: true, holdPeerAcks: false,
@@ -7038,7 +6944,7 @@ export const durableGatedCases = {
   'durable-threaded-retirement': {
     test: threadedSocketRetirement, nodes: ['node-1', 'node-2', 'node-3'], controlDurableLifecycle: true,
   },
-  // An upload holds the ordinary process in drain while the owner queues another rotation.
+  // A pending write holds the durable process in drain until the peers confirm it.
   'durable-threaded-unconfirmed-close': {
     test: durableUnconfirmedClose, nodes: ['node-1'], controlDurableLifecycle: true, confirmTimeoutMs: 10000,
   },

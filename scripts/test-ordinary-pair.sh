@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Check stateless admission, owner handoff and rotation in the selected product checkout.
+# Check stateless admission, owner handoff and recovery in the selected product checkout.
 set -euo pipefail
 
 # This file was introduced with the stateless owner handoff fixture. Keep the
 # skip for older product checkouts until the product pin includes the test child.
 if [[ ! -f tests/cluster/stateless-placement-receipt.mjs ]]; then
-  echo 'Skipping stateless admission, owner handoff and rotation on product source without the owner handoff fixture.'
+  echo 'Skipping stateless admission, owner handoff and recovery on product source without the owner handoff fixture.'
   exit 0
 fi
 
@@ -20,6 +20,6 @@ export COWORKERD_CLUSTER_ORDINARY_TEST_BINARY="$test_binary"
 # The receipt fixture injects named refusals and withholds receipts in the
 # test child to exercise peer rerouting and timeout without stopping services.
 for test_case in websocket-admission-accounting stateless-placement-receipt stateless-owner-handoff \
-    stateless-thread-rotation stateless-cold-wait stateless-cold-cancel outbound-worker-cold-cancel; do
+    stateless-thread-recovery stateless-cold-wait stateless-cold-cancel outbound-worker-cold-cancel; do
   node tests/cluster/run.mjs "$kernel" "$test_case"
 done

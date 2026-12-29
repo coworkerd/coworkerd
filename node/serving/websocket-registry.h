@@ -312,16 +312,30 @@ public:
       return object && std::find(namespaces.begin(), namespaces.end(), object->namespaceId) != namespaces.end();
     });
   }
-  // Every relay here (the drain), or those executing on one process generation (its rotation), told to go away.
+  // Every relay here (the drain), or those executing on one process generation (its recovery), told to go away.
   uint32_t goAway(const std::string& cause) { return goAwayWhere(cause, [](const Relay&) { return true; }, true); }
   // Those executing on the durable processes (d0, ...): this node no longer owns their objects.
   uint32_t goAwayDurable(const std::string& cause) {
     return goAwayWhere(cause, [](const Relay& relay) { return relay.role == Role::EXECUTION && relay.processId.starts_with("d"); });
   }
-  uint32_t goAwayGeneration(const std::string& processId, uint64_t generation, const std::string& cause) {
-    return goAwayWhere(cause, [&](const Relay& relay) {
-      return relay.role == Role::EXECUTION && relay.processId == processId && relay.generation == generation;
-    });
+  void goAwayGeneration(const std::string& processId, uint64_t generation, coworkerd::ProcessPool::Retirement why) {
+    using Retirement = coworkerd::ProcessPool::Retirement;
+    auto attached = [&](const Relay& relay) {
+      return relay.role == Role::EXECUTION && relay.processId == processId &&
+          relay.generation == generation && !relay.parked();
+    };
+    // An attached managed socket loses its home on either WAL loss or reap.
+    // Other transports observe a crash themselves and drain during recovery.
+    if (why != Retirement::RECOVERY) {
+      goAwayWhere("worker-lost", [&](const Relay& relay) {
+        return attached(relay) && !relay.managedId().empty();
+      });
+    }
+    if (why != Retirement::CRASH) {
+      goAwayWhere("recovery", [&](const Relay& relay) {
+        return attached(relay) && (why == Retirement::RECOVERY || relay.managedId().empty());
+      });
+    }
   }
   void continueShard(const std::string& ns, uint32_t shard, uint64_t term, uint64_t prior, uint64_t dataEpoch) {
     for (auto* relay: relays) {

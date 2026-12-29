@@ -83,11 +83,18 @@ public:
     auto it = processes.find(process);
     return it != processes.end() && it->second.active && it->second.generation == generation;
   }
-  void ended(const std::string& channel) {
+  // A local drain also fences opens. Only the receiver can say that
+  // the channel can no longer supply a close acknowledgement.
+  bool lost(const std::string& process, uint64_t generation) const {
+    auto it = processes.find(process);
+    return it != processes.end() && it->second.generation == generation && it->second.lost;
+  }
+  void ended(const std::string& channel, bool channelLost = false) {
     auto process = channel.substr(0, channel.rfind('-'));
     auto it = processes.find(process);
     if (it == processes.end() || channel != process + "-" + std::to_string(it->second.generation)) return;
     it->second.active = false;
+    it->second.lost |= channelLost;
     for (auto& e: running) if (e->process == process) e->cancel();
   }
   void started(const std::string& channel, uint64_t generation) {
@@ -140,7 +147,7 @@ private:
   };
   struct Process {
     uint64_t generation = 0;
-    bool active = false;
+    bool active = false, lost = false;
   };
   std::map<std::string, Process> processes;
   std::list<std::shared_ptr<Entry>> running;

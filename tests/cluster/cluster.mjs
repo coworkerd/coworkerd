@@ -78,6 +78,20 @@ export function deploymentPosition(report) {
   if (position) return { writer: position[1], sequence: position[2] };
 }
 
+export async function crashChild(cluster, node, before) {
+  assert.ok(Number.isSafeInteger(before.pid) && before.pid > 1);
+  await cluster.compose(['exec', '-T', node, '/bin/sh', '-c', 'kill -KILL "$1"', 'sh', String(before.pid)]);
+  return eventually(before.processId + ' recovered on ' + node, async () => {
+    const { processes } = await cluster.state(node);
+    const after = processes.entries.find(p => p.processId === before.processId);
+    assert.equal(after.state, 'ready');
+    assert.equal(after.generation, before.generation + 1);
+    assert.notEqual(after.pid, before.pid);
+    assert.equal(after.lastExitedGeneration, before.generation);
+    return after;
+  }, { timeout: 45000 });
+}
+
 export async function waitForDurableMembership(cluster, candidates = cluster.nodes) {
   // An early call can claim a shard or confirm a write using an incomplete
   // membership view.
@@ -353,7 +367,6 @@ export class Cluster {
             checkpointBytes: 65536, confirmTimeoutMs: this.confirmTimeoutMs,
             versionDrainTimeoutMs: this.versionDrainTimeoutMs,
           },
-          rotation: { drainTimeoutMs: 3000, termGraceMs: 1000 },
         } : {}),
         ...(this.recoveryRelayGate ? {
           durableObjects: { peerBufferBytes: 1048576, confirmTimeoutMs: 1000, recoverParallelism: 1 },

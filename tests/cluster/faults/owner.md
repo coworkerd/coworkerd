@@ -13,7 +13,7 @@ numbers. They write distinct values in interleaved requests. The test
 resolves both namespaces independently and compares each routed reply with
 the object ID and confirmed rows for that tenant.
 
-After process rotation the witness tenant reopens and drains first. The
+After a child crash the witness tenant reopens and drains first. The
 relay lets storage accept the other tenant's conditional small-log create
 and holds the 200 response. The [shared barriers](README.md) kill the node
 at that point. The case lists each tenant's database independently, replays

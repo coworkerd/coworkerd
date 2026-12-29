@@ -227,10 +227,10 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
       deployment: { revision: '4', generation: 1, workerCount: 1, validWorkerCount: 1, invalidWorkerCount: 0,
         routeCount: 1, effectiveRouteCount: 1, watchConnected: true },
       processes: [{ processId: 'p0', processClass: 'ordinary', generation: 1, pid: 4243, state: 'ready',
-        residentBytes: 12345678, inFlight: 0, restartCount: 0, rotationCount: 0, spawnedAtUnixMs: now - 9000, binarySha256: 'sha-worker' }],
+        residentBytes: 12345678, inFlight: 0, restartCount: 2, rotationCount: 7, spawnedAtUnixMs: now - 9000, binarySha256: 'sha-worker' }],
       configuration: { count: 1, quarantineProcesses: 1, cpuLimitMs: 30000, memoryLimitMiB: 256 },
       sandbox: { mode: 'off', active: false, reason: 'disabled' },
-      rotation: {},
+      rotation: { completed: 7 },
     }), now - 1500);
     putObject(suspectsKey1, JSON.stringify({
       acme: { workerId: 'acme/bad', sourceNodeId: 'node-1', processId: 'p0', generation: 1,
@@ -346,6 +346,11 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
 
     const single = await api('/v1/nodes/node-1');
     assert.equal(single.nodeId, 'node-1');
+    for (const detail of [detail1, single]) {
+      assert.equal(detail.processes[0].rotationCount, 7);
+      assert.equal(detail.processes[0].restartCount, 2);
+      assert.deepEqual(detail.rotation, { completed: 7 });
+    }
     assert.equal(single.usage, null);
     assert.equal(single.tenants, null);
 
@@ -512,6 +517,8 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
     assert.equal(detail.processes.length, 1);
     assert.equal(detail.processes[0].state, 'ready');
     assert.ok(detail.processes[0].pid > 0);
+    assert.equal(detail.processes[0].rotationCount, 0);
+    assert.deepEqual(detail.rotation, {});
     assert.equal(detail.processes[0].binarySha256.length, 64);
   }, 10000, 150);
 

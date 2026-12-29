@@ -667,7 +667,7 @@ deliberately early reply must fail the held-ACK test.
 
 **Cluster gate.** Run the existing takeover test and #29 on the threaded data path with peer ACKs withheld
 and with owner loss during active writes. Fence an old owner and verify its later writes cannot be
-confirmed. Verify that a confirmed object reopens after child rotation, channel loss, and clean node drain
+confirmed. Verify that a confirmed object reopens after child failure, channel loss, and clean node drain
 and restart. Exercise old/new backend peers in both ownership directions, using a mixed deployment only
 with the current on-disk and peer protocols. Test both clean close and unresponsive old generation as
 rollover cases.

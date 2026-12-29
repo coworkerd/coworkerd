@@ -15,6 +15,8 @@
 #include <optional>
 #include <tuple>
 
+extern char** environ;
+
 namespace coworkerd {
 namespace rpc = v1::rpc;
 namespace fs = std::filesystem;
@@ -72,14 +74,11 @@ void ProcessPoolConfig::validate() const {
   KJ_REQUIRE(quarantineProcesses <= 256, "invalid quarantine process capacity");
   KJ_REQUIRE(durableProcesses <= 64, "durableObjects.processes is at most 64");
   KJ_REQUIRE(durableMaxHomes <= 16384, "durableObjects.maxHomes is between 0 and 16384");
-  // One spare port beyond the slots: a rotation's next generation listens there while the
-  // previous one drains on its own port.
-  KJ_REQUIRE(basePort > 0 && uint64_t(basePort) + count + quarantineProcesses + 1 <= 65536, "invalid process port range");
+  KJ_REQUIRE(basePort > 0 && uint64_t(basePort) + count + quarantineProcesses <= 65536, "invalid process port range");
   KJ_REQUIRE(probeIntervalMs > 0 && stuckTimeoutMs > probeIntervalMs,
       "probe interval must be below the probe timeout");
   KJ_REQUIRE(restartBackoffMs > 0 && restartMaxMs >= restartBackoffMs, "invalid restart backoff");
   KJ_REQUIRE(idleEvictMs == 0 || idleEvictMs > heatIdleMs, "idleEvictMs must exceed placement.idleMs");
-  KJ_REQUIRE(rotationDrainTimeoutMs > 0 && rotationTermGraceMs > 0 && rotationRetryMs > 0, "rotation periods must be positive");
   KJ_REQUIRE(sandboxMode == "off" || sandboxMode == "launcher" || sandboxMode == "auto",
       "sandbox.mode must be off, launcher or auto", sandboxMode.c_str());
   KJ_REQUIRE(protectionKeys == "auto" || protectionKeys == "off" || protectionKeys == "required",
@@ -127,10 +126,12 @@ ServerConfig ServerConfig::load(const fs::path& path) {
     KJ_REQUIRE(std::getenv(name) == nullptr, name,
         "is not a setting any more. Remove it. Set processPool.ordinaryCopyLingerMs for ordinary owner linger.");
   }
-  for (auto name : {"COWORKERD_ROTATION_RESIDENT_BYTES", "COWORKERD_ROTATION_MAX_AGE_MS",
-                   "COWORKERD_ROTATION_MAX_REQUESTS"}) {
-    KJ_REQUIRE(std::getenv(name) == nullptr, name,
-        "was removed. Remove it. Memory, process age and request count no longer trigger rotation.");
+  for (auto entry = environ; entry && *entry; ++entry) {
+    const std::string_view variable(*entry);
+    if (variable.starts_with("COWORKERD_ROTATION_")) {
+      auto name = std::string(variable.substr(0, variable.find('=')));
+      KJ_FAIL_REQUIRE(name.c_str(), "was removed. Remove this variable and drain and replace one node at a time.");
+    }
   }
   KJ_REQUIRE(std::getenv("COWORKERD_MEMORY_WATERMARK_ENABLED") == nullptr,
       "COWORKERD_MEMORY_WATERMARK_ENABLED was removed. Remove it. Each process enforces its own memory budget.");
@@ -171,10 +172,8 @@ ServerConfig ServerConfig::load(const fs::path& path) {
     KJ_REQUIRE(!given({"processPool", field}), kj::str("processPool.", field,
         " is not a setting any more. Remove it. Set processPool.ordinaryCopyLingerMs for ordinary owner linger."));
   }
-  for (auto field : {"residentBytes", "maxAgeMs", "maxRequests"}) {
-    KJ_REQUIRE(!given({"rotation", field}), kj::str("rotation.", field,
-        " was removed. Remove it. Memory, process age and request count no longer trigger rotation."));
-  }
+  KJ_REQUIRE(!given({"rotation"}),
+      "rotation was removed. Remove the rotation block and drain and replace one node at a time.");
   KJ_REQUIRE(!given({"memoryWatermarkEnabled"}),
       "memoryWatermarkEnabled was removed. Remove it. Each process enforces its own memory budget.");
   KJ_REQUIRE(!given({"placement", "loadBandForTest"}),
@@ -295,11 +294,6 @@ ServerConfig ServerConfig::load(const fs::path& path) {
       keepalive.getIntervalSeconds() > 0 && keepalive.getIntervalSeconds() <= 32767 &&
       keepalive.getProbes() > 0 && keepalive.getProbes() <= 127, "invalid ingress.tcpKeepalive settings");
   result.ingressKeepalive = {keepalive.getIdleSeconds(), keepalive.getIntervalSeconds(), keepalive.getProbes()};
-  auto rotation = root.getRotation();
-  result.processPool.rotationDrainTimeoutMs = rotation.getDrainTimeoutMs();
-  result.processPool.rotationTermGraceMs = rotation.getTermGraceMs();
-  result.processPool.rotationBinaryCheckMs = rotation.getBinaryCheckMs();
-  result.processPool.rotationRetryMs = rotation.getRetryMs();
   auto sandbox = root.getSandbox();
   result.processPool.sandboxMode = sandbox.getMode().cStr();
   result.processPool.launcherPath = sandbox.getLauncherPath().cStr();

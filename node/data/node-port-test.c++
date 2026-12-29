@@ -992,6 +992,7 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
     // A late exit or drain for the preceding registration cannot close this one.
     channel.ended(previous).wait(wait);
     channel.drain(previous).wait(wait);
+    KJ_REQUIRE(channel.current("slot", generation) && !channel.lost("slot", generation));
     auto greeting = little(25, 4) + little(1, 1) + little(generation == 3 ? 122 : 123, 4) +
         little(11, 8) + little(5, 4) + little(generation == 4 ? 3 : generation, 8);
     caller->write(kj::arrayPtr(greeting.data(), greeting.size()).asBytes()).wait(wait);
@@ -1002,6 +1003,7 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
           std::string_view(reply, sizeof(reply)) ==
           little(13, 4) + little(5, 1) + little(5, 4) + little(generation, 8));
       auto drained = channel.drain(name);
+      KJ_REQUIRE(!channel.current("slot", generation) && !channel.lost("slot", generation));
       timer.timeoutAfter(kj::SECONDS, kj::mv(drained)).wait(wait);
       KJ_REQUIRE(place().notReady);
       channel.ended(name).wait(wait);
@@ -1015,6 +1017,7 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
       // asking whether the failure was mistaken for a close receipt.
       KJ_REQUIRE(place().channelMissing);
       channel.ended(previous).wait(wait);
+      KJ_REQUIRE(channel.lost("slot", generation) && !channel.lost("slot", generation + 1));
       KJ_REQUIRE(!drained.poll(wait));
       // The exit must complete even when the caller drops its answer.
       { auto ended = channel.ended(name); }
@@ -2042,7 +2045,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     active.hold.neverSent();
     KJ_REQUIRE(close().empty());
     // CLOSED is ordered on LOG. Only the matching request for this
-    // closed route may ask the shared process to rotate.
+    // closed route may require recovery of the shared process.
     auto until = timer.now() + 10 * kj::SECONDS;
     for (;;) {
       auto current = reserve(object, 7, "v2");
