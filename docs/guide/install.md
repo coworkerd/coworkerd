@@ -1,7 +1,7 @@
 # Installing and running Coworkerd
 
-> For release 0.7.16. A cluster on 0.7.4 to 0.7.15 is upgraded in place, one node at a time (section 9). A cluster on 0.7.3 goes
-> to 0.7.4 first, one on 0.7.2 to 0.7.3 before that. 0.7.16 cannot read or convert a 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1: from
+> For release 0.7.17. A cluster on 0.7.4 to 0.7.16 is upgraded in place, one node at a time (section 9). A cluster on 0.7.3 goes
+> to 0.7.4 first, one on 0.7.2 to 0.7.3 before that. 0.7.17 cannot read or convert a 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1: from
 > those versions it starts on a fresh bucket with fresh node directories, and data kept in them does not carry over.
 > Before a move from 0.6.4, review [permissions](#tenant-storage-permissions-in-07), [fresh setup](#fresh-setup-for-07),
 > [durable storage](#durable-object-storage-in-07), [usage export](#usage-retention-and-export-in-07)
@@ -18,19 +18,19 @@ nodes keep recovered SQLite files and an append log. The bucket address, marker 
 and runs on that node or another one according to the placement rules. The **control plane** `coworkerd-apiserver` and its operations tool, with the same identity, are the only writers of the desired state (tenants, credentials, deployments), and `cowctl` talks only to the control plane;
 nodes read desired state and write their own membership, suspects, usage and WAL segments, plus shared Durable Object ownership and history, each with an object storage identity of its own (section 4, "Object storage identities").
 
-Download the files for your architecture from [release v0.7.16](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.16).
+Download the files for your architecture from [release v0.7.17](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.17).
 Each version comes in two architectures (`linux/amd64`, `linux/arm64`), two files each, plus one checksum file:
 
 | File | Contents |
 | --- | --- |
-| `coworkerd-0.7.16-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.16-linux-<arch>/` (the next table) |
-| `coworkerd-0.7.16-linux-<arch>.json` | The release record: which sources and binaries this architecture's package and image were built from, each with its SHA-256, the required GLIBC version of each binary, and the image's index digest |
+| `coworkerd-0.7.17-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.17-linux-<arch>/` (the next table) |
+| `coworkerd-0.7.17-linux-<arch>.json` | The release record: which sources and binaries this architecture's package and image were built from, each with its SHA-256, the required GLIBC version of each binary, and the image's index digest |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
-The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.16` in GitHub Container Registry, one index
+The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.17` in GitHub Container Registry, one index
 for `linux/amd64` and `linux/arm64`, and the Compose file pulls it on the first start. Use the version's tag:
 `ghcr.io/coworkerd/coworkerd:latest` moves to each new release. The release page and `image.index` in the release
-record give the index digest. To start exactly that image, set `COWORKERD_VERSION=0.7.16@sha256:<digest>` in `.env`
+record give the index digest. To start exactly that image, set `COWORKERD_VERSION=0.7.17@sha256:<digest>` in `.env`
 (section 2); Docker then pulls the image by its digest.
 
 The package:
@@ -78,10 +78,10 @@ maintain. Coworkerd only measures and reports: it does not change the driver, ke
 ```bash
 # 1. Verify and unpack the package (amd64 as the example)
 sha256sum -c --ignore-missing SHA256SUMS      # skips the lines of files you did not download; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.7.16-linux-amd64.tar.gz
-cd coworkerd-0.7.16-linux-amd64/docker
+tar -xzf coworkerd-0.7.17-linux-amd64.tar.gz
+cd coworkerd-0.7.17-linux-amd64/docker
 
-# 2. Start the cluster: the object store, initialization, one node and the control plane; the first start pulls ghcr.io/coworkerd/coworkerd:0.7.16; --wait waits until the ingress is ready (usually 10-30 seconds)
+# 2. Start the cluster: the object store, initialization, one node and the control plane; the first start pulls ghcr.io/coworkerd/coworkerd:0.7.17; --wait waits until the ingress is ready (usually 10-30 seconds)
 docker compose up -d --wait
 
 # 3. The administrator creates a tenant and a credential, deploys hello-world and sends the first request: with cowctl, see the quickstart (quickstart.md), sections 2-3
@@ -92,7 +92,7 @@ the image into that registry. `--all` copies the index with both architectures, 
 digest or fails:
 
 ```bash
-skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.16 docker://registry.example.com/coworkerd:0.7.16
+skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.17 docker://registry.example.com/coworkerd:0.7.17
 ```
 
 Then set `COWORKERD_IMAGE_REPOSITORY=registry.example.com/coworkerd` in `.env` (below), and `docker compose up`
@@ -145,7 +145,7 @@ Common operations:
 | Rotate the cluster key | `docker compose run --rm secrets rotate-cluster-key add`, then `promote`, then `retire` (section 12) |
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
-| Show the version | `docker run --rm ghcr.io/coworkerd/coworkerd:0.7.16 version` |
+| Show the version | `docker run --rm ghcr.io/coworkerd/coworkerd:0.7.17 version` |
 
 Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The filer's gRPC drain can take
 15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
@@ -156,7 +156,7 @@ To change the image, ports, tokens or the project directory, copy `.env.example`
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `COWORKERD_IMAGE_REPOSITORY` | `ghcr.io/coworkerd/coworkerd` | The image repository the services start: a registry of your own that holds a copy (section 2, "A host that cannot reach `ghcr.io`") |
-| `COWORKERD_VERSION` | `0.7.16` | The tag the services start, the version; `0.7.16@sha256:<digest>` starts exactly the image of that digest (section 1) |
+| `COWORKERD_VERSION` | `0.7.17` | The tag the services start, the version; `0.7.17@sha256:<digest>` starts exactly the image of that digest (section 1) |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
@@ -180,7 +180,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.16}
+    image: ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.17}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -383,7 +383,7 @@ curl -s -H "Authorization: Bearer $TOKEN" localhost:8930/__coworkerd/state \
 | Field | Meaning |
 | --- | --- |
 | `mode`, `active`, `reason` | The configured mode; whether it is really installed at every start; why it was not installed |
-| `allowlist.path`, `sha256`, `calls`, `workerdSha256s`, `workerdSha256Running`, `workerdSha256Matched` | Which file was read, its hash, how many calls, the workerd binaries it covers, the workerd file this node hashed at its start (it changes only when the node restarts; each process's `binarySha256` follows a replaced file), and which one matched |
+| `allowlist.path`, `sha256`, `calls`, `workerdSha256s`, `workerdSha256Running`, `workerdSha256Matched` | Which file was read, its hash, how many calls, the workerd binaries it covers, the workerd file this node hashed at its start (each process keeps this `binarySha256` until the node restarts), and which one matched |
 | `notifications`, `observed[]` | The calls reported in observe mode: the total count, and the list deduplicated by call number (call number, name, count, first and last time, thread names, which processes) |
 | `denied`, `recentDenials[]` | The number of processes the filter killed in enforce mode, and the latest records |
 | `interrupted`, `errors` | How often the thread was already interrupted by a signal while a notification was being produced; how often the supervision itself failed (should be 0) |
@@ -398,16 +398,14 @@ Steps:
    (the release record keeps only their digests), and a Linux machine of the package's architecture with a C compiler and the kernel's system call headers: it writes the call numbers of the machine it runs on;
 4. after putting the new file in place, restart the server (processes started before keep the filter they started with, and the state endpoint reports the file read at the server's start and counts since then; the launcher reads the file at every start), then repeat the two steps above to confirm the count is back to zero.
 
-**Replacing workerd: the allowlist first, then the binary**. The allowlist file says which workerd binaries it belongs to (one `# workerd-sha256` line each), and the launcher **refuses** to start bytes the allowlist does not cover
--- exactly the check that prevents "a new binary with the old allowlist". So, to upgrade workerd:
-
-1. first put in place an allowlist that **covers both the old and the new bytes** (`--workerd` of the generator `scripts/syscall-allowlist.py` can be given several times, for example
-   `--workerd old/workerd --workerd new/workerd`; inspect the package allowlist's `# workerd-sha256` lines rather than assuming it covers the old binary);
-2. then replace the workerd file -- the server then rotates slot by slot as usual ("the binary changed, so rotate"), and the new generation's launcher reads an allowlist that already covers it;
-3. once done, replace the allowlist with the one that covers only the new bytes (generate it with only the new binary); the launcher uses it from the next start of a process on, and the state endpoint shows it after the server's next restart.
-
-Two details: the **launcher reads** the allowlist **at every start**, so step 1 takes effect for every later start as soon as the file is in place; the server reads it only **once, at startup**, for reporting and for checking the pair, so
-`allowlist.workerdSha256s` in the state endpoint changes only after the server restarts. An upgrade of the whole package (the node and workerd together) does not need this order: stop and replace everything as in section 9.
+**Replace the complete package on a stopped node.** The startup allowlist names the supported
+kernel hashes. The launcher checks the file at each launch. The node selects its executable and
+launcher at startup. Keep its release directory intact while it is running, including both syscall
+allowlists. A file replacement cannot upgrade a live slot. On Linux a restart after a crash uses
+the executable opened at node startup. A sandboxed launch also needs the path to name that
+same file. If either check fails, the slot stays down with a configuration error. Drain and
+restart the node with a complete release.
+See [upgrading nodes](#from-074-to-0716-to-0717).
 
 The launcher installs the startup table, which has to contain the calls used only during startup (the filter stays in force after `execve`). The narrower steady-state table is installed by workerd itself at its first request, with its own mode:
 `sandbox.syscalls.steady.mode` (`off`/`observe`/`enforce`, default `off`; environment variable `COWORKERD_SANDBOX_SYSCALLS_STEADY`); workerd writes a line `[coworkerd-seccomp]` into `logs/workerd.log` saying what it installed; the state endpoint's
@@ -720,7 +718,7 @@ before setup when both `cluster/` and `do/` are empty. On an initialized bucket 
 checks the marker and feature registry before writing probe objects and again before
 reporting success.
 
-No command registers features in 0.7.16. For a future upgrade, first install readers
+No command registers features in 0.7.17. For a future upgrade, first install readers
 on every member, then register the feature. Each writer must observe the registration
 in a complete check, wait **longer than one full check interval** on its monotonic
 clock and recheck the marker and registration before its first incompatible write.
@@ -830,7 +828,7 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `processPool.inFlightLimit` | obsolete | Accepted for compatibility with existing files. Durable calls use memory and descriptor budgets. See [waiting-call admission](#waiting-call-admission). |
 | `processPool.ordinaryServer` | `threaded` | The execution backend for ordinary and quarantine processes. Use `threaded` when specifying this field |
 | `processPool.threadedExecutable` | `coworkerd-threaded` beside `coworkerd` | Executable for ordinary, quarantine and durable processes. Build it with `//src/workerd/threaded:coworkerd-threaded` in the matching workerd fork |
-| `processPool.threadedMemoryBytes` | `0` | Native process memory budget in bytes. `0` divides 80% of the node's actual memory budget among ordinary, quarantine and durable processes plus one replacement generation. An explicit value cannot exceed this share |
+| `processPool.threadedMemoryBytes` | `0` | Native process memory budget in bytes. `0` divides 80% of the node's actual memory budget among all configured ordinary, quarantine and durable slots. An explicit value cannot exceed this share |
 | `processPool.threadedResidentLimit` | `1840` | Maximum resident Worker versions in a native process, from `1` to `1840` for this shared pointer-space build. Memory and address budgets can refuse earlier. Idle versions are evicted before a new version is admitted |
 | `processPool.ordinaryCopyLingerMs` | `1000` | How long a quiet stateless copy keeps its execution thread after its last task drains. `0` releases the thread when work drains. The warm isolate stays eligible for reuse under the existing idle and memory rules. `COWORKERD_ORDINARY_COPY_LINGER_MS` overrides this setting |
 | `quarantineProcesses` | `2` | The number of quarantine processes. A **tenant** identified as the culprit (all its Workers) is kept here for an observation period, assigned to one of them by the tenant's hash, so that a tenant crashing a quarantine process does not affect the tenants in another shard; deployment **trial loads** run here too (in the target tenant's shard), so that a new version crashing a process does not take the in-flight requests of the ordinary processes with it. `0`: no quarantine processes; suspects and trial loads both fall back to the ordinary processes (not recommended) |
@@ -845,9 +843,8 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `ingress.tcpKeepalive.idleSeconds`, `intervalSeconds`, `probes` | `30`, `10`, `3` | TCP keepalive for accepted ingress connections. With the defaults, an unresponsive TCP endpoint is detected in about 60 seconds even while the response is silent. A socket error or a client FIN after the Worker reads the body starts the drain promptly. If an unread body hides the FIN, a reset or keepalive detects the disconnect. |
 | `ingress.webSocketsPerNode` | `0` (use resource limits) | A positive value caps pending upgrades and open connections across all tenants on this ingress node. See [inbound WebSocket capacity](#inbound-websocket-capacity) |
 | `durableObjects.socketFrameBytesPerNode` | `134217728` (128 MiB) | Budget shared by all tenants for text and binary payloads in transit to threaded homes on this node. Each message reserves twice its payload size. `0` refuses all nonempty data messages that need home delivery. See [Durable Object WebSockets](durable-objects.md#4-websockets-and-hibernation) |
-| `rotation.*` | see the schema | A changed workerd executable or an operator request rotates the process. `binaryCheckMs` defaults to 1000. `drainTimeoutMs`, `termGraceMs` and `retryMs` control drain, termination and retry. Remove the retired `residentBytes`, `maxAgeMs` and `maxRequests` settings and their environment equivalents before starting the node |
 | `sandbox.mode` | `auto` | The least-privilege environment of workerd ("Sandbox" in section 4): `auto` turns it on when the prerequisites are met, otherwise runs without it and warns; `launcher` refuses to start without them; `off` turns it off |
-| `sandbox.launcherPath` | `coworkerd-launcher` in the directory of `coworkerd` | The launcher. The node checks and fixes it at startup: replacing the file while running triggers no rotation, and the state endpoint's `processes.sandbox.pendingRestart` says the new one is used only after a restart |
+| `sandbox.launcherPath` | `coworkerd-launcher` in the directory of `coworkerd` | The launcher. The node checks and fixes it at startup: replacing the file while running has no effect on the selected launcher, and the state endpoint's `processes.sandbox.pendingRestart` says the new one is used only after a restart |
 | `sandbox.protectionKeys` | `auto` | The V8 sandbox's fence ("The V8 sandbox and memory protection keys" in section 4): `auto` and `off` run with guard regions in this release, `required` refuses to start without memory protection keys. The environment variable `COWORKERD_SANDBOX_PROTECTION_KEYS` overrides it |
 | `sandbox.syscalls.mode` | `observe` | The system call allowlist ("System call allowlist" in section 4): `off` installs nothing; `observe` reports calls outside the allowlist and executes them as usual; `enforce` kills the process on a call outside the allowlist (exit category `syscall-denied`). The environment variable `COWORKERD_SANDBOX_SYSCALLS` overrides it |
 | `sandbox.syscalls.allowlistPath` | `coworkerd-syscalls-startup.txt` in the directory of `coworkerd` | The allowlist file (shipped in the release package, generated by the build for this workerd). The environment variable `COWORKERD_SANDBOX_ALLOWLIST` overrides it |
@@ -892,15 +889,18 @@ endpoint is removed. The host diagnostic skips a round when the daemon refuses m
 
 Remove `placement.rootLimit`, `placement.nestedLimit`, `placement.tenantRootLimit`, `placement.tenantNestedLimit`, `placement.tenantBorrowBelowPercent`, `processPool.tenantInFlightLimit`, `processPool.tenantAdmissionWaitMs` and `processPool.threadedThreadIdleMs` from existing configurations. Remove `COWORKERD_TENANT_IN_FLIGHT_LIMIT`, `COWORKERD_THREADED_TENANT_IN_FLIGHT_LIMIT` and `COWORKERD_THREADED_THREAD_IDLE_MS` from service environments. Startup names any retired setting it finds. Set `processPool.ordinaryCopyLingerMs` to control how long a quiet execution owner stays attached. Ordinary and quarantine admission uses measured memory and descriptors.
 
-Remove `rotation.residentBytes`, `rotation.maxAgeMs` and `rotation.maxRequests` from existing configurations. Also
-remove `COWORKERD_ROTATION_RESIDENT_BYTES`, `COWORKERD_ROTATION_MAX_AGE_MS` and `COWORKERD_ROTATION_MAX_REQUESTS`
-from service environments. Startup identifies any of these settings that are still present.
+Remove the entire `rotation` block, even if empty, and every `COWORKERD_ROTATION_*` entry from
+service environments. Startup rejects these settings. Use the top-level `drainTimeoutMs` or
+`COWORKERD_DRAIN_TIMEOUT_MS` to set the node drain deadline. See [slot recovery](../process-isolation.md#9-slot-recovery).
 
 All fields are in `ServerConfig` of the source `common/schema/coworkerd.capnp`. Fields with `ForTest` are for tests only; do not set them in production. A configuration that names `etcdEndpoint` or `etcdCredentialsFile`, or `etcd` as a backend, is refused with a sentence that says 0.4 has no etcd (section 9).
 
 **Per-Worker limits**: the CPU and memory limits are also properties of the Worker (`limits` of `PATCH /v1/tenants/{t}/workers/{w}`, at most the tenant's
 `maxWorkerCpuMs` and `maxWorkerMemoryMiB`; when absent, the tenant's default limits, and when those are absent, the node's `cpuLimitMs` and `memoryLimitMiB`), recorded in the tenant's manifest with the active version.
-**Nodes apply them per Worker**: each isolate in the same workerd process uses its own Worker's limits (the state endpoint's `workerLimits` shows the value in effect as `applied`, for each Worker whose own or tenant's limits apply, at most 256 per tenant); a Worker for which neither it nor its tenant names a limit uses the node's configuration. The process-wide WebAssembly memory limit of a generation is the largest memory limit named for any Worker of the deployment (its own, else its tenant's default), or the node's `memoryLimitMiB` if that is larger; a newly started generation starts with it.
+**Nodes apply them per Worker**: each isolate in the same workerd process uses its own Worker's limits (the state endpoint's `workerLimits` shows the value in effect as `applied`, for each Worker whose own or tenant's limits apply, at most 256 per tenant); a Worker for which neither it nor its tenant names a limit uses the node's configuration. The kernel starts with a fixed WebAssembly ceiling
+of 1,024 MiB with sandbox guard regions and 4,096 MiB otherwise. Per-Worker memory limits still
+apply to the committed pages. A higher limit on a JavaScript Worker leaves existing Wasm Workers
+and their execution processes running.
 
 To set limits on the first deployment, use Wrangler `limits.cpu_ms` for CPU and
 `cowctl deploy --memory-mib 256` for memory. They must fit the tenant's ceilings. The upload API accepts
@@ -915,8 +915,7 @@ The control-plane trial still has a 5-second wall-time bound, regardless of `cpu
 If stateless calls to the same Worker share a promise, a CPU limit that interrupts one call's microtask checkpoint can discard another call's continuation queued there. The other call keeps its own context and CPU meter and can reach its own deadline if nothing wakes it.
 
 **Environment variable overrides** (take precedence over the configuration file): `COWORKERD_MANAGEMENT_TOKEN`, `COWORKERD_ADMIN_CREDENTIAL` (control plane), `COWORKERD_SECRETS_KEY_FILE`, `COWORKERD_PEER_KEY_FILE`, `COWORKERD_DRAIN_TIMEOUT_MS`, `COWORKERD_LOAD_CHECK` (`0`/`1`),
-`COWORKERD_CPU_LIMIT_MS`, `COWORKERD_MEMORY_LIMIT_MIB`, `COWORKERD_QUARANTINE_PROCESSES`, `COWORKERD_IDLE_EVICT_MS`, `COWORKERD_ROTATION_DRAIN_TIMEOUT_MS`, `COWORKERD_ROTATION_TERM_GRACE_MS`,
-`COWORKERD_ROTATION_BINARY_CHECK_MS`, `COWORKERD_ROTATION_RETRY_MS`,
+`COWORKERD_CPU_LIMIT_MS`, `COWORKERD_MEMORY_LIMIT_MIB`, `COWORKERD_QUARANTINE_PROCESSES`, `COWORKERD_IDLE_EVICT_MS`,
 `COWORKERD_SANDBOX_MODE`, `COWORKERD_SANDBOX_SYSCALLS`, `COWORKERD_SANDBOX_ALLOWLIST`, `COWORKERD_SANDBOX_SYSCALLS_STEADY`, `COWORKERD_SANDBOX_STEADY_ALLOWLIST`, `COWORKERD_EGRESS_MODE`, `COWORKERD_EGRESS_DEFAULT_POLICY`,
 `COWORKERD_EGRESS_TCP_PUBLIC_PORTS`, `COWORKERD_EGRESS_TCP_PRIVATE_PORTS`, `COWORKERD_EGRESS_CLUSTER_ADDRESSES` (this one adds to the file's list),
 and for the Workers' logs `COWORKERD_TENANT_LOG_BUFFER_BYTES`, `COWORKERD_WORKER_LOG_TOTAL_BYTES`, `COWORKERD_WORKER_LOG_LINES_PER_SECOND`, `COWORKERD_WORKER_LOG_MAX_LINE_BYTES`, `COWORKERD_WORKERD_LOG_MAX_BYTES`, `COWORKERD_WORKERD_LOG_FILES`.
@@ -1142,7 +1141,7 @@ The ingress node counts pending upgrades and open WebSockets together across all
 
 A forwarded upgrade also meets the WebSocket memory line at its execution node and at a separate Durable Object home. Each node reserves room for short requests where it will keep socket state.
 
-The node reserves fixed descriptors for active and replacement processes, listeners, storage and other files. The rest form the shared descriptor budget for ingress, Binding, egress and native execution sessions. Part of the fixed reserve covers accepted ingress, Binding and egress streams. The node raises its soft `RLIMIT_NOFILE` as needed for the effective WebSocket ceiling and fixed infrastructure, subject to the hard limit. The node refuses to start when the hard limit does not cover its fixed descriptors, one native session for each ordinary and quarantine process and one WebSocket. If a listener hits the OS descriptor limit, it retries while established connections continue.
+The node reserves fixed descriptors for configured processes, listeners, storage and other files. The rest form the shared descriptor budget for ingress, Binding, egress and native execution sessions. Part of the fixed reserve covers accepted ingress, Binding and egress streams. The node raises its soft `RLIMIT_NOFILE` as needed for the effective WebSocket ceiling and fixed infrastructure, subject to the hard limit. The node refuses to start when the hard limit does not cover its fixed descriptors, one native session for each ordinary and quarantine process and one WebSocket. If a listener hits the OS descriptor limit, it retries while established connections continue.
 
 The startup configuration and `webSockets.limitPerNode` on `/__coworkerd/state` show the effective ceiling. The same state section reports `inUse` for pending upgrades and open connections, plus `places` and `refused` by tenant. `processes.invocationDescriptors` reports descriptors by owner, including the accepted-stream reserve and remaining common budget. `processes.nativeExecutionMemory` reports retained bytes by use.
 
@@ -1194,7 +1193,7 @@ Preserve the logs across restarts. See [storage operations and policy](https://g
 ### When the node uploads, merges and snapshots a database
 
 The node that owns a database writes its history to the bucket. These thresholds are fixed in
-0.7.16. No setting changes them.
+0.7.17. No setting changes them.
 
 | File | Written when |
 | --- | --- |
@@ -1355,7 +1354,7 @@ other](outbound-tcp.md#take-the-grant-back) after you delete it.
 **Deploying with `cowctl`**: in the directory of a wrangler project, `cowctl init --tenant T` and `cowctl deploy`, then `logs`, `versions`, `rollback`, `secret put` and `usage` --
 see the [quickstart](quickstart.md). It talks only to the control plane and needs neither the address nor the credentials of object storage, only the tenant credential; which wrangler features work is in the [compatibility scope](compat.md).
 
-**The internal tool** (for operations and tests): `coworkerd-apiserver tool <init|apply|upsert|remove|show|compile|secret|rotate|drain> ...`
+**The internal tool** (for operations and tests): `coworkerd-apiserver tool <init|apply|upsert|remove|show|compile|secret|drain> ...`
 writes the object store directly with the deploy identity, which it takes from the environment variables `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (it has no option for them; the image's entry point sets them from `deploy.json`). Under compose it is `docker compose run --rm tool upsert --manifest /work/manifest.json`: it reads a
 manifest (`docker/examples/hello/manifest.json`) and the code directory `<workerId>/<versionId>/<main module>`; `contentHash` is the main module's SHA-256.
 Without `--tenant` it acts on the **`default` tenant** (the Worker names in the manifest are names within the tenant, and the full name is `default/<name>`); the platform's tenants go through `cowctl`.
@@ -1445,13 +1444,12 @@ these ports either (section 11).
 | `GET /__coworkerd/logs?worker=<tenant>/<worker>` | A Worker's recent log lines on this node, what `/v1`'s logs gather (on both the ingress and the peer port) | Needed |
 | `GET /__coworkerd/deployment`, `/placement?workers=`, `/process-placement?workers=` | The deployment view, placement | Needed |
 | `POST /__coworkerd/drain`, `GET /__coworkerd/drain` | Start exiting (like SIGTERM), see the drain's progress | Needed |
-| `POST /__coworkerd/rotate?all=1`, `GET /__coworkerd/rotation` | Process rotation | Needed |
 | `POST /__coworkerd/trial-load` | Trial load (used by the deployment tool; on both the ingress and the peer port) | Needed |
 | `POST /__coworkerd/reload` | For tests and the file backend | Needed |
 
 A node needs a token (`management.token` or `COWORKERD_MANAGEMENT_TOKEN`) and refuses to start without one; everything under `/__coworkerd/` except `ready` and `probe` needs
 `Authorization: Bearer <token>`, otherwise 401; each refusal is logged as a line `[management] {"event":"unauthorized",...}` (without the token).
-A development node whose configuration says `management.allowWithoutToken: true` starts without one, and its endpoints are then open -- on the ingress too, so whoever reaches it can read the state and any Worker's log lines, drain, rotate and trial-load --, which its startup log says. The deployment tool, `tool drain` and `tool rotate` read the environment variable `COWORKERD_MANAGEMENT_TOKEN`
+A development node whose configuration says `management.allowWithoutToken: true` starts without one, and its endpoints are then open -- on the ingress too, so whoever reaches it can read the state and any Worker's log lines, drain and trial-load --, which its startup log says. The deployment tool and `tool drain` read the environment variable `COWORKERD_MANAGEMENT_TOKEN`
 (or `--token`, but others can see command line arguments; prefer the environment variable).
 
 Changing the token: edit `.env` (or the environment file), then start the nodes and the control plane again one by one with the new value -- each daemon reads the token from its environment only when it starts; the internal tool uses the new token. While a node's token differs from the control plane's, the control plane's trial loads, state and log reads to that node are refused with 401 -- a trial load then moves on to another node, and a deployment fails, with `503 TRIAL_UNAVAILABLE` naming `HTTP 401: the node requires the management token`, only when no node takes it --, so do not leave them apart for long. Changing the admin credential likewise: edit it and restart the control plane; tenant credentials are replaced through `cowctl credential` (issue a new one, revoke the old one), without restarts.
@@ -1538,7 +1536,7 @@ again: 0.7.0 stops at startup with `coworkerd failed: expected rest.empty() && r
 bool(settled) == bool(basis)`. Start such a directory with 0.7.1. The inter-node generation is unchanged
 and the new fields of calls between nodes are additions, but a cluster with nodes of both versions at once was not run.
 
-**From 0.7.4 to 0.7.15, to 0.7.16:** upgrade in place, one node at a time: [the steps](#from-074-to-0715-to-0716).
+**From 0.7.4 to 0.7.16, to 0.7.17:** upgrade in place, one node at a time: [the steps](#from-074-to-0716-to-0717).
 
 **From 0.7.3 to 0.7.4** upgrade in place, one node at a time: [the steps](#from-073-to-074).
 
@@ -1648,7 +1646,7 @@ stop before upgrading the last node and observe the others first.
 When a node detects a returning older owner, it stops starting automatic merges and
 snapshots. Work already in progress can finish, and published files remain.
 
-**Within 0.7.2 to 0.7.16** nodes restart and are replaced one at a time by the procedure below. A node that logs
+**Within 0.7.2 to 0.7.17** nodes restart and are replaced one at a time by the procedure below. A node that logs
 `inter-node-generation-mismatch` at startup waits for incompatible members to leave or their heartbeats
 to expire; `membership.interNodeGeneration` and `membership.generationMismatches` in the state endpoint
 show it. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.
@@ -1661,16 +1659,23 @@ Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless pla
   A second SIGTERM exits immediately. Compose allows 45 seconds (`stop_grace_period`).
 - **Upgrading nodes** uses the same maintenance procedure. Do it when neither the nodes nor the object store are busy, and [count the replaced processes](#count-the-replaced-processes) before each next node. Set `COWORKERD_VERSION` to the new version and pull the image (`docker compose pull node-1`), run `docker compose up -d node-1` to recreate one node, and wait for readiness before continuing to the next.
   Shards can move during the upgrade. This release offers no operator command for protected restart or permanent retirement.
-  Keep at least two nodes in membership. Have the front load balancer remove a node when readiness turns 503. Clients should retry `503 SERVER_DRAINING` and connection failures on another node.
-- To replace the execution kernel, replace the file selected by `processPool.threadedExecutable`. The node notices within a second and rotates process by process, allowing in-flight requests to complete in the old generation.
-  `coworkerd-apiserver tool rotate --server ... --all` rotates by hand as well.
-- **Replacing workerd** (only workerd, not the whole package): first put in an allowlist covering both the old and the new bytes, then replace the binary, finally switch to the allowlist covering only the new bytes -- the order and the reasons are in "System call allowlist" in section 4.
-- **Replacing the launcher** (`bin/coworkerd-launcher`, upgraded together with the node): the node checks and fixes it at startup, so replacing the file while running triggers no rotation, and the state endpoint's
-  `processes.sandbox.pendingRestart` says the new one is used only after a restart; so replace it together with the node, then restart the node. When the prerequisites are met through an AppArmor profile (section 4),
-  which attaches by path, stop the node first, then replace the file: a running node keeps executing the launcher it opened at startup, which after a replacement is no longer at the profile's path (how the profile then applies has not been tested).
+  Remove the node from load balancing before stopping it. A single node has an outage.
+  Ordinary WebSockets close and clients must reconnect. Route fresh work to healthy nodes.
+  Retry a refused operation only when safe. A disconnect or `RESULT_UNCERTAIN` after dispatch
+  can mean a committed write. Reconcile the result before issuing another write.
+- Stop the node before changing its kernel, launcher or syscall allowlists. Install the complete
+  package together and start the node on its original data directory. Confirm readiness and
+  active membership before proceeding. To roll back, repeat with the complete previous release.
 - **Version**: `coworkerd --version` (`coworkerd-apiserver --version` in the same format) prints the version, product source revision, full workerd fork commit and launcher SHA-256. The release JSON record includes the matching kernel archive tag and digest. The state endpoint reports the fork commit as `version.workerdCommit`.
 
-### From 0.7.4 to 0.7.15, to 0.7.16
+### From 0.7.4 to 0.7.16, to 0.7.17
+
+**Before starting 0.7.17**, remove the `rotation` block and all `COWORKERD_ROTATION_*` variables.
+Retire scripts that call `coworkerd-apiserver tool rotate` (exit 2) or the authenticated
+`POST /__coworkerd/rotate` and `GET /__coworkerd/rotation` endpoints (HTTP 410).
+Keep the old package and configuration. If you set an explicit process memory budget, keep it
+within the old per-process share for rollback. [Sizing and rollback](../releases/0.7.17.md)
+includes examples.
 
 Keep the bucket and the node directories. Upgrade one node at a time, then the control plane. The format of the bucket and the
 calls between nodes stay the same, so nodes of both versions work together during the upgrade.
@@ -1703,7 +1708,7 @@ docker compose exec node-1 ls -U /var/lib/coworkerd/owner-records | wc -l       
 ```
 
 On a new cluster with some hundred files it does not show. The 20 seconds were with 47,000 on one node. With many thousands,
-pause all requests to the cluster until the last node runs 0.7.16. No confirmed write is lost either way. If you come from 0.7.12 or later, this does not concern you.
+pause all requests to the cluster until the last node runs 0.7.17. No confirmed write is lost either way. If you come from 0.7.12 or later, this does not concern you.
 
 **While a node of 0.7.10 or older stops, its objects and databases cannot be written until it has handed their shards over.** It does that
 one after another, for at most `drainTimeoutMs`, 30 seconds by default. In our test one shard took about half a second, with
@@ -1746,9 +1751,9 @@ moment in any upgrade. They matter when they go on.
 1. **Lay the new files beside the old ones** on every node. On arm64 the package ends in `arm64`:
 
    ```bash
-   tar -xzf coworkerd-0.7.16-linux-amd64.tar.gz
+   tar -xzf coworkerd-0.7.17-linux-amd64.tar.gz
    sudo rm -rf /opt/coworkerd/bin.new
-   sudo cp -a coworkerd-0.7.16-linux-amd64/bin /opt/coworkerd/bin.new
+   sudo cp -a coworkerd-0.7.17-linux-amd64/bin /opt/coworkerd/bin.new
    sudo chown -R root:root /opt/coworkerd/bin.new
    ```
 
@@ -1778,12 +1783,12 @@ moment in any upgrade. They matter when they go on.
    curl http://127.0.0.1:8940/__coworkerd/ready        # repeat it until it prints {"ready":true}
    ```
 
-5. **Look at the versions** with step 6 there. Every line has to say 0.7.16.
+5. **Look at the versions** with step 6 there. Every line has to say 0.7.17.
 
 **With Compose,** in the directory of your installation:
 
 1. **Print the state of all nodes** with step 2 of [Nodes with Compose](#nodes-with-compose).
-2. **Upgrade one node.** Set `COWORKERD_VERSION=0.7.16` in `.env`. Save the log, load the image and look at what Compose would
+2. **Upgrade one node.** Set `COWORKERD_VERSION=0.7.17` in `.env`. Save the log, load the image and look at what Compose would
    do:
 
    ```bash
@@ -1815,7 +1820,7 @@ moment in any upgrade. They matter when they go on.
    docker compose ps apiserver        # repeat it until it says (healthy)
    ```
 
-5. **Look at the versions** with step 6 of [Nodes with Compose](#nodes-with-compose). Every line has to say 0.7.16 and end with
+5. **Look at the versions** with step 6 of [Nodes with Compose](#nodes-with-compose). Every line has to say 0.7.17 and end with
    `ok`.
 
 **From 0.7.4 there is no switch for the whole of the behavior that came with 0.7.5.** `durableObjects.partnerGrants: false` in
@@ -1830,12 +1835,12 @@ store in two and a half minutes, beside the normal work. It needs no action.
 
 **If you come from 0.7.11 or older,** the nodes go on asking the store by the clock until the control plane is upgraded too.
 
-**Going back to 0.7.15, 0.7.14, 0.7.13 or 0.7.12** works like the upgrade, one node at a time, with that version in the commands. 0.7.13 and
-0.7.12 can refuse a database that 0.7.14 and later open, see the [0.7.14 release notes](https://github.com/coworkerd/coworkerd/blob/v0.7.16/docs/releases/0.7.14.md).
+**Going back to 0.7.16, 0.7.15, 0.7.14, 0.7.13 or 0.7.12** works like the upgrade, one node at a time, with that version in the commands. 0.7.13 and
+0.7.12 can refuse a database that 0.7.14 and later open, see the [0.7.14 release notes](https://github.com/coworkerd/coworkerd/blob/v0.7.17/docs/releases/0.7.14.md).
 
 **There is no way back to 0.7.8 or older.** Do not start such a version on the directory of a node that has run 0.7.9 or later.
 It can refuse to start, with `gap in local owner history` or another error about its records, or start and not open some
-databases. If it happened, stop it and start 0.7.16 on the same directory again. If you need to be sure first, try 0.7.16 on a
+databases. If it happened, stop it and start 0.7.17 on the same directory again. If you need to be sure first, try 0.7.17 on a
 test cluster.
 
 ### From 0.7.3 to 0.7.4
@@ -2402,7 +2407,7 @@ including other tenants' affected calls. An empty list is `[]`; `dispatched` dis
 | A node refuses to start: `no management token: ...` | Set `COWORKERD_MANAGEMENT_TOKEN` (or `management.token`); compose's `secrets` step generates one. Only a development node may run without, with `management.allowWithoutToken: true` (section 8) |
 | A node or the control plane refuses to start: `0.4 has no etcd: ...` | A configuration from 0.3.x: see "Upgrading from 0.3.x" in section 9 |
 | A node or the control plane refuses to start: `... secrets key ...` | `secrets.keyFile` (or `COWORKERD_SECRETS_KEY_FILE`) is not set or not readable, the file has group or other permissions (it must be readable by its owner only, for example mode 0600), or it is not `{"key":"<64 lowercase hexadecimal characters>"}` |
-| The internal tool reports `HTTP 401: the node requires the management token` (a deployment's trial load) or `the Server did not start draining (HTTP 401): it requires the management token` (`tool drain`), or `tool rotate` prints the node's `UNAUTHORIZED` answer | The internal tool has no token, or another one than the node's: set `COWORKERD_MANAGEMENT_TOKEN` to the nodes' token (compose's `tool` reads the one `secrets` generated by itself) |
+| The internal tool reports `HTTP 401: the node requires the management token` (a deployment's trial load) or `the Server did not start draining (HTTP 401): it requires the management token` (`tool drain`) | The internal tool has no token, or another one than the node's: set `COWORKERD_MANAGEMENT_TOKEN` to the nodes' token (compose's `tool` reads the one `secrets` generated by itself) |
 | Deployment reports `trial load ... failed` | The new version cannot be loaded; the reason is in the error (cleaned: no secret values or paths); the pointer was not switched |
 | A request gets 503 `RESULT_UNCERTAIN` | The call was dispatched and did not finish with an answer: the Worker failed while executing (for example it threw), its workerd process exited, the connection to the node running it broke, or the drain deadline cut it. The reason is cleaned, and the node logs nothing fuller (a call that ran on another node gets a `[server] RESULT_UNCERTAIN:` line with the same text); what the Worker printed is in `cowctl logs` |
 | Startup reports `stack directory's path is too long` | The stack directory's path is too long for a Unix socket: use a shorter path |

@@ -1,6 +1,6 @@
 {
   "name": "cowctl",
-  "version": "0.7.16",
+  "version": "0.7.17",
   "description": "cowctl: deploy a Wrangler project to a Coworkerd cluster through its control plane",
   "private": true,
   "type": "module",

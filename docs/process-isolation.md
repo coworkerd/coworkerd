@@ -1,6 +1,6 @@
 # Process isolation and resource governance
 
-This document is for operators and security reviewers, and for contributors to the node's process pool and to the workerd fork. It describes how a node runs tenant code: the pool of workerd processes and its watchdog, the CPU and memory limits of every isolate, how a culprit is identified and kept in quarantine processes, eviction, process memory admission and process rotation, the logs, the channels between a node and its processes, the environment the launcher sets up and the system call allowlist -- with what each costs and, in the last section, where isolation ends. The configuration keys and their defaults are in the [installation guide](guide/install.md), section 5.
+This document is for operators and security reviewers, and for contributors to the node's process pool and to the workerd fork. It describes how a node runs tenant code: the pool of workerd processes and its watchdog, the CPU and memory limits of every isolate, how a culprit is identified and kept in quarantine processes, eviction, process memory admission and slot recovery, the logs, the channels between a node and its processes, the environment the launcher sets up and the system call allowlist -- with what each costs and, in the last section, where isolation ends. The configuration keys and their defaults are in the [installation guide](guide/install.md), section 5.
 
 ## 1. The model
 
@@ -21,7 +21,7 @@ So each mechanism handles what the one before it cannot:
 | The node confirms a culprit | The tenant becomes a suspect and its stateless calls run in quarantine processes |
 | Idle isolates hold memory | Idle eviction and reclamation under the owning process’s memory budget |
 | A long-lived isolate's garbage collection runs inside a request | Its CPU is not charged to the request, within its Worker's budget; idle isolates are collected between requests |
-| A process's memory keeps growing | Process rotation replaces it with a new generation at a memory threshold |
+| A process's memory keeps growing | Per-Worker limits, idle reclaim and process admission bound growth. Inspect the process RSS and refusals |
 | Tenant code attacks the host | The launcher's namespaces, no capabilities and the system call allowlist |
 
 ## 2. The process pool
@@ -103,32 +103,38 @@ of its process budget as headroom, capped at 512 MiB ([#272](https://github.com/
 Earlier on/off measurements of the whole-node watermark describe the retired band mechanism,
 not the current admission policy or a measurement of this revision.
 
-## 9. Process rotation
+## 9. Slot recovery
 
-An ordinary or quarantine slot is replaced by a new generation in steps, at most one rotation at a time on a node:
+Each ordinary, quarantine and durable slot has at most one live child. Only a ready child can
+receive a call. Deploying or rolling back an application switches Worker versions. Changing its
+limits changes the Worker load identity. For a platform change, [drain and replace the node](guide/install.md#from-074-to-0716-to-0717)
+with its matching kernel, launcher and syscall allowlists. An ordinary WebSocket must reconnect.
 
-1. start the new generation next to the old one and wait until it is ready;
-2. switch dispatch: new calls go to the new generation, calls already dispatched stay where they are; the old generation's WebSocket connections are closed with `1001` (going away) at once, so that their clients reconnect to the new one instead of being cut when the old one exits, and the rotation's record counts them (`webSocketsClosed`);
-3. drain the old generation until its calls and request contexts -- `waitUntil` work included -- have ended, for at most `rotation.drainTimeoutMs` (30 s); what is still running then is killed and ends as `RESULT_UNCERTAIN`;
-4. close the node's connections to it, send SIGTERM, and SIGKILL after `rotation.termGraceMs` (5 s).
+A crash, a failed CPU termination or exhaustion of the cumulative thread-start budget can take
+a slot out of service. A missing WAL channel, an unconfirmed storage close or an old object
+definition that fails to drain can do the same for a durable slot. The node fences dispatch
+for the affected generation. It kills an unsafe CPU offender immediately. Where drain is safe,
+the process has up to 30 seconds to finish admitted work and release storage, then five seconds
+after SIGTERM before SIGKILL. These deadlines are independent of the node's `drainTimeoutMs`.
 
-**Triggers.** Workerd executable changes start a rotation (checked every `rotation.binaryCheckMs`, 1 s by default).
-An operator can also request one with `POST /__coworkerd/rotate` or `coworkerd-apiserver tool rotate`.
-A failed automatic rotation is retried after `rotation.retryMs` (5 s), doubling. Exhausted copy-thread starts
-in ordinary or quarantine slots and an unconfirmed storage close in a durable slot have their own recovery rotations.
-Replacing the launcher takes effect on node restart. A durable slot stops dispatch, drains and exits before its
-replacement starts, so it has a single writer for each object's database. Incoming object calls may wait for the replacement.
+The supervisor records exit and reap, waits for any WAL handoff, and applies restart backoff.
+A failed storage handoff keeps the slot unavailable. Exit 78 needs an operator to correct the
+configuration and restart the node. The same applies when the node cannot verify the startup
+executable or the launcher can no longer bind its original inode. Shutdown never repopulates a slot. Look at `[process]` events
+and `processes.entries` in `/__coworkerd/state` for generation, exit reason and restart count.
 
-**The secret dictionary's trigger** (the log writers' dictionary of secret values, [errors](guide/errors.md)): a durable process keeps every secret value it received until its generation is gone. When one tenant's earlier values pinned in a slot's current generation pass 512 KiB, the node rotates that slot (at most once every 10 minutes per slot); the old generation's values leave the dictionary 60 s after it is gone. A tenant that triggers it a second time within an hour rotates nothing: its Durable Object calls with secrets are refused on that node instead (`SECRET_UNAVAILABLE`, its earlier values grow too fast) until the hour has passed, when the next trigger rotates again. A tenant that changes a 1 KiB secret every hour triggers it about every 512 hours. Since every tenant of the slot sees a rotation (its Durable Object calls wait for the new generation, its WebSockets close with `1001`), one tenant can still cause one an hour on its node.
+**Secret redaction.** A durable process can retain earlier secret values for its entire lifetime.
+Above 512 KiB of earlier values for one tenant in a slot, the node requests recovery of that
+generation at most once every ten minutes per slot. Another trigger by that tenant within an
+hour refuses its durable calls that need secrets with `SECRET_UNAVAILABLE`. Earlier values stay
+protected through exit and the 60-second grace period. Queued output retains its redaction
+coverage. See [errors](guide/errors.md).
 
-**Why processes stay up under load.** Rotation rebuilds the same Workers and incurs cold loads and their first
-collection. It can also interrupt admitted work. Memory pressure is handled by resource refusal, idle-copy reclaim
+**Memory pressure** is handled by resource refusal, idle-copy reclaim
 and limits on growing invocations. The node exposes each generation's RSS in `/__coworkerd/state`. For ordinary and
 quarantine slots, `[process-rss]` logs a sustained five-second period above the RSS admission line after a process-memory
 refusal, while no new native open is accepted. For durable slots the same log reports five seconds above the memory
 budget planned for the process. The line names the generation, measured RSS, applicable limit and elapsed time.
-Automatic rotation for memory, age and request count has been removed. The node refuses startup if the configuration still specifies
-`rotation.residentBytes`, `rotation.maxAgeMs` or `rotation.maxRequests`, including their environment equivalents.
 
 ## 10. Logs
 
@@ -195,7 +201,7 @@ The node reads `/proc/<pid>` of every process once it is ready and reports the l
   kill a child process before it was ready ([#163](https://github.com/coworkerd/coworkerd/issues/163)). For any
   table, switching to `enforce` should follow a period of `observe` under real traffic without a report.
 - **Pairing.** The launcher reads the startup table at every launch and refuses to start bytes it does not name (`launch-failed`). The node checks the pair once, at startup: in `auto`, a table that does not name the running workerd -- or a steady table that does not -- is left off with a warning, and workerd then runs without that filter while the other layers stay; in `launcher` the node refuses to start. The steady table is used only while the startup table is: with `sandbox.syscalls.mode` `off`, or a startup table left off, a steady mode other than `off` cannot be honoured -- `auto` warns and runs without the steady table, `launcher` refuses to start. workerd reads only the call numbers of the steady table, and nothing checks the steady table again after the workerd file is replaced.
-- **Upgrading workerd**: install a startup table that names both the old and the new binary first, then replace the binary -- the node rotates its processes -- then install the table for the new binary alone. The steady-state table needs the same care: the node binds the same file into every new generation without checking it against a replaced binary, so in `enforce` an old steady-state table can end the new binary's processes.
+- **Upgrading workerd** requires replacing the complete package on a drained, stopped node. Wait for readiness before taking the next node out of service.
 
 Installing the filter costs about 2 ms per process start; request latency shows no measurable difference.
 
@@ -207,7 +213,7 @@ Installing the filter costs about 2 ms per process start; request latency shows 
 | The launcher's environment | 4-9 ms per process start, and about 2 ms more for the system call filter |
 | A stuck process | Its neighbours are unavailable for about half a second with several ordinary processes per node, about three seconds with the default single one |
 | An evicted Worker | One cold start, about 6 ms, the next time it is called |
-| A rotation | The new generation's cold loads, about 7-12 ms per Worker |
+| A child crash | Slot downtime for reap, storage handoff, backoff, startup and cold Worker loads |
 | Idle collections | Each pauses its process, outside any request: measured, the first ones under 21 ms on an arm64 machine; on an amd64 machine 53 of 754 in an hour took 100 ms or more, at most 156 ms |
 | The collection budget | Up to a tenth of a core per Worker of collections the CPU limit does not charge |
 | A quarantine process | About 30-45 MB of resident memory |

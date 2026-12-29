@@ -98,8 +98,8 @@ three cgroups had no recorded OOM or task-limit events, and no listener overflow
 the sample. The numbers describe this Worker and its HTTP connections. Separately from the live
 measurements, the released kernel reserves 68 MiB plus 256 KiB per configured native call slot
 against the process memory budget at startup. That reservation reduces the budget available
-to resident Workers, including when the pool is idle. The daemon also sizes task and descriptor
-headroom for quarantine and replacement generations. [Installation guide](guide/install.md#waiting-call-admission)
+to resident Workers, including when the pool is idle. The measured version also reserved tasks and descriptors for replacement generations.
+From 0.7.17 the daemon budgets for configured slots, including quarantine. [Installation guide](guide/install.md#waiting-call-admission)
 
 ## Reproduction
 
