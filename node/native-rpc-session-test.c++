@@ -724,7 +724,7 @@ private:
 };
 
 void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'731,
-    kj::Duration completionTimeout = 2 * kj::SECONDS, bool cancelComplete = false) {
+    kj::Duration completionTimeout = 2 * kj::SECONDS, bool cancelComplete = false, bool direct = false) {
   namespace native = coworkerd::native;
   int pair[2];
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
@@ -754,7 +754,7 @@ void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'
   tasks.add(server.accept(*right));
   coworkerd::CoarseTwoPartyClient client(*left);
   auto receiver = client.bootstrap().castAs<native::WireSocket>();
-  capnp::WebSocket::Client source = kj::refcounted<native::SocketSender>(kj::cp(receiver), sending);
+  capnp::WebSocket::Client source = kj::refcounted<native::SocketSender>(kj::cp(receiver), sending, direct);
   for (const size_t messageBytes: {size_t(137), textBytes}) {
     auto message = source.sendTextRequest();
     auto chars = message.initText(messageBytes).asArray();
@@ -764,6 +764,26 @@ void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'
   }
   KJ_REQUIRE(messages == 2);
   {
+    if (cancelComplete && direct) {
+      auto start = receiver.deliverRequest();
+      start.setSequence(3);
+      auto data = start.initData(binaryBytes);
+      std::memset(data.begin(), 73, data.size());
+      auto pending = start.send();
+      const auto limit = timer.now() + completionTimeout;
+      while (!stalled && timer.now() < limit) timer.afterDelay(kj::MILLISECONDS).wait(wait);
+      KJ_REQUIRE(stalled && !pending.poll(wait) && messages == 3 && used[0] > 0);
+      for (uint64_t seq: {2u, 3u}) {
+        auto cancel = receiver.cancelDeliveryRequest();
+        cancel.setSequence(seq);
+        timer.timeoutAfter(completionTimeout, cancel.send()).wait(wait);
+        if (seq == 2) { KJ_REQUIRE(!pending.poll(wait) && used[0] > 0); }
+      }
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none);
+      KJ_REQUIRE(!used[0] && !used[1]);
+      hold.fulfiller->fulfill();
+      return;
+    }
     if (cancelComplete) {
       // The receipt must be callable across a real two-party stream before
       // startMessage returns. Otherwise a stalled writer could never be aborted.
@@ -872,7 +892,7 @@ void exerciseNativeFixedReply() {
     State& state;
   };
   enum class Outcome { COMPLETE, ABORT, DROP, DOWNSTREAM_ERROR };
-  for (auto outcome: {Outcome::COMPLETE, Outcome::ABORT, Outcome::DROP, Outcome::DOWNSTREAM_ERROR}) {
+  for (bool single: {false, true}) for (auto outcome: {Outcome::COMPLETE, Outcome::ABORT, Outcome::DROP, Outcome::DOWNSTREAM_ERROR}) {
     State state;
     auto bulk = std::make_shared<native::BulkTransport>(kj::none,
         [&state](size_t amount, bool outgoing) -> kj::Own<void> {
@@ -884,6 +904,48 @@ void exerciseNativeFixedReply() {
     rpc::NativeHttpReply::Client reply = kj::heap<native::SocketContext>(
         capnp::HttpService::ClientRequestContext::Client(kj::heap<Response>(state)),
         bulk, native::HttpSide::DIALER, false, started);
+    auto expectFailure = [&](kj::Promise<void> result) {
+      auto failure = kj::runCatchingExceptions([&] {
+        timer.timeoutAfter(2 * kj::SECONDS, kj::mv(result)).wait(wait);
+      });
+      auto& error = KJ_REQUIRE_NONNULL(failure);
+      KJ_REQUIRE(error.getType() != kj::Exception::Type::OVERLOADED, error);
+    };
+    if (single) {
+      auto deliver = [&](kj::StringPtr text) {
+        auto request = reply.deliverFixedRequest();
+        auto metadata = request.initResponse();
+        metadata.setStatusCode(201);
+        metadata.getBodySize().setFixed(3);
+        request.setBytes(text.asBytes());
+        return request.send().ignoreResult();
+      };
+      expectFailure(deliver("xy"));
+      KJ_REQUIRE(!started->started && state.charged == 0);
+      auto writing = deliver("abc");
+      KJ_REQUIRE(!writing.poll(wait) && started->started && state.starts == 1);
+      KJ_REQUIRE(state.pending != kj::none && state.charged == 4102 && state.ends == 0);
+      expectFailure(deliver("abc"));
+      if (outcome == Outcome::ABORT) {
+        reply.cancelFixedRequest().send().wait(wait);
+        expectFailure(kj::mv(writing));
+      } else {
+        KJ_ASSERT_NONNULL(state.pending)->fulfill();
+        KJ_REQUIRE(!writing.poll(wait) && state.ends == 1 && state.charged == 4102);
+        if (outcome == Outcome::COMPLETE) {
+          KJ_ASSERT_NONNULL(state.pending)->fulfill();
+          timer.timeoutAfter(2 * kj::SECONDS, kj::mv(writing)).wait(wait);
+        } else {
+          if (outcome == Outcome::DROP) reply.cancelFixedRequest().send().wait(wait);
+          else KJ_ASSERT_NONNULL(state.pending)->reject(KJ_EXCEPTION(DISCONNECTED, "closed"));
+          expectFailure(kj::mv(writing));
+        }
+      }
+      reply.cancelFixedRequest().send().wait(wait);
+      KJ_REQUIRE(state.received == "abc" && state.starts == 1 && state.charged == 0);
+      KJ_REQUIRE(state.pending == kj::none && state.ends == (outcome == Outcome::ABORT ? 0u : 1u));
+      continue;
+    }
     auto start = reply.startFixedRequest();
     auto metadata = start.initResponse();
     metadata.setStatusCode(201);
@@ -894,13 +956,6 @@ void exerciseNativeFixedReply() {
       auto request = reply.writeFixedRequest();
       request.setBytes(bytes.asBytes());
       return request.send().ignoreResult();
-    };
-    auto expectFailure = [&](kj::Promise<void> result) {
-      auto failure = kj::runCatchingExceptions([&] {
-        timer.timeoutAfter(2 * kj::SECONDS, kj::mv(result)).wait(wait);
-      });
-      auto& error = KJ_REQUIRE_NONNULL(failure);
-      KJ_REQUIRE(error.getType() != kj::Exception::Type::OVERLOADED, error);
     };
     for (auto part: {kj::StringPtr("a"), kj::StringPtr("bc")}) {
       auto writing = write(part);
@@ -1160,6 +1215,12 @@ int main() {
   run("registration resource", reportRegistrationResource);
   run("registration unavailable", reportRegistrationUnavailable);
   run("one-shot WebSocket offer", exerciseSocketOffer);
+  run("direct WebSocket across fragmentation boundary", [] {
+    exerciseNativeWebSocket(8193, 8192, 2 * kj::SECONDS, false, true);
+  });
+  run("direct WebSocket cancellation", [] {
+    exerciseNativeWebSocket(8192, 23, 2 * kj::SECONDS, true, true);
+  });
   run("native WebSocket", [] { exerciseNativeWebSocket(); });
   run("native single fragment", [] { exerciseNativeWebSocket(8193, 8192); });
   run("native complete cancellation", [] { exerciseNativeWebSocket(8192, 23, 2 * kj::SECONDS, true); });

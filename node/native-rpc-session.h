@@ -314,7 +314,8 @@ public:
     request.initAttempt().setInvocationId(invocationId);
     request.setCfBlobJson(descriptor);
     kj::Own<capnp::MembranePolicy> values;
-    if (bulk) values = kj::refcounted<native::ValueMembrane>(bulk);
+    if (bulk && (!ingressHttp || props != kj::none))
+      values = kj::refcounted<native::ValueMembrane>(bulk);
     KJ_IF_SOME(value, props) {
       auto target = request.getCoworkerdProps();
       if (values.get() == nullptr) target.set(value);
@@ -328,6 +329,7 @@ public:
       KJ_REQUIRE(!execution->durable && request.hasLease(), "HTTP delivery requires an ordinary request lease");
       request.setIngressHttp(true);
       request.setFixedResponse(bulk != nullptr);
+      request.setDirectResponse(bulk != nullptr);
     }
     request.setOrdinaryCpuHeadroom(ordinaryCpuHeadroom);
     request.setOrdinaryReselected(ordinaryReselected);
@@ -341,6 +343,7 @@ public:
         request.totalSize().capCount < 64) {
       upgrade = std::make_shared<native::UpgradeRoute>();
       request.setSocketUpgrade(kj::heap<native::UpgradeRoute::Offer>(upgrade));
+      request.setDirectMessages(ingressHttp);
     }
     return PreparedOpen(use(), kj::mv(request), kj::mv(values), std::move(upgrade));
   }
@@ -531,8 +534,13 @@ private:
         auto prepared = result.getPrepared();
         if (prepared.hasHttp()) {
           KJ_REQUIRE(ingressHttp && !prepared.hasDispatcher(), "unexpected or ambiguous HTTP execution receipt");
+          if (prepared.getDirectMessages()) {
+            KJ_REQUIRE(upgrade != nullptr, "unoffered native WebSocket delivery");
+            upgrade->directMessages = true;
+          }
           auto http = prepared.getHttp();
-          if (values.get() != nullptr) http = capnp::reverseMembrane(kj::mv(http), kj::mv(values));
+          // The typed HTTP contract has no JS targets. Keep session lifetime
+          // protection without installing the JS codec on body callbacks.
           http = capnp::membrane(kj::mv(http), kj::refcounted<InvocationLifetime>(self->use()));
           if (self->bulk) http = kj::heap<native::HttpBridge>(
               kj::mv(http), self->bulk, native::HttpSide::DIALER, std::move(upgrade));
@@ -543,6 +551,8 @@ private:
         // never issue another open when the HTTP field is absent.
         KJ_REQUIRE(prepared.hasDispatcher(), "native execution receipt is missing its dispatcher");
         auto dispatcher = prepared.getDispatcher();
+        // A legacy execution process may return a dispatcher for a typed offer.
+        if (self->bulk && !values.get()) values = kj::refcounted<native::ValueMembrane>(self->bulk);
         if (values.get() != nullptr) dispatcher = capnp::reverseMembrane(kj::mv(dispatcher), kj::mv(values));
         dispatcher = self->retainInvocation(kj::mv(dispatcher));
         if (self->bulk) dispatcher = kj::heap<SharedDispatcher>(kj::mv(dispatcher), self->bulk, std::move(upgrade));

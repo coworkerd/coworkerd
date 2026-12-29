@@ -281,11 +281,47 @@ public:
     if (last) last->abort();
   }
 
+  kj::Promise<void> deliver(DeliverContext context) override {
+    auto params = context.getParams();
+    auto data = params.getData();
+    KJ_REQUIRE(!closed && sequence != kj::maxValue && params.getSequence() == sequence + 1,
+        "unexpected native WebSocket message sequence");
+    KJ_REQUIRE(!last && !delivering, "previous native WebSocket message did not finish");
+    KJ_REQUIRE(data.size() <= BulkTransport::FRAGMENT_BYTES, "oversized direct WebSocket message");
+    auto credit = transport->reserveIncomingMessage(data.size());
+    ++sequence;
+    kj::Canceler stop;
+    delivering = &stop;
+    KJ_DEFER(delivering = nullptr);
+    kj::Promise<void> sent = nullptr;
+    KJ_IF_SOME(local, target.tryGet<kj::Own<LocalDelivery>>()) {
+      // The call owns data through the write. The writer borrows it only
+      // until completion or cancellation.
+      sent = local->put(data, params.getText());
+    } else if (params.getText()) {
+      auto request = target.get<capnp::WebSocket::Client>().sendTextRequest();
+      request.initText(data.size()).asArray().asBytes().copyFrom(data);
+      sent = request.send();
+    } else {
+      auto request = target.get<capnp::WebSocket::Client>().sendDataRequest();
+      request.setData(data);
+      sent = request.send();
+    }
+    co_await stop.wrap(kj::mv(sent));
+  }
+
+  kj::Promise<void> cancelDelivery(CancelDeliveryContext context) override {
+    auto number = context.getParams().getSequence();
+    KJ_REQUIRE(number != 0 && number <= sequence, "invalid native cancellation sequence");
+    if (number == sequence && delivering) delivering->cancel("native message canceled");
+    return kj::READY_NOW;
+  }
+
   kj::Promise<void> startMessage(StartMessageContext context) override {
     const auto params = context.getParams();
     KJ_REQUIRE(!closed && sequence != kj::maxValue && params.getSequence() == sequence + 1,
         "unexpected native WebSocket message sequence");
-    KJ_REQUIRE(!last, "previous native WebSocket message did not finish");
+    KJ_REQUIRE(!last && !delivering, "previous native WebSocket message did not finish");
     const auto size = params.getBytes();
     KJ_REQUIRE(!params.hasComplete() ||
         (size <= BulkTransport::FRAGMENT_BYTES && size == params.getComplete().size()),
@@ -320,7 +356,7 @@ public:
   }
 
   kj::Promise<void> close(CloseContext context) override {
-    KJ_REQUIRE(!closed && (!last || last->state == MessageAssembly::State::ABORTED),
+    KJ_REQUIRE(!closed && !delivering && (!last || last->state == MessageAssembly::State::ABORTED),
         "native WebSocket close overtook a message");
     closed = true;
     auto params = context.getParams();
@@ -338,14 +374,15 @@ private:
   Delivery target;
   std::shared_ptr<BulkTransport> transport;
   std::shared_ptr<MessageAssembly> last;
+  kj::Canceler* delivering = nullptr;  // borrowed only during an active direct write
   uint64_t sequence = 0;
   bool closed = false;
 };
 
 class SocketSender final: public capnp::WebSocket::Server, public kj::Refcounted {
 public:
-  SocketSender(WireSocket::Client target, std::shared_ptr<BulkTransport> transport)
-      : target(kj::mv(target)), transport(std::move(transport)) {}
+  SocketSender(WireSocket::Client target, std::shared_ptr<BulkTransport> transport, bool directMessages = false)
+      : target(kj::mv(target)), transport(std::move(transport)), directMessages(directMessages) {}
 
   // The HTTP adapter passes the up-socket to the accepting writer. Only
   // the exact local client offered for this upgrade can claim the pair.
@@ -407,6 +444,28 @@ public:
     sending = true;
     KJ_DEFER(sending = false);
     auto credit = co_await transport->reserveOutgoingMessage(value.size());
+    if (directMessages && value.size() <= BulkTransport::FRAGMENT_BYTES) {
+      // Upgrade resolution and disconnect can replace target during the write.
+      // Cancellation belongs to the same ordered capability as delivery.
+      auto endpoint = kj::cp(target);
+      auto request = endpoint.deliverRequest();
+      request.setSequence(++sequence);
+      request.setText(text);
+      request.setData(value);
+      auto sent = request.send();
+      bool delivered = false;
+      KJ_DEFER(if (!delivered) {
+        // Never retry a lost result. Cancel by sequence on the already-owned
+        // endpoint, retaining sender credit until cancellation is observed.
+        closed = true;
+        auto stop = endpoint.cancelDeliveryRequest();
+        stop.setSequence(sequence);
+        transport->holdCanceledSend(stop.send().ignoreResult(), kj::mv(credit));
+      });
+      co_await sent;
+      delivered = true;
+      co_return;
+    }
     auto request = target.startMessageRequest();
     request.setSequence(++sequence);
     request.setText(text);
@@ -454,6 +513,7 @@ private:
   uint64_t sequence = 0;
   bool sending = false;
   bool closed = false;
+  const bool directMessages;
 };
 
 enum class HttpSide { DIALER, EXECUTOR };
@@ -611,6 +671,7 @@ inline capnp::ByteStream::Client crossBody(capnp::ByteStream::Client stream,
 }
 
 struct HttpReplyStart {
+  bool directMessages = false;
   bool started = false;
   kj::Maybe<kj::ForkedPromise<void>> bodyless;
 };
@@ -627,16 +688,39 @@ public:
     if (fixed) fixed->abort();
   }
 
+  kj::Promise<void> deliverFixed(DeliverFixedContext context) override {
+    const auto params = context.getParams();
+    const auto data = params.getBytes();
+    const auto metadata = params.getResponse();
+    KJ_REQUIRE(data.size() == checkFixed(metadata), "incomplete direct native response");
+    auto credit = transport->reserveBodyWrite(data.size());
+    reply->started = true;
+    // The existing response object is the only authority for this operation.
+    // There is no exported stream or outstanding abort receipt to maintain.
+    kj::Canceler stop;
+    direct = &stop;
+    KJ_DEFER(direct = nullptr);
+    auto start = target.startResponseRequest();
+    start.setResponse(metadata);
+    auto started = start.send();
+    auto body = started.getBody();
+    auto request = body.writeRequest();
+    request.setBytes(data);
+    context.releaseParams();
+    co_await stop.wrap(request.send().then([body = kj::mv(body)]() mutable {
+      return body.endRequest().send().ignoreResult();
+    }));
+  }
+
+  kj::Promise<void> cancelFixed(CancelFixedContext) override {
+    if (direct) direct->cancel("native response canceled");
+    return kj::READY_NOW;
+  }
+
   kj::Promise<void> startFixed(StartFixedContext context) override {
     auto metadata = context.getParams().getResponse();
-    auto size = metadata.getBodySize();
-    auto status = metadata.getStatusCode();
-    KJ_REQUIRE(side == HttpSide::DIALER && !headRequest && !reply->started && status >= 200 &&
-        status != 204 && status != 205 && status != 304 && size.isFixed() &&
-        size.getFixed() > 0 && size.getFixed() <= BulkTransport::BODY_WRITE_BYTES,
-        "invalid fixed native response");
+    remaining = checkFixed(metadata);
     reply->started = true;
-    remaining = size.getFixed();
     auto request = target.startResponseRequest();
     request.setResponse(metadata);
     auto started = request.send();
@@ -707,7 +791,7 @@ public:
     auto req = target.startWebSocketRequest();
     req.setHeaders(params.getHeaders());
     if (side == HttpSide::DIALER) {
-      auto sender = kj::refcounted<SocketSender>(params.getUpSocket().castAs<WireSocket>(), transport);
+      auto sender = kj::refcounted<SocketSender>(params.getUpSocket().castAs<WireSocket>(), transport, reply->directMessages);
       req.setUpSocket(sender->offer());
       auto upgrade = req.send();
       // The owner-local receiver returns immediately after taking the socket.
@@ -729,6 +813,17 @@ public:
   }
 
 private:
+  uint64_t checkFixed(capnp::HttpResponse::Reader metadata) const {
+    auto size = metadata.getBodySize();
+    auto status = metadata.getStatusCode();
+    KJ_REQUIRE(side == HttpSide::DIALER && !headRequest && !reply->started && status >= 200 &&
+        status != 204 && status != 205 && status != 304 && size.isFixed() &&
+        size.getFixed() > 0 && size.getFixed() <= BulkTransport::BODY_WRITE_BYTES,
+        "invalid fixed native response");
+    return size.getFixed();
+  }
+
+  kj::Canceler* direct = nullptr;
   capnp::HttpService::ClientRequestContext::Client target;
   std::shared_ptr<BulkTransport> transport;
   const HttpSide side;
@@ -743,6 +838,7 @@ private:
 // pass through the dispatcher's JS value and invocation membranes. The
 // private lease and SocketOwner govern cancellation in both directions.
 struct UpgradeRoute {
+  bool directMessages = false;
   using Context = capnp::HttpService::ClientRequestContext;
   kj::Maybe<Context::Client> target;
   class Offer final: public Context::Server {
@@ -783,6 +879,7 @@ public:
     const bool hasBody = !size.isFixed() || size.getFixed() != 0;
     auto opening = std::move(route);
     if (opening && !hasBody && metadata.getMethod() == capnp::HttpMethod::GET) {
+      reply->directMessages = opening->directMessages;
       opening->target = kj::cp(callback);
     }
     req.setContext(kj::mv(callback));

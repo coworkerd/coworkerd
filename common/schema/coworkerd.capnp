@@ -286,6 +286,8 @@ struct NativeExecutionOpenResult @0x869a06fd588662bc {
       residentInstance @7 :UInt64;
       # A typed Open returns exactly one endpoint. Old peers return dispatcher.
       http @8 :import "/capnp/compat/http-over-capnp.capnp".HttpService;
+      # Both ends of this socket offer can deliver a complete message directly.
+      directMessages @9 :Bool;
     }
     refused :group {
       reason @4 :NativeExecutionRefusal;
@@ -319,7 +321,11 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
            # both legacy behaviours. No handler runs until the HTTP request.
            ingressHttp :Bool,
            # The ordinary HTTP callback accepts NativeHttpReply for fixed bodies.
-           fixedResponse :Bool)
+           fixedResponse :Bool,
+           # Only the authenticated, one-shot socketUpgrade route.
+           directMessages :Bool,
+           # The reply accepts a fixed response and body in a single call.
+           directResponse :Bool)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)
@@ -341,6 +347,11 @@ interface NativeWebSocket @0xcb9b494aff84a76f extends (import "/capnp/compat/htt
   startMessage @0 (sequence :UInt64, text :Bool, bytes :UInt32, complete :Data)
       -> (body :import "/capnp/compat/byte-stream.capnp".ByteStream, receipt :NativeMessageReceipt,
           delivered :Bool);
+  # For negotiated whole messages of at most one fragment. One in flight
+  # per direction. Return means consumed. No receipt or stream is exported.
+  deliver @1 (sequence :UInt64, text :Bool, data :Data) -> ();
+  # A regular call can interrupt an awaiting deliver on this endpoint.
+  cancelDelivery @2 (sequence :UInt64) -> ();
 }
 
 interface NativeMessageReceipt @0xb368f1a846b7cbd9 {
@@ -354,6 +365,10 @@ interface NativeHttpReply @0xce34467e8e3b31a1 extends (import "/capnp/compat/htt
   startFixed @0 (response :import "/capnp/compat/http-over-capnp.capnp".HttpResponse)
       -> (receipt :NativeMessageReceipt);
   writeFixed @1 (bytes :Data) -> () $Cxx.allowCancellation;
+  # No body handle or separate receipt for a complete, immediately available
+  # response. Only one response per HTTP callback. Cancel only that response.
+  deliverFixed @2 (response :import "/capnp/compat/http-over-capnp.capnp".HttpResponse, bytes :Data) -> ();
+  cancelFixed @3 () -> ();
 }
 
 interface NativeBodyStream @0xc7a29de2a4807355 extends (import "/capnp/compat/byte-stream.capnp".ByteStream) {
