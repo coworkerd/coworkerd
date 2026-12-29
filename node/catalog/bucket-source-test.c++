@@ -4684,7 +4684,7 @@ void workerLoads(kj::WaitScope& wait) {
   Gateway gateway(n);
   check(gateway.send(wait, "/asset/to-worker").status == 204, "missing Worker load admission");
   auto& admitted = gateway.worker.value();
-  InvocationLeases leases;
+  InvocationLeases leases(gateway.timer);
   WorkerLoads loads(leases);
   auto refuse = [](auto action) {
     try { action(); } catch (const kj::Exception&) { return; }

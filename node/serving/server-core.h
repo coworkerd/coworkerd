@@ -142,6 +142,7 @@ public:
         ingressRouting(desiredState.ingressRoutingReader()),
         runtime(runtime),
         memory(memory),
+        leases(timer),
         leaseConfig(leaseConfig),
         serverConfig(std::move(serverConfig)),
         membership(membership), factory(factory), headers(headers), timer(timer) {
@@ -455,9 +456,9 @@ public:
   std::vector<std::string> subcallOrder(const SubcallHint& hint, std::vector<std::string> ordered);
 
   // ---- JS RPC (docs/compatibility.md, section 7) ----
-  std::shared_ptr<coworkerd::RequestLease> requestLeaseFor(const std::string& invocationId) const {
+  std::shared_ptr<coworkerd::RequestLease> requestLeaseFor(const std::string& invocationId) {
     auto* found = leases.find(invocationId);
-    return found ? found->requestLease : nullptr;
+    return found ? leases.shareTaskLease(*found) : nullptr;
   }
 
   // The call tree's lease, as a promise that fails when it runs out: a capability this node handed a caller for a
@@ -483,8 +484,7 @@ public:
   // balances; overlapping callbacks charge the current balance. Every Binding
   // call has a fresh preparation bound and presents the original descriptor.
   void holdLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
-    leases.holdSocket(invocationId, generation, monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs),
-        std::make_shared<coworkerd::RequestLease>(timer));
+    leases.holdSocket(invocationId, generation, monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs));
   }
   void receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation,
       coworkerd::WebSocketFrameObservation frame, bool coalesced = false);

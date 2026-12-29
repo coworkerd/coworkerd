@@ -289,12 +289,15 @@ kj::Promise<std::string> ServerCore::sourceJson(
       coworkerd::workerNameOf(workerId) == coworkerd::DATABASE_WORKER_NAME) {
     const auto* found = leases.find(invocationId);
     const VersionPin requested{workerId, versionId, expectedHash, definitionHash};
-    KJ_REQUIRE(found && found->platformSource, "platform source requires an admitted event");
-    const auto& authority = *found->platformSource;
-    KJ_REQUIRE(authority.pin == requested && authority.processId == processId && authority.generation == generation,
-        "platform source authority mismatch");
+    KJ_REQUIRE(found && found->platformSource && found->executionSource, "platform source requires an admitted event");
+    const auto& owner = *found->executionSource;
+    KJ_REQUIRE(owner.worker == workerId && owner.version == versionId && owner.processId == processId &&
+        std::to_string(owner.processGeneration) == generation, "platform source authority mismatch");
+    // The admitted definition checks the version and both hashes, including
+    // when two platform definitions use the same release name.
+    auto source = found->platformSource->sourceJson(requested);
     ++sourceFetches;
-    co_return authority.definition->sourceJson(requested);
+    co_return source;
   }
   KJ_REQUIRE(coworkerd::workerFullName(workerId), "invalid source workerId");
   KJ_REQUIRE(safeName(versionId), "invalid source versionId");

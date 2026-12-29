@@ -629,9 +629,9 @@ void webSocketBindingRefill(unsigned order) {
 
   auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
-  InvocationLeases leases;
+  InvocationLeases leases(timer);
   auto generation = leases.add(invocation, InvocationLeaseState{"socket-tree", {1, 1}, 0, 100, nullptr, "ingress"});
-  leases.holdSocket(invocation, generation, 100, std::make_shared<RequestLease>(timer));
+  leases.holdSocket(invocation, generation, 100);
   auto* lease = leases.find(invocation);
   KJ_REQUIRE(lease->budget.debit(false) == BudgetDebit::charged && lease->budget.remaining == 0);
 

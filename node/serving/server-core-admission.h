@@ -230,7 +230,7 @@ ServerCore::OutboundSelection ServerCore::allocateOutbound(const coworkerd::Egre
       if (!lifetime.expired()) leases.discard(parentId, generation);
     };
   }
-  const auto* parent = leases.find(parentId);
+  auto* parent = leases.find(parentId);
   if (!parent || !parent->matchesExecution(invocation.execution) || !parent->hasActiveBudget(now) ||
       (parent->requestLease && parent->requestLease->isClosed())) unavailable("the outbound caller has ended");
   if (parent->depth >= MAX_BINDING_DEPTH) {
@@ -260,7 +260,7 @@ ServerCore::OutboundSelection ServerCore::allocateOutbound(const coworkerd::Egre
   if (coworkerd::outboundBindingCollision(attachment->environmentNames, *version))
     unavailable("the active outbound policy bindings conflict with its parameters");
   const auto depth = static_cast<uint16_t>(parent->depth + 1);
-  const auto parentRequest = invocation.actorOwned ? nullptr : parent->requestLease;
+  const auto parentRequest = invocation.actorOwned ? nullptr : leases.shareTaskLease(*parent);
   const auto ingress = parent->ingressServerId;
   const auto deadlines = coworkerd::outboundDeadlines(invocation, *parent, now, leaseConfig.ttlMs, egressDeadline);
   deadline = deadlines.preparation;
@@ -1016,7 +1016,7 @@ ChildAllocation ServerCore::allocateChild(
     false,
     inherited.ingressServerId,
   };
-  allocation.requestLease = parent->requestLease;
+  allocation.requestLease = leases.shareTaskLease(*parent);
   if (kind == SubrequestKind::object || kind == SubrequestKind::d1)
     allocation.workerSource = parent->workerSource;
   return allocation;
@@ -1042,7 +1042,7 @@ std::optional<ChildAllocation> ServerCore::allocateActorChild(const std::string&
     KJ_FAIL_REQUIRE(lastRejection.c_str());
   }
   debitBinding(parent.budget, database, treeId, invocationId);
-  if (!parent.live(now) || !parent.requestLease) {
+  if (!parent.live(now) || (!parent.held && !parent.requestLease)) {
     // A finished event can still own the budget for a timer, and a
     // socket event can have a budget without an ingress lease. Keep
     // their admitted pins, but never inherit an expired tree.
@@ -1055,7 +1055,7 @@ std::optional<ChildAllocation> ServerCore::allocateActorChild(const std::string&
   ChildAllocation allocation{parent.treeId, invocationId, 0, 0, 0, parent.budget.balance().subrequests,
       static_cast<uint16_t>(parent.depth + 1), parent.childDeadline(now, leaseConfig.ttlMs), nullptr, false,
       parent.ingressServerId};
-  allocation.requestLease = parent.requestLease;
+  allocation.requestLease = leases.shareTaskLease(parent);
   // A live actor's namespace call belongs to the same admitted Worker
   // as its budget debit. Keep its stored pins for nested bindings.
   allocation.workerSource = parent.workerSource;

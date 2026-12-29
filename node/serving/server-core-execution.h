@@ -152,7 +152,7 @@ bool ServerCore::applyPublishedSocketEnd(const std::string& id, InvocationLeaseG
 
 void ServerCore::observeSocketLogEvents(const std::string& id) {
   const auto* lease = leases.find(id);
-  if (!lease || !lease->held || lease->requestLease->isClosed()) return;
+  if (!lease || !lease->held || (lease->requestLease && lease->requestLease->isClosed())) return;
   // A log line and a Binding can arrive on independent connections.
   if (auto source = lease->socketReports.lock(); source && source->advanceLog(source->publishedThrough())) {
     nextLogEvent(id);
@@ -931,9 +931,8 @@ ServerCore::ExecutionPreparation ServerCore::prepareExecution(
   }
   if (durable && durable->platformClass) {
     const auto* definition = platformDefinition(durable->platformClass->definition);
-    KJ_REQUIRE(definition != nullptr, "the platform definition is unavailable");
-    lease->platformSource = InvocationLeaseState::PlatformSource{
-        definition, coworkerd::versionPin(*version), process->processId, std::to_string(process->generation)};
+    KJ_REQUIRE(definition != nullptr && definition->matchesCode(*version), "the platform definition is unavailable");
+    lease->platformSource = definition;
   }
   coworkerd::ExecutionLoad load;
   auto descriptor = encodeDescriptor(
