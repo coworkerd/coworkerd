@@ -68,8 +68,8 @@ In 0.7.8 an object or a database that was idle opens its own local file again, w
 In 0.7.9 a write no longer waits for a disk when its shard has partners. See the
 [0.7.9 release notes](docs/releases/0.7.9.md).
 0.7.13 removes files from the bucket that a merge or a snapshot has replaced. Since 0.7.3 they had stayed there for good.
-0.7.14 repairs a defect of it: after a node had stopped without notice, a database could stay closed on that node. With 0.7.15
-the restart of a node is felt less. See the release notes of [0.7.15](docs/releases/0.7.15.md),
+0.7.14 repairs a defect of it: after a node had stopped without notice, a database could stay closed on that node. 0.7.15
+removes the local files that a node cannot use any more, and the limit at half of the disk. See the release notes of [0.7.15](docs/releases/0.7.15.md),
 [0.7.14](docs/releases/0.7.14.md) and [0.7.13](docs/releases/0.7.13.md).
 In 0.7.11 a node hands over all its objects within seconds when it stops. See the
 [0.7.11 release notes](docs/releases/0.7.11.md).

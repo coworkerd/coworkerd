@@ -5,6 +5,10 @@
 Upgrade from 0.7.4 to 0.7.14, one node at a time. The bucket does not change. You can go back to 0.7.14. See the
 [0.7.15 release notes](docs/releases/0.7.15.md).
 
+- A node removes the local database files of its earlier runs when it starts, and the small records of owners and partners as soon as
+  later ones have replaced them. They had stayed for good. `durableObjects.diskBytes` has no effect any more: a node refused writes
+  of others at half of the disk. A disk that is really full is named in the log.
+  [#1193](https://github.com/coworkerd/coworkerd/pull/1193)
 - An owner without partners writes the records that already wait for its disk with one flush. With two nodes, objects stood still
   for seconds and calls ended as uncertain while the other node was away.
   [#1191](https://github.com/coworkerd/coworkerd/pull/1191)
