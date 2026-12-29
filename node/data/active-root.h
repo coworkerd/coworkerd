@@ -96,9 +96,44 @@ inline bool bindsDatabase(const catalog::WorkerSource& source,
   return false;
 }
 
+// A tenant's record is one file. Another Worker's deployment, a secret or
+// a new database makes a new revision of it too. What a Worker's objects
+// are made of is less: the limits, its active version, its namespaces, the
+// secrets that version declares and the databases it binds. While these are
+// as a call was admitted with, the objects' definition has the same
+// fingerprint in both revisions.
+inline bool sameObjectDefinition(const state::Manifest& admitted, const state::Manifest& current,
+    const VersionDefinition& version) {
+  if (admitted.defaultLimits.cpuMs != current.defaultLimits.cpuMs ||
+      admitted.defaultLimits.memoryMiB != current.defaultLimits.memoryMiB) return false;
+  const auto name = workerNameOf(version.workerId);
+  auto before = admitted.workers.find(name);
+  auto after = current.workers.find(name);
+  if (before == admitted.workers.end() || after == current.workers.end() ||
+      before->second.active != after->second.active ||
+      before->second.namespaces != after->second.namespaces) return false;
+  for (const auto& secret: version.secrets) {
+    auto was = before->second.secrets.find(secret);
+    auto is = after->second.secrets.find(secret);
+    if (was == before->second.secrets.end() || is == after->second.secrets.end() ||
+        was->second != is->second) return false;
+  }
+  for (const auto& binding: version.durableObjects) {
+    if (binding.database.empty()) continue;
+    auto was = admitted.databases.find(binding.database);
+    auto is = current.databases.find(binding.database);
+    if ((was == admitted.databases.end()) != (is == current.databases.end())) return false;
+    if (was != admitted.databases.end() && static_cast<const ManifestNamespace&>(was->second) !=
+        static_cast<const ManifestNamespace&>(is->second)) return false;
+  }
+  return true;
+}
+
 // A local namespace binding names the caller's own class. A pinned
 // caller can outlive activation, so check the installed view before
-// routing and again when handing the reservation to the child.
+// routing and again when handing the reservation to the child. A call
+// that is already running stays with its objects through revisions that
+// leave their definition alone.
 inline std::optional<DeploymentState::NamespaceOwner> activeRootOwner(const catalog::RuntimeConsumers& runtime,
     const catalog::WorkerSource& source, const std::string& workerId,
     const std::string& className, const std::string& namespaceId) {
@@ -108,8 +143,9 @@ inline std::optional<DeploymentState::NamespaceOwner> activeRootOwner(const cata
   if (!ticket) return {};
   const auto& current = ticket->revision->view()->manifest;
   const auto& admitted = source.tenant()->manifest;
-  if (current.tenantId != admitted.tenantId || current.revision != admitted.revision ||
-      current.computation != admitted.computation) return {};
+  if (current.tenantId != admitted.tenantId || current.status != "active") return {};
+  if ((current.revision != admitted.revision || current.computation != admitted.computation) &&
+      !sameObjectDefinition(admitted, current, version)) return {};
   auto worker = current.workers.find(workerNameOf(workerId));
   if (worker == current.workers.end()) return {};
   const auto& active = worker->second.active;

@@ -3242,7 +3242,62 @@ static void activeRootTest() {
   KJ_REQUIRE(!activeRootOwner(runtime, source, "red/work", "Count", scope.namespaceId));
   KJ_REQUIRE(!activeRootOwner(runtime, source, stored.workerId, "Other", scope.namespaceId));
   KJ_REQUIRE(!activeRootOwner(runtime, source, stored.workerId, "Count", otherScope.namespaceId));
-  auto newer = std::make_shared<catalog::LoadedTenant>(*source.tenant());
+  {
+    // What a Worker's objects are made of, one change at a time.
+    const auto& before = source.tenant()->manifest;
+    const auto& plain = source.version();
+    auto changes = [&](const state::Manifest& from, const VersionDefinition& version, auto&& edit) {
+      auto after = from;
+      ++after.revision;
+      edit(after);
+      return !sameObjectDefinition(from, after, version);
+    };
+    KJ_REQUIRE(sameObjectDefinition(before, before, plain));
+    KJ_REQUIRE(!changes(before, plain, [](auto& m) {
+      m.quotas.logLinesPerSecond = 101;
+      m.privateNetwork = !m.privateNetwork;
+      m.defaultLimits.subrequests = 7;
+      m.workers["other"].secrets["KEY"].value.nonce = "n";
+      m.workers.at("work").secrets["UNDECLARED"].value.nonce = "n";
+      m.workers.at("work").routes.push_back({"*", "/blue/other"});
+      m.databases["side"].id = std::string(64, 'd');
+    }));
+    KJ_REQUIRE(changes(before, plain, [](auto& m) { m.defaultLimits.cpuMs = 7; }));
+    KJ_REQUIRE(changes(before, plain, [](auto& m) { m.defaultLimits.memoryMiB = 7; }));
+    KJ_REQUIRE(changes(before, plain, [](auto& m) { m.workers.at("work").active->limits.cpuMs = 7; }));
+    KJ_REQUIRE(changes(before, plain, [](auto& m) { m.workers.at("work").active->versionId += "x"; }));
+    KJ_REQUIRE(changes(before, plain, [](auto& m) { m.workers.at("work").active.reset(); }));
+    KJ_REQUIRE(changes(before, plain, [](auto& m) { m.workers.at("work").namespaces.at("Count").status = "deleting"; }));
+    KJ_REQUIRE(changes(before, plain, [](auto& m) { m.workers.at("work").namespaces["Other"].id = std::string(64, 'c'); }));
+    KJ_REQUIRE(changes(before, plain, [](auto& m) { m.workers.erase("work"); }));
+    auto bound = plain;
+    bound.secrets = {"KEY"};
+    bound.durableObjects.push_back({"DB", "", "main"});
+    KJ_REQUIRE(!sameObjectDefinition(before, before, bound));  // a declared secret that neither revision holds
+    auto with = before;
+    with.workers.at("work").secrets["KEY"].value.nonce = "n";
+    KJ_REQUIRE(sameObjectDefinition(with, with, bound));  // the database is missing in both
+    KJ_REQUIRE(changes(with, bound, [](auto& m) { m.databases["main"].id = std::string(64, 'd'); }));
+    with.databases["main"].id = std::string(64, 'd');
+    KJ_REQUIRE(sameObjectDefinition(with, with, bound));
+    KJ_REQUIRE(!changes(with, bound, [](auto& m) { m.databases["side"].id = std::string(64, 'e'); }));
+    KJ_REQUIRE(changes(with, bound, [](auto& m) { m.workers.at("work").secrets.at("KEY").value.setAtUnixMs = 2; }));
+    KJ_REQUIRE(changes(with, bound, [](auto& m) { m.workers.at("work").secrets.erase("KEY"); }));
+    KJ_REQUIRE(changes(with, bound, [](auto& m) { m.databases.at("main").id = std::string(64, 'e'); }));
+    KJ_REQUIRE(changes(with, bound, [](auto& m) { m.databases.at("main").status = "deleting"; }));
+    KJ_REQUIRE(changes(with, bound, [](auto& m) { m.databases.erase("main"); }));
+  }
+  // A revision that leaves this Worker alone: a call admitted before it still reaches its class.
+  auto quiet = std::make_shared<catalog::LoadedTenant>(*source.tenant());
+  ++quiet->manifest.revision;
+  quiet->manifest.quotas.logLinesPerSecond = 101;
+  quiet->manifest.databases["side"].id = std::string(64, 'd');
+  runtime.publish(quiet, {});
+  KJ_REQUIRE(runtime.current("blue")->revision->view()->manifest.revision == quiet->manifest.revision);
+  auto kept = activeRootOwner(runtime, source, stored.workerId, "Count", scope.namespaceId);
+  KJ_REQUIRE(kept.has_value() && kept->workerId == stored.workerId && kept->className == "Count" && kept->shards == 1024);
+  KJ_REQUIRE(!activeRootOwner(runtime, source, stored.workerId, "Count", otherScope.namespaceId));
+  auto newer = std::make_shared<catalog::LoadedTenant>(*quiet);
   ++newer->manifest.revision;
   auto objects = std::make_shared<std::vector<state::CodeObject>>(*newer->content);
   auto child = source.version();
