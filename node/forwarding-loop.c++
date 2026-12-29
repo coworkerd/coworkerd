@@ -1712,8 +1712,10 @@ public:
       auto transport = co_await native.get(delivery->grant.destination, delivery->grant.nodeIncarnation);
       KJ_REQUIRE(!withdrawn, "ingress attempt caller cancelled during address resolution");
       clientState = delivery->grant.clientState;
-      opened = transport->openGranted(std::move(delivery->grant), props, lease, {},
-          !selected->isInternalCall() && !peerCaller && selected->socketReports != nullptr);
+      using Delivery = NativeExecutionState::Delivery;
+      const auto kind = selected->isInternalCall() || peerCaller ? Delivery::EVENT
+          : selected->socketReports ? Delivery::PUBLIC_UPGRADE : Delivery::PUBLIC_HTTP;
+      opened = transport->openGranted(std::move(delivery->grant), props, lease, {}, kind);
       release = std::exchange(opened.requestReleased, {});
       co_await kj::mv(opened.ready);
     };
@@ -2000,7 +2002,7 @@ public:
           method, selected->binding ? kj::str(url) : kj::str("http://", selected->host.c_str(), url),
           headers.clone(), body, response, std::move(hooks));
     }
-    auto http = opened.dispatcher.getHttpServiceRequest().send();
+    auto http = takeExecutionHttp(factory, opened);
     const bool bindingUpgrade = selected->binding && method == kj::HttpMethod::GET && headers.isWebSocket();
     if (bindingUpgrade && opened.httpEvents.durable) {
       KJ_DEFER(releaseRequest());
@@ -2020,7 +2022,7 @@ public:
             memory, native, factory, timer, background);
       }
       auto compatibility = co_await policy->handoffUpgrade(
-          factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), kj::mv(owner));
+          kj::mv(http), kj::mv(owner));
       KJ_REQUIRE(clientState != nullptr && clientState->controlOwnsHttp(), "upgrade has no CONTROL ownership");
       release = {}; opened.httpEvents = {}; opened.responseCompleted = {};
       opened.sqlClientDisconnected = {};
@@ -2051,8 +2053,7 @@ public:
       hooks = acceptingIngressHooks(*policy, opened, selected->socketReports, headers, response, timer, background,
           memory, socketReports, std::move(createOwner), connections);
     }
-    auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease)
-        .attach(std::move(bindingMetadata));
+    auto service = policy->wrapNative(kj::mv(http), opened, lease).attach(std::move(bindingMetadata));
     co_return co_await relayExecutionHttp(background, kj::mv(service), std::move(opened), lease, timer,
         method, selected->isInternalCall() ? kj::str(url) : kj::str("http://", selected->host.c_str(), url),
         headers.clone(), body, response, std::move(hooks));
@@ -3413,8 +3414,10 @@ public:
           (timer.now() - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS));
       auto open = [&]() -> kj::Promise<void> {
         auto transport = co_await native.get(delivery->grant.destination, delivery->grant.nodeIncarnation);
+        using Delivery = NativeExecutionState::Delivery;
         opened = transport->openGranted(std::move(delivery->grant), {}, lease, {},
-            method == kj::HttpMethod::GET && headers.isWebSocket());
+            method == kj::HttpMethod::GET && headers.isWebSocket() ?
+                Delivery::PUBLIC_UPGRADE : Delivery::PUBLIC_HTTP);
         releaseRequest = std::move(opened.requestReleased); opened.requestReleased = {};
         co_await kj::mv(opened.ready);
       };
@@ -3431,8 +3434,7 @@ public:
         co_return co_await relayHttp(background, kj::mv(refusal.refusal), method, kj::str(url),
             headers.clone(), body, traced, policy->hooks());
       }
-      auto http = opened.dispatcher.getHttpServiceRequest().send();
-      auto service = policy->wrapNative(factory.capnpToKj(http.getHttp()).attach(kj::mv(http)), opened, lease);
+      auto service = policy->wrapNative(takeExecutionHttp(factory, opened), opened, lease);
       auto hooks = acceptingIngressHooks(*policy, opened, selected->socketReports, headers, traced, timer, background,
           memory, &socketReports, socketOwnerFor(*selected), &connections);
       // The enclosing scope releases the request at response completion or

@@ -171,6 +171,12 @@ private:
   bool used = false;
 };
 
+inline kj::Own<kj::HttpService> takeExecutionHttp(capnp::HttpOverCapnpFactory& factory, OpenEvent& opened) {
+  KJ_IF_SOME(http, opened.http) { return factory.capnpToKj(kj::cp(http)); }
+  auto service = opened.dispatcher.getHttpServiceRequest().send();
+  return factory.capnpToKj(service.getHttp()).attach(kj::mv(service));
+}
+
 // Forward native HTTP with the accepting loop's factory/service, timer, tasks
 // and lease. A completed response releases its client writer even when the
 // backend retains work. Request release and response completion keep their
@@ -202,7 +208,13 @@ inline kj::Promise<void> relayExecutionHttp(kj::TaskSet& background,
   // even when waitUntil keeps the backend alive. A 101 releases it when
   // the original backend settles, independently of the adopted socket.
   kj::Own<void> upgradeDispatcher;
-  if (hooks.webSocket) upgradeDispatcher = kj::heap(kj::mv(opened.dispatcher));
+  if (hooks.webSocket) {
+    KJ_IF_SOME(http, opened.http) {
+      upgradeDispatcher = kj::heap(kj::mv(http));
+    } else {
+      upgradeDispatcher = kj::heap(kj::mv(opened.dispatcher));
+    }
+  }
   co_await relayHttp(background, kj::mv(service).attach(kj::mv(opened.ready)), method,
       kj::mv(url), kj::mv(headers), input, response, std::move(hooks), kj::mv(upgradeDispatcher));
 }

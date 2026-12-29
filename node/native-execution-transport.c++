@@ -33,7 +33,8 @@ std::string escape(const std::string& value) {
 
 OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
     std::shared_ptr<capnp::MallocMessageBuilder> localProps,
-    std::shared_ptr<RequestLease> localLease, std::function<void()> afterReport, bool offerSocketUpgrade) {
+    std::shared_ptr<RequestLease> localLease, std::function<void()> afterReport,
+    NativeExecutionState::Delivery delivery) {
   KJ_REQUIRE(!grant.direct && grant.nativeStart.has_value() && grant.budgetReturn.has_value() &&
       (!grant.threadedSql || threadedDurable),
       "native transport requires reserved start and budget returns");
@@ -66,7 +67,7 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
   // The export itself holds the local return. A fenced retry can briefly
   // share the token, but only its last owner returns the budget.
   auto transferred = std::make_shared<ExecutionBudgetReturns::Token>(std::move(*grant.budgetReturn));
-  operation->offerSocketUpgrade = offerSocketUpgrade && localLease && !threadedDurable;
+  if (localLease && !threadedDurable) operation->delivery = delivery;
   auto ordinary = threadedDurable ? nullptr : operation->lifetime;
   auto sqlLifetime = grant.threadedSql ? operation->lifetime : nullptr;
   auto result = open(std::move(grant.descriptor), std::move(localProps),
@@ -413,7 +414,7 @@ static v1::rpc::NativeExecutionRefusal localOpenRefusal(PreExecutionRefusal refu
   KJ_UNREACHABLE;
 }
 
-kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThreaded(std::string ownedDescriptor,
+kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std::string ownedDescriptor,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
     kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
@@ -729,7 +730,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
       auto submitted = connection->prepareOpen(invocationId.getString(), wire, props,
           kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease), !threadedDurable && operation->ordinaryCpuHeadroom,
-          !threadedDurable && reselected, resident, operation->offerSocketUpgrade)
+          !threadedDurable && reselected, resident,
+          operation->delivery == NativeExecutionState::Delivery::PUBLIC_UPGRADE,
+          operation->delivery != NativeExecutionState::Delivery::EVENT)
           .send([&](const NativeExecutionAttempt& attempt) {
         endpoint = attempt.endpoint;
         sequence = attempt.sequence;
@@ -955,7 +958,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       if (refused.get() != nullptr) refused->fulfill(PreExecutionRefusal::NONE);
       finish();
       ready->fulfill();
-      co_return kj::mv(prepared.dispatcher);
+      co_return kj::mv(prepared);
     }
   } catch (const kj::Exception& error) {
     if (!everSubmitted) operation->noteNeverSent();

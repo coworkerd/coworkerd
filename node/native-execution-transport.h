@@ -84,9 +84,9 @@ public:
   OpenEvent openGranted(ExecutionGrant grant,
       std::shared_ptr<capnp::MallocMessageBuilder> localProps = {},
       std::shared_ptr<RequestLease> localLease = {}, std::function<void()> afterReport = {},
-      bool offerSocketUpgrade = false);
+      NativeExecutionState::Delivery delivery = NativeExecutionState::Delivery::EVENT);
 
-  kj::Promise<v1::rpc::EventDispatcher::Client> openThreaded(std::string ownedDescriptor,
+  kj::Promise<NativeExecutionPrepared> openThreaded(std::string ownedDescriptor,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
       std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
       kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
@@ -104,10 +104,25 @@ public:
     auto refusal = threadedDurable ? kj::newPromiseAndFulfiller<PreExecutionRefusal>()
         : kj::PromiseFulfillerPair<PreExecutionRefusal>{PreExecutionRefusal::NONE, {}};
     const bool retainReceipt = pendingDurableAdmission || (threadedDurable && transferredBudget != nullptr);
-    v1::rpc::EventDispatcher::Client dispatcher(openThreaded(std::move(descriptor), std::move(nativeProps),
+    const bool http = operation->delivery != NativeExecutionState::Delivery::EVENT;
+    auto prepared = openThreaded(std::move(descriptor), std::move(nativeProps),
         kj::mv(budgetLifetime), std::move(onDispatched), std::move(onRefused), kj::mv(ready.fulfiller),
         kj::mv(refusal.fulfiller), threadedSql, std::move(lease), std::move(operation), std::move(transferredBudget),
-        std::move(load)));
+        std::move(load));
+    if (http) {
+      KJ_REQUIRE(!threadedDurable && !retainReceipt);
+      auto service = prepared.then([](NativeExecutionPrepared result) -> capnp::HttpService::Client {
+        KJ_IF_SOME(direct, result.http) { return kj::mv(direct); }
+        // Rolling upgrades: use the already granted legacy dispatcher once.
+        return result.dispatcher.getHttpServiceRequest().send().getHttp();
+      });
+      OpenEvent event{nullptr, kj::mv(ready.promise), kj::mv(refusal.promise)};
+      event.http = capnp::HttpService::Client(kj::mv(service));
+      return event;
+    }
+    v1::rpc::EventDispatcher::Client dispatcher(prepared.then([](NativeExecutionPrepared result) {
+      return kj::mv(result.dispatcher);
+    }));
     if (retainReceipt) {
       // The application can drop its dispatcher before the child's cancel or
       // refusal arrives. Keep the charged preparation and its decision alive

@@ -161,6 +161,7 @@ struct ChildState {
   std::string upload;
   kj::Own<kj::PromiseFulfiller<void>> httpFinished, socketArrived;
   unsigned httpCalls = 0;
+  bool expectHttp = false, legacyReply = false;
   std::shared_ptr<native::BulkTransport> bulk;
 };
 class ChildHttp final: public kj::HttpService {
@@ -232,6 +233,13 @@ public:
     auto result = context.getResults().initResult();
     result.setAttempt(params.getAttempt());
     auto prepared = result.initPrepared();
+    KJ_REQUIRE(params.getIngressHttp() == state.expectHttp);
+    if (params.getIngressHttp() && !state.legacyReply) {
+      capnp::HttpService::Client http = kj::heap<native::HttpBridge>(
+          state.factory->kjToCapnp(kj::heap<ChildHttp>(state)), state.bulk, native::HttpSide::EXECUTOR);
+      prepared.setHttp(capnp::membrane(kj::mv(http), kj::refcounted<native::ValueMembrane>(state.bulk)));
+      co_return;
+    }
     rpc::EventDispatcher::Client dispatcher = kj::heap<Dispatcher>(state);
     if (state.bulk) dispatcher = capnp::membrane(kj::mv(dispatcher),
         kj::refcounted<native::ValueMembrane>(state.bulk));
@@ -430,7 +438,13 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
         {
           // No ProcessPool, ProcessCall, control callback or foreign KJ object
           // is available to this owner. The grant alone authorizes the open.
-          auto opened = transport->openGranted(std::move(grant), {}, lease);
+          using Delivery = NativeExecutionState::Delivery;
+          child.expectHttp = http && !binding;
+          // Owner four emulates a pre-extension child. The same open must
+          // still deliver the HTTP request without a second submission.
+          child.legacyReply = owner == 4;
+          auto opened = transport->openGranted(std::move(grant), {}, lease, {},
+              child.expectHttp ? Delivery::PUBLIC_HTTP : Delivery::EVENT);
           if (http) opened.ready = policy->watchOpening(kj::mv(opened.ready));
           if (retire) {
             bool denied = false;
@@ -440,8 +454,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
           } else {
             timer.timeoutAfter(3 * kj::SECONDS, kj::mv(opened.ready)).wait(io.waitScope);
             if (http) {
-              auto request = opened.dispatcher.getHttpServiceRequest().send();
-              auto service = factory.capnpToKj(request.getHttp()).attach(kj::mv(request));
+              auto service = takeExecutionHttp(factory, opened);
               const std::string payload(64 * 1024, static_cast<char>('a' + owner));
               HttpInput input(payload); HttpBytes received; HttpResponse response(received);
               service = policy->wrapNative(kj::mv(service), opened, lease);
@@ -471,7 +484,8 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
               timer.timeoutAfter(3 * kj::SECONDS, opened.dispatcher.getHttpServiceRequest().send())
                   .wait(io.waitScope);
             }
-            KJ_REQUIRE(child.opens == 1 && child.calls == 1);
+            const auto lookups = child.expectHttp && !child.legacyReply ? 0u : 1u;
+            KJ_REQUIRE(child.opens == 1 && child.calls == lookups, "unexpected event lookup or replay");
             if (!http) {
             if (releaseFirst) opened.httpEvents.requestFinished();
             opened.httpEvents.responseStarted();

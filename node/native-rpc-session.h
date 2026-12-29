@@ -74,6 +74,7 @@ struct NativeExecutionPrepared {
   v1::rpc::EventDispatcher::Client dispatcher;
   bool budgetAccepted;
   uint64_t residentInstance = 0;
+  kj::Maybe<capnp::HttpService::Client> http;
 };
 
 struct NativeExecutionRefused {
@@ -305,7 +306,8 @@ public:
       kj::Maybe<capnp::AnyPointer::Reader> props = kj::none,
       capnp::Capability::Client budgetLifetime = nullptr, uint64_t budgetTicket = 0,
       kj::Maybe<v1::rpc::NativeLeaseControl::Client> lease = kj::none, bool ordinaryCpuHeadroom = false,
-      bool ordinaryReselected = false, uint64_t residentInstance = 0, bool offerSocketUpgrade = false) {
+      bool ordinaryReselected = false, uint64_t residentInstance = 0, bool offerSocketUpgrade = false,
+      bool ingressHttp = false) {
     KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
     KJ_REQUIRE(invocationId.size() > 0, "native invocation needs an identity");
     auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().openRequest();
@@ -322,6 +324,10 @@ public:
     request.setBudgetLifetime(kj::mv(budgetLifetime));
     request.setBudgetTicket(budgetTicket);
     KJ_IF_SOME(control, lease) { request.setLease(kj::mv(control)); }
+    if (ingressHttp) {
+      KJ_REQUIRE(!execution->durable && request.hasLease(), "HTTP delivery requires an ordinary request lease");
+      request.setIngressHttp(true);
+    }
     request.setOrdinaryCpuHeadroom(ordinaryCpuHeadroom);
     request.setOrdinaryReselected(ordinaryReselected);
     if (residentInstance != 0) {
@@ -504,6 +510,7 @@ private:
     state.submitting = true;
     KJ_DEFER(state.submitting = false);
     registerAttempt(attempt);
+    const bool ingressHttp = request.getIngressHttp();
     auto sent = request.send();
     if (!state.submittedOpen) {
       state.submittedOpen = true;
@@ -513,7 +520,7 @@ private:
       }
     }
     return sent.then([self = std::move(self), attempt = kj::mv(attempt), values = kj::mv(open.values),
-                         upgrade = std::move(open.upgrade)](auto response) mutable
+                         upgrade = std::move(open.upgrade), ingressHttp](auto response) mutable
         -> NativeExecutionOpenResult {
       auto result = response.getResult();
       auto receipt = result.getAttempt();
@@ -521,6 +528,18 @@ private:
           "native execution receipt belongs to a different attempt");
       if (result.isPrepared()) {
         auto prepared = result.getPrepared();
+        if (prepared.hasHttp()) {
+          KJ_REQUIRE(ingressHttp && !prepared.hasDispatcher(), "unexpected or ambiguous HTTP execution receipt");
+          auto http = prepared.getHttp();
+          if (values.get() != nullptr) http = capnp::reverseMembrane(kj::mv(http), kj::mv(values));
+          http = capnp::membrane(kj::mv(http), kj::refcounted<InvocationLifetime>(self->use()));
+          if (self->bulk) http = kj::heap<native::HttpBridge>(
+              kj::mv(http), self->bulk, native::HttpSide::DIALER, std::move(upgrade));
+          return NativeExecutionPrepared{nullptr, prepared.getBudgetAccepted(),
+              prepared.getResidentInstance(), kj::mv(http)};
+        }
+        // A legacy peer ignores ingressHttp. Consume the same prepared event,
+        // never issue another open when the HTTP field is absent.
         KJ_REQUIRE(prepared.hasDispatcher(), "native execution receipt is missing its dispatcher");
         auto dispatcher = prepared.getDispatcher();
         if (values.get() != nullptr) dispatcher = capnp::reverseMembrane(kj::mv(dispatcher), kj::mv(values));

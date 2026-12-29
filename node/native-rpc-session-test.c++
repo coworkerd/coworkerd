@@ -182,6 +182,13 @@ public:
       return kj::READY_NOW;
     }
     if (descriptor == "unset") return kj::READY_NOW;
+    if (descriptor == "mixed-endpoint" || descriptor == "unsolicited-http") {
+      class UnusedHttp final: public capnp::HttpService::Server {};
+      auto pair = result.initPrepared();
+      pair.setHttp(kj::heap<UnusedHttp>());
+      if (descriptor == "mixed-endpoint") pair.setDispatcher(kj::heap<Dispatcher>(dispatches));
+      return kj::READY_NOW;
+    }
     if (params.hasLease()) {
       return params.getLease().whenEndedRequest().send().ignoreResult().then(
           [this, context = kj::mv(context)]() mutable {
@@ -431,6 +438,13 @@ void exerciseExecutionReceipts() {
   expectFailure(session->prepareOpen("unready-wal", "wal-unavailable").send(registerAttempt),
       "received a durable refusal on an ordinary execution session");
 
+  uint extraLeaseCalls = 0;
+  expectFailure(session->prepareOpen("mixed", "mixed-endpoint", kj::none, nullptr, 0,
+      rpc::NativeLeaseControl::Client(kj::heap<EndedLease>(extraLeaseCalls)), false, false, 0, false, true)
+      .send(registerAttempt), "ambiguous HTTP execution receipt");
+  expectFailure(session->prepareOpen("unexpected", "unsolicited-http").send(registerAttempt),
+      "unexpected or ambiguous HTTP execution receipt");
+  KJ_REQUIRE(extraLeaseCalls == 0);
   auto received = kj::newPromiseAndFulfiller<void>();
   auto dropped = kj::newPromiseAndFulfiller<void>();
   auto unanswered = session->prepareOpen("sixth", "held", kj::none, nullptr, 0,
@@ -445,7 +459,7 @@ void exerciseExecutionReceipts() {
   } catch (const kj::Exception& error) {
     KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED, error);
   }
-  KJ_REQUIRE(opens.size() == 12 && opens == registered && dispatches == 1);
+  KJ_REQUIRE(opens.size() == 14 && opens == registered && dispatches == 1);
   session.reset();
   timer.timeoutAfter(5 * kj::SECONDS, deferredDeletes.onEmpty()).wait(io.waitScope);
 }

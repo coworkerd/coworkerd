@@ -284,6 +284,8 @@ struct NativeExecutionOpenResult @0x869a06fd588662bc {
       # scoped to the authenticated session, its exact route and live copy.
       # Zero (including an older peer) requires the full descriptor.
       residentInstance @7 :UInt64;
+      # A typed Open returns exactly one endpoint. Old peers return dispatcher.
+      http @8 :import "/capnp/compat/http-over-capnp.capnp".HttpService;
     }
     refused :group {
       reason @4 :NativeExecutionRefusal;
@@ -300,7 +302,7 @@ enum NativeExecutionCancelDisposition @0xc8296a02fbbbe34e {
 }
 
 interface NativeExecutionSession @0xab2cb2ee744535f9 {
-  # Prepared grants a dispatcher. It is neither proof of execution nor proof
+  # Prepared grants an endpoint. It is neither proof of execution nor proof
   # that the attempt can be replayed. A refusal is legal only after the owner
   # fences this attempt before execution. A dropped reply supplies no proof.
   # ordinaryReselected suppresses optional balancing after the node's one
@@ -310,7 +312,12 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
            ordinaryCpuHeadroom :Bool, ordinaryReselected :Bool, residentInstance :UInt64,
            # Optional one-shot offer for this attempt. Only startWebSocket
            # is implemented. No dispatch, JS RPC, or replay through this path.
-           socketUpgrade :import "/capnp/compat/http-over-capnp.capnp".HttpService.ClientRequestContext)
+           socketUpgrade :import "/capnp/compat/http-over-capnp.capnp".HttpService.ClientRequestContext,
+           # Public ordinary HTTP only. The sender owns lease expiry and uses
+           # cancel(attempt) through drain. The receiver may return http without
+           # a dispatcher or a reverse whenEnded call. A missing flag retains
+           # both legacy behaviours. No handler runs until the HTTP request.
+           ingressHttp :Bool)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)
