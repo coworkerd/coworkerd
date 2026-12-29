@@ -99,6 +99,9 @@ public:
   void begin(std::string trigger) {
     if (begun) return;
     begun = true;
+    // The supervisor still runs while the node closes outbound TCP tunnels,
+    // even when the operator disabled the graceful drain.
+    runtime.beginShutdown();
     if (timeoutMs == 0) {
       // The drain is off: stop serving, revoke the lease and exit.
       auto& r = server.drainRecord();
@@ -112,7 +115,6 @@ public:
     // A held shard can serve admitted calls, but an alarm would start
     // a new invocation. Fence scheduling and pending dispatches now.
     alarmSchedule.stop();
-    runtime.beginShutdown();
     startFulfiller->fulfill();
     tasks.add(announce());
     shardRelease = releaseShards().fork();

@@ -17,6 +17,7 @@ import { firstSmokeOptions, runFirstSmoke } from './faults/first-smoke.mjs';
 import { partitionOptions, runPartition } from './faults/partition.mjs';
 import { fixedNodeDescriptors } from './descriptor-budget.mjs';
 import { configureControlPlaneAddresses, controlPlaneAddresses } from './control-plane-addresses.mjs';
+import { immediateShutdown, immediateShutdownOptions } from './process-shutdown.mjs';
 import { configureNodeAddresses, nodeAddresses } from './node-addresses.mjs';
 import { configureNodeStateSummary, nodeStateSummary } from './node-state-summary.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
@@ -786,6 +787,7 @@ function defaultSuites() {
         nodeEnvironment: () => affinityEnvironment(1),
       },
     },
+    { selected: [['process-shutdown-immediate', immediateShutdown]], options: immediateShutdownOptions },
     // The hop limit check pins a route on each of four nodes and limits their descriptors.
     { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
       fourNodes: true,
