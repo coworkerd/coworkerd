@@ -437,10 +437,11 @@ for the reaped generation cannot restart its successor. A subsequent write must 
 
 ### Rolling platform upgrades
 
-The [Linux rehearsal](../../docs/measurements/process-upgrade-0.7.17.md) runs both packaged
-versions against a temporary SeaweedFS bucket in one isolated network namespace. It also exercises
-a replicated write with its acknowledgement held, a lost WAL channel, an unconfirmed close and
-an old object definition whose process cannot respond during drain.
+The [Linux driver](process-upgrade.mjs) runs two releases against a temporary SeaweedFS
+bucket in one isolated network namespace. It also exercises a replicated write with its
+acknowledgement held, a lost WAL channel, an unconfirmed close and an old object definition
+whose process cannot respond during drain. [PR #1201](https://github.com/coworkerd/coworkerd/pull/1201)
+includes the commands and results for the 0.7.16 to 0.7.17 upgrade and rollback.
 
 ### Threaded durable home capacity
 
