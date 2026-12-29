@@ -9,18 +9,16 @@
 
 namespace coworkerd {
 
-// An ordinary invocation is complete for a resident Worker. A cold recipient
-// (including old runtimes) additionally needs the original definition. Keep
-// the common prefix as an offset, without parsing or editing JSON text on
-// the forwarding thread. The suffixes below include their leading commas.
-struct OrdinaryLoad {
+// A cold recipient (including old runtimes) needs the original definition.
+// CONTROL records the splice positions while encoding. Never look for JSON
+// member names in user-provided data on the forwarding thread.
+struct LoadFallback {
   std::shared_ptr<const std::string> definition;
   std::string secrets;  // Per admission only. Never published in the cache.
   size_t prefixBytes = 0;
-  // CONTROL identified the deployment and issued the lease. Transport must not
-  // rediscover those inputs by parsing the generated wire descriptor.
-  std::string route;
-  double expiresAtMonotonicMs = 0;
+  // For tenant objects the entire routing tail survives, with an updated
+  // byte count for the full descriptor. Ordinary calls replace their suffix.
+  size_t queuedBegin = 0, queuedEnd = 0;
 
   size_t additionalBytes() const {
     return definition ? definition->size() + secrets.size() : 0;
@@ -28,13 +26,26 @@ struct OrdinaryLoad {
 
   std::string full(const std::string& invocation) const {
     std::string out;
-    out.reserve(prefixBytes + additionalBytes() + 1);
+    out.reserve((queuedBegin ? invocation.size() : prefixBytes + 1) + additionalBytes());
     out.append(invocation, 0, prefixBytes);
     out += *definition;
     out += secrets;
-    out += '}';
+    if (queuedBegin) {
+      out.append(invocation, prefixBytes, queuedBegin - prefixBytes);
+      out += std::to_string(prefixBytes + 1 + additionalBytes());
+      out.append(invocation, queuedEnd);
+    } else {
+      out += '}';
+    }
     return out;
   }
+};
+
+struct OrdinaryLoad: LoadFallback {
+  // CONTROL identified the deployment and issued the lease. Transport must not
+  // rediscover those inputs by parsing the generated wire descriptor.
+  std::string route;
+  double expiresAtMonotonicMs = 0;
 };
 
 // Only CONTROL accesses the index. The admitted plan fingerprint includes the

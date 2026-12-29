@@ -22,6 +22,7 @@ struct DurableOpen {
   double expiresAtMonotonicMs;
   bool alarm;
   bool socketEvent;
+  LoadFallback fallback{};
 };
 
 using ExecutionLoad = std::variant<OrdinaryLoad, DurableOpen>;

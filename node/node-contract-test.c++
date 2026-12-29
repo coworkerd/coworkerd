@@ -1464,8 +1464,8 @@ void executionGrantOwnership() {
     KJ_REQUIRE(cache.get("tenant-A:revision-2", original) != plan);
     const std::string prefix = R"({"invocationId":"first")";
     const std::string dynamic = prefix + R"(,"rootPlan":{"versionFingerprint":"x"}})";
-    OrdinaryLoad old{plan, R"(,"secrets":[{"name":"S","value":"old"}])", prefix.size()};
-    OrdinaryLoad fresh{plan, R"(,"secrets":[{"name":"S","value":"new"}])", prefix.size()};
+    LoadFallback old{plan, R"(,"secrets":[{"name":"S","value":"old"}])", prefix.size()};
+    LoadFallback fresh{plan, R"(,"secrets":[{"name":"S","value":"new"}])", prefix.size()};
     // Metadata is shared, while the two grants use their own deployment views.
     KJ_REQUIRE(old.full(dynamic) == prefix + *plan + old.secrets + "}");
     KJ_REQUIRE(fresh.full(dynamic) == prefix + *plan + fresh.secrets + "}");

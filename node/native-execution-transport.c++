@@ -420,6 +420,11 @@ OpenMetadata openMetadata(kj::StringPtr descriptor, bool durable,
         object->routeBegin < descriptor.size() && descriptor.size() - object->routeBegin >= 3 &&
         descriptor[object->routeBegin] == '{' && descriptor[descriptor.size() - 2] == '}' &&
         descriptor[descriptor.size() - 1] == '}', "invalid durable registration");
+    if (const auto& tail = object->fallback; tail.definition) {
+      KJ_REQUIRE(!object->alarm && !object->socketEvent && tail.prefixBytes < object->routeBegin &&
+          object->routeBegin < tail.queuedBegin && tail.queuedBegin < tail.queuedEnd &&
+          tail.queuedEnd < descriptor.size(), "invalid durable load fallback");
+    }
     auto route = kj::str(descriptor.slice(object->routeBegin, descriptor.size() - 1));
     return {object->expiresAtMonotonicMs, kj::str(invocationId.c_str()), std::move(object->key),
         kj::mv(route), false, false, object->alarm, object->socketEvent};
@@ -500,8 +505,10 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
   try {
     auto [expiry, invocationId, sharedKey, sharedRoute, checkingLoad, preparation, alarm, socketEvent] =
         openMetadata(descriptor, threadedDurable, operation->invocationId, input);
-    const auto* load = std::get_if<OrdinaryLoad>(&input);
-    if (load && !load->definition) load = nullptr;
+    const auto* object = std::get_if<DurableOpen>(&input);
+    const LoadFallback* load = object ? &object->fallback : &std::get<OrdinaryLoad>(input);
+    if (!load->definition) load = nullptr;
+    KJ_REQUIRE(!threadedSql || !load, "SQL requires an inline definition");
     KJ_REQUIRE(std::isfinite(expiry) && expiry > 0 && expiry < double(INT64_MAX) / 1000000,
         "invalid native invocation deadline");
     const auto remaining = std::max(expiry - mono(), 0.0);
@@ -962,10 +969,10 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
             : "shared execution owner refused before dispatch");
       }
       auto& prepared = opened.get<NativeExecutionPrepared>();
+      KJ_REQUIRE(budgetTicket == 0 || prepared.budgetAccepted, "durable execution did not accept its budget ticket");
       if (load) {
         connection->noteResident(sharedKey, sequence, prepared.residentInstance);
       }
-      KJ_REQUIRE(budgetTicket == 0 || prepared.budgetAccepted, "durable execution did not accept its budget ticket");
       KJ_REQUIRE(!threadedSql || !operation->lifetime->sqlClientGone, "SQL client disconnected before native application entry");
       cancelPendingSql.cancel();
       traceOpen("prepared");

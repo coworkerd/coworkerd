@@ -1234,6 +1234,10 @@ std::string ServerCore::encodeDescriptor(
     const coworkerd::WorkerLimits* trialLimits, const WorkerSource* source,
     coworkerd::ExecutionLoad* load) const {
   auto* ordinaryLoad = load && !durable ? &load->emplace<coworkerd::OrdinaryLoad>() : nullptr;
+  const bool tenantObject = load && durable && root && root->durablePlan &&
+      process.threadedDurableRole() && !trial && !loadCheck && !durable->platformClass &&
+      !durable->isDatabase() && !durable->sqlDeadline && !durable->alarmAtUnixMs &&
+      !durable->clearAlarm && !durable->socket;
   // Warm execution can skip the source endpoint. Check the deployment
   // here as well, before reading any file-backed dispatch state.
   const bool tenantWorker = workerLoads.has_value() && !(durable && durable->platformClass);
@@ -1266,7 +1270,7 @@ std::string ServerCore::encodeDescriptor(
   descriptor.setProcessGeneration(process.generation);
   descriptor.setIngressServerId(ingressServerId.c_str());
   WorkerLoads::describe(descriptor, version, source, source ? nullptr : &desiredState.state(),
-      ordinaryLoad ? WorkerLoads::Definition::REFERENCED : WorkerLoads::Definition::INLINE);
+      ordinaryLoad || tenantObject ? WorkerLoads::Definition::REFERENCED : WorkerLoads::Definition::INLINE);
   descriptor.setEntrypoint(entrypoint.c_str());
   if (const auto* owned = leases.find(invocationId); owned && owned->outboundPolicy) {
     KJ_REQUIRE(!trial && !loadCheck && durable == nullptr,
@@ -1291,9 +1295,29 @@ std::string ServerCore::encodeDescriptor(
       variables[i].setValue(version.variables[i].value.c_str());
     }
   };
-  if (ordinaryLoad == nullptr) {
+  // Only the fallback for an ordinary Worker supplies rootPlan. The object
+  // plan participates in every event's trusted routing and stays inline.
+  auto staticFields = [&](const coworkerd::RootDispatch& dispatch) {
+    KJ_REQUIRE(!dispatch.fingerprint.empty(), "missing pinned execution definition");
+    auto build = [&] {
+      capnp::MallocMessageBuilder storage;
+      auto definition = storage.initRoot<rpc::InvocationDescriptor>();
+      setEnvironment(definition);
+      capnp::JsonCodec codec;
+      std::string result;
+      if (!tenantObject) result = ",\"rootPlan\":" + dispatch.encodedPlan();
+      return result +
+          ",\"compatibilityDate\":" + coworkerd::json::quote(version.compatibilityDate) +
+          ",\"mainModule\":" + coworkerd::json::quote(version.mainModule) +
+          ",\"compatibilityFlags\":" + codec.encode(definition.getCompatibilityFlags().asReader()).cStr() +
+          ",\"variables\":" + codec.encode(definition.getVariables().asReader()).cStr();
+    };
+    return tenantObject ? ordinaryDefinitions.get("durable\n" + dispatch.fingerprint, build)
+                        : ordinaryDefinitions.get(dispatch.fingerprint, build);
+  };
+  if (!ordinaryLoad && !tenantObject) {
     setEnvironment(descriptor);
-  } else {
+  } else if (ordinaryLoad) {
     KJ_REQUIRE(!trial && !durable);
     // Keep the same secret source and dictionary admission on every call.
     // Never memoize plaintext values. Only the full fallback consumes them.
@@ -1378,8 +1402,16 @@ std::string ServerCore::encodeDescriptor(
               << "\",\"invocationId\":\"" << jsonEscape(invocationId) << "\",\"generation\":\"" << process.generation
               << "\",";
         storage.writeHomeFields(route, durable->shardEpoch);
-        route << ",\"queuedBytes\":\"" << encoded.size() + (durable->socket ? durable->socket->metadata.bytes : 0)
-              << "\",\"expiresMonotonicNs\":\""
+        coworkerd::LoadFallback fallback;
+        route << ",\"queuedBytes\":\"";
+        if (tenantObject) {
+          fallback.definition = staticFields(*root);
+          fallback.prefixBytes = encoded.size() - 1;
+          fallback.queuedBegin = static_cast<size_t>(route.tellp());
+        }
+        route << encoded.size() + (durable->socket ? durable->socket->metadata.bytes : 0);
+        if (tenantObject) fallback.queuedEnd = static_cast<size_t>(route.tellp());
+        route << "\",\"expiresMonotonicNs\":\""
               << uint64_t(expiresAtMonotonicMs * 1000000) << "\"}}";
         encoded.pop_back();
         if (durableLog && durable->isDatabase() && durable->platformClass) {
@@ -1420,8 +1452,13 @@ std::string ServerCore::encodeDescriptor(
           const auto epoch = std::to_string(storage.dataEpoch);
           auto key = "\"" + jsonEscape(storage.namespaceId) + "\"\n\"" + jsonEscape(storage.objectId) +
               "\"\n\"" + epoch + "\"\n\"" + epoch + "\"\n\"1\"\n\"" + jsonEscape(root->fingerprint) + "\"";
+          if (tenantObject) {
+            fallback.queuedBegin += encoded.size();
+            fallback.queuedEnd += encoded.size();
+          }
           load->emplace<coworkerd::DurableOpen>(coworkerd::DurableOpen{
-              std::move(key), encoded.size(), expiresAtMonotonicMs, durable->alarmAtUnixMs != 0, bool(durable->socket)});
+              std::move(key), encoded.size(), expiresAtMonotonicMs, durable->alarmAtUnixMs != 0,
+              bool(durable->socket), std::move(fallback)});
         }
         encoded += route.str();
       }
@@ -1445,18 +1482,7 @@ std::string ServerCore::encodeDescriptor(
   holdSecrets(plain->plan);
   if (ordinaryLoad != nullptr) {
     const auto& revision = plain->fingerprint;
-    KJ_REQUIRE(!revision.empty(), "ordinary dispatch requires a version fingerprint");
-    ordinaryLoad->definition = ordinaryDefinitions.get(revision, [&] {
-      capnp::MallocMessageBuilder storage;
-      auto definition = storage.initRoot<rpc::InvocationDescriptor>();
-      setEnvironment(definition);
-      capnp::JsonCodec codec;
-      return std::string(",\"rootPlan\":") + plain->plan +
-          ",\"compatibilityDate\":" + coworkerd::json::quote(version.compatibilityDate) +
-          ",\"mainModule\":" + coworkerd::json::quote(version.mainModule) +
-          ",\"compatibilityFlags\":" + codec.encode(definition.getCompatibilityFlags().asReader()).cStr() +
-          ",\"variables\":" + codec.encode(definition.getVariables().asReader()).cStr();
-    });
+    ordinaryLoad->definition = staticFields(*plain);
     encoded.pop_back();
     encoded += ",\"rootSelection\":";
     encoded += plain->selection;

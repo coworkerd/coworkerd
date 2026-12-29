@@ -146,6 +146,9 @@ void ownerCacheBudget() {
 struct ChildState {
   unsigned registrations = 0, opens = 0, calls = 0;
   bool durable = false;
+  uint64_t resident = 0, session = 5;
+  bool fence = false;
+  std::vector<std::pair<uint64_t, std::string>>* received = nullptr;
   uint64_t budgetTicket = 0;
   bool holdOpen = false, failOpen = false;
   unsigned cancels = 0;
@@ -224,6 +227,7 @@ public:
     KJ_REQUIRE(params.getAttempt().getInvocationId() == "grant-test" &&
         params.getAttempt().getSequence() == (state.sameSession ? state.opens + 1 : 1));
     ++state.opens;
+    if (state.received) state.received->emplace_back(params.getResidentInstance(), params.getCfBlobJson().cStr());
     if (!state.durable && !state.controlLocal) { state.budget = params.getBudgetLifetime(); state.lease = params.getLease(); }
     if (state.holdOpen) {
       auto gate = kj::newPromiseAndFulfiller<void>(); state.openGate = kj::mv(gate.fulfiller);
@@ -232,7 +236,12 @@ public:
     if (state.failOpen) throw KJ_EXCEPTION(DISCONNECTED, "held open reply lost");
     auto result = context.getResults().initResult();
     result.setAttempt(params.getAttempt());
+    if (state.fence) {
+      result.initRefused().setReason(rpc::NativeExecutionRefusal::FENCED);
+      co_return;
+    }
     auto prepared = result.initPrepared();
+    if (state.resident) prepared.setResidentInstance(state.resident);
     KJ_REQUIRE(params.getIngressHttp() == state.expectHttp);
     if (params.getIngressHttp() && !state.legacyReply) {
       capnp::HttpService::Client http = kj::heap<native::HttpBridge>(
@@ -280,7 +289,7 @@ kj::Promise<void> serve(kj::ConnectionReceiver& listener, ChildState& state, uin
       : offer.isOrdinaryRoute() && offer.getOrdinaryRoute().size() > 0);
   auto endpoint = NativeExecutionEndpoint::read(offer.getEndpoint());
   KJ_REQUIRE(endpoint.nodeOwner == owner && endpoint.nodeIncarnation == "epoch" && endpoint.processGeneration == 9);
-  endpoint.executionOwner = 3; endpoint.executionIncarnation = 4; endpoint.sessionIncarnation = 5;
+  endpoint.executionOwner = 3; endpoint.executionIncarnation = 4; endpoint.sessionIncarnation = state.session;
   const bool stale = state.staleReuse && state.registrations == 2;
   if (state.staleReuse) {
     KJ_REQUIRE(offer.getReuseRegisteredSession() == (state.registrations != 3));
@@ -763,6 +772,78 @@ void durableSqlGrant(unsigned mode) {
   }
   KJ_REQUIRE(reports.size() == 0 && memory->snapshot() == NativeExecutionByteBudget::Totals{} &&
       sockets->snapshot().owned(InvocationSocket::NATIVE) == 0);
+}
+
+// Exercise the real grant transport, including registration, the pre-entry
+// fence and the single complete retry on a new session.
+void durableResidentGrant() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
+  auto sockets = std::make_shared<InvocationSocketBudget>(64);
+  auto parent = std::make_shared<DurableParentControl>();
+  auto epoch = std::make_shared<ExecutionIncarnationPublication>();
+  epoch->publish("epoch");
+  auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+  auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
+      "127.0.0.1:" + std::to_string(listener->getPort()), parent);
+  Errors errors;
+  kj::TaskSet deletes(errors);
+  NativeExecutionOwner owner(io.provider->getNetwork(), timer, deletes, 2, sockets, memory);
+  auto transport = owner.get(destination, epoch).wait(io.waitScope);
+  NativeStartReports reports(memory);
+  ExecutionBudgetReturns budgets(memory);
+  using Received = std::vector<std::pair<uint64_t, std::string>>;
+  Received received;
+  ChildState first, second;
+  first.durable = second.durable = first.sameSession = second.sameSession = true;
+  first.received = second.received = &received;
+  second.session = 6;
+  auto serving = serve(*listener, first, 2).eagerlyEvaluate(nullptr);
+  const auto expiry = monotonicTimeMs() + 15000;
+  const std::string prefix = R"({"invocationId":"grant-test","lease":{"expiresAtMonotonicMs":)" +
+      std::to_string(expiry) + R"(},"rootSelection":{},"rootPlan":{"versionFingerprint":"hash"})";
+  const std::string marker = R"(,"hasNodeSockets":true,"durableTestRoute":)";
+  const std::string route = R"({"namespaceId":"ns","objectId":"obj","queuedBytes":")";
+  const std::string end = R"(","definition":"hash"}})";
+  const auto count = std::to_string(prefix.size() + 1);
+  const auto definition = std::make_shared<const std::string>(
+      R"(,"variables":[{"name":"TEST","type":"text","value":")" + std::string(4096, 'x') + R"("}])");
+  const auto small = prefix + marker + route + count + end;
+  const auto full = prefix + *definition + marker + route + std::to_string(prefix.size() + 1 + definition->size()) + end;
+  uint64_t sequence = 0;
+  auto open = [&] {
+    ++sequence;
+    auto start = reports.reserve(sequence, sequence, 9);
+    KJ_REQUIRE(start.has_value());
+    ExecutionGrant grant("grant-test", sequence, sequence, "ordinary", 9, "hash", small, false);
+    const auto begin = prefix.size() + marker.size();
+    const auto queued = begin + route.size();
+    grant.load = DurableOpen{"ns\nobj\n1\n1\n1\nhash", begin, expiry, false, false,
+        {definition, {}, prefix.size(), queued, queued + count.size()}};
+    grant.destination = destination;
+    grant.nodeIncarnation = epoch;
+    grant.clientState = ExecutionClientState::reserve(memory, start->identity());
+    grant.nativeStart = std::move(start);
+    grant.budgetReturn = budgets.reserve("grant-test", sequence, sequence, 9);
+    KJ_REQUIRE(grant.budgetReturn.has_value());
+    auto call = transport->openGranted(std::move(grant), {}, std::make_shared<RequestLease>(timer));
+    timer.timeoutAfter(3 * kj::SECONDS, kj::mv(call.ready)).wait(io.waitScope);
+  };
+  open();  // An old peer confirms nothing.
+  parent->finish(first.budgetTicket);
+  first.resident = 81;
+  open();
+  parent->finish(first.budgetTicket);
+  open();
+  parent->finish(first.budgetTicket);
+  first.fence = true;
+  auto replacement = serve(*listener, second, 2).eagerlyEvaluate(nullptr);
+  open();
+  parent->finish(second.budgetTicket);
+  const Received expected{{0, full}, {0, full}, {81, small}, {81, small}, {0, full}};
+  KJ_REQUIRE(received == expected && first.registrations == 1 && second.registrations == 1,
+      "only an exact prepared receipt permits abbreviation, never a reselected attempt");
 }
 
 void durableRegistrationDeadline() {
@@ -1700,6 +1781,7 @@ int main(int argc, char** argv) {
     durableSqlGrant(0); durableSqlGrant(1); durableSqlGrant(2); durableSqlGrant(3); durableSqlGrant(4); durableSqlGrant(5); return 0;
   }
   if (argc == 2 && kj::StringPtr(argv[1]) == "durable") {
+    durableResidentGrant();
     runGrant(1, false, false, false, true, true);
     runGrant(2, false, true, false, true, true);
     runGrant(3, true, false, false, true, true); return 0;

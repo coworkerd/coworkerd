@@ -45,6 +45,8 @@ public:
     // last owner after an eviction, including across a version switch.
     if (auto* durable = std::get_if<DurableOpen>(&grant.load)) {
       bytes += durable->key.capacity() + 1;
+      if (const auto& definition = durable->fallback.definition)
+        bytes += definition->capacity() + 1;
     } else if (const auto& load = std::get<OrdinaryLoad>(grant.load); load.definition) {
       bytes += load.definition->capacity() + load.secrets.capacity() + load.route.capacity() + 3;
     }

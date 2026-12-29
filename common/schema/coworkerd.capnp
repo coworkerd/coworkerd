@@ -280,7 +280,7 @@ struct NativeExecutionOpenResult @0x869a06fd588662bc {
     prepared :group {
       dispatcher @2 :EventDispatcher;
       budgetAccepted @3 :Bool;
-      # Nonzero only for an already loaded ordinary Worker. This is a hint
+      # Nonzero only for a loaded ordinary Worker or tenant object. This hint is
       # scoped to the authenticated session, its exact route and live copy.
       # Zero (including an older peer) requires the full descriptor.
       residentInstance @7 :UInt64;

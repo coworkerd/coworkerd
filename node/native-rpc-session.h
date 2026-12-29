@@ -290,11 +290,11 @@ public:
   // session (including process restart) automatically drops the hint.
   uint64_t residentInstance(std::string_view route) const {
     KJ_REQUIRE(execution.get() != nullptr);
-    return !execution->durable && execution->residentRoute == route
+    return execution->residentRoute == route
         ? execution->residentInstance : 0;
   }
   void noteResident(const std::string& route, uint64_t sequence, uint64_t instance) {
-    KJ_REQUIRE(execution.get() != nullptr && !execution->durable &&
+    KJ_REQUIRE(execution.get() != nullptr && !route.empty() &&
         sequence > 0 && sequence <= execution->lastSequence);
     if (sequence <= execution->residentSequence) return;
     execution->residentSequence = sequence;
@@ -334,7 +334,7 @@ public:
     request.setOrdinaryCpuHeadroom(ordinaryCpuHeadroom);
     request.setOrdinaryReselected(ordinaryReselected);
     if (residentInstance != 0) {
-      KJ_REQUIRE(!ordinaryReselected && !execution->durable && residentInstance == execution->residentInstance);
+      KJ_REQUIRE(!ordinaryReselected && residentInstance == execution->residentInstance);
       request.setResidentInstance(residentInstance);
     }
     // Per Open, without a second lookup by invocation ID.

@@ -240,7 +240,8 @@ kj::Promise<void> acknowledgeRegistration(kj::AsyncIoStream& stream, coworkerd::
   capnp::MallocMessageBuilder reply;
   auto receipt = reply.initRoot<rpc::NativeExecutionEndpoint>();
   endpoint.write(receipt);
-  if (!durable && accepted == 'A') receipt.setRegistrationResident(26);
+  // A registration hint is not proof for a particular tenant object's route.
+  if (accepted == 'A') receipt.setRegistrationResident(26);
   co_await capnp::writeMessage(stream, reply);
 }
 
@@ -485,6 +486,27 @@ void exerciseDurableExecutionRefusals() {
   auto registered = timer.timeoutAfter(5 * kj::SECONDS,
       session->registerExecution({}, "fixture:42", requested, "route", true)).wait(io.waitScope);
   KJ_REQUIRE(KJ_REQUIRE_NONNULL(registered).endpoint == endpoint);
+  {
+    const std::string key = "namespace\nobject\n11\n11\n1\nrevision";
+    const std::string newEpoch = "namespace\nobject\n12\n12\n1\nrevision";
+    KJ_REQUIRE(session->residentInstance("route") == 0 && session->residentInstance(key) == 0);
+    auto submit = [&](kj::StringPtr id, kj::StringPtr descriptor, uint64_t instance) {
+      auto pending = session->prepareOpen(id, descriptor, kj::none, nullptr, 0, kj::none, false, false, instance);
+      auto result = timer.timeoutAfter(5 * kj::SECONDS,
+          pending.send([](const auto&) {})).wait(io.waitScope);
+      return result.get<coworkerd::NativeExecutionPrepared>().residentInstance;
+    };
+    const auto instance = submit("A", "accepted", 0);
+    KJ_REQUIRE(instance == 37);
+    session->noteResident(key, 1, instance);
+    KJ_REQUIRE(session->residentInstance(key) == 37 && session->residentInstance(newEpoch) == 0 &&
+        session->residentInstance(key + "-new-version") == 0);
+    auto oldPeer = submit("compact", "compact", session->residentInstance(key));
+    KJ_REQUIRE(oldPeer == 0);
+    session->noteResident(key, 2, oldPeer);
+    session->noteResident(key, 1, instance);
+    KJ_REQUIRE(session->residentInstance(key) == 0, "delayed proof must not restore a stale route");
+  }
   auto open = [&](kj::StringPtr descriptor) {
     auto request = session->prepareOpen("unready-wal", descriptor);
     return timer.timeoutAfter(5 * kj::SECONDS,
@@ -497,7 +519,7 @@ void exerciseDurableExecutionRefusals() {
     KJ_REQUIRE(error != kj::none, "invalid durable capacity fields yielded a receipt", descriptor);
     KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains("unexpected capacity fields"));
   }
-  KJ_REQUIRE(dispatches == 0 && opens.size() == 3);
+  KJ_REQUIRE(dispatches == 0 && opens.size() == 5);
   session.reset();
   timer.timeoutAfter(5 * kj::SECONDS, deferredDeletes.onEmpty()).wait(io.waitScope);
 }
