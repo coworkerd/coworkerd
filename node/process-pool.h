@@ -183,8 +183,10 @@ public:
     // The registered writer receiver checks the pid from posix_spawn
     // against HELLO. Only one receiver owns the inherited descriptor.
     std::function<void(const std::string&, uint64_t, uint32_t, kj::OwnFd)> spawned = {};
-    // CONTROL tracks writer-channel loss independently of HTTP probes.
+    // A channel stops accepting opens on drain or loss. Only loss means
+    // the online close acknowledgement is impossible. Both require ended().
     std::function<bool(const std::string&, uint64_t)> current;
+    std::function<bool(const std::string&, uint64_t)> lost;
 
     struct WalProbe {
       kj::StringPtr expected;

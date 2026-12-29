@@ -1938,6 +1938,10 @@ bool DurableLogPort::writerCurrent(const std::string& processId, uint64_t genera
   return dataControl && dataControl->serving->current(processId, generation);
 }
 
+bool DurableLogPort::writerLost(const std::string& processId, uint64_t generation) const {
+  return dataControl && dataControl->serving->lost(processId, generation);
+}
+
 void DurableLogPort::writerStarted(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd nodeEnd) {
   KJ_REQUIRE(writerChannels);
   dataControl->serving->started(channel, generation);
@@ -1947,7 +1951,7 @@ void DurableLogPort::writerStarted(std::string channel, uint64_t generation, uin
     // when EOF arrives. Wake those callers too, before process exit.
     auto lost = [&side, channel] {
       side.shared.toControl->send([](DurableLogPort& port, std::string id) {
-        if (port.dataControl) port.dataControl->serving->ended(id);
+        if (port.dataControl) port.dataControl->serving->ended(id, /*channelLost=*/true);
       }, channel);
     };
     side.commands.add(side.writerHost().launch(std::move(channel), generation, pid, kj::mv(fd), std::move(lost)));

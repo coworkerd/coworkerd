@@ -3202,7 +3202,7 @@ public:
       uint64_t cleared = 0;
       if (p->probePending || (p->runtime && p->runtime->awaitingSharedDrain()) ||
           !generationDrained(*p, p->recoveryStarted, now, RECOVERY_DRAIN_MS, p->drainLifecycleCheck, cleared) ||
-          !durableStorageDrained(p)) return;
+          !canTerminateWriter(p)) return;
       p->closing = true;
       p->state = "closing";
       closeConnections(*p);
@@ -3259,15 +3259,19 @@ public:
   static std::string durableChannelId(const ProcessGeneration& process) {
     return process.id + "-" + std::to_string(process.generation);
   }
-  bool durableStorageDrained(const std::shared_ptr<ProcessGeneration>& process) {
-    if (!process->logged) return true;
+  bool canTerminateWriter(const std::shared_ptr<ProcessGeneration>& process) {
+    if (!process->logged || process->storageDrained) return true;
+    auto& channel = KJ_ASSERT_NONNULL(durableChannel);
+    // Recheck even after asking a live writer to close. Loss lets us
+    // terminate once local work settles. Reap still waits for ended()
+    // before the supervisor can reuse the slot.
+    if (channel.lost(process->id, process->generation)) return true;
     if (!std::exchange(process->storageDrainAsked, true)) {
-      // Without an answer the generation ends at the limit of its drain.
-      tasks.add(KJ_ASSERT_NONNULL(durableChannel).drain(durableChannelId(*process)).then([process]() {
+      tasks.add(channel.drain(durableChannelId(*process)).then([process]() {
         process->storageDrained = true;
       }));
     }
-    return process->storageDrained;
+    return false;
   }
   // The same criterion for any generation; `since` stands for the moment it stopped taking
   // new calls. The Server's exit applies it to every live generation.
@@ -3456,7 +3460,7 @@ uint32_t ProcessPool::resetDurable(const std::string& reason) {
 
 void ProcessPool::setDurableChannel(kj::Maybe<DurableChannel> channel, const DurableLogConfig& settings) {
   KJ_IF_SOME(endpoint, channel) {
-    KJ_REQUIRE(bool(endpoint.spawned) && endpoint.ended && endpoint.drain && endpoint.current,
+    KJ_REQUIRE(bool(endpoint.spawned) && endpoint.ended && endpoint.drain && endpoint.current && endpoint.lost,
         "a durable process needs a registered writer receiver");
   }
   impl->durableChannel = kj::mv(channel);
@@ -4301,7 +4305,7 @@ kj::Promise<std::string> ProcessPool::Impl::closeGenerations(std::function<bool(
       exited = false;
       if (c.terminatedAt == 0) {
         if (c.p->probePending && now - started < TERMINATION_GRACE_MS) continue;
-        if (now < deadline && !impl->durableStorageDrained(c.p)) continue;
+        if (now < deadline && !impl->canTerminateWriter(c.p)) continue;
         // A generation that never became ready is still in its startup probe, which owns
         // the probe client: it only gets the signal (its startup then ends with the exit).
         if (c.p->readyAt > 0 && !c.p->probePending) impl->closeConnections(*c.p);

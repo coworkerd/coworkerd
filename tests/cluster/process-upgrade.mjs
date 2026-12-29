@@ -414,11 +414,30 @@ async function storageFaults(cluster, tenant, checked) {
     return;
   }
 
+  const loss = join(cluster.directory, 'loss');
   let child = await state(node);
-  await writeFile(join(cluster.directory, 'loss'), 'd0-' + child.generation);
-  child = await recovered(node, child, 'channel');
-  await rm(join(cluster.directory, 'loss'));
-  await check();
+  for (const stopped of [false, true]) {
+    assert.equal(child.inFlight, 0);
+    const before = child;
+    if (stopped) process.kill(before.pid, 'SIGSTOP');
+    const start = performance.now();
+    try {
+      await writeFile(loss, 'd0-' + before.generation);
+      child = await recovered(node, before, 'channel');
+    } finally {
+      await rm(loss, { force: true });
+      if (stopped && (await state(node)).pid === before.pid) process.kill(before.pid, 'SIGCONT');
+    }
+    // A lost channel removes only the online close wait. A stopped
+    // writer still cannot provide a fresh local drain observation.
+    assert.equal(child.lastReason, stopped ? 'channel: drain timeout' : 'channel');
+    await check();
+    const elapsedMs = Math.round(performance.now() - start);
+    console.log('WAL cut through read and write', JSON.stringify({ stopped, elapsedMs, value }));
+    if (stopped) assert.ok(elapsedMs >= 30000 && elapsedMs < 45000);
+    else assert.ok(elapsedMs < 10000, 'idle writer waited for an impossible close acknowledgement');
+    child = await state(node);
+  }
   const report = join(cluster.directory, 'unconfirmed-close-d0-' + child.generation);
   await writeFile(report, '');
   child = await recovered(node, child, 'unconfirmed-close');
