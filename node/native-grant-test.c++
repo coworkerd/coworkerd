@@ -385,7 +385,27 @@ private:
   PolicyState& state;
 };
 
-void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http = false, bool binding = false, bool durable = false) {
+enum class SocketReceipt { NONE, FINISH, DROP, REFUSE };
+
+struct AdoptedEndpoint final: NativeSocketEndpoint {
+  explicit AdoptedEndpoint(SocketReceipt receipt): receipt(receipt) {}
+  kj::Promise<bool> adoptSocket(Lease::SocketOwner::Client owner) override {
+    if (receipt == SocketReceipt::REFUSE) return false;
+    held = kj::mv(owner);
+    return true;
+  }
+  void endSocket(Lease::SocketEnd end) override {
+    ++ended;
+    KJ_REQUIRE(end == (receipt == SocketReceipt::DROP ? Lease::SocketEnd::DISCONNECTED
+                                                     : Lease::SocketEnd::COMPLETED));
+  }
+  SocketReceipt receipt;
+  Lease::SocketOwner::Client held = nullptr;
+  uint ended = 0;
+};
+
+void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http = false, bool binding = false,
+    bool durable = false, SocketReceipt socketReceipt = SocketReceipt::NONE) {
   auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
   auto sockets = std::make_shared<InvocationSocketBudget>(64);
   NativeStartReports reports(memory);
@@ -426,7 +446,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
         capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
         auto headers = builder.build();
         ChildState child; child.durable = durable;
-        if (http) { child.factory = &factory; child.headers = headers.get(); }
+        if (http || socketReceipt != SocketReceipt::NONE) { child.factory = &factory; child.headers = headers.get(); }
         auto serving = serve(*listener, child, owner).eagerlyEvaluate(nullptr);
         kj::TimerImpl leaseClock(timer.now());
         auto lease = std::make_shared<RequestLease>(binding ? static_cast<kj::Timer&>(leaseClock) : timer);
@@ -439,12 +459,13 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
           // No ProcessPool, ProcessCall, control callback or foreign KJ object
           // is available to this owner. The grant alone authorizes the open.
           using Delivery = NativeExecutionState::Delivery;
-          child.expectHttp = http && !binding;
+          const bool offerSocket = socketReceipt != SocketReceipt::NONE;
+          child.expectHttp = (http && !binding) || offerSocket;
           // Owner four emulates a pre-extension child. The same open must
           // still deliver the HTTP request without a second submission.
           child.legacyReply = owner == 4;
           auto opened = transport->openGranted(std::move(grant), {}, lease, {},
-              child.expectHttp ? Delivery::PUBLIC_HTTP : Delivery::EVENT);
+              offerSocket ? Delivery::PUBLIC_UPGRADE : child.expectHttp ? Delivery::PUBLIC_HTTP : Delivery::EVENT);
           if (http) opened.ready = policy->watchOpening(kj::mv(opened.ready));
           if (retire) {
             bool denied = false;
@@ -480,7 +501,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
               while (policyState.ended == 0 && timer.now() < policyEnd)
                 timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
               KJ_REQUIRE(policyState.ended == 1, "finished native HTTP must release its policy watch");
-            } else {
+            } else if (!offerSocket) {
               timer.timeoutAfter(3 * kj::SECONDS, opened.dispatcher.getHttpServiceRequest().send())
                   .wait(io.waitScope);
             }
@@ -505,6 +526,36 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
               KJ_REQUIRE(lease->remainingMs() <= 30000 && lease->wasAbandoned() == releaseFirst && !lease->isClosed(),
                   "local lease must advance while CONTROL consumption is paused");
             }
+            }
+          }
+          if (offerSocket) {
+            using Wire = rpc::NativeLeaseControl;
+            struct Token final: Wire::SocketOwner::Server {};
+            auto endpoint = std::make_shared<AdoptedEndpoint>(socketReceipt);
+            KJ_REQUIRE(!opened.ordinary.expired());
+            opened.ordinary.lock()->socket = endpoint;
+            auto offer = child.lease.adoptWebSocketRequest();
+            offer.setOwner(kj::heap<Token>());
+            const bool accepted = offer.send().wait(io.waitScope).getAccepted();
+            KJ_REQUIRE(accepted == (socketReceipt != SocketReceipt::REFUSE));
+            lease->close();
+            const auto by = timer.now() + 2 * kj::SECONDS;
+            if (accepted) {
+              while (!opened.ordinary.expired() && timer.now() < by)
+                timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+              KJ_REQUIRE(opened.ordinary.expired() && child.cancels == 0 && endpoint->ended == 0,
+                  "the socket kept the HTTP execution alive or lost the handoff race");
+              if (socketReceipt == SocketReceipt::FINISH) {
+                auto finish = child.lease.finishWebSocketRequest();
+                finish.setEnd(Wire::SocketEnd::COMPLETED);
+                finish.send().wait(io.waitScope);
+              }
+              child.lease = nullptr;
+              while (!endpoint->ended && timer.now() < by) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+              KJ_REQUIRE(endpoint->ended == 1 && child.cancels == 0);
+            } else {
+              while (child.cancels == 0 && timer.now() < by) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+              KJ_REQUIRE(child.cancels == 1 && !endpoint->ended, "declining must retain HTTP cancellation");
             }
           }
           parentTicket.set_value(child.budgetTicket);
@@ -1660,6 +1711,8 @@ int main(int argc, char** argv) {
   evictedRegistration(true, RegistrationUse::LOAD_ONLY);
   evictedRegistration(false, RegistrationUse::ALSO_APPLICATION);
   ownerCaches(1); ownerCaches(2); ownerCaches(4); ownerCacheBudget();
+  for (auto receipt: {SocketReceipt::FINISH, SocketReceipt::DROP, SocketReceipt::REFUSE})
+    runGrant(1, false, false, false, false, false, receipt);
   runGrant(1, false); runGrant(2, false, true); runGrant(3, true);
   runGrant(1, false, false, false, true); runGrant(2, false, true, false, true);
   runGrant(1, false, false, true, true);

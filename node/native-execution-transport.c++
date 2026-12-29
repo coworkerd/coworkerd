@@ -124,7 +124,7 @@ public:
   ~NativeLeaseControl() noexcept(false) {
     // A process exit or lost RPC link may prevent the explicit end message.
     if (adopted && !finished) {
-      if (auto endpoint = lifetime->socket.lock()) endpoint->endSocket(Wire::SocketEnd::DISCONNECTED);
+      if (auto endpoint = socket.lock()) endpoint->endSocket(Wire::SocketEnd::DISCONNECTED);
     }
     stopWatchingRequest();
   }
@@ -140,15 +140,18 @@ public:
     if (adopted) {
       // Only the endpoint can now cancel a connected socket. End the
       // pre-receipt watcher and drop the HTTP lease, not the budget token.
+      socket = lifetime->socket;
+      lifetime->socketAdopted = true;
       stopWatchingRequest();
       lease.reset();
+      lifetime.reset();
     }
     context.getResults().setAccepted(adopted);
   }
   kj::Promise<void> finishWebSocket(FinishWebSocketContext context) override {
     KJ_REQUIRE(adopted && !finished, "unexpected WebSocket terminal result");
     finished = true;
-    if (auto endpoint = lifetime->socket.lock()) endpoint->endSocket(context.getParams().getEnd());
+    if (auto endpoint = socket.lock()) endpoint->endSocket(context.getParams().getEnd());
     return kj::READY_NOW;
   }
   kj::Promise<void> whenEnded(WhenEndedContext) override {
@@ -167,6 +170,7 @@ private:
   NativeRpcSession::Use session;
   std::shared_ptr<RequestLease> lease;
   std::shared_ptr<NativeExecutionLifetime> lifetime;
+  std::weak_ptr<NativeSocketEndpoint> socket;
   kj::Own<kj::PromiseFulfiller<void>> released;
 };
 
@@ -806,10 +810,16 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
             weak = std::weak_ptr<NativeExecutionLifetime>(operation->lifetime)](bool ended) mutable -> kj::Promise<void> {
           if (!ended) return kj::READY_NOW;
           auto active = session.lock();
-          if (auto state = weak.lock(); state && state->isWebSocketUpgraded()) return kj::READY_NOW;
+          if (auto state = weak.lock(); state && (state->socketAdopted || state->isWebSocketUpgraded()))
+            return kj::READY_NOW;
           if (active) return active->cancelAttempt(kj::mv(attempt)).ignoreResult();
           return kj::READY_NOW;
         });
+        // A close may already be queued when adoption retires this watch.
+        // Keep the decision alive until the watch exits, never until socket close.
+        if (operation->delivery == NativeExecutionState::Delivery::PUBLIC_UPGRADE) {
+          cancel = kj::mv(cancel).attach(std::shared_ptr<NativeExecutionLifetime>(operation->lifetime));
+        }
         tasks.add(cancelWatch->wrap(kj::mv(cancel)).catch_([](kj::Exception&&) {})
             .attach(std::shared_ptr<RequestLease>(lease), std::shared_ptr<kj::Canceler>(cancelWatch)));
       }

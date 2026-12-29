@@ -57,6 +57,8 @@ struct NativeExecutionLifetime {
     return clientState ? clientState->isWebSocketUpgraded() : upgradedToWebSocket;
   }
   std::weak_ptr<NativeSocketEndpoint> socket;
+  // Adoption commits ownership even if a later handoff clears the client flag.
+  bool socketAdopted = false;
   bool upgradedToWebSocket = false;
   bool sqlClientGone = false;
   std::function<void()> closeSqlInput;
