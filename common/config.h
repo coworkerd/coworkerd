@@ -78,6 +78,9 @@ struct ProcessPoolConfig {
   bool threadedDurableTestStorage = false;
   // 0 divides the execution budget among slots. A replacement shares its slot during rotation.
   uint64_t threadedMemoryBytes = 0;
+  // Derived only for automatic sizing. Ordinary processes may use idle
+  // execution capacity while the other roles retain their isolation limits.
+  uint64_t executionPoolBytes = 0;
   uint32_t threadedResidentLimit = 1840;
   uint32_t ordinaryCopyLingerMs = 1000;
   uint64_t ordinaryNodeDescriptors = 256;

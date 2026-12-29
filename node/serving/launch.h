@@ -242,7 +242,11 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
   const auto ordinaryProcesses = uint64_t(pool.count) + pool.quarantineProcesses;
   const auto slots = ordinaryProcesses + pool.durableProcesses;
   const auto memoryShare = coworkerd::executionSlotMemory(nodeBytes, slots);
-  if (pool.threadedMemoryBytes == 0) pool.threadedMemoryBytes = memoryShare;
+  if (pool.threadedMemoryBytes == 0) {
+    pool.threadedMemoryBytes = memoryShare;
+    if (slots > 1 && pool.count > 0)
+      pool.executionPoolBytes = nodeBytes - nodeBytes / 5;
+  }
   KJ_REQUIRE(slots == 0 ||
       (pool.threadedMemoryBytes > 0 && pool.threadedMemoryBytes <= memoryShare),
       "native process memory budget exceeds its node share", memorySource.c_str());

@@ -386,6 +386,7 @@ export async function statelessRotation(cluster) {
   const { memory, processes } = await cluster.state(cluster.nodes[0]);
   const executionBytes = memory.budgetBytes - Math.floor(memory.budgetBytes / 5);
   assert.equal(processes.configuration.threadedMemoryBytes, Math.floor(executionBytes / processes.entries.length));
+  assert.equal(processes.configuration.executionPoolBytes, processes.entries.length > 1 ? executionBytes : 0);
   const tenant = await cluster.tenant('stateless-rotation');
   const path = `/${tenant.name}/worker`;
   await cluster.deploy(tenant, 'worker', 'export default { fetch() { return new Response("ready"); } };');
