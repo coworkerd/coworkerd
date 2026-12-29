@@ -2489,7 +2489,7 @@ void invocationLeaseLifecycle() {
       "idle time and a parent check must not require a dependent task");
   auto connection = leases.shareTaskLease(*held);
   auto child = make(leases.shareTaskLease(*held));
-  KJ_REQUIRE(connection && child.requestLease == connection && connection != http &&
+  KJ_REQUIRE(connection != nullptr && child.requestLease == connection && connection != http &&
       !connection->isClosing(), "all socket children inherit one scope independent of HTTP");
   auto closed = connection->whenClosed();
   auto interrupted = connection->whenPendingCallInterrupted();
