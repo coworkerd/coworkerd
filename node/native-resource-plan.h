@@ -15,6 +15,17 @@ inline constexpr uint64_t remainingBudget(uint64_t budget, uint64_t used) {
   return budget - std::min(budget, used);
 }
 
+// Keep the daemon's fifth. The other four fifths are fixed process
+// budgets, independent of the current resident sets and empty slots.
+struct ExecutionSlots {
+  uint64_t ordinary, durable;  // ordinary includes quarantine
+  constexpr uint64_t count() const { return ordinary + durable; }
+  constexpr uint64_t memoryShare(uint64_t nodeBytes) const {
+    return count() ? (nodeBytes - nodeBytes / 5) / count() : 0;
+  }
+  constexpr uint64_t fixedThreads() const { return 32 + ordinary * 27 + durable * 32; }
+};
+
 struct DurableHomePlan {
   uint32_t requested, ceiling, threadsPerGeneration;
 };

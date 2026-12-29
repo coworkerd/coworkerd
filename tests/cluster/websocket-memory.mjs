@@ -114,7 +114,7 @@ try {
   await delay(2000, undefined, { signal: controller.signal });
   await verify(count);
   const loaded = await rssSamples();
-  assert.deepEqual(loaded.pids, baseline.pids, 'the sampled processes must not have rotated');
+  assert.deepEqual(loaded.pids, baseline.pids, 'the sampled processes must retain their PIDs');
   const perSocketKiB = Object.fromEntries(measuredNodes.map(node => [node,
     Object.fromEntries(['daemon', 'workerd'].map(role => [role,
       (loaded.rssKiB[node][role] - baseline.rssKiB[node][role]) / (count - warmCount)])),

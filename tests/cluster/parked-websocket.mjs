@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { text } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { waitForDurableMembership } from './cases.mjs';
-import { eventually, json, request } from './cluster.mjs';
+import { crashChild, eventually, json, request } from './cluster.mjs';
 
 const connectionSignal = cluster => AbortSignal.any([cluster.signal, AbortSignal.timeout(10000)]);
 
@@ -224,9 +224,7 @@ export async function parkedWebSocketLifecycle(cluster) {
       assert.equal(parked.webSockets.execution.open, 1, 'the ordinary relay retired while the socket stayed open');
       const ordinary = parked.processes.entries.find(
         row => row.processClass === 'ordinary' && row.state === 'ready');
-      const rotation = await request(cluster.urls[node], '/__coworkerd/rotate?process=' + ordinary.processId,
-        { method: 'POST', token: cluster.management });
-      assert.equal(rotation.status, 200);
+      await crashChild(cluster, node, ordinary);
     }
     const parkedRoute = json(await route(), 200, 'parked WebSocket route');
     assert.deepEqual(parkedRoute, { ...activeRoute, parked: true, processId: '' });
@@ -353,7 +351,7 @@ export async function parkedWebSocketLifecycle(cluster) {
     const retiredGate = join(cluster.durableLifecycleGate, 'hold-retired-socket-relay');
     const raceUrl = new URL(url);
     raceUrl.search = '';
-    for (const action of ['rotate', 'drain']) {
+    for (const action of ['crash', 'drain']) {
       await writeFile(ackGate, '');
       await writeFile(retiredGate, '');
       const before = (await cluster.state(node)).webSockets.handoffDispositions['local-committed-after-101'];
@@ -373,20 +371,20 @@ export async function parkedWebSocketLifecycle(cluster) {
           return state.processes.entries.find(row => row.processClass === 'ordinary' && row.state === 'ready');
         });
         const closed = nextRacing('close');
-        const command = action === 'rotate' ? '/__coworkerd/rotate?process=' + retired.processId : '/__coworkerd/drain';
-        const response = await request(cluster.urls[node], command, { method: 'POST', token: cluster.management });
-        assert.equal(response.status, 200);
-        if (action === 'rotate') {
+        if (action === 'crash') {
+          await crashChild(cluster, node, retired);
           const message = nextRacing('message');
-          racing.send('the former process is rotating');
-          assert.equal(JSON.parse((await message)[0].toString()).data, 'the former process is rotating');
-          racing.close(1000, 'rotation preserved the socket');
+          racing.send('the former process has crashed');
+          assert.equal(JSON.parse((await message)[0].toString()).data, 'the former process has crashed');
+          racing.close(1000, 'crash preserved the socket');
           assert.deepEqual((await closed).map((value, i) => i ? value.toString() : value),
-            [1000, 'rotation preserved the socket']);
+            [1000, 'crash preserved the socket']);
           await rm(retiredGate);
           await eventually('both local socket relays retire', async () =>
             assert.equal((await cluster.state(node)).webSockets.execution.open, 0));
         } else {
+          const response = await request(cluster.urls[node], '/__coworkerd/drain', { method: 'POST', token: cluster.management });
+          assert.equal(response.status, 200);
           assert.deepEqual((await closed).map((value, i) => i ? value.toString() : value), [1001, 'the node is draining']);
         }
       } finally {
@@ -514,9 +512,7 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
       assert.ok(ordinary.lifecycle.copyOwners.every(owner => owner.inFlight === 0));
     });
     const ordinary = readyOrdinary(states);
-    const rotation = await request(cluster.urls[home], '/__coworkerd/rotate?process=' + ordinary.processId,
-      { method: 'POST', token: cluster.management });
-    assert.equal(rotation.status, 200);
+    await crashChild(cluster, home, ordinary);
     const message = next('message');
     socket.send('through the existing peer leg');
     assert.equal(JSON.parse((await message)[0].toString()).data, 'through the existing peer leg');
@@ -526,8 +522,8 @@ export async function forwardedParkedWebSocketHandoff(cluster) {
     assert.deepEqual([code, reason.toString()], [1000, 'forwarded-close']);
     for (const other of additional) {
       const echoed = once(other, 'message', { signal: connectionSignal(cluster) });
-      other.send('survives ordinary rotation');
-      assert.equal(JSON.parse((await echoed)[0].toString()).data, 'survives ordinary rotation');
+      other.send('survives ordinary crash');
+      assert.equal(JSON.parse((await echoed)[0].toString()).data, 'survives ordinary crash');
       const closed = once(other, 'close', { signal: connectionSignal(cluster) });
       other.close(1000, 'forwarded-close');
       assert.equal((await closed)[0], 1000);
@@ -606,12 +602,10 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
     row => row.processClass === 'ordinary' && row.state === 'ready');
   const readyHome = state => state.processes.entries.find(
     row => row.processClass === 'durable' && row.state === 'ready');
-  const rotateHome = async () => {
+  const crashHome = async () => {
     const owner = readyHome(await cluster.state(home));
     assert.ok(owner);
-    const rotation = await request(cluster.urls[home], '/__coworkerd/rotate?process=' + owner.processId,
-      { method: 'POST', token: cluster.management });
-    assert.equal(rotation.status, 200);
+    await crashChild(cluster, home, owner);
     return owner;
   };
   const warmed = await eventually('the opening calls have settled on both nodes', async () => {
@@ -654,7 +648,8 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
       else socket.close(1000, 'peer proof test');
       const [code, reason] = await closed;
       const expected = abortClient ? [1006, ''] : [1000, 'peer proof test'];
-      assert.deepEqual([code, reason.toString()], closeFromHome ? [1001, 'the process is being replaced'] : expected);
+      if (closeFromHome) assert.ok(code === 1006 || code === 1011, 'the home process was lost');
+      else assert.deepEqual([code, reason.toString()], expected);
       await eventually('both nodes release the completed WebSocket', async () => {
         const [front, exec, durable] = await Promise.all([cluster.state(ingress), cluster.state(execution), cluster.state(home)]);
         assert.equal(front.webSockets.inUse, 0);
@@ -751,10 +746,8 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
       }
       const exec = await cluster.state(execution);
       assert.equal(exec.webSockets.handoffDispositions['loop-peer-spliced'], 1);
-      const rotation = await request(cluster.urls[execution], '/__coworkerd/rotate?process=' + ordinary.processId,
-        { method: 'POST', token: cluster.management });
-      assert.equal(rotation.status, 200);
-      const live = await echo('after ordinary rotation');
+      await crashChild(cluster, execution, ordinary);
+      const live = await echo('after ordinary crash');
       await eventually('the socket parks on the original home', async () =>
         assert.equal((await cluster.state(home)).webSockets.parked, 1), { timeout: 120000 });
       const woken = await echo('after waking on the home');
@@ -803,7 +796,7 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
         assert.match(log, /\[websocket-test\] peer HTTP release held/);
         assert.equal((await proofs())['peer-matched'], 2);
       });
-    }, async () => { fencedOwner = await rotateHome(); });
+    }, async () => { fencedOwner = await crashHome(); });
     await rm(releaseGate);
     await eventually('the fenced generation cannot hand off its socket to the replacement', async () => {
       const owner = readyHome(await cluster.state(home));
@@ -811,10 +804,10 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
       assert.notEqual(owner.generation, fencedOwner.generation);
       assert.equal((await cluster.state(execution)).webSockets.handoffDispositions[disposition], 1);
     });
-    await runUpgrade('home-rotation', async () => {
+    await runUpgrade('home-crash', async () => {
       await eventually('the second handoff leaves the socket on the home', async () =>
         assert.equal((await cluster.state(execution)).webSockets.handoffDispositions[disposition], 2));
-    }, rotateHome);
+    }, crashHome);
     assert.equal((await proofs())['peer-matched'], 3);
 
     const holdCount = async () => (await cluster.compose(['logs', '--no-color', '--no-log-prefix', home]))

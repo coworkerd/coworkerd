@@ -75,7 +75,7 @@ export default {
   "durable-threaded-response-credit": 26,
   "durable-threaded-retirement": 82,
   "durable-threaded-rolling-first-calls": 182,
-  "durable-threaded-rotation-recovery": 159,
+  "durable-threaded-process-recovery": 159,
   "durable-threaded-shared-home-reuse": 39,
   "durable-threaded-socket-frame-budget": 27,
   "durable-threaded-takeover": 59,

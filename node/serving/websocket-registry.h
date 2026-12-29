@@ -312,7 +312,7 @@ public:
       return object && std::find(namespaces.begin(), namespaces.end(), object->namespaceId) != namespaces.end();
     });
   }
-  // Every relay here (the drain), or those executing on one process generation (its rotation), told to go away.
+  // Every relay here (the drain), or those executing on one process generation (its recovery), told to go away.
   uint32_t goAway(const std::string& cause) { return goAwayWhere(cause, [](const Relay&) { return true; }, true); }
   // Those executing on the durable processes (d0, ...): this node no longer owns their objects.
   uint32_t goAwayDurable(const std::string& cause) {

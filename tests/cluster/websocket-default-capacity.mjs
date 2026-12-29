@@ -175,11 +175,10 @@ function stateEvidence(current) {
       processId: entry.processId, generation: entry.generation, pid: entry.pid, binarySha256: entry.binarySha256,
       spawnedAtUnixMs: entry.spawnedAtUnixMs, state: entry.state, inFlight: entry.inFlight,
       ordinaryServer: entry.sandbox?.ordinaryServer, restartCount: entry.restartCount, exitCount: entry.exitCount,
-      rotationCount: entry.rotationCount, openContexts: entry.openContexts, dispatchedCount: entry.dispatchedCount,
+      openContexts: entry.openContexts, dispatchedCount: entry.dispatchedCount,
       resourceBudget: entry.lifecycle?.resourceBudget, limitEvents: entry.limitEvents,
       ...(releaseCounts && {
         residentWorkers: entry.lifecycle?.residentWorkers?.filter(row => row.workerId === workerId),
-        incoming: entry.incoming, retiring: entry.retiring,
       }),
     })),
     readiness: current.readiness.ready,
@@ -207,9 +206,9 @@ async function readState(phase, expectedOpen, releasedFrom) {
     assert.deepEqual(last.daemon, daemonIdentity ?? last.daemon, 'daemon identity');
     assert.equal(last.ordinary.length, 1);
     const { processId, pid, generation, binarySha256, spawnedAtUnixMs, state, inFlight,
-      ordinaryServer, restartCount, exitCount, rotationCount } = last.ordinary[0];
+      ordinaryServer, restartCount, exitCount } = last.ordinary[0];
     const identity = { processId, pid, generation, binarySha256, spawnedAtUnixMs,
-      restartCount, exitCount, rotationCount };
+      restartCount, exitCount };
     assert.deepEqual(identity, ordinaryIdentity ?? identity, 'ordinary process identity');
     assert.ok(pid > 0 && generation > 0 && spawnedAtUnixMs > 0 && state === 'ready');
     assert.equal(ordinaryServer, 'threaded');
@@ -225,9 +224,7 @@ async function readState(phase, expectedOpen, releasedFrom) {
     if (releaseCounts) {
       // This row is published by the child on the lifecycle channel for this
       // generation. Only the fixture's upgraded invocations remain active.
-      const { residentWorkers, incoming, retiring } = last.ordinary[0];
-      assert.equal(incoming, null);
-      assert.deepEqual(retiring, []);
+      const { residentWorkers } = last.ordinary[0];
       assert.ok(Array.isArray(residentWorkers), 'child lifecycle sample');
       assert.ok(residentWorkers.every(row => row.versionId === 'v1' && !row.loading &&
         Number.isSafeInteger(row.active) && row.active >= 0), 'child lifecycle reports ready Worker copies');

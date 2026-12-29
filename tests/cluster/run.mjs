@@ -30,7 +30,7 @@ import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generat
 import { statelessCpuGrowth } from './stateless-cpu-growth.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
 import { statelessCpuBilling, billingCpuQuota, billingWorker } from './stateless-cpu-billing.mjs';
-import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessColdWait, statelessColdCancel,
+import { statelessOrigin, statelessRecovery, statelessWaits, statelessWarmOwner, statelessColdWait, statelessColdCancel,
   statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers, statelessTenantWaitingIsolation }
   from './stateless-copy-lifecycle.mjs';
 import { statelessPlacementOptions, statelessPlacementReceipt } from './stateless-placement-receipt.mjs';
@@ -234,7 +234,7 @@ function defaultSuites() {
       }),
       nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
     } },
-    // Forwarding rotates the execution process and stops the recovery relay.
+    // Forwarding stops the recovery relay.
     { selected: [['websocket-forwarded-placement', forwardedWebSocket]], options: {
       delayRecoveryPeers: true,
       configureNode: node => ({
@@ -883,7 +883,7 @@ export async function main(args, executeSuite = runSuite) {
   let suites = defaultSuites();
   const namedOnly = [
     'durable-drain-traffic-50ms',
-    'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
+    'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-recovery',
     'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting',
     'outbound-worker-cold-cancel',
     'syscalls-observe', 'syscalls-enforce',
@@ -947,7 +947,7 @@ export async function main(args, executeSuite = runSuite) {
     if (!testBinary) throw new Error('fatal-attribution requires COWORKERD_CLUSTER_FATAL_TEST_BINARY');
     suites = [{ selected: [['fatal-attribution', fatalAttribution]], options: { fatalTestBinary: resolve(testBinary) } }];
   } else if (args.length === 2 && !list &&
-      ['stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
+      ['stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-recovery',
         'stateless-cold-wait', 'stateless-cold-cancel'].includes(selection)) {
     const testBinary = process.env.COWORKERD_CLUSTER_ORDINARY_TEST_BINARY;
     if (!testBinary) throw new Error(`${selection} requires COWORKERD_CLUSTER_ORDINARY_TEST_BINARY`);
@@ -971,7 +971,7 @@ export async function main(args, executeSuite = runSuite) {
           ingressPlacement: true, loadCheck: false, quarantineProcesses: 1, durableObjects: { processes: 0 } }),
       } }];
     } else {
-      suites = [{ selected: [[selection, statelessRotation]], options: {
+      suites = [{ selected: [[selection, statelessRecovery]], options: {
         ordinaryTestBinary, singleNode: true,
         configureNode: () => ({ quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 0 },
           sandbox: { mode: 'off', syscalls: { mode: 'off' } } }),

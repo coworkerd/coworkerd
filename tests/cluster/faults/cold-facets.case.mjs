@@ -1,4 +1,4 @@
-import { request, json } from '../cluster.mjs';
+import { crashChild, request, json } from '../cluster.mjs';
 import { fixtureStore } from '../fixture-store.mjs';
 import { checkColdFacets, coldFacetWorker } from './ox-facets.mjs';
 
@@ -15,6 +15,7 @@ async function run(cluster) {
     namespaceId,
     admin: async (path, method) => json(await request(cluster.urls[node], '/__coworkerd/' + path,
       { method, token: cluster.management }), 200, path),
+    crash: child => crashChild(cluster, node, child),
     restart: async () => {
       // Let the daemon flush the current term, then keep the same container and volume.
       await cluster.compose(['stop', '-t', '45', node], { timeout: 90_000 });

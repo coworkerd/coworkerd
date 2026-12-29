@@ -2042,7 +2042,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     active.hold.neverSent();
     KJ_REQUIRE(close().empty());
     // CLOSED is ordered on LOG. Only the matching request for this
-    // closed route may ask the shared process to rotate.
+    // closed route may require recovery of the shared process.
     auto until = timer.now() + 10 * kj::SECONDS;
     for (;;) {
       auto current = reserve(object, 7, "v2");

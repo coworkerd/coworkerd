@@ -171,8 +171,8 @@ test bound is not a minimum system requirement or a promise of delivery under me
 ### Local WebSocket placement and tenant logs
 
 `websocket-local-placement` and `tenant-log-delivery` share a single-node project in that order.
-Placement needs fresh close counters. It rotates the sole ordinary process, waits for the WebSocket
-counts to return to zero and checks that the replacement serves requests.
+Placement needs fresh close counters. It checks that a retired management request fails with 410
+and that closing the WebSocket returns both role counts to zero.
 
 Log delivery uses a different tenant. For the delayed call, the test checks that the log row's
 `processId` matches the value recorded before the call. Only the bounded and cancelled calls
@@ -334,10 +334,10 @@ stops the fill at 300 minutes and uploads `report.md`, `report.json`, the fill l
 gh workflow run bucket-fill.yml -R coworkerd/coworkerd --ref main -f store=rustfs -f series=databases
 ```
 
-The stateless placement-receipt and thread-rotation cases use the kernel's
+The stateless placement-receipt and thread-recovery cases use the kernel's
 `//src/workerd/threaded:coworkerd-threaded-ordinary-test` binary. Set
 `COWORKERD_CLUSTER_ORDINARY_TEST_BINARY` to that binary and select
-`stateless-placement-receipt` or `stateless-thread-rotation` explicitly. The
+`stateless-placement-receipt` or `stateless-thread-recovery` explicitly. The
 fixtures use a local join barrier and small injected resource decisions.
 
 The kernel archive build runs two launcher cases against the freshly generated system call tables. Both use the
@@ -432,10 +432,15 @@ node tests/cluster/run.mjs "$kernel" durable-threaded-unconfirmed-close
 The fixture supplies an unconfirmed-close lifecycle count for one threaded generation while both
 replication peers hold a write's acknowledgements. It checks the pre-execution refusal during drain,
 releases the acknowledgements, and observes the old process exit before the successor starts and reads
-the confirmed value. It prints the elapsed time from setting the report to the first successful read and
-the times recorded by the rotation supervisor. The old report stays in place. The fixture also leaves
-a second report queued behind another rotation while the reported process exits. Once the queue
-advances, the node skips the stale request and the ready replacement keeps serving.
+the confirmed value. It reports elapsed time to first read and checks that a stale report
+for the reaped generation cannot restart its successor. A subsequent write must succeed.
+
+### Rolling platform upgrades
+
+The [Linux rehearsal](../../docs/measurements/process-upgrade-0.7.17.md) runs both packaged
+versions against a temporary SeaweedFS bucket in one isolated network namespace. It also exercises
+a replicated write with its acknowledgement held, a lost WAL channel, an unconfirmed close and
+an old object definition whose process cannot respond during drain.
 
 ### Threaded durable home capacity
 
@@ -959,8 +964,8 @@ design, because the syscall tables come only with a published archive.
 | `durable-store-pause-lease-return`, `durable-store-pause-lease-return-short`, `durable-owner-pause-lease-return-short`, `durable-store-pause-lease-return-single-node`, `durable-store-pause-lease-return-websocket` | The object store, or only the shard owner's node, is paused for twice the time after which a member is removed, with the node defaults and with short membership settings. Every paused node registers a new epoch in the same process. Every node must then serve the object written before the pause again without a restart, keep serving it, and accept a new write that every node reads. The single-node case runs the same checks on one node, where the owner's term has no partners. In the WebSocket case a client holds a hibernating WebSocket to the object across the pause; afterwards no node still waits for writers of the earlier registration, and a new WebSocket reaches the object. |
 | `durable-takeover` | After the owner is killed during concurrent writes, another live node must take ownership in a later epoch and recover every write for which the client received a complete success response. Writes without such a response may survive or be lost. The case detects premature acknowledgements that lead to lost writes in the run. It measures neither a recovery deadline nor survival after multiple node losses. |
 | `durable-slow-holder` | After owner loss a TCP relay holds a live partner's finish replies. The successor reports one of two answers and the missing partner, refuses reads across a full membership loss window, then opens the same candidate and reads the confirmed value when replies resume. |
-| `durable-threaded-rotation-recovery` | HTTP and RPC replies on a threaded owner wait for peer acknowledgements while another home serves a read. Rotation waits for a gated write, and clean rotation, a cut WAL socket, and rotation of a stopped child must reopen confirmed data. A due alarm survives its owner's drain and fires on a successor. The restarted threaded node then confirms a write as a peer and recovers it in a later ownership epoch. |
-| `durable-threaded-database-alarm` | Two shard owners each clear a real alarm on `SqlDatabase`. After the owner's durable process rotates, the database still reads its saved SQL row, holds no alarm and receives no further dispatches for it. The test executable supplies the setup and observation requests. |
+| `durable-threaded-process-recovery` | HTTP and RPC replies on a threaded owner wait for peer acknowledgements while another home serves a read. Crash recovery, a cut WAL socket and a stopped child with a lost channel must all reopen confirmed data. A due alarm survives its owner's drain and fires on a successor. The restarted threaded node then confirms a write as a peer and recovers it in a later ownership epoch. |
+| `durable-threaded-database-alarm` | Two shard owners each clear a real alarm on `SqlDatabase`. After the owner's durable process restarts, the database still reads its saved SQL row, holds no alarm and receives no further dispatches for it. The test executable supplies the setup and observation requests. |
 | `durable-threaded-database-accounting` | Public SQL on two shard owners is attributed to the same database Worker in admitted executions, dispatch logs and native metering. A non-database platform object on the threaded owner uses the same tenant's platform Worker. |
 | `durable-threaded-takeover` | The owner-loss workload runs on three threaded nodes, with positive peer acknowledgements held at the moment of owner loss. Every fully acknowledged write must survive takeover. |
 | `durable-platform-definition` | A separate node executable installs fixture definitions for two tenants. Ordinary bindings reach the shard owner's build across two builds. Copy tokens show warm reuse within a tenant and isolation across tenants. A platform object runs an alarm, reopens after idle release, and recovers every acknowledged SQL write after owner loss. |

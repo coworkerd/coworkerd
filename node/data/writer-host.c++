@@ -1014,7 +1014,7 @@ kj::Promise<void> WriterHost::reaped(std::string channel) {
   children.erase(channel);
 }
 
-kj::Promise<void> WriterHost::rotate(const std::string& channel) {
+kj::Promise<void> WriterHost::drainChannel(const std::string& channel) {
   auto found = children.find(channel);
   if (found == children.end()) return kj::READY_NOW;
   auto& child = *found->second;
@@ -1126,7 +1126,7 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
   auto stale = [] {
     return DurableLog::ObjectReady{false, 409, "DO_SHARD_EPOCH_MISMATCH", "the selected root changed before dispatch"};
   };
-  // An unrelated dispatch must never rotate an entire shared child.
+  // An unrelated dispatch must never stop an entire shared child.
   if (!writer.matches(object) || !writer.leased()) return stale();
   // A refused SELECT can make the child close the parent before
   // the retry. Join the bind before detaching any part of that tree.

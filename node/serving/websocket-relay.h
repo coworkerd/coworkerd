@@ -1050,7 +1050,7 @@ private:
     if (alsoIngress && loggedRole == WebSocketRegistry::Role::INGRESS) {
       if (cause == "ingress-lost") {
         out.cause = runEnded ? "client-lost" : "cancelled";
-      } else if (cause == "rotation" || cause == "limit" || cause == "worker-lost") {
+      } else if (cause == "recovery" || cause == "limit" || cause == "worker-lost") {
         if (out.direction == "node") out.direction = "worker";
         out.cause = closeGraceExpired && !outerClosed ? "grace" : "";
       }
@@ -1149,7 +1149,7 @@ private:
   SyntheticClose syntheticClose = SyntheticClose::NONE;
   double startedAt = 0;
   uint64_t toWorker = 0, toClient = 0;
-  // Who closed first (client, worker, node), with what; why the node ended it (drain, rotation, limit, peer-lost, ...);
+  // Who closed first (client, worker, node), with what; why the node ended it (drain, recovery, limit, peer-lost, ...);
   // the code a failed Worker side closed the ingress side with.
   std::string direction, cause, failure, firstReason;
   uint16_t firstCode = 0;

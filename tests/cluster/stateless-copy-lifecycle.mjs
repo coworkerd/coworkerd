@@ -11,7 +11,7 @@ async function ordinary(cluster) {
   const { processes } = await cluster.state(cluster.nodes[0]);
   const child = processes.entries.find(entry => entry.processClass === 'ordinary');
   assert.ok(child?.lifecycle);
-  return { child, rotation: processes.rotation };
+  return { child };
 }
 
 export async function statelessWarmOwner(cluster) {
@@ -381,9 +381,9 @@ export async function statelessWaits(cluster) {
   }
 }
 
-export async function statelessRotation(cluster) {
+export async function statelessRecovery(cluster) {
   const url = cluster.urls[cluster.nodes[0]];
-  const tenant = await cluster.tenant('stateless-rotation');
+  const tenant = await cluster.tenant('stateless-recovery');
   const path = `/${tenant.name}/worker`;
   await cluster.deploy(tenant, 'worker', 'export default { fetch() { return new Response("ready"); } };');
   const { child: initial } = await ordinary(cluster);
@@ -395,10 +395,11 @@ export async function statelessRotation(cluster) {
     assert.deepEqual(await request(url, path), { status: 200, text: 'ready' });
     if ((await ordinary(cluster)).child.generation !== initial.generation) break;
   }
-  await eventually('copy-thread counter requested and completed a rotation', async () => {
-    const { child, rotation } = await ordinary(cluster);
-    assert.ok(child.generation > initial.generation);
-    assert.ok(rotation.requestedByReason['thread-starts'] >= 1);
+  await eventually('the supervisor recovers the slot at the thread start limit', async () => {
+    const { child } = await ordinary(cluster);
+    assert.equal(child.state, 'ready');
+    assert.ok(child.generation > initial.generation && child.restartCount >= 1);
+    assert.equal(child.lastReason, 'thread-starts');
   });
   assert.deepEqual(await request(url, path), { status: 200, text: 'ready' });
 }

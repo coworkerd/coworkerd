@@ -1645,7 +1645,7 @@ int runControlPlane(const std::vector<std::string>& args) {
 constexpr const char* USAGE =
     "usage: coworkerd-apiserver --config FILE  (the control plane's API, default 0.0.0.0:8940)\n"
     "       coworkerd-apiserver --version\n"
-    "       coworkerd-apiserver tool <init|apply|upsert|remove|show|compile|secret|rotate|drain> ...\n";
+    "       coworkerd-apiserver tool <init|apply|upsert|remove|show|compile|secret|drain> ...\n";
 
 }  // namespace
 
@@ -1670,7 +1670,10 @@ int main(int argc, char** argv) {
     // The deployment tool (`tool`), kept for the tests and for this daemon.
     kj::UnixEventPort::captureSignal(SIGTERM);
     kj::UnixEventPort::captureSignal(SIGINT);
-    if (args.size() >= 2 && args[1] == "rotate") return coworkerd::runRotationTool(argc - 3, argv + 3);
+    if (args.size() >= 2 && args[1] == "rotate") {
+      std::cerr << "tool rotate was removed. Drain and replace one node at a time with its matching release.\n";
+      return 2;
+    }
     if (args.size() >= 2 && args[1] == "drain") return runDrainTool(argc - 3, argv + 3);
     if (args.size() >= 2) return coworkerd::runDeploymentTool(argc - 2, argv + 2);
     std::cerr << USAGE;
