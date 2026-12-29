@@ -750,7 +750,10 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
       const live = await echo('after ordinary crash');
       await eventually('the socket parks on the original home', async () =>
         assert.equal((await cluster.state(home)).webSockets.parked, 1), { timeout: 120000 });
-      const woken = await echo('after waking on the home');
+      // The node owns a parked socket even if its former durable process dies.
+      await crashHome();
+      assert.equal((await cluster.state(home)).webSockets.parked, 1);
+      const woken = await echo('after waking on the replacement home');
       assert.notEqual(woken.actor, live.actor);
       assert.deepEqual(woken.attachment, { attached: true });
       assert.deepEqual(woken.tags, ['retained']);

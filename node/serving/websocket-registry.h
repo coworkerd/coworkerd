@@ -318,9 +318,12 @@ public:
   uint32_t goAwayDurable(const std::string& cause) {
     return goAwayWhere(cause, [](const Relay& relay) { return relay.role == Role::EXECUTION && relay.processId.starts_with("d"); });
   }
-  uint32_t goAwayGeneration(const std::string& processId, uint64_t generation, const std::string& cause) {
-    return goAwayWhere(cause, [&](const Relay& relay) {
-      return relay.role == Role::EXECUTION && relay.processId == processId && relay.generation == generation;
+  void goAwayGeneration(const std::string& processId, uint64_t generation, coworkerd::ProcessPool::Retirement why) {
+    const bool crashed = why == coworkerd::ProcessPool::Retirement::CRASH;
+    goAwayWhere(crashed ? "worker-lost" : "recovery", [&](const Relay& relay) {
+      if (relay.role != Role::EXECUTION || relay.processId != processId || relay.generation != generation) return false;
+      // Ordinary transports observe their own failure. Parked sockets belong to the node.
+      return !crashed || (!relay.managedId().empty() && !relay.parked());
     });
   }
   void continueShard(const std::string& ns, uint32_t shard, uint64_t term, uint64_t prior, uint64_t dataEpoch) {

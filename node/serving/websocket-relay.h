@@ -646,6 +646,7 @@ public:
     if (managed) managed->fence(managedOwner);
     parkedState.reset();
     if (closing) return;
+    if (why == "worker-lost") return nodeClose(1011, "RESULT_UNCERTAIN", why);
     nodeClose(1001, why == "drain" ? "the node is draining" : why == "owner-expired" ? "the node no longer owns this object"
         : why == "definition-changed" ? "the Durable Object definition changed"
         : why == "facet-deleted" ? "the Durable Object facet was deleted"

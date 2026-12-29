@@ -269,8 +269,11 @@ public:
   void onSummaryChange(std::function<void()> callback);
   std::string culpritRecordsJson() const;
   std::string placementJson(const std::vector<std::string>& workers);
-  // Stop WebSockets owned by a child undergoing recovery.
-  void setRetiring(std::function<uint32_t(const std::string&, uint64_t)> callback);
+  // Attached managed sockets also need a terminal event when a durable child
+  // dies without first entering recovery.
+  enum class Retirement { RECOVERY, CRASH };
+  using RetirementCallback = std::function<void(const std::string&, uint64_t, Retirement)>;
+  void setRetiring(RetirementCallback callback);
   // A delayed report for an earlier generation must never affect its successor.
   bool recover(const std::string& processId, uint64_t generation, const std::string& reason);
 

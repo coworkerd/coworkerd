@@ -706,8 +706,8 @@ int run(Launch launch) {
     });
   }
   // Close only relays owned by the failing generation.
-  runtime.setRetiring([&server](const std::string& processId, uint64_t generation) {
-    return server.webSockets().goAwayGeneration(processId, generation, "recovery");
+  runtime.setRetiring([&server](const std::string& processId, uint64_t generation, auto why) {
+    server.webSockets().goAwayGeneration(processId, generation, why);
   });
   if (!deployment) runtime.setRootMaintenance([&server, &logPort, &publishCatalog]() -> kj::Promise<void> {
     const auto pending = server.rootMaintenanceRequest();

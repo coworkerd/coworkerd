@@ -1435,8 +1435,7 @@ public:
     // Keep the exited child here through storage handoff and restart backoff.
     std::shared_ptr<ProcessGeneration> current;
   };
-  // Tell WebSocket relays for this generation to go away before recovery.
-  std::function<uint32_t(const std::string&, uint64_t)> retiring;
+  RetirementCallback retiring;
   ProcessPoolConfig config;
   std::shared_ptr<InvocationSocketBudget> ordinaryBudget;
   std::shared_ptr<NativeExecutionByteBudget> sharedMemory;
@@ -3098,6 +3097,10 @@ public:
     s.lastExitedGeneration = p->generation; s.lastExitAtUnixMs = wall();
     if (p->readyAt > 0 && mono() - p->readyAt > config.stuckTimeoutMs) s.failures = 0;
     backoff(s);
+    // A direct exit skips recover(). A managed socket can be idle with no
+    // pending call to observe the loss of its attached home.
+    if (p->durable && p->readyAt > 0 && p->recoveryStarted == 0 && retiring)
+      retiring(p->id, p->generation, Retirement::CRASH);
   }
   // Process state for dispatch decisions; no file is opened or read here except at an exit. One request asks
   // several times in one turn of the event loop (available, select, ...); nothing this reads
@@ -3179,7 +3182,7 @@ public:
     p.retireExecution();
     if (p.runtime && !requestExecutionDrain(p)) p.runtime->retireSharedSessions();
     event(p, "drain", reason);
-    if (retiring) retiring(p.id, p.generation);
+    if (retiring) retiring(p.id, p.generation, Retirement::RECOVERY);
     return true;
   }
 
@@ -3471,7 +3474,7 @@ void ProcessPool::setDurableChannel(kj::Maybe<DurableChannel> channel, const Dur
   impl->durableChannel = kj::mv(channel);
   impl->durableLog = settings;
 }
-void ProcessPool::setRetiring(std::function<uint32_t(const std::string&, uint64_t)> callback) {
+void ProcessPool::setRetiring(RetirementCallback callback) {
   impl->retiring = std::move(callback);
 }
 void ProcessPool::enableEgress(std::string address, kj::Maybe<kj::OwnFd> roots) {
