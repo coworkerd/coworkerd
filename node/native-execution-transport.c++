@@ -4,6 +4,7 @@
 #include "rpc-error.h"
 #include "support.h"
 #include "json.h"
+#include "ordinary-routing.h"
 #include "event-loop.h"
 #include <capnp/compat/json.h>
 #include <algorithm>
@@ -168,23 +169,6 @@ private:
   std::shared_ptr<NativeExecutionLifetime> lifetime;
   kj::Own<kj::PromiseFulfiller<void>> released;
 };
-
-// Match the child's registry identity before the child chooses a loop. The
-// prefix carries only this fingerprint, never any descriptor fields.
-static kj::String ordinaryRoutingKey(capnp::JsonCodec& codec, capnp::JsonValue::Reader descriptor) {
-  auto plan = json::field(descriptor, "rootPlan");
-  auto selection = json::field(descriptor, "rootSelection");
-  auto fingerprint = json::field(plan, "versionFingerprint");
-  KJ_REQUIRE(fingerprint.isString(), "missing ordinary Worker revision");
-  auto identity = kj::str(
-      codec.encodeRaw(json::field(descriptor, "workerId")), "\n",
-      codec.encodeRaw(json::field(descriptor, "versionId")), "\n",
-      codec.encodeRaw(json::field(descriptor, "definitionHash")), "\n",
-      codec.encodeRaw(fingerprint), "\n",
-      codec.encodeRaw(json::field(selection, "durableObjectBindings")), "\n",
-      codec.encodeRaw(json::field(descriptor, "nativeNamespaces")));
-  return kj::str(sha256Hex(std::string_view(identity.begin(), identity.size())).c_str());
-}
 
 void NativeExecutionTransport::forgetSharedRoute(std::string_view route, uint64_t session) {
   auto at = sharedSessionRoutes.find(route);
@@ -414,6 +398,54 @@ static v1::rpc::NativeExecutionRefusal localOpenRefusal(PreExecutionRefusal refu
   KJ_UNREACHABLE;
 }
 
+namespace {
+struct OpenMetadata {
+  double expiry;
+  kj::String invocationId;
+  std::string key;
+  kj::String route;
+  bool checkingLoad = false, preparation = false, alarm = false, socketEvent = false;
+};
+
+// Keep the compatibility decoder synchronous. Probes and durable calls need
+// their own route, but the decoded document never belongs to a pending open.
+OpenMetadata openMetadata(kj::StringPtr descriptor, bool durable,
+    const std::string& invocationId, OrdinaryLoad& load) {
+  if (load.definition) {
+    KJ_REQUIRE(!durable && load.prefixBytes < descriptor.size() && !invocationId.empty() && !load.route.empty(),
+        "invalid ordinary load fallback");
+    auto route = kj::str(load.route.c_str());
+    return {load.expiresAtMonotonicMs, kj::str(invocationId.c_str()), std::move(load.route), kj::mv(route)};
+  }
+
+  capnp::MallocMessageBuilder storage;
+  capnp::JsonCodec codec;
+  auto root = storage.initRoot<capnp::JsonValue>();
+  codec.decodeRaw(descriptor.asArray(), root);
+  auto raw = root.asReader();
+  auto expiry = json::field(json::field(raw, "lease"), "expiresAtMonotonicMs");
+  auto id = json::field(raw, "invocationId");
+  KJ_REQUIRE(expiry.isNumber() && id.isString(), "invalid native invocation identity or deadline");
+  kj::String route, key;
+  if (durable) {
+    auto target = json::field(raw, "durableTestRoute");
+    route = codec.encodeRaw(target);
+    key = kj::str(codec.encodeRaw(json::field(target, "namespaceId")), "\n",
+        codec.encodeRaw(json::field(target, "objectId")), "\n",
+        codec.encodeRaw(json::field(target, "dataEpoch")), "\n",
+        codec.encodeRaw(json::field(target, "shardEpoch")), "\n",
+        codec.encodeRaw(json::field(target, "openId")), "\n",
+        codec.encodeRaw(json::field(target, "definition")));
+  } else {
+    route = kj::str(ordinaryRoutingKey(codec, raw).c_str());
+    key = kj::str(route);
+  }
+  return {expiry.getNumber(), kj::str(id.getString()), std::string(key.begin(), key.size()), kj::mv(route),
+      json::boolean(raw, "loadCheck"), json::boolean(raw, "trial"),
+      json::field(raw, "durableAlarm").isObject(), json::field(raw, "durableSocket").isObject()};
+}
+}  // namespace
+
 kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std::string ownedDescriptor,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
@@ -453,14 +485,11 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
     publishOutcomes();
   });
   try {
-    capnp::MallocMessageBuilder builder;
-    capnp::JsonCodec codec;
-    auto root = builder.initRoot<capnp::JsonValue>();
-    codec.decodeRaw(descriptor.asArray(), root);
-    const auto expiry = json::field(json::field(root.asReader(), "lease"), "expiresAtMonotonicMs");
-    KJ_REQUIRE(expiry.isNumber() && std::isfinite(expiry.getNumber()) && expiry.getNumber() > 0 &&
-        expiry.getNumber() < double(INT64_MAX) / 1000000, "invalid native invocation deadline");
-    const auto remaining = std::max(expiry.getNumber() - mono(), 0.0);
+    auto [expiry, invocationId, sharedKey, sharedRoute, checkingLoad, preparation, alarm, socketEvent] =
+        openMetadata(descriptor, threadedDurable, operation->invocationId, load);
+    KJ_REQUIRE(std::isfinite(expiry) && expiry > 0 && expiry < double(INT64_MAX) / 1000000,
+        "invalid native invocation deadline");
+    const auto remaining = std::max(expiry - mono(), 0.0);
     const auto waitMs = threadedDurable ? remaining : std::min(remaining,
         double(REQUEST_DRAIN_LIMIT / kj::MILLISECONDS));
     const auto registrationDeadline = timer->now() + int64_t(waitMs * 1000000) * kj::NANOSECONDS;
@@ -473,18 +502,11 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
       return !lease || (!lease->isClosed() &&
           (!threadedDurable || beganDuringDrain || !lease->wasAbandoned()));
     };
-    kj::String invocation;
     uint64_t envelopeBytes = descriptor.size();
     if (nativeProps) {
       for (auto segment: nativeProps->getSegmentsForOutput()) envelopeBytes += segment.asBytes().size();
     }
-    if (threadedDurable) {
-      const auto id = json::field(root.asReader(), "invocationId");
-      if (id.isString()) invocation = kj::str(id.getString());
-    }
     ExecutionSession shared;
-    std::string sharedKey;
-    kj::String sharedRoute;
     kj::Own<NativeExecutionByteCredit> waitingBytes;
     auto confirmRefusal = [&](PreExecutionRefusal reason, kj::StringPtr message = "") {
       if (attemptRecord && attemptRecord->outcome == Outcome::QUEUED) {
@@ -511,7 +533,7 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
     };
     auto recordAdmissionRefusal = [&](kj::StringPtr resource) {
       fprintf(stderr, "[durable-admission] {\"invocationId\":\"%s\",\"resource\":\"%s\"}\n",
-          escape(invocation.cStr()).c_str(), resource.cStr());
+          escape(invocationId.cStr()).c_str(), resource.cStr());
     };
     auto findShared = [&](uint64_t fencedSession = 0) -> kj::Promise<ExecutionSession> {
       for (;;) {
@@ -554,34 +576,8 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
         KJ_UNREACHABLE;
       }
     };
-    const auto loadCheck = json::field(root.asReader(), "loadCheck");
-    const bool checkingLoad = loadCheck.isBoolean() && loadCheck.getBoolean();
-    const auto trial = json::field(root.asReader(), "trial");
-    const bool preparation = trial.isBoolean() && trial.getBoolean();
-    KJ_REQUIRE(!load.definition || (!threadedDurable && !preparation &&
-        load.prefixBytes < descriptor.size()), "invalid ordinary load fallback");
     const bool sharedSql = threadedSql;
-    const bool alarm = json::field(root.asReader(), "durableAlarm").isObject();
-    const bool socketEvent = json::field(root.asReader(), "durableSocket").isObject();
     {
-      auto raw = root.asReader();
-      kj::String route;
-      kj::String key;
-      if (threadedDurable) {
-        auto durable = json::field(raw, "durableTestRoute");
-        route = codec.encodeRaw(durable);
-        key = kj::str(codec.encodeRaw(json::field(durable, "namespaceId")), "\n",
-            codec.encodeRaw(json::field(durable, "objectId")), "\n",
-            codec.encodeRaw(json::field(durable, "dataEpoch")), "\n",
-            codec.encodeRaw(json::field(durable, "shardEpoch")), "\n",
-            codec.encodeRaw(json::field(durable, "openId")), "\n",
-            codec.encodeRaw(json::field(durable, "definition")));
-      } else {
-        route = ordinaryRoutingKey(codec, raw);
-        key = kj::str(route);
-      }
-      sharedKey.assign(key.begin(), key.size());
-      sharedRoute = kj::mv(route);
       waitingBytes = kj::heap<NativeExecutionByteCredit>(sharedMemory, NativeExecutionBytes::WAITER,
           sizeof(NativeExecutionByteCredit) + envelopeBytes + load.additionalBytes() +
               sharedKey.size() + sharedRoute.size());
@@ -691,8 +687,6 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
               connection, capnp::Capability::Client(token));
         }
       }
-      auto invocationId = json::field(root.asReader(), "invocationId");
-      KJ_REQUIRE(invocationId.isString(), "native execution preview needs an invocation identity");
       kj::Maybe<capnp::AnyPointer::Reader> props;
       if (nativeProps) props = nativeProps->getRoot<capnp::AnyPointer>().asReader();
       kj::Maybe<v1::rpc::NativeLeaseControl::Client> nativeLease;
@@ -710,7 +704,7 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
         fprintf(stderr, "[native-shared-test] {\"phase\":\"%s\",\"kind\":\"%s\",\"role\":\"%s\","
             "\"invocationId\":\"%s\",\"generation\":%llu,\"owner\":%llu,\"session\":%llu,\"sequence\":%llu,"
             "\"budgetTicket\":%llu,\"transferredBudget\":%s,\"resident\":%llu,\"descriptorBytes\":%zu}\n",
-            phase, openKind, threadedDurable ? "durable" : "ordinary", escape(invocationId.getString().cStr()).c_str(),
+            phase, openKind, threadedDurable ? "durable" : "ordinary", escape(invocationId.cStr()).c_str(),
             (unsigned long long)endpoint.processGeneration, (unsigned long long)endpoint.executionOwner,
             (unsigned long long)endpoint.sessionIncarnation, (unsigned long long)sequence,
             (unsigned long long)budgetTicket, threadedDurable && transferredBudget ? "true" : "false",
@@ -728,7 +722,7 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
       // the exact native receipt, never by reinterpreting an uncertain send.
       if (isRetiring())
         refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
-      auto submitted = connection->prepareOpen(invocationId.getString(), wire, props,
+      auto submitted = connection->prepareOpen(invocationId, wire, props,
           kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease), !threadedDurable && operation->ordinaryCpuHeadroom,
           !threadedDurable && reselected, resident,
           operation->delivery == NativeExecutionState::Delivery::PUBLIC_UPGRADE,
@@ -808,7 +802,7 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
         }
         auto cancel = kj::mv(shouldCancel).then(
             [session = connection.weak(),
-            attempt = NativeExecutionAttempt{endpoint, kj::str(invocationId.getString()), sequence},
+            attempt = NativeExecutionAttempt{endpoint, kj::str(invocationId), sequence},
             weak = std::weak_ptr<NativeExecutionLifetime>(operation->lifetime)](bool ended) mutable -> kj::Promise<void> {
           if (!ended) return kj::READY_NOW;
           auto active = session.lock();

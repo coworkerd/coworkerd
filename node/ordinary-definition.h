@@ -17,6 +17,10 @@ struct OrdinaryLoad {
   std::shared_ptr<const std::string> definition;
   std::string secrets;  // Per admission only. Never published in the cache.
   size_t prefixBytes = 0;
+  // CONTROL identified the deployment and issued the lease. Transport must not
+  // rediscover those inputs by parsing the generated wire descriptor.
+  std::string route;
+  double expiresAtMonotonicMs = 0;
 
   size_t additionalBytes() const {
     return definition ? definition->size() + secrets.size() : 0;

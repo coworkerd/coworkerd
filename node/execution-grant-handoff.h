@@ -55,7 +55,7 @@ public:
       // last owner after an eviction, including across a version switch.
       const auto& load = grant.ordinaryLoad;
       if (load.definition) {
-        bytes += load.definition->capacity() + load.secrets.capacity() + 2;
+        bytes += load.definition->capacity() + load.secrets.capacity() + load.route.capacity() + 3;
       }
       auto memory = std::make_unique<NativeExecutionByteCredit>(
           shared->budget, NativeExecutionBytes::INGRESS, bytes);

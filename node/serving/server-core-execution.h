@@ -16,6 +16,7 @@
 #include "request-counters.h"
 #include "trial-verdict.h"
 #include "node-cpu.h"
+#include "ordinary-routing.h"
 #include "coworkerd.capnp.h"
 #include "config.h"
 #include "native-resource-plan.h"
@@ -1233,27 +1234,24 @@ kj::String ServerCore::encodeDescriptor(
   KJ_REQUIRE((source != nullptr) == tenantWorker, "wrong Worker deployment for descriptor");
   if (source && !runtime.covers(process, requiredMemory(source)))
     throw ProcessUnavailable{runtime.quarantined(version.workerId)};
-  auto encodeJson = [&](rpc::InvocationDescriptor::Reader descriptor) {
+  auto encodeJson = [&](rpc::InvocationDescriptor::Reader descriptor,
+                        const coworkerd::PlainPlanCache::Plan* plan = nullptr) {
     capnp::MallocMessageBuilder message(128);
     auto json = message.initRoot<capnp::JsonValue>();
     capnp::JsonCodec().encode(descriptor, json);
     auto value = coworkerd::json::encodeCompact(json.asReader());
     value.pop_back();
-    value += ",\"nativeNamespaces\":[";
-    bool first = true;
-    for (const auto& className: version.declaredClasses) {
-      std::string id;
-      if (source) {
-        id = source->namespaceId(className);
-      } else {
-        const auto* space = desiredState.state().durableNamespace(version.workerId, className);
-        if (space && space->status == "active") id = space->id;
-      }
-      value += (first ? "" : ",") + std::string("{\"className\":\"") + jsonEscape(className) +
-          "\",\"namespaceId\":\"" + jsonEscape(id) + "\"}";
-      first = false;
+    value += ",\"nativeNamespaces\":";
+    if (plan) {
+      value += plan->nativeNamespaces;
+    } else {
+      value += coworkerd::ordinaryNamespaceList(version.declaredClasses, [&](const std::string& name) {
+        if (source) return source->namespaceId(name);
+        const auto* space = desiredState.state().durableNamespace(version.workerId, name);
+        return space && space->status == "active" ? space->id : std::string();
+      });
     }
-    value += "]}";
+    value += '}';
     return value;
   };
   capnp::MallocMessageBuilder message;
@@ -1346,7 +1344,7 @@ kj::String ServerCore::encodeDescriptor(
     const coworkerd::VersionPins emptyPins;
     const auto plain = source ? source->preparedDispatch(plainPlanCache, limits.cpuMs, limits.memoryMiB) :
         plainPlanCache.prepare(desiredState.state(), version, emptyPins, limits.cpuMs, limits.memoryMiB);
-    auto encoded = encodeJson(descriptor.asReader());
+    auto encoded = encodeJson(descriptor.asReader(), plain.get());
     encoded.pop_back();
     if (!dispatchReceipt.empty()) encoded += ",\"dispatchReceipt\":\"" + dispatchReceipt + '"';
     encoded += '}';
@@ -1425,7 +1423,7 @@ kj::String ServerCore::encodeDescriptor(
   const auto plain = source ? source->preparedDispatch(plainPlanCache, limits.cpuMs, limits.memoryMiB) :
       plainPlanCache.prepare(desiredState.state(), version, bindingPins ? *bindingPins : emptyPins,
           limits.cpuMs, limits.memoryMiB);
-  auto encoded = encodeJson(descriptor.asReader());
+  auto encoded = encodeJson(descriptor.asReader(), plain.get());
   encoded.pop_back();
   if (!dispatchReceipt.empty()) encoded += ",\"dispatchReceipt\":\"" + dispatchReceipt + '"';
   encoded += '}';
@@ -1447,6 +1445,8 @@ kj::String ServerCore::encodeDescriptor(
     encoded.pop_back();
     encoded += ",\"rootSelection\":";
     encoded += plain->selection;
+    ordinaryLoad->route = plain->route;
+    ordinaryLoad->expiresAtMonotonicMs = expiresAtMonotonicMs;
     ordinaryLoad->prefixBytes = encoded.size();
     encoded += ",\"rootPlan\":{\"versionFingerprint\":" + coworkerd::json::quote(revision) + "}}";
     return kj::str(encoded.c_str());

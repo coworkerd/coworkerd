@@ -56,7 +56,10 @@ struct RootDispatch {
 // to the exact immutable revision, without keeping a retired tenant alive.
 class PlainPlanCache {
 public:
-  using Prepared = std::shared_ptr<const RootDispatch>;
+  struct Plan: RootDispatch {
+    std::string nativeNamespaces, route;
+  };
+  using Prepared = std::shared_ptr<const Plan>;
   Prepared prepare(const DeploymentState& catalog, const VersionDefinition& version,
       const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib);
   Prepared prepare(const catalog::RuntimeClosure& closure, const VersionDefinition& version,

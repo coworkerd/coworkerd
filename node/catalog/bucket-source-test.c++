@@ -6,6 +6,7 @@
 #include "node-deployment.h"
 #include "state/tenant-ids.h"
 #include "worker-loads.h"
+#include "../ordinary-routing.h"
 #include "trial-input.h"
 
 #include <capnp/message.h>
@@ -4857,6 +4858,24 @@ void dispatchPlans() {
   auto wire = plain.descriptor(base);
   PlainPlanCache cache;
   auto reused = source.preparedDispatch(cache, 7, 128);
+  // A cached route must be identical to a full wire lookup, including
+  // namespace entries without active bindings and independent service pins.
+  auto checkRoute = [&](const WorkerSource& current, const PlainPlanCache::Prepared& prepared) {
+    const auto& version = current.version();
+    auto expected = ordinaryNamespaceList(version.declaredClasses,
+        [&](const auto& name) { return current.namespaceId(name); });
+    auto encoded = prepared->descriptor("{\"workerId\":" + json::quote(version.workerId) +
+        ",\"versionId\":" + json::quote(version.versionId) +
+        ",\"definitionHash\":" + json::quote(version.definitionHash) +
+        ",\"nativeNamespaces\":" + expected + '}');
+    capnp::MallocMessageBuilder storage;
+    capnp::JsonCodec codec;
+    auto raw = storage.initRoot<capnp::JsonValue>();
+    codec.decodeRaw(kj::arrayPtr(encoded.data(), encoded.size()), raw);
+    check(prepared->nativeNamespaces == expected &&
+        prepared->route == ordinaryRoutingKey(codec, raw.asReader()), "cached route changed identity");
+  };
+  checkRoute(source, reused);
   auto next = std::make_shared<RuntimeClosure>(*bound);
   check(reused->descriptor(base) == wire && source.loadRevision(cache) == plainPlanFingerprint(plain.plan) &&
       WorkerSource(next, selected).preparedDispatch(cache, 7, 128) == reused,
@@ -4866,7 +4885,8 @@ void dispatchPlans() {
       source.preparedDispatch(cache, 7, 128) == reused, "shared a plan across different resource limits");
   next->workers.at("a/child").pin.versionId = "other-service-version";
   auto alternate = WorkerSource(next, selected).preparedDispatch(cache, 7, 128);
-  check(alternate->plan == reused->plan && alternate->selection.contains("other-service-version") &&
+  check(alternate->route == reused->route &&
+      alternate->plan == reused->plan && alternate->selection.contains("other-service-version") &&
       alternate->selection != reused->selection && source.preparedDispatch(cache, 7, 128)->descriptor(base) == wire,
       "changed service pins crossed call trees");
   capnp::MallocMessageBuilder message;
@@ -4892,6 +4912,10 @@ void dispatchPlans() {
   w.namespaces.at("Owner").status = "deleting";
   WorkerSource removed(bind(), selected);
   auto remaining = removed.plainDispatch(7, 128);
+  auto changed = removed.preparedDispatch(cache, 7, 128);
+  checkRoute(removed, changed);
+  check(changed->route != reused->route && !changed->nativeNamespaces.contains(ns),
+      "a deleted namespace still routes to the previous copy");
   auto siblingRoot = removed.rootDispatch(7, 128, sibling, object, 12, 0, 0);
   check(removed.preparedDispatch(cache, 7, 128)->descriptor(base) == remaining.descriptor(base) &&
       removed.loadRevision() != updated.loadRevision() && !remaining.plan.contains("\"OBJECT\"") &&

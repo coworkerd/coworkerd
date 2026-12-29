@@ -1,4 +1,5 @@
 #include "../root-objects.h"
+#include "../ordinary-routing.h"
 #include "../durable-shards.h"
 #include "runtime-consumers.h"
 #include "json.h"
@@ -97,7 +98,7 @@ const auto* activeBinding(const Catalog& catalog, const std::string& workerId,
 }
 
 template <typename Catalog>
-RootDispatch plainDispatch(const Catalog& catalog, const VersionDefinition& version,
+PlainPlanCache::Plan plainDispatch(const Catalog& catalog, const VersionDefinition& version,
     const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib) {
   using json::quote;
   auto target = [&](const std::string& entrypoint, const std::string& props) {
@@ -156,9 +157,19 @@ RootDispatch plainDispatch(const Catalog& catalog, const VersionDefinition& vers
   auto fingerprint = version.definitionHash + ":" + sha256Hex(plan.str() + plainEnvironmentRevision(catalog, version));
   plan << quote(fingerprint) << '}';
   const bool current = isActive(catalog, version);
-  return RootDispatch{plan.str(), "{\"kind\":\"plain\",\"dispatchChecked\":true,\"activePlan\":"+
-      std::string(current ? "true" : "false")+
-      ",\"serviceVersions\":{"+services.str()+"},\"durableObjectBindings\":{"+objects.str()+"}}", std::move(fingerprint)};
+  auto namespaces = ordinaryNamespaceList(version.declaredClasses, [&](const std::string& name) {
+    const auto* space = catalog.durableNamespace(version.workerId, name);
+    return space && space->status == "active" ? space->id : std::string();
+  });
+  // Use the very same compact JSON fields that the runtime will verify.
+  // Service pins belong to the call tree, not to the resident copy.
+  auto bindings = '{' + objects.str() + '}';
+  auto route = ordinaryRoutingKey(quote(version.workerId).c_str(), quote(version.versionId).c_str(),
+      quote(version.definitionHash).c_str(), quote(fingerprint).c_str(), bindings.c_str(), namespaces.c_str());
+  auto selection = "{\"kind\":\"plain\",\"dispatchChecked\":true,\"activePlan\":" +
+      std::string(current ? "true" : "false") +
+      ",\"serviceVersions\":{" + services.str() + "},\"durableObjectBindings\":" + bindings + '}';
+  return {{plan.str(), std::move(selection), std::move(fingerprint)}, std::move(namespaces), std::move(route)};
 }
 
 template <typename Catalog>
@@ -251,11 +262,12 @@ PlainPlanCache::Prepared PlainPlanCache::acquire(const Catalog& view, const Vers
     if (binding.assets) continue;
     if (const auto* pin = lookup(binding.workerId)) services.try_emplace(binding.workerId, *pin);
   }
-  auto dispatch = std::make_shared<const RootDispatch>(
+  auto dispatch = std::make_shared<const Plan>(
       plainDispatch(view, version, services, cpuLimitMs, memoryLimitMib));
   // Retain just one selection per version and limit pair. No closure, secret
   // value or request is held. Eviction cannot change an already borrowed plan.
-  size_t amount = sizeof(Plans::value_type) + sizeof(RootDispatch) + dispatch->plan.capacity() +
+  size_t amount = sizeof(Plans::value_type) + sizeof(Plan) + dispatch->plan.capacity() +
+      dispatch->nativeNamespaces.capacity() + dispatch->route.capacity() +
       dispatch->selection.capacity() + dispatch->fingerprint.capacity() + version.workerId.size() +
       version.versionId.size() + version.definitionHash.size();
   for (const auto& [name, pin]: services) {
