@@ -977,7 +977,7 @@ struct DurableLogChannelTest {
           has(0, "\"freeBytes\"") && has(0, temp) && has(1, "\"node\":\"other\"") && !has(1, "\"freeBytes\"") &&
           has(2, "\"event\":\"uploads-behind\"") && has(2, "\"notUploadedBytes\":\"5\""), lines.size());
       auto& [logged, more] = log.repeated.at({"disk-full", "node"});
-      KJ_REQUIRE(logged && more == 2);
+      KJ_REQUIRE(logged.has_value() && more == 2);
     });
     // At its start the node removes the journal of a term that a later one replaced.
     {

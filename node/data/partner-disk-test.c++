@@ -207,10 +207,12 @@ void continuation(kj::WaitScope& wait, Peer& peer, std::string& cursor) {
 }
 
 void facet(kj::WaitScope& wait, Disk& disk, unsigned round) {
+  // In a shard of its own. The refusal of a later term would clear `term`.
+  const Shard beside{shard.namespaceId, shard.number + 1};
   auto pos = at(4, 2);
-  ++pos.term;
+  pos.shard = beside.number;
   auto entry = record(3, 2);
-  entry.term = pos.term;
+  entry.shard = beside.number;
   if (!round) {
     // The queued append owns its copy. Drop both waiters and require a
     // closed stream with all evidence when the barrier returns.
@@ -226,13 +228,13 @@ void facet(kj::WaitScope& wait, Disk& disk, unsigned round) {
   if (round < 2) {
     KJ_REQUIRE(!row->settledThrough && row->lastRetained == 3 && disk.readCommit(row->durable).number == 3);
     if (round == 0) return;
-    disk.fenceAndFlush(shard, pos.term).wait(wait);
-    reject([&] { disk.uploadedFor(shard, pos.term, "", 1).wait(wait); });
+    disk.fenceAndFlush(beside, pos.term).wait(wait);
+    reject([&] { disk.uploadedFor(beside, pos.term, "", 1).wait(wait); });
     auto empty = pos;
     empty.database.number = 5;
     empty.through = 0;
     disk.closeDeleted(empty).wait(wait);
-    auto pending = disk.recover(PartnerScope{shard, pos.term}, "", 2);
+    auto pending = disk.recover(PartnerScope{beside, pos.term}, "", 2);
     KJ_REQUIRE(pending.positions.size() == 2 && pending.positions.back().closedThrough == 0 &&
         !pending.positions.back().settledThrough);
     disk.settleDeleted(empty).wait(wait);
@@ -243,16 +245,16 @@ void facet(kj::WaitScope& wait, Disk& disk, unsigned round) {
   KJ_REQUIRE(row.has_value() && row->settledThrough == 4 && !row->lastRetained &&
       row->uploadedThrough == 2 && !row->notifiedThrough);
   reject([&] { disk.readCommit(row->durable); });
-  auto page = disk.uploadedFor(shard, pos.term, "", 1).wait(wait);
+  auto page = disk.uploadedFor(beside, pos.term, "", 1).wait(wait);
   KJ_REQUIRE(page.databases == std::vector{pos.database} && !page.next.empty());
-  auto rest = disk.recover(PartnerScope{shard, pos.term}, "", 2);
+  auto rest = disk.recover(PartnerScope{beside, pos.term}, "", 2);
   KJ_REQUIRE(rest.positions.size() == 2 && rest.positions.back().settledThrough == 0);
   if (round == 2) {
     disk.status = PartnerNamespace::REMOVED;
     KJ_DEFER(disk.status = PartnerNamespace::REGISTERED);
     disk.discardDeleted(pos).wait(wait);
     disk.discardDeleted(rest.positions.back().durable).wait(wait);
-    KJ_REQUIRE(!disk.lookup(pos) && disk.uploadedFor(shard, pos.term, "", 1).wait(wait).databases.empty());
+    KJ_REQUIRE(!disk.lookup(pos) && disk.uploadedFor(beside, pos.term, "", 1).wait(wait).databases.empty());
   }
 }
 
