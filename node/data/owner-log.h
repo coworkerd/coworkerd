@@ -284,8 +284,8 @@ bool isFacetMismatch(const kj::Exception&);
 // replies, deliver the upload first, and reconnect from a durable position.
 // The log owns commit bytes until the outstanding operation completes.
 // Reads back one record that the owner has written to its file. Any thread may
-// call it, also after the owner is gone: such a file never changes, and it goes
-// only once the bucket has the record. Null if it is gone.
+// call it, one at a time, also after the owner is gone: such a file never
+// changes, and it goes only once the bucket has the record. Null if it is gone.
 using RecordReader = std::function<std::shared_ptr<const Commit>(uint64_t number)>;
 
 class OwnerIO {

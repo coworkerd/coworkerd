@@ -66,11 +66,15 @@ OwnerEvidence OwnerFiles::append(const Commit& entry, bool flush) {
 }
 
 RecordReader ownerRecordReader(const std::filesystem::path& stack, Database db, Term term, uint32_t shard) {
-  return [path = stack / "owner-records", stem = ownerStem(db, term), db, term, shard](uint64_t number)
+  // Opened by the first read, not on the loop that asks for the reader.
+  auto directory = std::make_shared<kj::Maybe<kj::Own<const kj::Directory>>>();
+  return [path = stack / "owner-records", stem = ownerStem(db, term), directory, db, term, shard](uint64_t number)
       -> std::shared_ptr<const Commit> {
-    auto directory = kj::newDiskDirectory(KJ_SYSCALL_FD(open(path.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
+    if (*directory == kj::none) {
+      *directory = kj::newDiskDirectory(KJ_SYSCALL_FD(open(path.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
+    }
     auto name = kj::Path::parse(kj::str(stem.c_str(), "-", number, ".commit"));
-    auto entry = journal::read(*directory, name, db, shard, term, number);
+    auto entry = journal::read(*KJ_ASSERT_NONNULL(*directory), name, db, shard, term, number);
     if (!entry) return nullptr;
     return std::make_shared<const Commit>(std::move(*entry));
   };
