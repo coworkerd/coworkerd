@@ -688,11 +688,6 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       return PartnerReply{PartnerReply::TERM_OVER, {}};
     }
 
-    if (io.diskFull()) {
-      relievePressure();
-      return PartnerReply{PartnerReply::FULL, {}};
-    }
-
     if (attempt) {
       if (offset == 0 && attempt->started) return invalid;
       if (offset != 0 && !attempt->release) return invalid;
@@ -839,7 +834,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     }
     // A failed lookup or a stalled disk barrier must not lose a full
     // disk observation. Defer the scan before any cleanup can suspend.
-    if (reply.status == PartnerReply::FULL || (!workerPending && io.diskFull())) relievePressure();
+    if (reply.status == PartnerReply::DISK_FULL || (!workerPending && io.diskFull())) relievePressure();
     if (!stream.deleted && workerPending) {
       if (!live(id.database.object.namespaceId)) {
         co_await discardDeleted(id.position(0));
@@ -867,7 +862,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       co_await io.appendAndFlush(commit, prefixInBucket, now);
     } catch (...) {
       if (!io.diskFull()) throw;
-      co_return PartnerReply{PartnerReply::FULL, {}};
+      co_return PartnerReply{PartnerReply::DISK_FULL, {}};
     }
     workerPending = false;
     stream.through = std::max(stream.through, n);

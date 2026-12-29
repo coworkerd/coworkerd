@@ -55,6 +55,7 @@ struct TransferGate {
 struct TransferReply {
   enum Kind { NONE, CONFIRMED, RESUME } kind = NONE;
   uint64_t through = 0;
+  bool diskFull = false;  // the partner refused, its disk has no room
   std::weak_ptr<const PeerEvent> connection;
   PeerRegistrations::Pair registrations;
 

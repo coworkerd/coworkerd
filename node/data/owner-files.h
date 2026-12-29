@@ -5,6 +5,8 @@
 
 #include <array>
 #include <filesystem>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace coworkerd::data {
 
@@ -81,6 +83,34 @@ struct OwnerInventory {
   static void reclaimNamespace(const std::filesystem::path& stack, const std::string& id,
       DeletionBasis, std::vector<OwnerEvidence>* receipts = nullptr);
   void restore(NodeUploadBudget&) const;
+};
+
+// What a later term has replaced: the journal of an earlier term of the
+// same database once all its records are in the bucket, and the used
+// receipt of an earlier term of the same shard. A term begins only after
+// the one before it has ended, so nobody asks for either again.
+// One look at all names finds them. The file worker checks each file
+// again before it removes it. Records themselves are never among them.
+//
+// The file worker shows it all names once, at the start of the node, and from
+// then on each file that it creates itself. The directory is not read again.
+class ReplacedRecords {
+public:
+  struct Older {
+    std::string stream, suffix;  // file name without its term
+    Term term, later;
+    std::string name() const { return stream + termDigits(term) + suffix; }
+  };
+  void observe(std::string_view name);
+  std::vector<Older> take();  // earliest terms first
+  // Whether nothing depends on the file any more. After the start the caller
+  // also has to wait until the records of its term have left the disk.
+  static bool removable(const kj::Directory& ownerRecords, const Older&);
+
+private:
+  std::unordered_map<size_t, Term> latest;
+  std::unordered_set<size_t> records;  // streams with records on the disk
+  std::vector<Older> older;
 };
 
 class ReplayResult;

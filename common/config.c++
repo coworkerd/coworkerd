@@ -249,7 +249,7 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.processPool.quarantineProcesses = root.getQuarantineProcesses();
   auto durable = root.getDurableObjects();
   for (auto name : {"recoverTimeoutMs", "segmentBytes", "snapshotBytes", "snapshotIntervalMs",
-                    "snapshotPartBytes", "idleCheckpointMs", "uploadRetryMs", "uploadRetryMaxMs"}) {
+                    "snapshotPartBytes", "diskBytes", "idleCheckpointMs", "uploadRetryMs", "uploadRetryMaxMs"}) {
     if (!given({"durableObjects", name})) continue;
     if (!result.ineffectiveDurableSettings.empty()) result.ineffectiveDurableSettings += ", ";
     result.ineffectiveDurableSettings += name;
@@ -266,8 +266,6 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.durableLog.snapshotBytes = durable.getSnapshotBytes();
   result.durableLog.snapshotIntervalMs = durable.getSnapshotIntervalMs();
   result.durableLog.snapshotPartBytes = durable.getSnapshotPartBytes();
-  result.durableLog.diskBytes = durable.getDiskBytes();
-  result.durableLog.diskBytesDefault = !given({"durableObjects", "diskBytes"}).has_value();
   result.durableLog.peerBufferBytes = durable.getPeerBufferBytes();
   result.durableLog.objectBytes = durable.getObjectBytes();
   result.durableLog.checkpointBytes = durable.getCheckpointBytes();

@@ -1414,9 +1414,9 @@ name in `owner-superseded/YYYY-MM-DD/`, using the current UTC day. Sync the
 links and their parent directories. Failure leaves the suffix in the live
 journal and refuses the open. The `owner-settled` event gives the directory,
 shard, term, database prefix, inclusive first and last positions and proof
-`line-without-original`. These copies supply no replay, vote or credit and
-are outside the live disk budget. Only at startup remove directories older
-than seven full days by name. A cleanup error warns once and startup continues.
+`line-without-original`. These copies supply no replay, vote or credit. At
+startup, and whenever more records are set aside, remove directories older
+than seven full days by name. A cleanup error warns once and the node goes on.
 
 Persist the terminal position and reason before removing the excluded suffix
 from the live journal and removing the stream's coverage index.
@@ -1474,6 +1474,18 @@ complete scan with neither journals nor a receipt prove that it never
 admitted a database for this term. A consumed receipt still requires a journal.
 On return in a higher epoch with no journals, only an exact receipt in state `0` can prove
 an empty roster. This file is private to the holder.
+
+The node removes a receipt in state `1` once it has one in state `1` of a later
+term of the shard: the term it belongs to has ended. A later one in state `0` is
+not enough, its proposal can be lost. A receipt in state `0` goes only by the
+rules of 6.4. In the same way it removes the `.recovery` file of a database once
+a later term of the same database has one, if all records of the earlier term
+are in the bucket and none is on the disk any more. A record without its
+`.recovery` file would stop the next start. So the node counts the record files
+of each stream, and removes the `.recovery` file only after the last one is gone
+and a flush has followed. A stream with a settlement keeps its file. The node
+reads the names of these files once, when it starts, and keeps them from then
+on. So it removes such a file as soon as the later one is there.
 
 **Local owner commit records**
 
@@ -1560,7 +1572,7 @@ determines placement. A name alone cannot establish that registration.
 | `<stream>.<commit>.record` | One commit with the same layout and digest as the owner record, with the three changes below |
 | `<stream>.head` | The durable and covered positions of this stream |
 | `<stream>.<commit>.superseded` | Local settlement of the remaining suffix through this exact commit under section 6.3 |
-| `<namespace>-<shard>-<term>.fence` | Permanent refusal of appends for this shard and term |
+| `<namespace>-<shard>-<term>.fence` | Permanent refusal of appends for this shard in this term and every earlier one. Only the latest is kept: a term begins after the one before it has ended |
 | `closed` | Permanent refusal of all partner appends on the node |
 
 | Record offset | Bytes | Partner field |
@@ -1568,6 +1580,28 @@ determines placement. A name alone cannot establish that registration.
 | 0 | 8 | ASCII `COWPRT01` |
 | 188 | 1 | One when this send proves coverage through the preceding commit, otherwise zero |
 | 189 | 8 | Zero |
+
+When the node refuses a term of a shard, every earlier term of the shard has
+been finished: the refused one could only begin after that. Nobody asks for the
+databases of an earlier term again, and the refusal covers its appends. A node
+of 0.7.14 or older reads each fence as the refusal of its own term only. It is
+safe to go back to one: a partner that starts anew takes the first append of an
+owner in a term only after it has read in the bucket that the term is the latest
+and has no end mark.
+
+The node then removes the heads of the earlier terms whose records are all in
+the bucket by lines 3 and 4, and whose closed facets are settled. An orderly
+change of terms asks for no refusal. There the first record or notice of a
+database in the later term does the same, after the node has read the record of
+that term in the bucket: it is created only when the term before it has been
+handed over (6.3). Its owner had all of it in the bucket, or enough of its
+partners have answered. So nobody needs the answer of this node for an earlier
+term any more. A stream that still owes a record keeps its files until the next
+such message or start. For a stream that is gone the node takes neither a record
+nor a notice again. At its start the node keeps the heads of the latest term of
+each shard, by its fences and its streams, and removes the earlier ones in the
+same way. There it also removes the settlements of earlier terms and what a run
+that ended in the middle of a write has left (`.kj-tmp.*`, `*.head~`).
 
 Each head, fence, supersession and closure file starts with the ASCII line `COWPAR01`
 and a line containing its exact file name. Only a head has the following
@@ -1611,10 +1645,10 @@ beyond that position or records without the head. Resume interrupted removals
 and keep the settlement and fence. This supplies neither an upload or notice
 advance nor a finish vote for the shard term.
 
-The links are outside the live disk budget and still occupy physical space.
-Recovery never reads them as evidence. At startup remove only day directories
-older than seven UTC days. A cleanup failure produces one warning and startup
-continues. The `partner-settled` event names the directory for a cut, a snapshot or a merge.
+The links still occupy physical space. Recovery never reads them as evidence.
+At startup, and whenever more records are set aside, remove only day
+directories older than seven UTC days. A cleanup failure produces one warning
+and the node goes on. The `partner-settled` event names the directory for a cut, a snapshot or a merge.
 The node's `partnerSettlements` counts successful ranges by proof and conflicts
 separately since process start.
 
@@ -1655,11 +1689,12 @@ An object closes with its facets. The next request opens the object's own file, 
 used. If one of these databases must be read from the bucket again, the whole object is. The owner reads the names of the
 facets from the bucket once in its term and keeps them.
 
-Local database files can persist across a process restart and after a change of owner.
-Nodes do not evict them by idle time or size ([#952](https://github.com/coworkerd/coworkerd/issues/952)).
-A node does not use a retained file after a restart ([#359](https://github.com/coworkerd/coworkerd/issues/359)).
-After an unclean machine restart, the node drops its local database files.
-Local files are outside the bucket format.
+The name of a local database file holds the term in which the shard was taken. After a restart, or when a node registers
+again, it takes every shard anew, so it can use none of the files that are there
+([#359](https://github.com/coworkerd/coworkerd/issues/359)). It drops them all at that point, and those of a namespace when
+the namespace is deleted. It renames the directories at once and removes the files beside its work. The files of a shard
+that another node took over meanwhile stay until then. Nodes do not evict files by idle time or size
+([#952](https://github.com/coworkerd/coworkerd/issues/952)). Local files are outside the bucket format.
 
 A sole holder may discard a flushed suffix only under the proof and fencing rules
 of section 4.1. Neither the image nor the next commit number may bring it back in its old term.

@@ -107,7 +107,10 @@ kj::Promise<void> AppendSender::send(std::string partner, const Commit& commit, 
     KJ_REQUIRE(hooks.current(owner, member) && channel.current(), "expired append response");
     auto result = response.getResult();
     if (result.isPending()) continue;
-    if (result.isRefused()) co_return;
+    if (result.isRefused()) {
+      if (result.getRefused() == DISK_FULL && hooks.diskFull) hooks.diskFull();
+      co_return;
+    }
     if (result.isResumeFrom()) {
       auto resume = result.getResumeFrom();
       KJ_REQUIRE(sameStream(readPosition(resume), commit) && resume.getCommit() < commit.number,
@@ -236,7 +239,7 @@ struct AppendReceiver::Sink final: rpc::DataLogSink::Server {
       writeDataPosition(confirmed ? result.initConfirmed() : result.initResumeFrom(),
           reply->database, reply->shard, reply->term, reply->through);
     } else {
-      result.setRefused("partner refused append");
+      result.setRefused(answer.status == PartnerReply::DISK_FULL ? DISK_FULL : "partner refused append"_kj);
     }
   }
 

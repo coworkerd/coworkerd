@@ -102,7 +102,6 @@ public:
   DurableLog::ObjectReady reserve(uint64_t hold, const DurableLog::ObjectIdentity&, const std::string& processId,
       uint64_t generation, std::string definition, bool& needsRoot);
   void release(uint64_t hold, bool sent);
-  CacheInventory idleImages() const;
   Pending unconfirmed(DataAccounting&) const;
   kj::Own<void> holdConnection(const DurableLog::ObjectIdentity&, const std::string& processId, uint64_t generation);
   std::optional<DurableLog::SocketOpenAuthority> authorizeSocketOpen(
@@ -170,7 +169,6 @@ private:
   GrowthAccount& growth;
   // Keep the verified identity after the last writer has been evicted.
   std::map<std::string, state::NamespaceRegistration> registrations;
-  CacheInventory retiredImages;
   std::map<std::string, std::shared_ptr<Writer>> streams;
   // One high-water mark per process pool slot. An exit or drain from
   // any older generation must never reach a replacement.

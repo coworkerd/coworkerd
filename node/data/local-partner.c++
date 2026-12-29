@@ -1,4 +1,5 @@
 #include "local-partner.h"
+#include "../disk-full.h"
 #include "../durable-log.h"
 #include "support.h"
 #include "terms.h"
@@ -196,8 +197,15 @@ kj::Promise<void> LocalPartner::fenceAndFlush(Shard shard, Term term) {
   return PartnerDisk::fenceAndFlush(std::move(shard), term);
 }
 
-bool LocalPartner::diskFull() const {
-  return log.diskLimitBytes && log.diskUsedBytes >= log.diskLimitBytes;
+kj::Promise<void> LocalPartner::appendAndFlush(const Commit& commit, bool prefix, uint64_t now) {
+  try {
+    co_await PartnerDisk::appendAndFlush(commit, prefix, now);
+    full = false;
+  } catch (const kj::Exception& error) {
+    full = coworkerd::diskFull(error);
+    if (full) log.reportFullDisk(log.settings.nodeId);
+    throw;
+  }
 }
 
 bool LocalPartner::membershipValid() const {

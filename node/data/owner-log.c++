@@ -245,11 +245,16 @@ class UploadBudget final : public NodeUploadBudget {
 
   const uint64_t limit;
   uint64_t used = 0;
-  std::mutex mutex;
+  mutable std::mutex mutex;
   std::map<Stream, Account> accounts;
 
 public:
   explicit UploadBudget(uint64_t limit): limit(limit) {}
+
+  uint64_t outstanding() const override {
+    std::lock_guard lock(mutex);
+    return used;
+  }
 
   std::unique_ptr<NodeUploadHold> reserve(Database db, Term term, uint64_t bytes) override {
     std::lock_guard lock(mutex);

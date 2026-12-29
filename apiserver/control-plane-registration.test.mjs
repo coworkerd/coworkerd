@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -222,12 +222,21 @@ test('control plane registers, prunes stale registrations, and removes its regis
 
   const keyFile = join(directory, 'secrets-key.json');
   await writeFile(keyFile, JSON.stringify({ key: 'cd'.repeat(32) }), { mode: 0o600 });
+  // Two uploads that were cut short, and what is none of its business. Another control plane can still be at the
+  // younger one.
+  const uploads = join(directory, 'uploads');
+  for (const [name, hours] of [['coworkerd-control-aaaaaa', 25], ['coworkerd-control-bbbbbb', 1], ['other', 25]]) {
+    await mkdir(join(uploads, name, 'inside'), { recursive: true });
+    await writeFile(join(uploads, name, 'inside', 'code.js'), 'export default {}');
+    await utimes(join(uploads, name), new Date(now - hours * 3600 * 1000), new Date(now - hours * 3600 * 1000));
+  }
   const apiConfig = join(directory, 'apiserver.json');
   await writeFile(apiConfig, JSON.stringify({
     storage: { endpoint, bucket: 'coworkerd', max503Retries: 0 },
     secrets: { keyFile },
     management: { token: 'fixture-mgmt-token' },
-    control: { listenAddress: '127.0.0.1:0', adminCredential: 'fixture-admin-token', pollIntervalMs: 3600000 },
+    control: { listenAddress: '127.0.0.1:0', adminCredential: 'fixture-admin-token', pollIntervalMs: 3600000,
+      temporaryDirectory: uploads },
   }));
 
   apiserver = spawn(apiserverBin, ['--config', apiConfig], { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -237,6 +246,7 @@ test('control plane registers, prunes stale registrations, and removes its regis
   apiserver.stderr.on('data', d => { apiserverLog += d; });
 
   await waitForOutput(apiserver, /\[control\] ready http=127\.0\.0\.1:(\d+)/, () => apiserverLog);
+  assert.deepEqual((await readdir(uploads)).sort(), ['coworkerd-control-bbbbbb', 'other']);
 
   // Registration must already exist in the store when `ready` is printed.
   const ownKeys = [...objects.keys()].filter(k =>

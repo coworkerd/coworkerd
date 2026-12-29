@@ -34,7 +34,6 @@ export default {
   "control-plane-addresses": 66,
   "dispatch-generation": 27,
   "durable-background-lifetime": 79,
-  "durable-cache-preview": 76,
   "durable-change-partners": 48,
   "durable-continuation": 81,
   "durable-deleted-facet-return": 43,

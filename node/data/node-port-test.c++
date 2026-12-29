@@ -2739,6 +2739,11 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
   };
   {
     PartnerFiles disk(*dir);
+    for (char id: {'a', 'b', 'c', 'd', 'e'}) {
+      auto pos = position(id, 1);
+      disk.append({pos.database, pos.shard, pos.term, 1, 0, uint64_t{1} << 63,
+          {12, 4096, std::string(4120, 'x')}}, true, 0);
+    }
     // Thirty different trimmed namespaces and 'a' leave one reader
     // available across timers. The first two pages contain no 'd'.
     for (unsigned i = 10; i < 40; ++i) {
@@ -2748,11 +2753,6 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     }
     for (unsigned i = 2; i <= 34; ++i) disk.trim(position('a', i), true, 1);
     disk.trim(position('f', 1), true, 1);
-    for (char id: {'a', 'b', 'c', 'd', 'e'}) {
-      auto pos = position(id, 1);
-      disk.append({pos.database, pos.shard, pos.term, 1, 0, uint64_t{1} << 63,
-          {12, 4096, std::string(4120, 'x')}}, true, 0);
-    }
   }
   auto registry = std::make_shared<NamespaceRevocations>();
   Catalog catalog;
@@ -5415,6 +5415,9 @@ void nodePortTest(std::string_view mode) {
   }
   auto earlierBudget = grant->uploadBudget();
   auto earlierInventory = grant->retainedOwners();
+  auto databases = std::filesystem::path(root) / "do" / rootNamespaceUniqueKey(scope.namespaceId);
+  std::filesystem::create_directories(databases);
+  std::ofstream(databases / "earlier.sqlite") << "old";
   registerNode(2);
   port.setNodeEpoch(2);
   KJ_REQUIRE(!grant->live());
@@ -5432,6 +5435,7 @@ void nodePortTest(std::string_view mode) {
       bool(fresh->retainedOwners()) && fresh->retainedOwners() != earlierInventory &&
       fresh->retainedOwners()->streams.size() == earlierInventory->streams.size(),
       "registration kept the earlier node owner account");
+  KJ_REQUIRE(!std::filesystem::exists(databases), "kept database files of the earlier registration");
   if (proof) {
     refused(port.departureInventory(self), wait);
     refused(proof->verify(previous), wait);
