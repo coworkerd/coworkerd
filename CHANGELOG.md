@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.16 (2026-12-29)
+
+Upgrade from 0.7.4 to 0.7.15, one node at a time. The bucket does not change. You can go back to 0.7.15. See the
+[0.7.16 release notes](docs/releases/0.7.16.md).
+
+- A facet that failed to open gives back its place among the open facets of its object. After many failures every facet that was not
+  open yet had been refused, also when the reason was gone. [#1196](https://github.com/coworkerd/coworkerd/issues/1196),
+  [workerd#103](https://github.com/coworkerd/workerd/pull/103)
+
 ## 0.7.15 (2026-12-29)
 
 Upgrade from 0.7.4 to 0.7.14, one node at a time. The bucket does not change. You can go back to 0.7.14. See the
