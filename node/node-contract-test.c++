@@ -2506,6 +2506,21 @@ void invocationLeaseLifecycle() {
   KJ_REQUIRE(child.childDeadline(141, 30) == 141 && leases.records().empty(),
       "closing the socket cancels inherited work and cannot grant a new preparation interval");
 
+  {
+    auto generation = leases.add("revoked", make());
+    leases.holdSocket("revoked", generation, 130);
+    auto* state = leases.find("revoked");
+    auto task = leases.shareTaskLease(*state);
+    KJ_REQUIRE(task != nullptr);
+    task->close();
+    KJ_REQUIRE(leases.shareTaskLease(*state) == task && !validBindingParent(state, "tree", 100, 141));
+    KJ_REQUIRE(leases.receiveSocketMessage("revoked", generation, 1, 160, [] {
+      KJ_FAIL_REQUIRE("a late frame cannot resume a canceled task");
+    }) == SocketMessage::STALE);
+    leases.releaseSocket("revoked", generation, timer.now(), 141);
+    KJ_REQUIRE(!leases.find("revoked"));
+  }
+
   for (const bool abandoned: {false, true}) {
     const auto generation = leases.add("draining-socket", make());
     leases.holdBudget("draining-socket", generation);
