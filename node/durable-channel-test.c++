@@ -961,8 +961,7 @@ struct DurableLogChannelTest {
         "a deleted namespace took a neighbor's databases along");
     onLog(port, [&](DurableLog& log) { log.dropDatabases(); });
     awaitDropped(6);
-    // The walk that measures the files also finds the journal of a term that a
-    // later one replaced.
+    // At its start the node removes the journal of a term that a later one replaced.
     {
       auto records = kj::newDiskFilesystem()->getRoot().openSubdir(kj::Path::parse(owner.string().substr(1).c_str()),
           kj::WriteMode::MODIFY);
@@ -973,47 +972,8 @@ struct DurableLogChannelTest {
         saved.registered({first, "tenant", state::NamespaceRegistration::CLASS, 1, 1});
         saved.published({db, {data::File::SMALL_LOG, 1, 1, term}});
       }
-      duringLog(port, [](DurableLog& log) { return log.sampleDiskUsage(); }).wait(io.waitScope);
+      duringLog(port, [](DurableLog& log) { return log.dropReplaced(); }).wait(io.waitScope);
       KJ_REQUIRE(!std::filesystem::exists(journal(3)) && std::filesystem::remove(journal(4)));
-      duringLog(port, [](DurableLog& log) { return log.sampleDiskUsage(); }).wait(io.waitScope);
-    }
-    // The format file is the only other one.
-    KJ_REQUIRE(onLog(port, [](DurableLog& log) { return log.diskUsedBytes; }) == 8196);
-
-    // A fault before or after the walk must not hide new bytes from FULL.
-    for (int failAt: {1, 2}) {
-      std::ofstream(cache / "test.sqlite", std::ios::app) << "test";
-      duringLog(port, [failAt](DurableLog& log) -> kj::Promise<void> {
-        auto original = std::move(log.hooks.idleImages);
-        auto line = std::move(log.hooks.line);
-        KJ_DEFER({ log.hooks.idleImages = std::move(original); log.hooks.line = std::move(line); });
-        std::vector<std::string> faults;
-        bool reject = true;
-        log.hooks.line = [&](std::string entry) {
-          if (entry.find("database-preview-failed") == std::string::npos) return line(std::move(entry));
-          KJ_REQUIRE(!reject, "simulated log failure");
-          faults.push_back(std::move(entry));
-        };
-        int calls = 0;
-        log.hooks.idleImages = [&] {
-          KJ_REQUIRE(++calls != failAt, "simulated cache inventory failure");
-          return data::CacheInventory{{"do/test.sqlite", {"test", 1, 1, 0}}};
-        };
-        // A failed diagnostic must not fail the walk or prevent a retry.
-        co_await log.sampleDiskUsage();
-        reject = false;
-        for (int pass = 0; pass < 2; ++pass) {
-          calls = 0;
-          co_await log.sampleDiskUsage();
-          KJ_REQUIRE(calls == failAt && log.reportedImages.empty() && faults.size() == 1);
-        }
-        auto stage = failAt == 1 ? "\"stage\":\"inventory\"" : "\"stage\":\"report\"";
-        KJ_REQUIRE(faults.front().find(stage) != std::string::npos);
-      }).wait(io.waitScope);
-      KJ_REQUIRE(onLog(port, [](DurableLog& log) { return log.diskUsedBytes; }) ==
-          uint64_t(8196 + 4 * failAt));
-      // A healthy pass re-arms the diagnostic for the next outage.
-      duringLog(port, [](DurableLog& log) { return log.sampleDiskUsage(); }).wait(io.waitScope);
     }
 
     KJ_REQUIRE(!running.poll(io.waitScope));
@@ -2314,18 +2274,22 @@ struct DurableLogChannelTest {
       registration = cluster.a.port->dataControl->peers.ticket(cluster.term.owner);
       registered->requireAuthority([this] { return openAndLeased(this->cluster.term); });
       registered->persistWith([this](data::OwnerAction action) { return persist(std::move(action)); });
-      data::FileKey cut{cluster.db, {data::File::CUT, 1, 1, 1}};
+      open(1);
+    }
+    // An empty database is opened under this term.
+    void open(data::Term term) {
+      data::FileKey cut{cluster.db, {data::File::CUT, 1, 1, term}};
       std::vector<ListedObject> listing{{data::key(cut)}};
       auto history = std::get<data::VerifiedHistory>(data::VerifiedHistory::resolve(cluster.db, listing, {}));
       persist(data::OwnerBase{cut.file, std::make_shared<data::ReplayResult>(history,
-          data::RecoveredImage{{0, 0, 4096, 0}, {4096, {}}}, data::ReplayFd{})}).wait(cluster.io.waitScope);
+          data::RecoveredImage{{0, 0, 4096, 0}, {4096, {}}}, data::ReplayFd{})}, term).wait(cluster.io.waitScope);
     }
     ~FenceOwner() noexcept override = default;
 
-    kj::Promise<void> persist(data::OwnerAction action) {
+    kj::Promise<void> persist(data::OwnerAction action, data::Term term = 1) {
       auto& port = *cluster.a.port;
       auto job = std::make_shared<const data::OwnerFileJob>(data::OwnerFileJob{cluster.term.owner, registration,
-          data::listenerNamespace(), cluster.db, 1, cluster.scope.number, std::move(action)});
+          data::listenerNamespace(), cluster.db, term, cluster.scope.number, std::move(action)});
       auto answer = co_await port.end.ask<std::shared_ptr<const data::OwnerFileReply>>(port.shared.toLog,
           [](LogSide& side, std::shared_ptr<const data::OwnerFileJob> job) {
         return side.log.ownerFiles(std::move(job));
@@ -2519,6 +2483,33 @@ struct DurableLogChannelTest {
     for (int i = 0; i < 1000 && c.owner.records(); ++i) ::usleep(5000);
     KJ_REQUIRE(c.owner.records() == 0);
   }
+  // When a database is opened under a later term, its journal of the earlier one goes, and only after the records of
+  // that term. One that the bucket still lacks a record of stays until the next start.
+  static void replacedJournal(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    DoubtCase c(io, root);
+    auto journal = [&](data::Term term) {
+      return std::filesystem::exists(root / "a" / "owner-records" / (data::ownerStem(c.cluster.db, term) + ".recovery"));
+    };
+    auto gone = [&](data::Term term) {
+      for (int i = 0; i < 400 && journal(term); ++i) {
+        KJ_REQUIRE(term != 1 || !c.owner.records() || journal(1), "a record without its journal");
+        ::usleep(5000);
+      }
+      return !journal(term);
+    };
+    c.owner.open(2);
+    c.owner.open(3);
+    KJ_REQUIRE(gone(2) && journal(1) && journal(3) && c.owner.records() == 1);
+    c.owner.persist(data::OwnerCoverage{{c.cluster.db, {data::File::SMALL_LOG, 1, 1, 1}}, 0}).wait(io.waitScope);
+    c.owner.open(4);
+    KJ_REQUIRE(gone(3) && journal(1) && journal(4));
+    auto look = [&] {
+      onSide(*c.cluster.a.port, [](LogSide& side) { side.log.tasks.add(side.log.dropReplaced()); });
+    };
+    for (int i = 0; i < 400 && c.owner.records(); ++i) ::usleep(5000);
+    look();
+    KJ_REQUIRE(gone(1) && journal(4) && !c.owner.records());
+  }
   template <typename T>
   static kj::Promise<T> timerLimit(kj::Timer& timer, kj::Promise<T> promise) {
     return timer.timeoutAfter(10 * kj::SECONDS, kj::mv(promise));
@@ -2623,6 +2614,7 @@ struct DurableLogChannelTest {
     part("doubt-quiet-answer", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::ANSWERED_IN_DOUBT); });
     part("doubt-quiet-partner", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::PARTNER_FIRST); });
     part("doubt-coverage", [&](auto root) { coverageInDoubt(io, root); });
+    part("replaced-journal", [&](auto root) { replacedJournal(io, root); });
     part("doubt-partner-task", [&](auto root) { partnerTaskInDoubt(io, root); });
     part("doubt-keeps-without-getting", [&](auto root) { keepsWithoutGetting(io, root); });
     part("switched-off", [&](auto root) { grantsSwitchedOff(io, root); });

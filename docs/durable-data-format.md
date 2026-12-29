@@ -1480,7 +1480,8 @@ shard: the term it belongs to has ended. A receipt in state `0` goes only by the
 rules of 6.4. In the same way it removes the `.recovery` file of a database once a
 later term of the same database has one, if all records of the earlier term are
 in the bucket and none is on the disk any more. A stream with a settlement keeps
-its file. The node looks for such files at its start and once a minute.
+its file. The node reads the names of these files once, when it starts, and keeps
+them from then on. So it removes such a file as soon as the later one is there.
 
 **Local owner commit records**
 

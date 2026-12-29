@@ -1545,7 +1545,7 @@ void replaced(const kj::Directory& stack, const std::filesystem::path& path) {
       auto older = found.take();
       if (!back) for (auto& item: older) {
         expect(item.term < item.later, "replaced by an earlier term");
-      } else for (auto& item: older) removed += ReplacedRecords::remove(*dir, item);
+      } else for (auto& item: older) removed += ReplacedRecords::removable(*dir, item) && dir->tryRemove(kj::Path::parse(item.name().c_str()));
     }
     return removed;
   };
@@ -1578,14 +1578,14 @@ void replaced(const kj::Directory& stack, const std::filesystem::path& path) {
   for (auto [name, suffix]: {std::pair(ownerStem(alone, term), ".recovery"),
       std::pair(std::string(receipt(4, term).toString().cStr()), ".holder")}) {
     auto stream = name.substr(0, name.rfind('-') + 1);
-    expect(!ReplacedRecords::remove(*dir, {stream, suffix, term, next}), "removed without a later term");
+    expect(!ReplacedRecords::removable(*dir, {stream, suffix, term, next}), "removed without a later term");
   }
   {
     ReplacedRecords found;
     for (auto& name: dir->listNames()) found.observe(name.cStr());
     unsigned refused = 0;
     for (auto& item: found.take()) try {
-      ReplacedRecords::remove(*dir, item);
+      if (ReplacedRecords::removable(*dir, item)) dir->remove(kj::Path::parse(item.name().c_str()));
     } catch (const kj::Exception&) {
       ++refused;  // of the empty file, which only a start can judge
     }
@@ -1610,7 +1610,8 @@ void replaced(const kj::Directory& stack, const std::filesystem::path& path) {
   expect(OwnerInventory::load(path).streams.size() == 1, "a start lost the settled stream");
   TermRecord holder{{space.namespaceId, shard}, last, {"owner", 1}, "original", std::string(32, 'a'), {}, 0};
   auto ticket = std::make_shared<const Member>(holder.owner);
-  expect(FrozenOwnerIndex(path, {*ticket, ticket, space, holder, {}}).page(holder, 0).total == 1,
+  OwnerReceiptNames listed;
+  expect(FrozenOwnerIndex(path, {*ticket, ticket, space, holder, {}}, listed).page(holder, 0).total == 1,
       "the latest term lost its roster");
 }
 

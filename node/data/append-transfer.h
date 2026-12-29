@@ -49,6 +49,8 @@ public:
     // Called from an independent task. OwnerLog::resume can cancel
     // the send which returned this reply.
     std::function<void(std::string, rpc::Position::Reader)> confirm, resume;
+    // optional: the partner refused because its disk is full.
+    std::function<void()> diskFull = {};
 
     void requireComplete() const {
       KJ_REQUIRE(bool(connect) && current && confirm && resume, "incomplete append sender");
@@ -77,6 +79,9 @@ private:
   kj::TaskSet deliveries{*this};
   void taskFailed(kj::Exception&&) override;
 };
+
+// The text of a refusal that names its reason. Older nodes send another one.
+inline constexpr kj::StringPtr DISK_FULL = "disk full"_kj;
 
 class PartnerAttempt;
 

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "config.h"
-#include "data/cache-preview.h"
 #include "coworkerd.capnp.h"
 #include "deployment.h"
 #include "membership.h"
@@ -52,7 +51,7 @@ enum class DeletionBasis;
 }
 class DurableRootGuard;
 
-namespace data { struct PartnerQueue; class LocalPartner; class WriterHost; class ReplacedRecords; class GrowthAccount; }
+namespace data { struct PartnerQueue; class LocalPartner; class WriterHost; class GrowthAccount; }
 
 // The id of an object's local storage, as workerd derives it from the namespace's unique key and the name
 // (src/workerd/server/actor-id-impl.c++): HMAC-SHA256 of the key over the name, its first 16 bytes, then the HMAC of
@@ -84,11 +83,9 @@ public:
     // optional: a standalone log writes to standard output. The port must forward lines.
     std::function<void(std::string line)> line;
     // optional: a standalone log has no writer inventory. The port supplies it even when empty.
-    std::function<data::CacheInventory()> idleImages;
 
     void requireComplete() const {
       KJ_REQUIRE(bool(line), "missing DurableLog::Hooks.line");
-      KJ_REQUIRE(bool(idleImages), "missing DurableLog::Hooks.idleImages");
     }
   };
   DurableLog(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
@@ -237,6 +234,8 @@ public:
   // The database files of all namespaces or of one. Only while no object of
   // them is open here.
   void dropDatabases(const std::optional<std::string>& namespaceId = {});
+  // This node or a partner could not store a write for lack of room.
+  void reportFullDisk(const std::string& node);
 
 private:
   // What this node's own objects of the tenant hold.
@@ -256,9 +255,7 @@ private:
   class FileWorker;
   class RebuildFileWorkers;
   kj::Promise<void> rotateNodeEpoch(uint64_t epoch);
-  kj::Promise<void> sampleDiskUsage();
-  kj::Promise<void> dropReplaced(std::shared_ptr<data::ReplacedRecords>);
-  kj::Promise<void> diskUsageLoop();
+  kj::Promise<void> dropReplaced();
   uint32_t peerCount() const;
   void fenceOwner(const std::string& namespaceId, uint32_t shard, uint64_t through,
       const std::string& reason, bool notifyShard);
@@ -336,15 +333,19 @@ private:
   uint64_t checkpoints = 0, rootInstalls = 0;
   uint64_t recordsTaken = 0, framesTaken = 0, bytesTaken = 0;
   uint64_t objectFailures = 0, quotaRefusals = 0, leaseLosses = 0;
-  data::CacheInventory reportedImages;
-  bool previewFaultLogged = false;
-  uint64_t diskUsedBytes = 0, filesDropped = 0;
+  uint64_t filesDropped = 0;
+  // By node: when the last line about its full disk was written, and how many
+  // more there would have been since.
+  struct FullDisk {
+    std::optional<kj::TimePoint> logged;
+    uint64_t more = 0;
+  };
+  std::map<std::string, FullDisk> fullDisks;
   double confirmMsTotal = 0;
   std::vector<double> confirmSamples;
   std::shared_ptr<std::atomic<bool>> dropping = std::make_shared<std::atomic<bool>>(false);  // set: leave the rest
   bool startupReady = false, startupInitializing = false;
   uint64_t startupPeakRssBytes = 0;
-  uint64_t diskLimitBytes = 0;
   kj::Promise<void> compactionReminder = nullptr;
   kj::TaskSet tasks{*this};
 };

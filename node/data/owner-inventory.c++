@@ -303,11 +303,12 @@ std::vector<ReplacedRecords::Older> ReplacedRecords::take() {
     return file.suffix == ".recovery" &&
         records.contains(std::hash<std::string>()(file.stream + termDigits(file.term)));
   });
+  records.clear();
   std::ranges::sort(older, {}, &Older::term);
-  return std::move(older);
+  return std::exchange(older, {});
 }
 
-bool ReplacedRecords::remove(const kj::Directory& directory, const Older& file) {
+bool ReplacedRecords::removable(const kj::Directory& directory, const Older& file) {
   auto stem = [&](Term term) { return file.stream + termDigits(term); };
   auto path = [&](Term term, std::string_view suffix) {
     return kj::Path::parse((stem(term) + std::string(suffix)).c_str());
@@ -325,7 +326,7 @@ bool ReplacedRecords::remove(const kj::Directory& directory, const Older& file) 
         !identify(directory, stem(file.later)).registered ||
         directory.exists(path(file.term, ".ranges"))) return false;
   }
-  return directory.tryRemove(name);
+  return true;
 }
 
 OwnerInventory::Retained::Image OwnerInventory::Retained::Image::from(const Commit& entry) {

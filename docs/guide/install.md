@@ -1270,7 +1270,7 @@ starts and names them ([#989](https://github.com/coworkerd/coworkerd/issues/989)
 | `snapshotBytes` | `67108864` | **No effect.** Accepted (at least 1 MiB). A snapshot is due at the size of the database, and at least 4 MiB: [the fixed thresholds](#when-the-node-uploads-merges-and-snapshots-a-database) |
 | `snapshotIntervalMs` | `86400000` | **No effect.** Accepted. No snapshot is written because of time alone: [the fixed thresholds](#when-the-node-uploads-merges-and-snapshots-a-database) |
 | `snapshotPartBytes` | `16777216` | **No effect.** Accepted (64 KiB–256 MiB). Parts are 8 MiB, or more for a database above about 78 GiB |
-| `diskBytes` | `0` | `0` chooses half the capacity of the stack's filesystem at startup; not half its free space |
+| `diskBytes` | `0` | **No effect** since 0.7.15. Accepted. A node uses the disk that it has |
 | `peerBufferBytes` | `268435456` | Enters only the single-record limit below |
 | `objectBytes` | `10737418240` | 10 GiB per object including its facet databases, based on reported checkpoint / open / close sizes |
 | `checkpointBytes` | `4194304` | WAL size at which SQLite's checkpoint runs, 4 MiB |
@@ -1317,14 +1317,15 @@ The stack directory holds `cache/` for code and static files, `do/` for database
 and leave room for the WAL, recovery and uploads. Never remove files that could hold the
 only surviving copy of a confirmed write.
 
-**Watch `durableLog.disk.usedBytes` against `durableLog.disk.limitBytes`.** When sampled usage
-across `do/` and both journals reaches the effective `diskBytes` limit, the node answers
-`FULL` to incoming partner records even if the filesystem still has free space.
-Writes that need a partner acknowledgement can stall when every partner is full.
-A start of the node clears `do/`: it never uses a database file of an earlier run. The two journals stay.
-While it runs, neither idle time nor disk pressure triggers database file eviction
-([#952](https://github.com/coworkerd/coworkerd/issues/952)). Once a minute the node logs the files that could go as
-`database-would-evict`, with their size and age. It removes none of them.
+**Watch `durableLog.disk.freeBytes`,** the free space of the filesystem that the stack directory is on. A node uses the
+whole disk; there is no limit of its own (up to 0.7.14 it refused writes at half of the disk). On a full disk it stores no
+write, neither its own nor for another node, and those calls end as uncertain. Its log then has a line
+`"event":"disk-full"`, at most once a minute, with the name of the node whose disk is full. The owner of the object logs
+the same when a partner refuses a write for that reason. Once there is room, writes go on.
+
+A node removes local files that it cannot use any more: when it starts, the database files of its earlier runs, and all the
+time the small records of an owner or a partner that a later one has replaced. It does not evict databases by idle time or
+size ([#952](https://github.com/coworkerd/coworkerd/issues/952)).
 
 **Tenants** are the platform's users: the administrator (the platform) creates a tenant with the admin credential, registers hostnames for it, sets its quota, and then issues it a tenant credential; the tenant deploys its own Workers with its own credential.
 `cowctl tenant create|list|get|update|delete` and `cowctl credential create|list|revoke` are the administrator's subcommands (see sections 2 and 11 of the [quickstart](quickstart.md));
