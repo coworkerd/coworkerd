@@ -177,14 +177,12 @@ private:
       if (released || (count == rpcCalls && !rpcReleased && rpcFailures.empty() && rpcPlainFailures == 0)) co_return;
     }
   }
-  kj::Promise<kj::Own<kj::HttpService>> refusal(uint16_t status, const kj::Exception& error) override {
+  kj::Promise<IngressFailureResolution> resolveFailure(uint16_t status, const kj::Exception& error) override {
     if (completed) {
       lateResponseStatus = status;
-      co_return kj::Own<kj::HttpService>();
+      return IngressFailureResolution{};
     }
-    auto resolution = co_await classify(false, status, error);
-    if (completed || status != 0) co_return kj::Own<kj::HttpService>();
-    co_return kj::mv(resolution.refusal);
+    return classify(false, status, error);
   }
 
   static v1::rpc::IngressExecutionControl::FailureType failureType(kj::Exception::Type type) {

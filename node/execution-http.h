@@ -2,6 +2,7 @@
 
 #include "execution-event.h"
 #include "http-relay.h"
+#include "ingress-execution-control.h"
 #include "request-lease.h"
 #include <capnp/compat/http-over-capnp.h>
 
@@ -100,7 +101,7 @@ public:
   // the same response receiver and wait for the same process-exit signal.
   struct Policy {
     virtual kj::Promise<void> whenExited() = 0;
-    virtual kj::Promise<kj::Own<kj::HttpService>> refusal(uint16_t status, const kj::Exception& error) = 0;
+    virtual kj::Promise<IngressFailureResolution> resolveFailure(uint16_t status, const kj::Exception& error) = 0;
   };
   ExecutionHttpService(kj::Own<kj::HttpService> inner, ExecutionHttpCallbacks events, kj::Timer& timer,
       std::shared_ptr<RequestLease> lease, std::function<void()> sqlCanceled = {}, std::shared_ptr<Policy> policy = {})
@@ -164,9 +165,9 @@ public:
     // CONTROL can classify this error. It cannot replace a started response.
     reported.stopReporting();
     auto& error = KJ_ASSERT_NONNULL(failure);
-    auto refusal = co_await policy->refusal(reported.status, error);
-    if (refusal.get() && reported.status == 0)
-      co_return co_await refusal->request(method, url, headers, body, reported);
+    auto result = co_await policy->resolveFailure(reported.status, error);
+    if (result.refusal.get() && reported.status == 0)
+      co_return co_await result.refusal->request(method, url, headers, body, reported);
     co_return co_await kj::Promise<void>(error.clone());
   }
 private:
