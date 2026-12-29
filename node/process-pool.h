@@ -271,7 +271,7 @@ public:
   std::string placementJson(const std::vector<std::string>& workers);
   // Attached managed sockets also need a terminal event when a durable child
   // dies without first entering recovery.
-  enum class Retirement { RECOVERY, CRASH };
+  enum class Retirement { RECOVERY, WRITER_LOST, CRASH };
   using RetirementCallback = std::function<void(const std::string&, uint64_t, Retirement)>;
   void setRetiring(RetirementCallback callback);
   // A delayed report for an earlier generation must never affect its successor.

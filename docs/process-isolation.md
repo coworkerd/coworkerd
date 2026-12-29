@@ -127,9 +127,10 @@ offender causes an immediate SIGKILL. Other recovery paths allow time for admitt
 A completed drain leads to SIGTERM with a five-second grace period. Exceeding either the drain
 deadline or the termination grace leads to SIGKILL. Node shutdown has its own `drainTimeoutMs`.
 
-If a durable child crashes, the node closes managed WebSockets still attached to that
-generation with `1011 RESULT_UNCERTAIN` when the transport is reachable. A parked socket
-belongs to the node. Its next message can wake the object in the replacement process.
+If a durable child crashes or loses its WAL channel, the node closes managed WebSockets
+still attached to that generation with `1011 RESULT_UNCERTAIN` when the transport is reachable.
+A parked socket belongs to the node. Its next message can wake the object in the
+replacement process.
 
 The supervisor records exit and reap, waits for any WAL handoff, and applies restart backoff.
 A failed storage handoff keeps the slot unavailable. Exit 78 needs an operator to correct the

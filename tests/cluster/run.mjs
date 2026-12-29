@@ -746,7 +746,7 @@ function defaultSuites() {
     ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
       selected: [['websocket-parked-home-peer-proof', parkedWebSocketHomePeerProof]],
       options: {
-        controlDurableLifecycle: true, durableFixtureNodes: ['node-1', 'node-2'],
+        holdPeerAcks: true, controlDurableLifecycle: true, durableFixtureNodes: ['node-1', 'node-2'],
         configureNode: () => ({
           ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
         }),

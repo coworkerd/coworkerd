@@ -319,12 +319,23 @@ public:
     return goAwayWhere(cause, [](const Relay& relay) { return relay.role == Role::EXECUTION && relay.processId.starts_with("d"); });
   }
   void goAwayGeneration(const std::string& processId, uint64_t generation, coworkerd::ProcessPool::Retirement why) {
-    const bool crashed = why == coworkerd::ProcessPool::Retirement::CRASH;
-    goAwayWhere(crashed ? "worker-lost" : "recovery", [&](const Relay& relay) {
-      if (relay.role != Role::EXECUTION || relay.processId != processId || relay.generation != generation) return false;
-      // Ordinary transports observe their own failure. Parked sockets belong to the node.
-      return !crashed || (!relay.managedId().empty() && !relay.parked());
-    });
+    using Retirement = coworkerd::ProcessPool::Retirement;
+    auto attached = [&](const Relay& relay) {
+      return relay.role == Role::EXECUTION && relay.processId == processId &&
+          relay.generation == generation && !relay.parked();
+    };
+    // An attached managed socket loses its home on either WAL loss or reap.
+    // Other transports observe a crash themselves and drain during recovery.
+    if (why != Retirement::RECOVERY) {
+      goAwayWhere("worker-lost", [&](const Relay& relay) {
+        return attached(relay) && !relay.managedId().empty();
+      });
+    }
+    if (why != Retirement::CRASH) {
+      goAwayWhere("recovery", [&](const Relay& relay) {
+        return attached(relay) && (why == Retirement::RECOVERY || relay.managedId().empty());
+      });
+    }
   }
   void continueShard(const std::string& ns, uint32_t shard, uint64_t term, uint64_t prior, uint64_t dataEpoch) {
     for (auto* relay: relays) {

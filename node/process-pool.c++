@@ -3182,7 +3182,11 @@ public:
     p.retireExecution();
     if (p.runtime && !requestExecutionDrain(p)) p.runtime->retireSharedSessions();
     event(p, "drain", reason);
-    if (retiring) retiring(p.id, p.generation, Retirement::RECOVERY);
+    if (retiring) {
+      // WAL EOF can arrive before waitpid observes the same crash.
+      const bool lost = p.logged && KJ_ASSERT_NONNULL(durableChannel).lost(p.id, p.generation);
+      retiring(p.id, p.generation, lost ? Retirement::WRITER_LOST : Retirement::RECOVERY);
+    }
     return true;
   }
 

@@ -647,9 +647,9 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
       else if (abortClient) socket.terminate();
       else socket.close(1000, 'peer proof test');
       const [code, reason] = await closed;
-      const expected = abortClient ? [1006, ''] : [1000, 'peer proof test'];
-      if (closeFromHome) assert.ok(code === 1006 || code === 1011, 'the home process was lost');
-      else assert.deepEqual([code, reason.toString()], expected);
+      const expected = closeFromHome ? [1011, 'RESULT_UNCERTAIN'] :
+        abortClient ? [1006, ''] : [1000, 'peer proof test'];
+      assert.deepEqual([code, reason.toString()], expected, path);
       await eventually('both nodes release the completed WebSocket', async () => {
         const [front, exec, durable] = await Promise.all([cluster.state(ingress), cluster.state(execution), cluster.state(home)]);
         assert.equal(front.webSockets.inUse, 0);
@@ -901,6 +901,27 @@ export async function parkedWebSocketHomePeerProof(cluster, forwarded = false, p
     }
   } finally {
     await Promise.all([ackGate, duplicateGate, dropGate, releaseGate, replayGate].map(gate => rm(gate, { force: true })));
+  }
+
+  if (!forwarded) {
+    // The WAL can report EOF before waitpid observes a crash. Cut the
+    // channel while the child is alive to exercise that ordering.
+    const loss = join(cluster.peerAckGate, 'loss-' + home);
+    const writer = readyHome(await cluster.state(home));
+    assert.ok(writer);
+    try {
+      await runUpgrade('home-channel-loss', async () => {
+        await eventually('the socket commits on the current writer', async () =>
+          assert.equal((await cluster.state(execution)).webSockets.handoffDispositions[disposition], 3));
+      }, () => writeFile(loss, writer.processId + '-' + writer.generation));
+      await eventually('the slot recovers from the lost writer channel', async () => {
+        const next = readyHome(await cluster.state(home));
+        assert.equal(next?.generation, writer.generation + 1);
+        assert.match(next.lastReason, /^channel/);
+      }, { timeout: 45000 });
+    } finally {
+      await rm(loss, { force: true });
+    }
   }
 }
 
