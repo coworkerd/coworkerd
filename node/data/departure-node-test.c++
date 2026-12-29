@@ -70,8 +70,9 @@ struct Bucket final: kj::HttpService {
     };
     if (path.find("list-type=2") != path.npos) {
       KJ_REQUIRE(method == kj::HttpMethod::GET);
+      auto at = path.find("shards%2F");
       auto prefix = path.find("members%2F") != path.npos ? std::string(MEMBERS_PREFIX)
-          : termsPrefix({shard.namespaceId, path.find("shards%2F1%2F") != path.npos ? 1u : 0u});
+          : termsPrefix({shard.namespaceId, uint32_t(at == path.npos ? 0 : atoi(path.data() + at + 9))});
       std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
       for (const auto& [name, bytes]: files) {
         if (!name.starts_with(prefix)) continue;
@@ -158,9 +159,13 @@ struct Fixture {
   Directory directory;
   RetirementView view;
   unsigned stops = 0;
+  // A change notice cannot be read. Everything else about the node is known.
+  explicit Fixture(bool noticeMissing = false): noticeMissing(noticeMissing) {}
+  const bool noticeMissing;
   bool informed = false;  // the node's own rounds are fresh
   DepartureAuthority authority{directory, *retirement, registration, view, [] { return true; }, [this] { ++stops; },
-      [this] { return informed; }};
+      [this] { return informed; }, noticeMissing
+          ? std::function<kj::Promise<bool>()>([] { return kj::Promise<bool>(false); }) : nullptr};
   bool ownersStopped = false, partnerClosed = false, partnerSettled = false, inventoryTaken = false;
   bool partnerDrained = false, confirmedStopped = false;
   unsigned discarded = 0;
@@ -559,6 +564,122 @@ void writerFence(Fence fence) {
   }
 }
 
+// A stopping node whose rounds are fresh and whose lease holds. Somebody else
+// can hold a later term all the same, or the node was declared lost or replaced
+// and does not know. An upload whose answer can confirm a write asks, and is
+// refused. One that confirms nothing goes by what the node knows.
+void confirmingUpload() {
+  enum Rival { NOBODY, LATER_TERM, LOST, REPLACED };
+  for (auto rival: {NOBODY, LATER_TERM, LOST, REPLACED}) {
+    Fixture f;
+    f.informed = true;
+    auto publish = kj::newPromiseAndFulfiller<void>(), started = kj::newPromiseAndFulfiller<void>();
+    f.publicationGate = kj::mv(publish.promise);
+    f.entered = kj::mv(started.fulfiller);
+    auto disk = f.scratch.load();
+    VoluntaryDepartureController local(self.nodeId, *disk);
+    f.wait(local.recover());
+    DepartureSession io(local, *f.retirement);
+    auto pending = io.run({self, StopReason::MAINTENANCE, {}, {}}, f.authority, f.work(false)).eagerlyEvaluate(nullptr);
+    f.wait(kj::mv(started.promise));
+    auto& files = f.bucket.files;
+    if (rival == LATER_TERM) {
+      files.emplace(releaseKey, encodeEnd({shard, 1, self, EndMark::CONTINUED}, FORMAT));
+      files.emplace(key(TermKey{shard, successor().number, TermKey::TERM}), encodeTerm(successor(), FORMAT));
+    } else if (rival == LOST) {
+      files.emplace(retirementKey, encodeRetirement({self.nodeId, "operator", "operator", 1}, FORMAT));
+    } else if (rival == REPLACED) {
+      ++f.directory.newestRegistration.epoch;
+    }
+    auto known = [&](TermRecord term) {
+      auto before = f.bucket.requests;
+      bool result = io.undisputed(std::move(term)).wait(f.io.waitScope);
+      KJ_REQUIRE(f.bucket.requests == before, "asked the store for an upload that confirms nothing");
+      return result;
+    };
+    KJ_REQUIRE(known(open), unsigned(rival));
+    auto foreign = open;
+    foreign.owner.nodeEpoch = 1;
+    KJ_REQUIRE(!known(foreign), "went by another registration's term");
+    f.informed = false;
+    KJ_REQUIRE(!known(open), "went by old rounds");
+    f.informed = true;
+    auto result = kj::runCatchingExceptions([&] { f.wait(io.authorizePublication(open)); });
+    KJ_REQUIRE((result == kj::none) == (rival == NOBODY), "a write could be confirmed under a later term", unsigned(rival));
+    // A term that was taken meanwhile gets a second pass.
+    f.publicationGate = kj::READY_NOW;
+    publish.fulfiller->fulfill();
+    (void)kj::runCatchingExceptions([&] { f.wait(kj::mv(pending)); });
+  }
+  // A departure for good keeps asking.
+  Fixture f;
+  f.informed = true;
+  auto publish = kj::newPromiseAndFulfiller<void>(), started = kj::newPromiseAndFulfiller<void>();
+  f.publicationGate = kj::mv(publish.promise);
+  f.entered = kj::mv(started.fulfiller);
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  DepartureSession io(local, *f.retirement);
+  auto pending = io.run(plan(), f.authority, f.work()).eagerlyEvaluate(nullptr);
+  f.wait(kj::mv(started.promise));
+  KJ_REQUIRE(!io.undisputed(open).wait(f.io.waitScope));
+  publish.fulfiller->fulfill();
+  f.wait(kj::mv(pending));
+}
+
+// The node took each shard alone once and has gone on with it under a later
+// term. The receipt of the first one is void by that, and nobody is asked.
+// Without a later term the receipt still has to be resolved in the bucket.
+void voidReceipts() {
+  Fixture f;
+  f.informed = true;
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  constexpr uint32_t count = 40;
+  std::vector<TermRecord> held;
+  for (uint32_t n = 1; n <= count; ++n) {
+    auto term = open;
+    term.shard.number = n;
+    term.number = 3;
+    f.bucket.files[key(TermKey{term.shard, term.number, TermKey::TERM})] = encodeTerm(term, FORMAT);
+    held.push_back(std::move(term));
+  }
+  auto work = f.work(false);
+  work.stopConfirming = [&](const TermRecord&) { KJ_REQUIRE(f.ownersStopped); };
+  work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
+    DepartureInventory inventory;
+    for (auto& term: held) {
+      inventory.owned.push_back(term);
+      inventory.settled.insert({term.shard, term.number});
+      auto earlier = term;
+      earlier.number = 1;
+      inventory.rosters.push_back({earlier, true});
+    }
+    inventory.rosters.push_back({open, true});
+    f.bucket.requests = 0;
+    co_return inventory;
+  };
+  work.handover = [](TermRecord term) -> kj::Promise<Handover> {
+    KJ_REQUIRE(term == open, "a void receipt became an obligation");
+    return Handover{1, [](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+      return std::optional{Handover::Page{0, {}}};
+    }, {}, {}};
+  };
+  work.hints = {};
+  work.publish = [](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send) {
+    return kj::Promise<void>(kj::READY_NOW);
+  };
+  unsigned beforeMarks = 0;
+  work.released = [&](const TermRecord& term) { if (term != open && !beforeMarks) beforeMarks = f.bucket.requests; };
+  DepartureSession session(local, *f.retirement);
+  f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}}, f.authority, std::move(work)));
+  for (auto& term: held) KJ_REQUIRE(f.bucket.files.contains(key(TermKey{term.shard, 3, TermKey::END})));
+  KJ_REQUIRE(f.bucket.files.contains(releaseKey), "left an unresolved receipt behind");
+  KJ_REQUIRE(beforeMarks < count, "asked about void receipts before the first mark", beforeMarks);
+}
+
 // Remove the heartbeat after LIST, before its GET. A second complete
 // observation must pick up a replacement epoch and its drain marker.
 void memberExit() {
@@ -688,10 +809,10 @@ void maintenance() {
 
 // One read of the journals has shown that the open term owes nothing.
 void settledTerm() {
-  enum Case { KNOWN, UNKNOWN, DOUBT, MARKED, FOR_GOOD };
-  for (auto test: {KNOWN, UNKNOWN, DOUBT, MARKED, FOR_GOOD}) {
-    Fixture f;
-    f.informed = test != UNKNOWN;
+  enum Case { KNOWN, UNKNOWN, DOUBT, MARKED, FOR_GOOD, NO_NOTICE };
+  for (auto test: {KNOWN, UNKNOWN, DOUBT, MARKED, FOR_GOOD, NO_NOTICE}) {
+    Fixture f(test == NO_NOTICE);
+    f.informed = test != UNKNOWN && test != NO_NOTICE;
     auto disk = f.scratch.load();
     VoluntaryDepartureController local(self.nodeId, *disk);
     f.wait(local.recover());
@@ -725,7 +846,7 @@ void settledTerm() {
     KJ_REQUIRE(released == (test == MARKED ? 0 : 1) && f.bucket.files.at(releaseKey) ==
         encodeEnd({shard, open.number, self, EndMark::RELEASED}, FORMAT) && f.bucket.files.contains(logKey), int(test));
     const auto requests = f.bucket.requests;
-    if (test == KNOWN) {
+    if (test == KNOWN || test == NO_NOTICE) {
       KJ_REQUIRE(requests == 1 && !proofs, "more than its mark", requests, proofs);
     } else if (test == FOR_GOOD) {
       KJ_REQUIRE(!proofs && f.bucket.files.contains(retirementKey), "a departure for good read the journals again", proofs);
@@ -740,7 +861,9 @@ void settledTerm() {
 
 // Marks that do not depend on each other go side by side, the shards used
 // last in front. One that fails is that shard's own trouble.
-void settledTerms() {
+// `taken`: another node opened the next term of one of them in between, so
+// the pass is repeated. The others are not touched again.
+void settledTerms(bool taken) {
   Fixture f;
   f.informed = true;
   auto disk = f.scratch.load();
@@ -756,7 +879,22 @@ void settledTerms() {
   }
   auto mark = [&](uint32_t n) { return key(TermKey{terms[n].shard, terms[n].number, TermKey::END}); };
   auto work = f.work(false);
-  unsigned released = 0, waiting = 0;
+  unsigned released = 0, waiting = 0, passes = 0;
+  if (taken) {
+    auto next = terms[5];
+    ++next.number;
+    next.owner = {"successor", 1};
+    next.instance = "successor";
+    next.nonce = std::string(32, 'b');
+    for (auto first: terms) {
+      first.number = 1;
+      f.bucket.files[key(TermKey{first.shard, 1, TermKey::TERM})] = encodeTerm(first, FORMAT);
+      f.bucket.files[key(TermKey{first.shard, 1, TermKey::END})] =
+          encodeEnd({first.shard, 1, self, EndMark::CONTINUED}, FORMAT);
+    }
+    f.bucket.files[mark(5)] = encodeEnd({terms[5].shard, 2, self, EndMark::CONTINUED}, FORMAT);
+    f.bucket.files[key(TermKey{next.shard, next.number, TermKey::TERM})] = encodeTerm(next, FORMAT);
+  }
   auto all = kj::newPromiseAndFulfiller<void>();
   auto together = all.promise.fork();
   work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
@@ -772,7 +910,7 @@ void settledTerms() {
         inventory.rosters.push_back({earlier, false});
       }
     }
-    f.bucket.requests = 0;
+    if (!passes++) f.bucket.requests = 0;
     co_return inventory;
   };
   work.stopConfirming = [&](const TermRecord&) { KJ_REQUIRE(f.ownersStopped); };
@@ -782,13 +920,27 @@ void settledTerms() {
     co_await together.addBranch();
     co_return true;
   };
-  work.handover = [](TermRecord) -> kj::Promise<Handover> { KJ_FAIL_REQUIRE("read the journals again"); };
+  work.handover = [&](TermRecord term) -> kj::Promise<Handover> {
+    KJ_REQUIRE(taken && passes == 2 && term == terms[5], "read the journals again");
+    return Handover{1, [](TermRecord, size_t) -> kj::Promise<std::optional<Handover::Page>> {
+      return std::optional{Handover::Page{0, {}}};
+    }, {}, {}};
+  };
+  work.hints = {};
+  work.publish = [](TermRecord, const Handover&, const OwnerInventory&, DepartureWork::Send) {
+    return kj::Promise<void>(kj::READY_NOW);
+  };
   work.lastUsed = [](const Shard& shard) -> uint64_t { return shard.number == 7 ? 100 : shard.number == 3 ? 90 : 1; };
   work.released = [&](const TermRecord&) { ++released; };
-  NodeDeparture io(local, *f.retirement, f.authority, std::move(work));
-  f.wait(io.run({self, StopReason::MAINTENANCE, {}, {}}));
+  DepartureSession session(local, *f.retirement);
+  f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}}, f.authority, std::move(work)));
   const auto requests = f.bucket.requests;
-  KJ_REQUIRE(released == 40 && requests == 40, "more than one request a shard", released, requests);
+  for (uint32_t n = 0; n < 40; ++n) KJ_REQUIRE(std::ranges::count(f.bucket.puts, mark(n)) == 1, "wrote a mark again", n);
+  if (taken) {
+    KJ_REQUIRE(released == 39 && passes == 2 && requests < 39 + 40, released, passes, requests);
+    return;
+  }
+  KJ_REQUIRE(released == 40 && passes == 1 && requests == 40, "more than one request a shard", released, requests);
   // Of the first group, in whatever order the store saw it.
   for (uint32_t n: {7, 3}) {
     auto at = std::ranges::find(f.bucket.puts, mark(n)) - f.bucket.puts.begin();
@@ -915,7 +1067,8 @@ int main(int argc, char** argv) try {
   else if (selected == "independent") independentRelease();
   else if (selected == "maintenance") maintenance();
   else if (selected == "settled") settledTerm();
-  else if (selected == "side-by-side") settledTerms();
+  else if (selected == "side-by-side") settledTerms(false);
+  else if (selected == "taken-meanwhile") settledTerms(true);
   else if (selected == "maintenance-replacement") maintenanceReplacement();
   else if (selected == "change-plan") changePlan();
   else if (selected == "selected-suffix") selectedDeparture();
@@ -924,6 +1077,8 @@ int main(int argc, char** argv) try {
   else if (selected == "writer-replaced") writerFence(Fence::TERM);
   else if (selected == "writer-epoch") writerFence(Fence::EPOCH);
   else if (selected == "writer-released") writerFence(Fence::RELEASE);
+  else if (selected == "confirming-upload") confirmingUpload();
+  else if (selected == "void-receipts") voidReceipts();
   else if (selected == "inventory") inventory();
   else if (selected == "roster") roster();
   else KJ_FAIL_REQUIRE("unknown departure test");

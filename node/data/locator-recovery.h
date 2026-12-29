@@ -96,8 +96,9 @@ public:
 
   // Supply retirement evidence to the alarm module. The only candidate
   // for deletion is the caller's exact old name, never the replacement.
-  kj::Promise<std::optional<AlarmLocator>> replacement(AlarmLocator old) {
-    auto latest = co_await resolve(old);
+  // `latest`: the shard's latest term, if the caller has just read it.
+  kj::Promise<std::optional<AlarmLocator>> replacement(AlarmLocator old, std::optional<TermRecord> latest = {}) {
+    if (!latest) latest = co_await resolve(old);
     if (!latest || latest->number <= old.shardEpoch) co_return std::nullopt;
     auto next = termLocator(*latest);
     if (!(co_await hooks.present(next))) co_return std::nullopt;

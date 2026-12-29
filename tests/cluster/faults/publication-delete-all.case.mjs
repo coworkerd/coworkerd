@@ -151,6 +151,6 @@ async function run(cluster, barriers) {
 
 export default {
   name: 'publication-delete-all',
-  options: { nodeEnvironment: () => ({ COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,16,33554432,122880,300000,0' }) },
+  options: { nodeEnvironment: () => ({ COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,16,33554432,122880,300000,86400000' }) },
   run,
 };

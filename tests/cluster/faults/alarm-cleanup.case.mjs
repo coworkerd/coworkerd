@@ -6,7 +6,7 @@ import { eventually, json, request, waitForDurableMembership } from '../cluster.
 import { fixtureStore } from '../fixture-store.mjs';
 import { fixtureProcesses } from './register.mjs';
 
-export const options = {
+const options = {
   membership: { ttlSeconds: 4, heartbeatIntervalMs: 500, livenessGraceMs: 3000, listIntervalMs: 200 },
   nodeEnvironment: () => ({ COWORKERD_UPLOAD_POLICY_FOR_TEST: '200,256,33554432,33554432,300000,0' }),
   configureNode: () => ({ durableObjects: { alarmDiscoveryIntervalMs: 1000 } }),
@@ -29,7 +29,7 @@ const worker = `
   export default { fetch(req, env) { return env.CLOCK.getByName(new URL(req.url).searchParams.get('name')).fetch(req); } };
 `;
 
-export async function prepare(cluster, clearAfterMs = 15000) {
+async function prepare(cluster, clearAfterMs = 15000) {
   await waitForDurableMembership(cluster);
   const tenant = await cluster.tenant('clocks');
   await cluster.deploy(tenant, 'probe', worker, { wrangler: {
@@ -58,7 +58,7 @@ export async function prepare(cluster, clearAfterMs = 15000) {
   const hints = 'do/' + namespaceId + '/shards/' + shard + '/alarms/';
   const locators = async () => (await list('alarm-wake/')).filter(key => key.includes('/' + namespaceId + '/' + shard + '/'));
   const events = async node => (await cluster.compose(['logs', '--no-color', node], { maxBuffer: 32 << 20 }))
-    .split('\n').filter(line => /"event":"alarm-(would-remove|would-ensure|discovery)"/.test(line))
+    .split('\n').filter(line => /"event":"alarm-discovery"/.test(line))
     .map(line => JSON.parse(line.slice(line.indexOf('{'))));
   const restart = async () => {
     const previous = (await cluster.state(owner)).membership;
@@ -91,11 +91,6 @@ export async function prepare(cluster, clearAfterMs = 15000) {
   assert.equal(initial.length, 1);
   return { owner, call, cleared, future, due, expired, list, hints, locators, events, restart,
     before, keep, drop, first, logs, initial, namespaceId };
-}
-
-export function replacementHint(keep, locator) {
-  const term = locator.split('/').at(-1).split('-')[0];
-  return keep.replace(/\/[0-9a-f]{8}-/, '/' + term + '-');
 }
 
 async function run(cluster) {
@@ -164,17 +159,20 @@ async function run(cluster) {
   }
   assert.deepEqual(await list(hints), [keep]);
   assert.equal(await call(future), due);
-  await eventually('the reopened alarm has its exact replacement', async () => {
-    assert.deepEqual(await list(hints), [replacementHint(keep, previous)]);
-  });
   assert.equal(await call(cleared), null);
+  // The only hint of a pending alarm stays, whichever term it is from. A new time replaces it.
+  assert.deepEqual(await list(hints), [keep]);
+  assert.equal(await call(future, due + 1000), due + 1000);
+  await eventually('the changed alarm has one hint of its own', async () => {
+    const [name, ...others] = await list(hints);
+    assert.equal(others.length, 0);
+    assert.ok(name.startsWith(hints + future.id + '/') &&
+      name.endsWith('-' + (due + 1000).toString(16).padStart(16, '0')), name);
+  });
   console.log('alarm-cleanup', { owner, cycles: 100, maxHints, restarts: 10, reads });
 }
 
 export default {
   name: 'alarm-cleanup', run, timeoutMs: 480000,
-  options: {
-    ...options,
-    nodeEnvironment: () => ({ ...options.nodeEnvironment(), COWORKERD_ALARM_CLEANUP_DELETE_FOR_TEST: '1' }),
-  },
+  options,
 };

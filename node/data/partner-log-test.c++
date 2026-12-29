@@ -540,7 +540,7 @@ struct Fake final: PartnerIO, TestCodec {
     unsynced.emplace(ticket, whole);
     KJ_DEFER(unsynced.erase(ticket));
     co_await flush.pass();
-    KJ_REQUIRE(!failFlush, "failed flush");
+    KJ_REQUIRE(!failFlush && !full, "failed flush");
     if (whole.database.object.namespaceId == shard.namespaceId && status != PartnerNamespace::REGISTERED)
       KJ_FAIL_REQUIRE("deleted before flush");
     if (auto row = rows.find(key({whole.database, whole.shard, whole.term, 0}));
@@ -737,8 +737,8 @@ void confirmed(PartnerReply reply, uint64_t through, const Database& database = 
   KJ_REQUIRE(reply.cumulative->through == through);
 }
 
-void refused(PartnerReply reply, PartnerReply::Status expected) {
-  KJ_REQUIRE(reply.status == expected && !reply.cumulative && !reply.resumeFrom);
+void refused(PartnerReply reply, PartnerReply::Status expected, kj::SourceLocation from = {}) {
+  KJ_REQUIRE(reply.status == expected && !reply.cumulative && !reply.resumeFrom, from.lineNumber);
 }
 
 void gap(PartnerReply reply, uint64_t through) {
@@ -1032,7 +1032,7 @@ void reclaimAfterCrash(kj::WaitScope& wait) {
   PartnerLog recovered("peer", io, 30000, io.limit, io);
   recovered.tick(10).wait(wait);
   KJ_REQUIRE(io.durable.empty() && io.attempts.empty() && io.appends == 1);
-  refused(Record{2}.send(recovered).wait(wait), PartnerReply::FULL);
+  refused(Record{2}.send(recovered).wait(wait), PartnerReply::DISK_FULL);
   KJ_REQUIRE(recovered.finish(shard, old, successor, {}, 1).wait(wait).databases.empty());
 }
 
@@ -2358,22 +2358,22 @@ void limitsAndPressure(kj::WaitScope& wait) {
   io.create.hold = io.full = true;
   auto refusedWrite = Record{4}.send(log, 1);
   wait.poll();
-  KJ_REQUIRE(io.attempts.size() == 1 && io.durable.size() == 3 && io.appends == 3);
+  KJ_REQUIRE(io.attempts.size() == 1 && io.durable.size() == 3 && io.appends == 4);
   io.create.release();
-  refused(refusedWrite.wait(wait), PartnerReply::FULL);
+  refused(refusedWrite.wait(wait), PartnerReply::DISK_FULL);
   wait.poll();
   KJ_REQUIRE(io.bucket.size() == 3 && io.durable.empty() && io.hints.size() == 3);
   for (size_t i = 0; i < io.bucket.size(); ++i) {
     auto& file = io.bucket[i].first.file;
     KJ_REQUIRE(file.start == i + 1 && file.end == i + 1 && file.term == old);
   }
-  refused(Record{4}.send(log, 90002).wait(wait), PartnerReply::FULL);
+  refused(Record{4}.send(log, 90002).wait(wait), PartnerReply::DISK_FULL);
   io.full = false;
   confirmed(Record{4}.send(log, 90003).wait(wait), 4);
   io.full = io.failCreate = true;
-  refused(Record{5}.send(log, 90004).wait(wait), PartnerReply::FULL);
+  refused(Record{5}.send(log, 90004).wait(wait), PartnerReply::DISK_FULL);
   wait.poll();
-  KJ_REQUIRE(io.durable.size() == 1 && io.attempts.size() == 4);
+  KJ_REQUIRE(io.durable.size() == 1 && io.attempts.size() == 5);
   io.failCreate = false;
   log.tick(90005).wait(wait);
   KJ_REQUIRE(io.durable.empty() && io.bucket.size() == 4);
@@ -2398,7 +2398,7 @@ void pressureAfterDeletion(kj::WaitScope& wait) {
   KJ_REQUIRE(!pending.poll(wait) && io.recoveryPages == 1 && io.discardRequests == 1);
   KJ_REQUIRE(!scannedWhileWriting && io.unsynced.empty() && log.activity().retainedAppends == 1);
   io.discardGate.release();
-  refused(pending.wait(wait), PartnerReply::FULL);
+  refused(pending.wait(wait), PartnerReply::DISK_FULL);
   wait.poll();
   KJ_REQUIRE(!scannedWhileWriting && io.recoveryPages == 1 && !log.activity().retainedAppends);
   KJ_REQUIRE(io.discards == 1 && io.rows.empty() && io.unsynced.empty() && io.attempts.empty());
@@ -2409,7 +2409,7 @@ void pressureAcrossFailedScan(kj::WaitScope& wait) {
   PartnerLog log("peer", io, 30000, io.limit, io);
   confirmed(Record{1}.send(log).wait(wait), 1);
   io.create.hold = io.full = true;
-  refused(Record{2}.send(log).wait(wait), PartnerReply::FULL);
+  refused(Record{2}.send(log).wait(wait), PartnerReply::DISK_FULL);
   wait.poll();
   KJ_REQUIRE(io.recoveryPages == 1 && io.create.waiting.size() == 1);
   io.full = false;
@@ -2422,7 +2422,7 @@ void pressureAcrossFailedScan(kj::WaitScope& wait) {
   KJ_REQUIRE(!write.poll(wait));
   io.full = true;
   io.flush.release();
-  refused(write.wait(wait), PartnerReply::FULL);
+  refused(write.wait(wait), PartnerReply::DISK_FULL);
   KJ_REQUIRE(io.recoveryPages == 1 && io.bucket.empty());
   io.full = false;
   io.loseCreateFor = db;
@@ -2460,7 +2460,7 @@ void pressureAfterWorker(kj::WaitScope& wait) {
     io.persistWorker = true;
     io.workerGate.release();
     if (retry) tick->wait(wait);
-    else refused(write.wait(wait), PartnerReply::FULL);
+    else refused(write.wait(wait), PartnerReply::DISK_FULL);
     wait.poll();
     KJ_REQUIRE(io.full && io.bucket.size() == 1 && io.durable.empty() && !io.worker);
     KJ_REQUIRE(io.recoveryPages == 2u + 2u * retry && io.settlements == 1u + retry);
@@ -2519,7 +2519,7 @@ void pressureDuringFlush(kj::WaitScope& wait) {
   KJ_REQUIRE(!second.poll(wait) && io.unsynced.size() == 1);
   io.full = io.failFlush = true;
   io.flush.release();
-  refused(second.wait(wait), PartnerReply::FULL);
+  refused(second.wait(wait), PartnerReply::DISK_FULL);
   wait.poll();
   KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.file.end == 1);
   KJ_REQUIRE(io.durable.empty() && io.unsynced.empty());
@@ -4127,7 +4127,7 @@ void fullBeforeDeletionTick(kj::WaitScope& wait) {
   KJ_REQUIRE(io.rows.empty() && io.worker.has_value() && log.activity().retainedAppends == 1);
   io.discardGate.release();
   leave.wait(wait);
-  refused(write.wait(wait), PartnerReply::FULL);
+  refused(write.wait(wait), PartnerReply::DISK_FULL);
   KJ_REQUIRE(!io.worker && io.rows.empty() && log.activity().retainedAppends == 0);
 }
 
@@ -4462,7 +4462,7 @@ void deletedRecovery(kj::WaitScope& wait) {
     KJ_REQUIRE(io.trims == 2 && io.attempts.size() == 2 && io.hints.size() == 2);
     KJ_REQUIRE(!io.lookup({db, shard.number, old, 0}) && !io.lookup({facet, shard.number, old, 0}));
     KJ_REQUIRE(io.lookup({other, tenantB.number, old, 0})->uploadedThrough == 1);
-    refused(Record{2, other, old, tenantB.number}.send(recovered).wait(wait), PartnerReply::FULL);
+    refused(Record{2, other, old, tenantB.number}.send(recovered).wait(wait), PartnerReply::DISK_FULL);
     wait.poll();
     io.full = false;
     confirmed(Record{2, other, old, tenantB.number}.send(recovered).wait(wait), 2, other);
@@ -6133,7 +6133,7 @@ void snapshotConflict(kj::WaitScope& wait) {
       io.attempts.empty() && io.fences.empty());
 }
 
-void samePartnerNewTerm(kj::WaitScope& wait) {
+void samePartnerNewTerm(kj::WaitScope& wait, bool merged) {
   Fake io;
   PartnerLog log("peer", io, 30000, io.limit, io);
   Record next{2};
@@ -6145,6 +6145,7 @@ void samePartnerNewTerm(kj::WaitScope& wait) {
   io.later = true;
   PartnerImage proof{};
   proof.supersededFrom = 2;
+  proof.merged = merged;
   io.evidenceForOld = proof;
   io.imageRead.hold = true;
   auto scan = log.tick(90000);
@@ -6154,6 +6155,8 @@ void samePartnerNewTerm(kj::WaitScope& wait) {
   scan.wait(wait);
   wait.poll();
   KJ_REQUIRE(io.retired && io.fenced(shard, old) && !io.fenced(shard, old + 1));
+  std::vector<Fake::Report> expected{{2, 3, merged ? "merge" : "cut", false}};
+  KJ_REQUIRE(io.reports == expected);
   KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().database == other &&
       io.durable.size() == 1 && io.durable.begin()->second.term == old + 1);
   confirmed(Record{2, db, old + 1}.send(log, 90001).wait(wait), 2, db, old + 1);
@@ -6713,7 +6716,8 @@ int main() {
   partialOriginal(wait);
   earlierPartner(wait);
   snapshotConflict(wait);
-  samePartnerNewTerm(wait);
+  samePartnerNewTerm(wait, false);
+  samePartnerNewTerm(wait, true);
   ineligibleNames(wait);
   lateFileBeyondCut(wait);
   prunedCutDuringVerification(wait);

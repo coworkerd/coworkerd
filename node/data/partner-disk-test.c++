@@ -15,8 +15,25 @@
 #include <capnp/message.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <atomic>
 #include <fstream>
+#include <future>
 #include <iostream>
+
+#if __linux__
+#include <sys/syscall.h>
+// What this program flushes by itself. The round of the write-back is another call.
+static std::atomic<unsigned> flushes{0};
+static std::atomic<bool> brokenDisk{false};
+extern "C" int fsync(int fd) {
+  ++flushes;
+  if (brokenDisk) {
+    errno = EIO;
+    return -1;
+  }
+  return ::syscall(SYS_fsync, fd);
+}
+#endif
 
 namespace coworkerd::data {
 namespace {
@@ -118,7 +135,7 @@ struct Peer final: Disk {
 void overlap(kj::WaitScope& wait, Peer& peer) {
   PartnerLog log("receiver", peer, 30000, limit, ltx::codec());
   auto entry = record(1, 6);
-  entry.term = 12;
+  entry.term = 2;  // before the terms of the cases that follow
   auto& bytes = entry.payload.frames;
   bytes.replace(0, 24, 24, '\0');
   bytes[3] = bytes[7] = 1;
@@ -137,12 +154,12 @@ void overlap(kj::WaitScope& wait, Peer& peer) {
   entry.preChecksum = entry.postChecksum;
   peer.appendAndFlush(entry, true, 2).wait(wait);
   peer.store.permanent = path;
-  auto answer = log.finish(shard, entry.term, 14, "", 1).wait(wait);
+  auto answer = log.finish(shard, entry.term, 4, "", 1).wait(wait);
   KJ_REQUIRE(answer.databases == std::vector{entry.database} && peer.store.reads.size() >= 4 &&
       peer.store.reads.back() == path && peer.lookup({entry.database, shard.number, entry.term, 0})->settledThrough == 2);
   gate.fulfiller->fulfill();
   reject([&] { stale.wait(wait); });
-  PartnerPosition before{entry.database, shard.number, 12, 1};
+  PartnerPosition before{entry.database, shard.number, 2, 1};
   KJ_REQUIRE(!peer.store.creates && peer.lookup(before)->firstRetained == 1);
   log.tick(90002).wait(wait);
   KJ_REQUIRE(!peer.store.creates && peer.lookup(before)->settledThrough == 1);
@@ -190,10 +207,12 @@ void continuation(kj::WaitScope& wait, Peer& peer, std::string& cursor) {
 }
 
 void facet(kj::WaitScope& wait, Disk& disk, unsigned round) {
+  // In a shard of its own. The refusal of a later term would clear `term`.
+  const Shard beside{shard.namespaceId, shard.number + 1};
   auto pos = at(4, 2);
-  ++pos.term;
+  pos.shard = beside.number;
   auto entry = record(3, 2);
-  entry.term = pos.term;
+  entry.shard = beside.number;
   if (!round) {
     // The queued append owns its copy. Drop both waiters and require a
     // closed stream with all evidence when the barrier returns.
@@ -209,13 +228,13 @@ void facet(kj::WaitScope& wait, Disk& disk, unsigned round) {
   if (round < 2) {
     KJ_REQUIRE(!row->settledThrough && row->lastRetained == 3 && disk.readCommit(row->durable).number == 3);
     if (round == 0) return;
-    disk.fenceAndFlush(shard, pos.term).wait(wait);
-    reject([&] { disk.uploadedFor(shard, pos.term, "", 1).wait(wait); });
+    disk.fenceAndFlush(beside, pos.term).wait(wait);
+    reject([&] { disk.uploadedFor(beside, pos.term, "", 1).wait(wait); });
     auto empty = pos;
     empty.database.number = 5;
     empty.through = 0;
     disk.closeDeleted(empty).wait(wait);
-    auto pending = disk.recover(PartnerScope{shard, pos.term}, "", 2);
+    auto pending = disk.recover(PartnerScope{beside, pos.term}, "", 2);
     KJ_REQUIRE(pending.positions.size() == 2 && pending.positions.back().closedThrough == 0 &&
         !pending.positions.back().settledThrough);
     disk.settleDeleted(empty).wait(wait);
@@ -226,16 +245,16 @@ void facet(kj::WaitScope& wait, Disk& disk, unsigned round) {
   KJ_REQUIRE(row.has_value() && row->settledThrough == 4 && !row->lastRetained &&
       row->uploadedThrough == 2 && !row->notifiedThrough);
   reject([&] { disk.readCommit(row->durable); });
-  auto page = disk.uploadedFor(shard, pos.term, "", 1).wait(wait);
+  auto page = disk.uploadedFor(beside, pos.term, "", 1).wait(wait);
   KJ_REQUIRE(page.databases == std::vector{pos.database} && !page.next.empty());
-  auto rest = disk.recover(PartnerScope{shard, pos.term}, "", 2);
+  auto rest = disk.recover(PartnerScope{beside, pos.term}, "", 2);
   KJ_REQUIRE(rest.positions.size() == 2 && rest.positions.back().settledThrough == 0);
   if (round == 2) {
     disk.status = PartnerNamespace::REMOVED;
     KJ_DEFER(disk.status = PartnerNamespace::REGISTERED);
     disk.discardDeleted(pos).wait(wait);
     disk.discardDeleted(rest.positions.back().durable).wait(wait);
-    KJ_REQUIRE(!disk.lookup(pos) && disk.uploadedFor(shard, pos.term, "", 1).wait(wait).databases.empty());
+    KJ_REQUIRE(!disk.lookup(pos) && disk.uploadedFor(beside, pos.term, "", 1).wait(wait).databases.empty());
   }
 }
 
@@ -341,6 +360,96 @@ void interrupt(kj::WaitScope& wait, Disk& disk, const std::filesystem::path& dir
   disk.settleFailedAppend(at(4)).wait(wait);
   KJ_REQUIRE(disk.admissionClosed());
 }
+
+std::promise<void>* held = nullptr;  // The file worker stops at its next look at the clock.
+
+// New records of a term without partners that wait in the queue of the file
+// worker reach the disk together. Any other job finds the earlier ones there.
+void ownRecords(kj::AsyncIoContext& io, const ObjectStoreConfig& store, const std::filesystem::path& stack) {
+  auto& wait = io.waitScope;
+  state::NamespaceRegistration space{shard.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 1, 1};
+  auto disk = kj::newDiskFilesystem();
+  auto dir = disk->getRoot().openSubdir(disk->getCurrentPath().evalNative(stack.c_str()).eval("owner-records"),
+      kj::WriteMode::CREATE | kj::WriteMode::CREATE_PARENT);
+  auto database = [](uint32_t number) { return Database{db.object, number}; };
+  for (uint32_t number: {0, 1, 2}) RecoveryJournal(*dir, database(number), term).registered(space);
+  DurableLog log({"receiver", "restart", stack, {}}, store, io.provider->getNetwork(),
+      io.provider->getTimer(), *io.lowLevelProvider, {}, {});
+  auto lease = std::make_shared<NodeLease>(60000, 5000, []() -> double {
+    if (auto gate = std::exchange(held, nullptr)) gate->get_future().wait();
+    return leaseClockMs();
+  });
+  lease->begin(1);
+  KJ_REQUIRE(lease->settled(lease->sent(1, false, 0, 0), true));
+  log.setLease(lease, [](uint64_t) {});
+  log.setNodeEpoch(1).wait(wait);
+  log.start().wait(wait);
+  log.restoreJournals().wait(wait);
+
+  const Member self{"receiver", 1};
+  auto ticket = std::make_shared<const Member>(self);
+  auto send = [&](uint32_t number, OwnerAction action, bool onlyCopy = true) {
+    return log.ownerFiles(std::make_shared<const OwnerFileJob>(OwnerFileJob{
+        self, ticket, space, database(number), term, 0, std::move(action), onlyCopy}));
+  };
+  auto commit = [&](uint32_t number, uint64_t n) {
+    auto result = record(n, number);
+    result.shard = 0;
+    return result;
+  };
+  using Reply = std::shared_ptr<const OwnerFileReply>;
+  // Holds the worker in the first job until all of them are in its queue.
+  auto queued = [&](unsigned expected, auto enqueue) {
+    std::promise<void> gate;
+    held = &gate;
+    kj::Vector<kj::Promise<Reply>> sent;
+    enqueue(sent);
+#if __linux__
+    auto before = flushes.load();
+#endif
+    for (auto& reply: sent) KJ_REQUIRE(!reply.poll(wait), "answered before the disk had it");
+    gate.set_value();
+    auto replies = kj::joinPromises(sent.releaseAsArray()).wait(wait);
+#if __linux__
+    KJ_REQUIRE(flushes - before == expected, flushes.load(), before, expected);
+#endif
+    return replies;
+  };
+  auto there = [&](uint32_t number, uint64_t n) { return bool(OwnerFiles(*dir, database(number), term, 0).read(n)); };
+
+  // Twelve records and the directory twice: once for what the worker took
+  // first, once for all the others.
+  auto replies = queued(12 + 2, [&](auto& sent) {
+    for (uint64_t n = 1; n <= 4; ++n)
+      for (uint32_t number: {0, 1, 2}) sent.add(send(number, commit(number, n)));
+  });
+  for (size_t i = 0; i < replies.size(); ++i) {
+    auto n = i / 3 + 1;
+    KJ_REQUIRE(replies[i]->evidence.database == database(i % 3) && replies[i]->evidence.exposed == n &&
+        there(i % 3, n));
+  }
+  // The question for record 5 is behind it in the queue and gets it. The
+  // records behind the question do not hold it up.
+  replies = queued(2 + 3, [&](auto& sent) {
+    sent.add(send(0, commit(0, 5)));
+    sent.add(send(0, RetainedCommit{5, false}));
+    sent.add(send(0, commit(0, 6)));
+    sent.add(send(1, commit(1, 5)));
+  });
+  KJ_REQUIRE(replies[1]->retained.has_value() && replies[1]->retained->number == 5);
+  // With partners nobody waits for the disk.
+  queued(0, [&](auto& sent) { sent.add(send(2, commit(2, 5), false)); });
+#if __linux__
+  brokenDisk = true;
+  kj::Vector<kj::Promise<Reply>> lost;
+  for (uint32_t number: {0, 1}) lost.add(send(number, commit(number, number ? 6 : 7)));
+  for (auto& reply: lost) reject([&] { reply.wait(wait); });
+  brokenDisk = false;
+  KJ_REQUIRE(!there(0, 7) && !there(1, 6));
+#endif
+  queued(2, [&](auto& sent) { sent.add(send(0, commit(0, 7))); });
+  KJ_REQUIRE(there(0, 7) && there(2, 5));
+}
 }  // namespace
 
 void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
@@ -351,6 +460,7 @@ void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
   store.endpoint = "unused";
   auto& wait = io.waitScope;
   std::string cursor;
+  ownRecords(io, store, root / "own");
   auto path = root / "finish";
   {
     namespace fs = std::filesystem;
@@ -423,12 +533,13 @@ void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
       overlap(wait, peer);
       log.reportPartnerSettlement(at(2), 1, "cut", false);
       log.reportPartnerSettlement(at(3), 3, "snapshot", false);
+      log.reportPartnerSettlement(at(3), 3, "merge", false);
       log.reportPartnerSettlement(at(4), 4, "original", false);
       log.reportPartnerSettlement(at(5), 5, "original", true);
-      KJ_REQUIRE(log.json("{}").find("\"partnerSettlements\":{\"original\":1,\"cut\":1,\"snapshot\":1,\"conflicts\":1}") !=
+      KJ_REQUIRE(log.json("{}").find("\"partnerSettlements\":{\"original\":1,\"cut\":1,\"snapshot\":1,\"merge\":1,\"conflicts\":1}") !=
           std::string::npos);
     } else {
-      KJ_REQUIRE(log.json("{}").find("\"partnerSettlements\":{\"original\":0,\"cut\":0,\"snapshot\":0,\"conflicts\":0}") !=
+      KJ_REQUIRE(log.json("{}").find("\"partnerSettlements\":{\"original\":0,\"cut\":0,\"snapshot\":0,\"merge\":0,\"conflicts\":0}") !=
           std::string::npos);
     }
     continuation(wait, peer, cursor);

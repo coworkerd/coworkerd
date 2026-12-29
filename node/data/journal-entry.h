@@ -4,8 +4,10 @@
 
 #include <kj/debug.h>
 #include <kj/filesystem.h>
+#include <kj/function.h>
 
 #include <array>
+#include <vector>
 
 namespace coworkerd::data {
 
@@ -25,7 +27,8 @@ Digest digest(std::string_view header, std::string_view frames = {});
 // An absent flag selects the owner format. A partner binds the exact
 // prefix proof to the original frames under a separate magic and digest.
 // Without a flush the record is on the disk after the next round.
-void install(const kj::Directory&, const kj::Path&, const Commit&, std::optional<bool> prefix, bool create,
+// Tells whether the file is a new one.
+bool install(const kj::Directory&, const kj::Path&, const Commit&, std::optional<bool> prefix, bool create,
     bool flush = true);
 // Startup asks whether the file holds a whole record. A file that cannot be
 // read now throws all the same: that says nothing about its contents.
@@ -33,6 +36,32 @@ std::optional<Commit> read(const kj::Directory&, const kj::Path&, const Database
     Term, uint64_t number, bool* prefix = nullptr, bool* unusable = nullptr);
 
 }  // namespace journal
+
+// Records that this disk alone has. Nobody answers for one before it is on
+// the disk. Those that wait together are written one after another and then
+// reach it with one flush. A single one costs what it always did.
+class RecordGroup {
+public:
+  using Answer = kj::Function<void(kj::Maybe<kj::Exception>)>;
+  using Flush = std::function<void(const kj::FsNode&)>;
+  explicit RecordGroup(Flush flush = [](auto& node) { node.sync(); }): flush(std::move(flush)) {}
+  // The file is written. If it is `fresh` and the flush fails, it goes again.
+  void written(const kj::Directory&, kj::Path, bool fresh);
+  void answer(Answer done) { answers.push_back(kj::mv(done)); }
+  // All or none: a flush that fails says nothing about the others.
+  void settle();
+
+private:
+  struct Record {
+    kj::Path name;
+    kj::Own<const kj::ReadableFile> file;
+    bool fresh;
+  };
+  Flush flush;
+  kj::Maybe<kj::Own<const kj::Directory>> directory;  // the same one for all
+  std::vector<Record> records;
+  std::vector<Answer> answers;
+};
 
 // What reaches the disk behind the answers. A round writes back all that
 // was written before it. A file whose position has moved on goes after
@@ -53,5 +82,10 @@ struct LateDisk {
   // Waits until all of the above is on the disk. Who reads the directory
   // again would see a position from before it otherwise.
   std::function<void()> finish = [] {};
+  // Before the file of a record is made. Afterwards, with `there`, if it was
+  // there already.
+  std::function<void(const kj::Path&, bool there)> record = [](const kj::Path&, bool) {};
+  // For a new record that this disk alone has. Whoever sets it settles it.
+  RecordGroup* together = nullptr;
 };
 }  // namespace coworkerd::data

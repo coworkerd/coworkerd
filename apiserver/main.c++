@@ -230,6 +230,22 @@ int runDrainTool(int argc, char** argv) {
 // TENANT_NOT_FOUND (404), FORBIDDEN (403: a tenant credential acting on another tenant, or an administrator's
 // endpoint), QUOTA_EXCEEDED (422, the reason names the quota), HOSTNAME_NOT_OWNED (403).
 
+constexpr const char* UPLOAD_DIRECTORY = "coworkerd-control-";
+
+// The directory of an upload goes with its request. One that is still there
+// after a day is of a control plane that ended in the middle of it. A younger
+// one can be of another control plane that uses the same directory.
+void removeAbandonedUploads(const fs::path& parent) {
+  std::error_code ignored;
+  const auto old = fs::file_time_type::clock::now() - std::chrono::hours(24);
+  for (auto& entry: fs::directory_iterator(parent, ignored)) {
+    std::error_code code;
+    if (entry.path().filename().string().starts_with(UPLOAD_DIRECTORY) &&
+        fs::is_directory(entry.symlink_status(code)) && fs::last_write_time(entry.path(), code) < old && !code)
+      fs::remove_all(entry.path(), code);
+  }
+}
+
 struct ControlSettings {
   std::string listenAddress, token, tokenSource, configFile;
   // Periodic bucket checks and the deadline for initial control admission.
@@ -848,7 +864,7 @@ private:
       auto received = co_await receiveUpload(writer, caller, tenant, worker, version, activate, settings.maxUploadBytes, body);
       if (auto refusal = std::get_if<ApiAnswer>(&received)) co_return std::move(*refusal);
       auto& archive = std::get<UploadArchive>(received);
-      auto pattern = (settings.temporaryDirectory / "coworkerd-control-XXXXXX").string();
+      auto pattern = (settings.temporaryDirectory / (std::string(UPLOAD_DIRECTORY) + "XXXXXX")).string();
       if (!mkdtemp(pattern.data())) co_return ApiAnswer::error(500, "INTERNAL", "cannot make an upload directory");
       const fs::path directory(pattern);
       KJ_DEFER({ std::error_code ignored; fs::remove_all(directory, ignored); });
@@ -1530,6 +1546,7 @@ int runControlPlane(const std::vector<std::string>& args) {
   settings.sqlReplyGraceMs = config.durableLog.confirmTimeoutMs + 5000;
   KJ_REQUIRE(fs::is_directory(settings.temporaryDirectory), "the control plane's temporary directory does not exist",
       settings.temporaryDirectory.string().c_str());
+  removeAbandonedUploads(settings.temporaryDirectory);
   settings.startedAtUnixMs = wallTimeMsForTest();
   {
     char host[256] = {};

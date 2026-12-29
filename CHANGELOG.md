@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.7.16 (2026-12-29)
+
+Upgrade from 0.7.4 to 0.7.15, one node at a time. The bucket does not change. You can go back to 0.7.15. See the
+[0.7.16 release notes](docs/releases/0.7.16.md).
+
+- A facet that failed to open gives back its place among the open facets of its object. After many failures every facet that was not
+  open yet had been refused, also when the reason was gone. [#1196](https://github.com/coworkerd/coworkerd/issues/1196),
+  [workerd#103](https://github.com/coworkerd/workerd/pull/103)
+
+## 0.7.15 (2026-12-29)
+
+Upgrade from 0.7.4 to 0.7.14, one node at a time. The bucket does not change. You can go back to 0.7.14. See the
+[0.7.15 release notes](docs/releases/0.7.15.md).
+
+- A node removes the local database files of its earlier runs when it starts, and the small records of owners and partners as soon as
+  later ones have replaced them. They had stayed for good. `durableObjects.diskBytes` has no effect any more: a node refused writes
+  of others at half of the disk. A disk that is really full is named in the log.
+  [#1193](https://github.com/coworkerd/coworkerd/pull/1193)
+- An owner without partners writes the records that already wait for its disk with one flush. With two nodes, objects stood still
+  for seconds and calls ended as uncertain while the other node was away.
+  [#1191](https://github.com/coworkerd/coworkerd/pull/1191)
+- The node that takes over the shards of a stopping one no longer chooses that one as the only partner. With two nodes each write
+  to such a shard waited 5 seconds and ended as uncertain. [#1192](https://github.com/coworkerd/coworkerd/pull/1192)
+- A stopping node no longer asks the object store for what it knows before each upload. A node with many databases that were
+  written just before stops sooner. [#1188](https://github.com/coworkerd/coworkerd/pull/1188)
+
+## 0.7.14 (2026-12-29)
+
+Upgrade from 0.7.4 to 0.7.13, one node at a time. The bucket does not change. You can go back to 0.7.13. See the
+[0.7.14 release notes](docs/releases/0.7.14.md).
+
+- After a node had stopped without notice, a small database that was written just before could stay closed on that node, with
+  `cannot install the selected database`. 0.7.13 had made this common. No confirmed write was lost.
+  [#1189](https://github.com/coworkerd/coworkerd/pull/1189)
+
+## 0.7.13 (2026-12-28)
+
+Upgrade from 0.7.4 to 0.7.12, one node at a time. The format of the bucket does not change. You can go back to 0.7.12. See the
+[0.7.13 release notes](docs/releases/0.7.13.md).
+
+- The owner of a database removes the files that a merge or a snapshot has replaced, also those that 0.7.3 to 0.7.12 have left.
+  D1 databases keep seven days of history. [#1180](https://github.com/coworkerd/coworkerd/pull/1180)
+- Entries in the bucket that lead to an alarm or to a former owner go when they are no longer needed.
+  [#1178](https://github.com/coworkerd/coworkerd/pull/1178), [#1179](https://github.com/coworkerd/coworkerd/pull/1179)
+- A stopping node does not begin again with all shards when another node has taken one of them.
+  [#1172](https://github.com/coworkerd/coworkerd/pull/1172)
+- A change notice that cannot be read no longer makes every step of a node wait.
+  [#1177](https://github.com/coworkerd/coworkerd/pull/1177)
+
 ## 0.7.12 (2026-12-28)
 
 Upgrade from 0.7.4 to 0.7.11, one node at a time. The bucket does not change. You can go back to 0.7.11. See the

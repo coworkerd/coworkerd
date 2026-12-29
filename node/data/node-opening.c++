@@ -234,7 +234,6 @@ struct OpenedShard {
   std::weak_ptr<NodePartners> partners;
   std::shared_ptr<RestoreGrant> restore;
   std::shared_ptr<RestoreDestination> destination;
-  std::set<std::string> locatorReports;  // in progress or reported in this term
   bool draining = false;
   std::map<OpeningKey, std::weak_ptr<JoinedOpen>> pending;
   std::map<OpeningKey, std::weak_ptr<OwnerStream>> owners;
@@ -698,11 +697,14 @@ kj::Promise<bool> NodeControl::inform(Member local) const {
   auto kept = rounds;
   auto usable = [&] { return bool(kept) && peers.ready(local) && !retirements.seen(local.nodeId); };
   KJ_REQUIRE(usable(), "inactive data registration");
+  if (kept->onlyChangesMissing(PartnerGrants::FRESH_MS)) co_return false;
   auto members = kept->begin(ControlRounds::MEMBERS), changes = kept->begin(ControlRounds::CHANGES);
   co_await kept->renew();
   KJ_REQUIRE(usable(), "expired data registration");
   if (!kept->since(members)) failStorage("the node could not list the members");
-  co_return kept->since(changes);
+  const bool complete = kept->since(changes);
+  if (!complete) kept->changesFailed();
+  co_return complete;
 }
 
 uint64_t NodeControl::heldTerm(const Shard& shard) const {
@@ -716,11 +718,6 @@ uint64_t NodeControl::heldTerm(const Shard& shard) const {
 
 uint64_t NodeControl::homeTerm(const Shard& shard) const {
   return heldTerm(shard) ? openings.at({shard.namespaceId, shard.number})->home : 0;
-}
-
-bool NodeControl::reportingLocator(const Shard& shard, uint64_t term, const std::string& name) const {
-  auto it = openings.find({shard.namespaceId, shard.number});
-  return it != openings.end() && it->second->term == term && it->second->locatorReports.contains(name);
 }
 
 std::set<std::string> NodeControl::missingPeers(const Member& local, const MemberTable& view) const {
@@ -772,6 +769,23 @@ kj::Promise<void> NodeControl::authorizeDeparture(const std::shared_ptr<const Wr
       current(), "departure registration changed");
   co_await session->authorizePublication(term);
   KJ_REQUIRE(current(), "expired departure writer");
+}
+
+kj::Promise<bool> NodeControl::settles(std::shared_ptr<const WriterOpening> opening) {
+  const auto& term = opening->winner;
+  const std::pair where{term.shard.namespaceId, term.shard.number};
+  auto session = departure.lock();
+  // Nobody opens a later term of the shard while the lease holds beyond doubt
+  // and this node has not ended the present one.
+  auto ours = [&] {
+    auto held = openings.find(where);
+    auto sent = ending.find(where);
+    return session && session == departure.lock() && held != openings.end() && held->second->draining &&
+        held->second->winner == term && (sent == ending.end() || !sent->second.pending) &&
+        opening->admission.expired() && opening->owns() && peers.owns(opening->start) &&
+        peers.ready(opening->start.local);
+  };
+  co_return ours() && co_await session->undisputed(term) && ours();
 }
 
 kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
@@ -1092,7 +1106,6 @@ kj::Promise<Takeover> NodePartners::change() {
     held->owners.clear();
     held->winner = std::move(next);
     held->term = term;
-    held->locatorReports.clear();
     held->proof = grant->node->revocations->hold(original.shard, term);
     held->draining = false;
     held->partners.reset();
@@ -1136,49 +1149,6 @@ kj::Promise<void> NodeGrant::scanAlarmHints(Term term) {
     node->alarms.adoptHint(ns, id, number, epoch, tenant, due);
   };
   while (current() && !(co_await scan.scan(authority, schedule))) {}
-}
-
-kj::Promise<void> NodeGrant::retireLocator(Term term, std::optional<AlarmLocator> old,
-    RecordRemoval recordOnly) {
-  if (term <= 1 || node->heldTerm(shard) != term) co_return;
-  auto held = node->openings.at({shard.namespaceId, shard.number});
-  auto current = [&] {
-    return live() && held->registration == record && held->term == term && held->winner.owner == local &&
-        node->heldTerm(shard) == term;
-  };
-  if (!current()) co_return;
-  auto store = terms({});
-  auto locators = makeLocatorStore(objects, current);
-  if (!old) {
-    old = termLocator(co_await store.record(shard, term - 1));
-    if (!current() || !co_await locators->locatorPresent(*old)) co_return;
-  }
-  if (!current() || old->shard != shard || old->shardEpoch >= term) co_return;
-
-  // OPEN and discovery can overlap. Reserve before the first proof
-  // read and allow a retry after cancellation, failure or inconclusive proof.
-  auto name = key(*old);
-  bool reported = !recordOnly;
-  if (recordOnly && !held->locatorReports.insert(name).second) co_return;
-  KJ_DEFER(if (!reported && held->term == term) held->locatorReports.erase(name));
-  if (recordOnly) {
-    recordOnly = [&, report = std::move(recordOnly)](const std::string& candidate) {
-      report(candidate);
-      reported = true;
-    };
-  }
-  HintAuthority authority(held->winner, node->revocations, current, {});
-  auto hints = node->revocations->makeHintStore(objects, shard.namespaceId,
-      state::formatOnlyBody(node->peers.bucket().format), current, record.shards);
-  auto winner = [&](Shard id, Term number) -> kj::Promise<std::optional<TermOwner>> {
-    auto tip = co_await store.tip(id);
-    if (tip.damaged || tip.end || tip.term != held->winner || number != term) co_return std::nullopt;
-    co_return TermOwner{local.nodeId, local.nodeEpoch};
-  };
-  auto open = [&](Shard, Term) { return currentOwner(held->winner); };
-  std::vector<AlarmLocator> previous{*old};
-  co_await retireObsoleteLocators(*locators, *hints, authority, shard, term, termLocator(held->winner),
-      open, winner, std::move(previous), std::move(recordOnly));
 }
 
 void NodeGrant::release(Term term) {

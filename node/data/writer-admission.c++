@@ -43,7 +43,8 @@ admission::Answer WriterAdmission::propose(KernelWrite offer, bool current) {
   KJ_REQUIRE(!waiting, "overlapping WAL proposals");
   if (!current) return Answer::REFUSED;
   auto attempt = offer.attempt;
-  if (auto denied = writes.propose(std::move(offer))) return refusal(*denied);
+  denied = writes.propose(std::move(offer));
+  if (denied) return refusal(*denied);
   waiting = attempt;
   exposed = checked = false;
   return Answer::ACCEPT;

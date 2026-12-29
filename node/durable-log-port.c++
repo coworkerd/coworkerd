@@ -130,7 +130,6 @@ kj::Promise<void> LogSide::countTurns() {
 
 DurableLog::Hooks LogSide::asking() {
   DurableLog::Hooks hooks;
-  hooks.idleImages = [this] { return writers ? writers->idleImages() : data::CacheInventory{}; };
   hooks.line = [&shared = shared](std::string line) {
     shared.lines.line(std::move(line));
     shared.linesAdded.raise();

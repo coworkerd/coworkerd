@@ -33,7 +33,8 @@ kj::Promise<TransferReply> NodeSessions::transfer(std::shared_ptr<const OwnerTra
     [&](std::string, rpc::Position::Reader pos) {
       reply.kind = TransferReply::RESUME;
       reply.through = pos.getCommit();
-    }
+    },
+    [&] { reply.diskFull = true; }
   });
   if (auto append = std::get_if<OwnerTransfer::Append>(&request->message)) {
     KJ_REQUIRE(bool(append->record));

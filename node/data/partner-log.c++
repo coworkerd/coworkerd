@@ -688,11 +688,6 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       return PartnerReply{PartnerReply::TERM_OVER, {}};
     }
 
-    if (io.diskFull()) {
-      relievePressure();
-      return PartnerReply{PartnerReply::FULL, {}};
-    }
-
     if (attempt) {
       if (offset == 0 && attempt->started) return invalid;
       if (offset != 0 && !attempt->release) return invalid;
@@ -839,7 +834,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     }
     // A failed lookup or a stalled disk barrier must not lose a full
     // disk observation. Defer the scan before any cleanup can suspend.
-    if (reply.status == PartnerReply::FULL || (!workerPending && io.diskFull())) relievePressure();
+    if (reply.status == PartnerReply::DISK_FULL || (!workerPending && io.diskFull())) relievePressure();
     if (!stream.deleted && workerPending) {
       if (!live(id.database.object.namespaceId)) {
         co_await discardDeleted(id.position(0));
@@ -867,7 +862,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       co_await io.appendAndFlush(commit, prefixInBucket, now);
     } catch (...) {
       if (!io.diskFull()) throw;
-      co_return PartnerReply{PartnerReply::FULL, {}};
+      co_return PartnerReply{PartnerReply::DISK_FULL, {}};
     }
     workerPending = false;
     stream.through = std::max(stream.through, n);
@@ -1164,7 +1159,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   // Supersession is not a publication. Fence the whole term and let
   // close() start its other uploads before retiring this exact suffix.
   kj::Promise<void> supersede(const StreamId& id, Stream& stream, uint64_t from,
-      bool snapshot, uint64_t checkedThrough) {
+      const char* proof, uint64_t checkedThrough) {
     co_await requestClose(id.scope(), id.term);
     while (stream.trimming) co_await stream.trimming->addBranch();
     if (stream.deleted) co_return;
@@ -1185,7 +1180,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         "unproven partner suffix");
     auto directory = co_await io.supersede(row->durable);
     stream.superseded = true;
-    io.reportSettlement(row->durable, row->firstRetained, snapshot ? "snapshot" : "cut", false, directory);
+    io.reportSettlement(row->durable, row->firstRetained, proof, false, directory);
   }
 
   kj::Promise<void> publish(const StreamId& id, Stream& stream, Prefix& published,
@@ -1341,7 +1336,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
                 firstTrim.reset();
               }
               if (through > stream.bucket) co_await cover(id, stream, through, false);
-              co_await supersede(id, stream, from, image->snapshot, checkedThrough);
+              co_await supersede(id, stream, from,
+                  image->snapshot ? "snapshot" : image->merged ? "merge" : "cut", checkedThrough);
               co_return;
             }
             if (through >= first) continue;

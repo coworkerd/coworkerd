@@ -61,6 +61,17 @@ struct PublicationHooks {
   // optional: synchronous source for a caller with an explicit point index.
   std::function<void(const std::function<void(const ltx::Header&, const ltx::Pages&)>&)> snapshot;
   std::function<kj::Promise<bool>(Term)> latest;
+  // optional: the same question for an upload that confirms no write any more.
+  std::function<kj::Promise<bool>(Term)> settling;
+  // optional: only a live writer removes covered files. It hands them to the
+  // node's queue. `owns` answers without the store while the lease is beyond doubt.
+  struct Removal {
+    std::function<kj::Promise<bool>(Term)> owns;
+    std::function<bool(const FileKey&)> remove;
+    std::function<bool()> waiting;
+    std::function<void(uint64_t listed, uint64_t removed, bool more)> removed;
+  };
+  std::optional<Removal> removal = {};
   // optional: only the cleanup recording fixture classifies abandoned uploads.
   std::function<bool(const MultipartCandidate&)> abandoned;
   // Pin a confirmed position at or after the request. The actual read
@@ -69,7 +80,7 @@ struct PublicationHooks {
   // own its immutable pin through the last worker read, even on cancel.
   std::function<kj::Promise<UploadSource::Snapshot>(uint64_t)> prepareSnapshot = {};
   std::string tenantId = {};
-  // optional: prune and expire report candidates only when recording is enabled.
+  // optional: reports unfinished uploads only when recording is enabled.
   UploadCleanup cleanup = {};
   std::function<kj::Promise<std::shared_ptr<const PriorHistory>>()> verifyHistory = {};
   std::function<kj::Promise<void>(uint64_t)> reconcile = {};
@@ -82,6 +93,8 @@ struct PublicationHooks {
   void requireComplete(bool recordCleanup) const {
     KJ_REQUIRE(bool(latest), "missing PublicationHooks.latest");
     KJ_REQUIRE(bool(hint), "missing PublicationHooks.hint");
+    KJ_REQUIRE(removal.has_value() && removal->owns && removal->remove && removal->waiting && removal->removed,
+        "missing PublicationHooks.removal");
     KJ_REQUIRE(bool(reconcile), "missing PublicationHooks.reconcile");
     KJ_REQUIRE(bool(prepareSnapshot), "missing PublicationHooks.prepareSnapshot");
     KJ_REQUIRE(bool(verifyHistory), "missing PublicationHooks.verifyHistory");
@@ -90,7 +103,6 @@ struct PublicationHooks {
     KJ_REQUIRE(bool(compactionAllowed), "missing PublicationHooks.compactionAllowed");
     if (recordCleanup) {
       KJ_REQUIRE(bool(abandoned), "missing PublicationHooks.abandoned");
-      KJ_REQUIRE(bool(cleanup.prune), "missing PublicationHooks.cleanup.prune");
       KJ_REQUIRE(bool(cleanup.expire), "missing PublicationHooks.cleanup.expire");
     }
   }
@@ -154,7 +166,7 @@ public:
     if (last == through && log.drained() && cutAnswered(db, term)) co_return;
     KJ_REQUIRE(prefixInBucket(db, term, through) && last >= through);
     if (last > through) {
-      KJ_REQUIRE(co_await latest(term), "superseded owner before drain");
+      KJ_REQUIRE(co_await (log.confirming() ? latest(term) : settling(term)), "superseded owner before drain");
       // A concurrent upload may have settled part of this range.
       if (last > through)
         co_await writer.upload(FileKey{db, {File::SMALL_LOG, through + 1, last, term}}, {});
@@ -177,6 +189,15 @@ public:
   }
 
   bool compactionAllowed() const override { return hooks.compactionAllowed && hooks.compactionAllowed(); }
+  bool removes() const override { return hooks.removal.has_value(); }
+  kj::Promise<bool> owns(Term epoch) override {
+    return hooks.removal ? hooks.removal->owns(epoch) : latest(epoch);
+  }
+  bool remove(const FileKey& file) override { return hooks.removal->remove(file); }
+  bool removalsWaiting() const override { return hooks.removal->waiting(); }
+  void removedCovered(uint64_t listed, uint64_t removed, bool more) override {
+    hooks.removal->removed(listed, removed, more);
+  }
   uint64_t monotonicMs() const override { return io.monotonicMs(); }
   OwnerLog::Publication publication() const { return log.publication(); }
   void resample(uint64_t& bytes, uint64_t& committed, uint64_t& written) const override {
@@ -226,7 +247,7 @@ public:
   }
   kj::Promise<void> reconcileAlarms() {
     if (!db.number && hooks.reconcile && !saving && pending.empty() && ready() &&
-        publication().confirmed == through) return hooks.reconcile(through);
+        publication().confirmed >= through) return hooks.reconcile(through);
     return kj::READY_NOW;
   }
   bool cleanupEnabled() const { return bool(hooks.abandoned); }
@@ -352,6 +373,12 @@ public:
   kj::Promise<bool> latest(Term epoch) override {
     if (!leaseValid(epoch)) co_return false;
     bool current = co_await hooks.latest(epoch);
+    co_return current && leaseValid(epoch);
+  }
+  kj::Promise<bool> settling(Term epoch) {
+    if (!hooks.settling) co_return co_await latest(epoch);
+    if (!leaseValid(epoch)) co_return false;
+    bool current = co_await hooks.settling(epoch);
     co_return current && leaseValid(epoch);
   }
   // The uploader calls this for a successful create or for an exact

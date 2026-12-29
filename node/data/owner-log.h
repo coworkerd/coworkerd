@@ -265,6 +265,8 @@ public:
   // no upload, confirmation, withdrawal or reuse of a number. The budget
   // and recovery adapter must outlive the operation.
   virtual kj::Promise<bool> settleDeleted(Database, Term, DeletionRecovery&) = 0;
+  // Bytes that are not in the bucket yet, reservations included.
+  virtual uint64_t outstanding() const { return 0; }
 };
 std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes = 4ull << 30);
 
@@ -371,6 +373,7 @@ public:
   void stopConfirming();
   bool drained() const;
   bool answering() const;  // a write waits for its answer
+  bool confirming() const;  // until stopConfirming(), an upload can still confirm a write
   bool granted() const;    // one that was admitted can still arrive
   // Reserve both limits or neither. Rollback releases both exactly once.
   Admission reserve(uint64_t recordBytes) override;

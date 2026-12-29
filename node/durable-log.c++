@@ -1,4 +1,5 @@
 #include "durable-log.h"
+#include <unordered_map>
 #include "data/replay-job.h"
 #include "data/upload-test-policy.h"
 #include "data/writer-host.h"
@@ -47,25 +48,6 @@ uint64_t decimal(const std::string& text) {
   return value;
 }
 
-bool syncFile(int fd) {
-#ifdef __APPLE__
-  return ::fsync(fd) == 0;
-#else
-  return ::fdatasync(fd) == 0;
-#endif
-}
-class StartupSlice {
-public:
-  bool elapsed() {
-    if (++items < 64 && monotonicTimeMs() < deadline) return false;
-    return true;
-  }
-  void reset() { items = 0; deadline = monotonicTimeMs() + 0.75; }
-private:
-  unsigned items = 0;
-  double deadline = monotonicTimeMs() + 0.75;
-};
-
 uint64_t peakResidentBytes() {
   struct rusage usage;
   if (::getrusage(RUSAGE_SELF, &usage) != 0) return 0;
@@ -75,32 +57,6 @@ uint64_t peakResidentBytes() {
   return uint64_t(usage.ru_maxrss) * 1024;
 #endif
 }
-bool syncDirectory(const std::filesystem::path& directory) {
-  const int fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (fd < 0) return false;
-  const bool ok = ::fsync(fd) == 0;
-  ::close(fd);
-  return ok;
-}
-bool atomicLocalFile(const std::filesystem::path& path, const std::string& bytes, bool sync) {
-  const auto temporary = std::filesystem::path(path.string() + ".new");
-  const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (fd < 0) return false;
-  size_t done = 0;
-  while (done < bytes.size()) {
-    const auto written = ::write(fd, bytes.data() + done, bytes.size() - done);
-    if (written < 0 && errno == EINTR) continue;
-    if (written <= 0) break;
-    done += size_t(written);
-  }
-  bool ok = done == bytes.size() && (!sync || syncFile(fd));
-  if (::close(fd) != 0) ok = false;
-  if (!ok) return false;
-  std::error_code code;
-  std::filesystem::rename(temporary, path, code);
-  return !code && (!sync || syncDirectory(path.parent_path()));
-}
-
 std::string hmacSha256(const std::string& key, const std::string& message) {
   unsigned char out[EVP_MAX_MD_SIZE];
   size_t length = 0;
@@ -203,12 +159,36 @@ public:
     behind.join();
   }
 
-  void enqueue(kj::Function<void()> work) {
+  // `record`: writes a new record that this disk alone will have.
+  void enqueue(kj::Function<void()> work, bool record = false) {
     {
       std::lock_guard lock(mutex);
-      jobs.push_back(kj::mv(work));
+      jobs.push_back({kj::mv(work), record});
     }
     ready.notify_one();
+  }
+
+  // Answered once the record is on the disk, together with those that wait
+  // right behind it. Every other job finds all earlier records there.
+  template <typename Function>
+  auto submitRecord(Function work) {
+    using Result = std::invoke_result_t<Function, data::RecordGroup&>;
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<Result>();
+    enqueue([this, work = std::move(work), fulfiller = kj::mv(pair.fulfiller)]() mutable {
+      try {
+        auto result = work(group);
+        group.answer([result = std::move(result), fulfiller = kj::mv(fulfiller)](
+            kj::Maybe<kj::Exception> error) mutable {
+          KJ_IF_SOME(e, error) fulfiller->reject(kj::mv(e));
+          else fulfiller->fulfill(std::move(result));
+        });
+      } catch (kj::Exception& error) {
+        fulfiller->reject(kj::mv(error));
+      } catch (...) {
+        fulfiller->reject(KJ_EXCEPTION(FAILED, "durable file I/O job failed"));
+      }
+    }, true);
+    return kj::mv(pair.promise);
   }
 
   template <typename Function>
@@ -229,6 +209,48 @@ public:
 
   data::OwnerReceiptNames receiptNames;  // only its jobs use them
 
+  using Replaced = std::vector<data::ReplacedRecords::Older>;
+
+  // What the start has found. From then on this worker knows its own files.
+  auto replacedAtStart() {
+    return submit([this] { return std::make_shared<const Replaced>(std::exchange(atStart, {})); });
+  }
+
+  auto removeReplaced(std::filesystem::path stack, std::shared_ptr<const Replaced> files, size_t first, size_t count) {
+    return submit([this, stack = std::move(stack), files = std::move(files), first, count] {
+      auto directory = ownerDirectory(stack);
+      // The names of the last records of these terms went earlier.
+      if (!first) directory->sync();
+      uint64_t removed = 0;
+      for (auto at = first; at < std::min(first + count, files->size()); ++at) attempt([&] {
+        auto& file = (*files)[at];
+        if (data::ReplacedRecords::removable(*directory, file)) removed += remove(*directory, file.name());
+      });
+      return removed;
+    });
+  }
+
+  // From a job. The database has its journal for this term now, and in a term
+  // without partners the shard has its receipt. What they replace goes as soon
+  // as the last records of the earlier term have left the disk for good.
+  void opened(const std::filesystem::path& stack, const data::OwnerFileJob& job) {
+    attempt([&] {
+      auto directory = ownerDirectory(stack);
+      ownerRecords.observe(data::ownerStem(job.db, job.term) + ".recovery");
+      auto receipt = data::receiptName({job.space.namespaceId, job.shard}, job.term);
+      if (directory->exists(kj::Path::parse(receipt.c_str()))) ownerRecords.observe(receipt);
+      for (auto& file: ownerRecords.take()) {
+        if (!data::ReplacedRecords::removable(*directory, file)) continue;
+        // The next round removes the last records, and the one after it begins
+        // with a flush. What is still there then stays, and the journal too.
+        std::lock_guard lock(mutex);
+        replaced.push_back({file.name(), hash(file.stream + data::termDigits(file.term)), rounds + 3});
+        written = true;
+      }
+      dirty.notify_one();
+    });
+  }
+
   // Install both inventories before any peer can use this worker.
   // A cancelled caller cannot let a second scan overtake disk writes.
   auto restoreJournals(std::filesystem::path stack) {
@@ -242,8 +264,20 @@ public:
       root->sync();
       finishRound();
       auto inventory = std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
+      for (auto folder: {"owner-records", "partner-records"}) removeCutShort(stack / folder);
+      // The only time in this run that somebody asks the directory for them.
+      if (auto path = kj::Path({"owner-records"}); root->exists(path)) {
+        auto records = root->openSubdir(path, kj::WriteMode::MODIFY);
+        for (auto& name: records->listNames()) {
+          ownerRecords.observe({name.begin(), name.size()});
+          std::lock_guard lock(mutex);
+          if (auto stream = recordStream({name.begin(), name.size()})) ++recordFiles[*stream];
+        }
+        atStart = ownerRecords.take();
+      }
       partners = std::make_unique<data::PartnerWorker>(kj::mv(root), kj::mv(directory), partnerView,
           late("partner-records"));
+      partnerStack = std::move(stack);
       return inventory;
     });
   }
@@ -262,7 +296,30 @@ public:
     }, [this, folder](const kj::Directory&, kj::Path name, std::string body) {
       std::lock_guard lock(mutex);
       replacements.insert_or_assign(std::string(folder) + "/" + name.toString().cStr(), std::move(body));
-    }, [this] { finishRound(); }};
+    }, [this] { finishRound(); }, [this, owner = std::string_view(folder) == "owner-records"](const kj::Path& name, bool there) {
+      if (!owner) return;
+      std::lock_guard lock(mutex);
+      auto& count = recordFiles[recordStream(name.basename()[0].cStr()).value()];
+      if (there) --count;
+      else ++count;
+    }};
+  }
+
+  // What a run that ended in the middle of a write has left under a temporary
+  // name. kj::Directory does not show these.
+  static void removeCutShort(const std::filesystem::path& directory) {
+    attempt([&] {
+      if (!std::filesystem::is_directory(directory)) return;
+      for (auto& entry: std::filesystem::directory_iterator(directory)) {
+        if (entry.path().filename().string().starts_with(".kj-tmp.")) std::filesystem::remove(entry.path());
+      }
+    });
+  }
+
+  // From a job that has set records aside. Those of more than a week ago go,
+  // on a node that is never restarted too.
+  static void expire(const std::filesystem::path& stack, const char* directory) {
+    attempt([&] { data::SettlementLinks::expire(stack, directory); });
   }
 
   auto rescanOwners(std::filesystem::path stack) {
@@ -279,7 +336,9 @@ public:
     return {partnerView, [this, ticket = std::weak_ptr(lifetime)](data::PartnerMutation mutation) {
       KJ_REQUIRE(!ticket.expired(), "partner file worker stopped");
       return submit([this, mutation = std::move(mutation)]() mutable {
-        return partners->run(std::move(mutation));
+        auto result = partners->run(std::move(mutation));
+        if (std::holds_alternative<std::string>(result)) expire(partnerStack, data::PartnerFiles::SUPERSEDED);
+        return result;
       });
     }};
   }
@@ -290,6 +349,33 @@ private:
   std::shared_ptr<const uint8_t> lifetime = std::make_shared<const uint8_t>(0);
   std::shared_ptr<data::PartnerFileIndex> partnerView;
   std::unique_ptr<data::PartnerWorker> partners;
+  std::filesystem::path partnerStack;
+
+  static size_t hash(std::string_view text) { return std::hash<std::string_view>()(text); }
+  // The stream of a record's file, nothing for any other file.
+  static std::optional<size_t> recordStream(std::string_view name) {
+    auto at = name.rfind('-');
+    if (!name.ends_with(".commit") || at == name.npos) return {};
+    return hash(name.substr(0, at));
+  }
+
+  static kj::Own<const kj::Directory> ownerDirectory(const std::filesystem::path& stack) {
+    return kj::newDiskDirectory(KJ_SYSCALL_FD(
+        open((stack / "owner-records").c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
+  }
+
+  bool remove(const kj::Directory& directory, const std::string& name) {
+    receiptNames.remove(name);
+    return directory.tryRemove(kj::Path::parse(name.c_str()));
+  }
+
+  // A file too many does no harm. A later start looks at it again.
+  template <typename Function>
+  static void attempt(Function work) {
+    KJ_IF_SOME(error, kj::runCatchingExceptions(kj::mv(work))) {
+      KJ_LOG(WARNING, "a local file that is no longer needed stays", error);
+    }
+  }
 
   // A round that begins after this call takes all that is there now.
   void finishRound() {
@@ -315,6 +401,7 @@ private:
 #endif
     };
     std::vector<kj::String> done;
+    std::vector<size_t> removed, emptied;  // streams, by `recordFiles`
     for (;;) {
       std::map<std::string, std::string> next;
       {
@@ -337,10 +424,28 @@ private:
         for (auto& [name, _]: next)
           KJ_SYSCALL(::renameat(root, temporary(name).c_str(), root, name.c_str()));
         if (!next.empty()) flush();
-        for (auto& name: done) ::unlinkat(root, name.cStr(), 0);
+        for (auto& name: done) {
+          if (::unlinkat(root, name.cStr(), 0)) continue;  // Also one that was counted before.
+          constexpr std::string_view OWNER = "owner-records/";
+          std::string_view path(name.begin(), name.size());
+          if (!path.starts_with(OWNER)) continue;
+          if (auto stream = recordStream(path.substr(OWNER.size()))) removed.push_back(*stream);
+        }
         done.clear();
       });
       std::lock_guard lock(mutex);
+      // Those of an earlier round are gone for good: this one began with a flush.
+      if (error == kj::none) {
+        for (auto stream: emptied) {
+          if (auto it = recordFiles.find(stream); it != recordFiles.end() && !it->second) recordFiles.erase(it);
+        }
+        emptied.clear();
+      }
+      for (auto stream: removed) {
+        if (auto it = recordFiles.find(stream); it != recordFiles.end() && it->second && !--it->second)
+          emptied.push_back(stream);
+      }
+      removed.clear();
       roundFailed = error != kj::none;
       KJ_IF_SOME(e, error) {
         // A later round that succeeds says nothing about this one. Write the
@@ -351,31 +456,74 @@ private:
       }
       finishedRounds = rounds;
       ended.notify_all();
+      if (replaced.empty() || finished) continue;
+      std::vector<std::string> gone;
+      std::erase_if(replaced, [&](auto& file) {
+        bool free = !recordFiles.contains(file.stream);
+        if (free) gone.push_back(std::move(file.name));
+        else if (file.until <= finishedRounds) KJ_LOG(WARNING, "a record outlives its journal's term", file.name.c_str());
+        else return false;
+        return true;
+      });
+      written |= !replaced.empty();
+      if (gone.empty()) continue;
+      // Only the worker removes them, never beside one of its walks.
+      jobs.push_back({[this, stack, gone = std::move(gone)] {
+        attempt([&] {
+          auto directory = ownerDirectory(stack);
+          for (auto& name: gone) remove(*directory, name);
+        });
+      }, false});
+      ready.notify_one();
     }
   }
 
+  struct Job {
+    kj::Function<void()> work;
+    bool record;
+  };
+  data::RecordGroup group;  // only between the jobs of one turn
+  static constexpr size_t RECORDS_AT_ONCE = 64;  // each holds an open file
+
   void run() {
+    std::vector<Job> turn;
     for (;;) {
-      kj::Function<void()> job;
+      turn.clear();
       {
         std::unique_lock lock(mutex);
         ready.wait(lock, [this] { return stopping || !jobs.empty(); });
         if (jobs.empty()) break;
-        job = std::move(jobs.front());
-        jobs.pop_front();
+        do {
+          turn.push_back(std::move(jobs.front()));
+          jobs.pop_front();
+        } while (turn.back().record && !jobs.empty() && jobs.front().record && turn.size() < RECORDS_AT_ONCE);
       }
-      job();
+      for (auto& job: turn) job.work();
+      if (turn.front().record) group.settle();
     }
     partners.reset();
   }
 
   std::mutex mutex;
   std::condition_variable ready;
-  std::deque<kj::Function<void()>> jobs;
+  std::deque<Job> jobs;
   bool stopping = false;
   std::condition_variable dirty;
   std::vector<kj::String> covered;
   std::map<std::string, std::string> replacements;  // By path, the last one of each.
+  data::ReplacedRecords ownerRecords;  // only its jobs use it, and the next one
+  Replaced atStart;
+  // How many files of records each stream of an owner has on this disk. A
+  // record without its journal would stop the next start. So a journal goes
+  // only when its stream is not in here: its last file is gone, and a flush came
+  // behind that. A file that is removed by another way is still counted.
+  std::unordered_map<size_t, uint32_t> recordFiles;
+  struct ReplacedFile {
+    std::string name;
+    size_t stream;
+    uint64_t until;  // the last round to wait for
+  };
+  std::vector<ReplacedFile> replaced;
   std::condition_variable ended;
   uint64_t rounds = 0, finishedRounds = 0;
   bool written = false, finished = false, roundFailed = false;
@@ -516,6 +664,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
 
 DurableLog::~DurableLog() noexcept(false) {
   stopped = true;
+  *dropping = true;
   if (rebuildFileWorkers) rebuildFileWorkers->stop();
 }
 
@@ -535,22 +684,6 @@ void DurableLog::log(const std::string& event, const std::string& fields) const 
       std::to_string(nodeEpoch) + "\"" + (fields.empty() ? "" : "," + fields) + "}";
   if (hooks.line) hooks.line(std::move(line));
   else std::cout << line << std::endl;
-}
-
-kj::Promise<std::vector<std::filesystem::path>> DurableLog::objectDirectories(std::error_code& code) {
-  StartupSlice budget;
-  std::vector<std::filesystem::path> directories;
-  for (std::filesystem::directory_iterator it(settings.stackDirectory / "do", code), end;
-      !code && it != end; it.increment(code)) {
-    if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
-    const auto status = it->symlink_status(code);
-    if (code) break;
-    if (std::filesystem::is_directory(status) &&
-        isObjectStorageDirectory(it->path().filename().string()))
-      directories.push_back(it->path());
-  }
-  std::sort(directories.begin(), directories.end());
-  co_return directories;
 }
 
 kj::Promise<void> DurableLog::setNodeEpoch(uint64_t epoch) {
@@ -581,56 +714,49 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
   }
 }
 
-std::string DurableLog::bootId() const {
-  // Linux names the boot of the running kernel; without a stable boot id,
-  // cached databases are never reused. Tests can name their own boot.
-  if (const char* given = std::getenv("COWORKERD_BOOT_ID_FOR_TEST"); given != nullptr && *given != '\0') return given;
-  try {
-    auto value = readFile("/proc/sys/kernel/random/boot_id");
-    while (!value.empty() && (value.back() == '\n' || value.back() == '\r')) value.pop_back();
-    return value;
-  } catch (const kj::Exception&) {
-    return {};
-  }
-}
+constexpr const char* DROPPED = "dropped";  // in do/, so that a rename always reaches it
 
-bool DurableLog::readCacheMarker(std::string& previousBoot, std::string& reason) {
-  const auto path = settings.stackDirectory / "do" / "cache.json";
-  std::string bytes;
+// No opening looks at these files again. Their names hold the term in which
+// the shard was taken, and after a start or in a new registration this node
+// takes every shard anew. So they go as a whole: renamed at once, removed
+// beside the work. What a stop leaves, the next call finds.
+void DurableLog::dropDatabases(const std::optional<std::string>& namespaceId) {
+  const auto from = settings.stackDirectory / "do", to = from / DROPPED;
+  std::vector<std::string> names;
   try {
-    bytes = readFile(path);
-  } catch (const kj::Exception&) {
-    reason = "no marker: this node has not kept Durable Object files here";
-    return false;
-  }
-  try {
-    capnp::MallocMessageBuilder message;
-    auto value = message.initRoot<capnp::JsonValue>();
-    capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), value);
-    auto reader = value.asReader();
-    previousBoot = json::text(reader, "bootId");
-    const auto current = bootId();
-    if (!current.empty() && current == previousBoot) {
-      reason = "the same boot of this machine: only the daemon or a durable process restarted";
-      return true;
+    for (auto& entry: std::filesystem::directory_iterator(from)) {
+      auto name = entry.path().filename().string();
+      if (namespaceId ? name == rootNamespaceUniqueKey(*namespaceId) : isObjectStorageDirectory(name))
+        names.push_back(std::move(name));
     }
-    reason = current.empty() ? "kernel boot identity unavailable" : "kernel boot changed";
-    return false;
-  } catch (const kj::Exception&) {
-    reason = "the marker does not read as one";
-    return false;
+    if (!names.empty()) std::filesystem::create_directories(to);
+    for (auto& name: names) {
+      std::filesystem::rename(from / name, to / (name + "." + std::to_string(realClockUnixMs())));
+    }
+    if (names.empty() && (!std::filesystem::exists(to) || std::filesystem::is_empty(to))) return;
+  } catch (const std::filesystem::filesystem_error& error) {
+    // They only take room. The next start tries again.
+    log("databases-not-dropped", "\"reason\":" + quote(error.code().message()));
+    return;
   }
-}
-
-bool DurableLog::writeCacheMarker(const std::string& boot) {
-  const auto directory = settings.stackDirectory / "do";
-  std::error_code code;
-  std::filesystem::create_directories(directory, code);
-  const auto path = directory / "cache.json";
-  if (code) return false;
-  std::string bytes = "{\"bootId\":" + quote(boot) + ",\"clean\":false" +
-      ",\"nodeId\":" + quote(settings.nodeId) + ",\"atUnixMs\":" + std::to_string(realClockUnixMs()) + "}\n";
-  return atomicLocalFile(path, bytes, true);
+  auto work = backgroundValue([to, stop = dropping] {
+    uint64_t files = 0;
+    std::error_code ignored;
+    for (auto& directory: std::filesystem::directory_iterator(to, ignored)) {
+      for (auto& file: std::filesystem::directory_iterator(directory.path(), ignored)) {
+        if (stop->load()) return files;
+        files += std::filesystem::remove(file.path(), ignored);
+      }
+      std::filesystem::remove_all(directory.path(), ignored);
+    }
+    return files;
+  });
+  tasks.add(work.then([this, namespaces = names.size()](uint64_t files) {
+    filesDropped += files;
+    log("databases-dropped", "\"namespaces\":" + std::to_string(namespaces) + ",\"files\":" + std::to_string(files));
+  }, [this](kj::Exception&& error) {
+    log("databases-not-dropped", "\"reason\":" + quote(error.getDescription().cStr()));
+  }));
 }
 
 kj::Promise<void> DurableLog::start() {
@@ -640,46 +766,10 @@ kj::Promise<void> DurableLog::start() {
   startupInitializing = true;
   KJ_DEFER(startupInitializing = false);
   std::error_code code;
-  std::string previousBoot;
-  diskTrusted = readCacheMarker(previousBoot, startupNote);
-  // Keep the previous boot until untrusted database images are gone.
-  // The owner and partner journals have their own recovery proofs.
-  if (!writeCacheMarker(previousBoot)) {
-    ++startupMarkerFailures;
-    KJ_FAIL_REQUIRE("failed to persist the cache marker before touching object files");
-  }
-  if (!diskTrusted) {
-    // The machine restarted and nothing says it was clean: with synchronous=OFF the files may hold pages the kernel
-    // never wrote, so every object is rebuilt from its replicated history instead.
-    uint64_t removed = 0;
-    const auto directories = co_await objectDirectories(code);
-    StartupSlice cleanup;
-    for (const auto& directory : directories) {
-      if (code) break;
-      for (std::filesystem::directory_iterator entry(directory, code), end;
-          !code && entry != end; entry.increment(code)) {
-        if (cleanup.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); cleanup.reset(); }
-        std::filesystem::remove_all(entry->path(), code);
-        if (code) break;
-        ++removed;
-      }
-    }
-    if (code) {
-      ++startupCleanupFailures;
-      KJ_FAIL_REQUIRE("untrusted files remain, retaining the previous boot marker", code.message().c_str());
-    }
-    filesDropped += removed;
-    log("cache-dropped", "\"reason\":" + quote(startupNote) + ",\"entries\":" + std::to_string(removed));
-    if (!writeCacheMarker(bootId())) {
-      ++startupMarkerFailures;
-      KJ_FAIL_REQUIRE("failed to persist the cleaned cache's boot marker");
-    }
-  }
-  diskLimitBytes = settings.config.diskBytes;
-  if (!diskLimitBytes) {
-    auto space = std::filesystem::space(settings.stackDirectory, code);
-    diskLimitBytes = code ? (8ull << 30) : space.capacity / 2;
-  }
+  std::filesystem::create_directories(settings.stackDirectory / "do", code);
+  KJ_REQUIRE(!code, "cannot create the directory of the local databases", code.message().c_str());
+  std::filesystem::remove(settings.stackDirectory / "do" / "cache.json", code);  // of a version before this one
+  dropDatabases();
   if (!logWorker) logWorker = std::make_unique<FileWorker>();
   try {
     co_await logWorker->submit([stack = settings.stackDirectory] {
@@ -690,7 +780,6 @@ kj::Promise<void> DurableLog::start() {
     log("owner-archive-cleanup-failed", "\"directory\":" + quote(data::OwnerFiles::SUPERSEDED) +
         ",\"reason\":" + quote(error.getDescription().cStr()));
   }
-  co_await sampleDiskUsage();
   try {
     co_await logWorker->submit([stack = settings.stackDirectory] {
       data::SettlementLinks::expire(stack, data::PartnerFiles::SUPERSEDED);
@@ -702,12 +791,12 @@ kj::Promise<void> DurableLog::start() {
   }
   startupPeakRssBytes = peakResidentBytes();
   startupReady = true;
-  log("started", "\"trusted\":" + std::string(diskTrusted ? "true" : "false") + ",\"reason\":" + quote(startupNote) +
-      ",\"diskBytes\":\"" + std::to_string(diskLimitBytes) + "\",\"peers\":" + std::to_string(settings.config.peers));
+  log("started", "\"peers\":" + std::to_string(settings.config.peers));
 }
 
 kj::Promise<void> DurableLog::stop() {
   stopped = true;
+  *dropping = true;
   compactionReminder = nullptr;
   if (rebuildFileWorkers) rebuildFileWorkers->stop();
   if (epochChanging) co_await epochChange->addBranch();
@@ -858,99 +947,51 @@ kj::Promise<void> DurableLog::waitForPeerAckGateForTest() {
   } while (peerAckGateClosedForTest());
 }
 
-// Account for both journals and the database cache without delaying
-// journal writes. A sample is never authority to discard a file.
-kj::Promise<void> DurableLog::sampleDiskUsage() {
-  auto inventory = [&] { return hooks.idleImages ? hooks.idleImages() : data::CacheInventory{}; };
-  // Preview failures must never leave the FULL check with an old total.
-  std::optional<data::CacheSample> preview;
-  try {
-    preview.emplace(inventory());
-  } catch (...) {
-    // No inventory for this pass. Still measure every file.
-  }
-  const bool inventoryReady = preview.has_value();
-  auto sample = co_await backgroundValue([root = settings.stackDirectory, cache = std::move(preview)]() mutable {
-    uint64_t total = 0;
-    auto observe = [&](const auto& file, uint64_t size, bool regular) {
-      if (!cache || cache->files.empty()) return;
-      try {
-        cache->observe(file.path().lexically_relative(root), size, regular);
-      } catch (...) {
-        cache.reset();  // Never report from a partial measurement.
-      }
-    };
-    for (auto name: {"do", "owner-records", "partner-records"}) {
-      const bool database = std::string_view(name) == "do";
-      auto directory = root / name;
-      if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory))) continue;
-      for (auto& file: std::filesystem::recursive_directory_iterator(directory)) {
-        bool regular = std::filesystem::is_regular_file(file.symlink_status());
-        if (!regular) {
-          if (database) observe(file, 0, false);
-          continue;
-        }
-        std::error_code code;
-        auto size = file.file_size(code);
-        if (code == std::errc::no_such_file_or_directory) continue;
-        KJ_REQUIRE(!code, "could not measure a database file", code.message().c_str());
-        total += size;
-        if (database) observe(file, size, true);
-      }
-    }
-    return std::pair(total, std::move(cache));
-  });
-  diskUsedBytes = sample.first;
-  // Report once per outage, on the log loop and after accounting. A
-  // broken log sink must not fail the sample or suppress the next retry.
-  auto fault = [&](const char* stage) {
-    if (previewFaultLogged) return;
-    try {
-      log("database-preview-failed", "\"stage\":" + quote(stage));
-      previewFaultLogged = true;
-    } catch (...) {
-      // Retry the diagnostic on the next failed pass.
-    }
-  };
-  if (!sample.second) {
-    fault(inventoryReady ? "observe" : "inventory");
-    co_return;
-  }
-  if (sample.second->files.empty()) {
-    previewFaultLogged = false;
-    co_return;
-  }
-  try {
-    auto now = (timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
-    sample.second->preview(inventory(), now, diskUsedBytes, diskLimitBytes, reportedImages,
-        [&](const auto& path, const auto& image, uint64_t age, uint64_t bytes, const char* reason) {
-      log("database-would-evict", "\"database\":" + quote(image.database) + ",\"path\":" + quote(path.string()) +
-          ",\"term\":\"" + std::to_string(image.term) + "\",\"through\":\"" + std::to_string(image.through) +
-          "\",\"idleMs\":" + std::to_string(age) + ",\"reason\":" + quote(reason) +
-          ",\"usedBytes\":\"" + std::to_string(diskUsedBytes) + "\",\"diskBytes\":\"" +
-          std::to_string(diskLimitBytes) + "\",\"estimatedBytes\":\"" + std::to_string(bytes) + "\"");
-    });
-    previewFaultLogged = false;
-  } catch (...) {
-    fault("report");
-  }
+// What an earlier version of the node, or a run that ended at once, has left.
+// In small steps: every write of this node waits for the same file worker.
+kj::Promise<void> DurableLog::dropReplaced() {
+  auto files = co_await logWorker->replacedAtStart();
+  uint64_t removed = 0;
+  for (size_t first = 0; first < files->size() && !stopped; first += 32)
+    removed += co_await logWorker->removeReplaced(settings.stackDirectory, files, first, 32);
+  if (removed) log("replaced-records-dropped", "\"files\":" + std::to_string(removed));
 }
 
-kj::Promise<void> DurableLog::diskUsageLoop() {
-  while (!stopped) {
-    co_await timer.afterDelay(60 * kj::SECONDS);
-    if (stopped) co_return;
-    try {
-      co_await sampleDiskUsage();
-    } catch (const kj::Exception& error) {
-      log("disk-usage-failed", "\"error\":" + quote(error.getDescription().cStr()));
-    }
+void DurableLog::logRarely(const std::string& event, const std::string& subject,
+    std::function<std::string()> fields) {
+  auto& [logged, more] = repeated[{event, subject}];
+  const auto now = timer.now();
+  if (logged && now - *logged < 60 * kj::SECONDS) {
+    ++more;
+    return;
   }
+  log(event, "\"level\":\"error\"," + fields() + ",\"more\":" + std::to_string(more));
+  logged = now;
+  more = 0;
+}
+
+void DurableLog::reportFullDisk(const std::string& node) {
+  logRarely("disk-full", node, [&] {
+    auto fields = "\"node\":" + quote(node);
+    if (node == settings.nodeId) {
+      std::error_code code;
+      auto space = std::filesystem::space(settings.stackDirectory, code);
+      fields += ",\"directory\":" + quote(settings.stackDirectory.string());
+      if (!code) fields += ",\"freeBytes\":\"" + std::to_string(space.available) + "\"";
+    }
+    return fields + ",\"reason\":\"The disk of this node is full. It cannot store writes until there is room.\"";
+  });
+}
+
+void DurableLog::reportUploadsBehind(uint64_t bytes) {
+  logRarely("uploads-behind", {}, [&] {
+    return "\"notUploadedBytes\":\"" + std::to_string(bytes) + "\",\"reason\":\"Too much of what this node has written "
+        "is not in the object store yet. It refuses writes until the uploads catch up.\"";
+  });
 }
 
 kj::Promise<void> DurableLog::run() {
   if (!enabled()) co_await kj::Promise<void>(kj::NEVER_DONE);
-  tasks.add(diskUsageLoop());
   tasks.add(usageLoop());
   co_await kj::Promise<void>(kj::NEVER_DONE);
 }
@@ -981,7 +1022,10 @@ data::PartnerQueue DurableLog::partnerQueue() {
 
 kj::Promise<std::shared_ptr<const data::OwnerInventory>> DurableLog::restoreJournals() {
   KJ_REQUIRE(!stopped && logWorker, "journal recovery before log startup");
-  return logWorker->restoreJournals(settings.stackDirectory);
+  return logWorker->restoreJournals(settings.stackDirectory).then([this](auto inventory) {
+    tasks.add(dropReplaced());
+    return inventory;
+  });
 }
 
 kj::Promise<std::shared_ptr<const data::OwnerInventory>> DurableLog::rescanOwners() {
@@ -996,13 +1040,21 @@ kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLog::ownerFiles(
   KJ_REQUIRE(bool(job) && !job->registration.expired() && job->owner.nodeId == settings.nodeId &&
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled() &&
       !stopped && logWorker, "unregistered owner file job");
-  auto result = logWorker->submit([job, lease = lease, root = settings.stackDirectory,
-      late = logWorker->late("owner-records")]() mutable {
+  auto run = [job, lease = lease, root = settings.stackDirectory,
+      late = logWorker->late("owner-records"), worker = logWorker.get()](data::RecordGroup* together) mutable {
+    late.together = together;
     // The refusal of a record stands for a broken disk (OwnerLog::append). A lease in doubt must not cause that.
     KJ_REQUIRE(job->appends() ? lease->mine(job->owner.nodeEpoch) :
         lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD, "lost owner before disk dispatch");
-    return std::make_shared<const data::OwnerFileReply>(job->run(root, std::move(late)));
-  });
+    auto reply = std::make_shared<const data::OwnerFileReply>(job->run(root, std::move(late)));
+    if (std::holds_alternative<data::OwnerBase>(job->action)) worker->opened(root, *job);
+    if (!reply->archived.empty()) worker->expire(root, data::OwnerFiles::SUPERSEDED);
+    return reply;
+  };
+  if (job->appends() && job->onlyCopy) {
+    return logWorker->submitRecord([run = std::move(run)](data::RecordGroup& group) mutable { return run(&group); });
+  }
+  auto result = logWorker->submit([run = std::move(run)]() mutable { return run(nullptr); });
   auto cut = std::get_if<data::SelectedOwnerCut>(&job->action);
   if (!cut) return result;
   const auto& saved = cut->receipt();
@@ -1312,6 +1364,7 @@ void DurableLog::reportPartnerSettlement(const data::PartnerPosition& end, uint6
   else if (std::string_view(proof) == "original") ++partnerSettlements.original;
   else if (std::string_view(proof) == "cut") ++partnerSettlements.cut;
   else if (std::string_view(proof) == "snapshot") ++partnerSettlements.snapshot;
+  else if (std::string_view(proof) == "merge") ++partnerSettlements.merge;
   log(conflict ? "partner-settlement-conflict" : "partner-settled",
       "\"shard\":" + std::to_string(end.shard) + ",\"term\":" + std::to_string(end.term) +
       ",\"database\":" + json::quote(databasePrefix(end.database)) +
@@ -1321,18 +1374,19 @@ void DurableLog::reportPartnerSettlement(const data::PartnerPosition& end, uint6
 }
 
 std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, uint64_t unconfirmedBytes) const {
+  std::error_code noSpace;
+  const auto space = std::filesystem::space(settings.stackDirectory, noSpace);
   std::ostringstream out;
   const auto [activeFiles, queuedFiles] = rebuildFileWorkers ? rebuildFileWorkers->load() : std::pair<size_t, size_t>{};
   out << "{\"enabled\":" << (enabled() ? "true" : "false") << ",\"nodeEpoch\":\"" << nodeEpoch
       << "\",\"ownerFences\":" << ownerFenceEvents
       << ",\"partnerSettlements\":{\"original\":" << partnerSettlements.original
-      << ",\"cut\":" << partnerSettlements.cut << ",\"snapshot\":" << partnerSettlements.snapshot
+      << ",\"cut\":" << partnerSettlements.cut << ",\"snapshot\":" << partnerSettlements.snapshot << ",\"merge\":" << partnerSettlements.merge
       << ",\"conflicts\":" << partnerSettlements.conflicts << "}"
       << ",\"storeClient\":" << (store ? store->stats().json() : std::string("null"))
       << ",\"compactionWait\":" << quote(enabled() ? compactionWait(leaseClockMs()).reason : "")
       << ",\"storeProcess\":" << objectStoreProcessConnections().json()
-      << ",\"localRecovery\":{\"startupReady\":" << ((!enabled() || startupReady) ? "true" : "false")
-      << ",\"startupMarkerFailures\":" << startupMarkerFailures << ",\"startupCleanupFailures\":" << startupCleanupFailures << "}"
+      << ",\"localRecovery\":{\"startupReady\":" << ((!enabled() || startupReady) ? "true" : "false") << "}"
       << ",\"startup\":{\"peakRssBytes\":\"" << startupPeakRssBytes << "\"}"
       << ",\"peers\":{\"want\":" << peerCount() << ",\"configured\":" << settings.config.peers;
   if (!peerAckGateForTest.empty()) out << ",\"heldAcksForTest\":" << heldPeerAcksForTest;
@@ -1350,9 +1404,8 @@ std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, ui
       << ",\"maxCheckpointWalBytes\":" << threadedHomeCheckpointMaxWalBytes
       << "},\"objects\":{\"rootInstalls\":" << rootInstalls
       << ",\"activeFileJobs\":" << activeFiles << ",\"queuedFileJobs\":" << queuedFiles
-      << "},\"disk\":{\"trusted\":"
-      << (diskTrusted ? "true" : "false") << ",\"note\":" << quote(startupNote) << ",\"limitBytes\":\""
-      << diskLimitBytes << "\",\"usedBytes\":\"" << diskUsedBytes << "\",\"filesDropped\":" << filesDropped
+      << "},\"disk\":{\"capacityBytes\":\"" << (noSpace ? 0 : space.capacity) << "\",\"freeBytes\":\""
+      << (noSpace ? 0 : space.available) << "\",\"filesDropped\":" << filesDropped
       << "},\"recovery\":{\"recordLimitRefusals\":" << recordLimitRefusals
       << ",\"objectFailures\":" << objectFailures << "},\"alarms\":" << alarms
       << ",\"storage\":{\"quotaRefusals\":" << quotaRefusals << ",\"publishes\":" << usagePublishes

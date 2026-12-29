@@ -22,6 +22,8 @@ public:
     Submit submit;
     std::function<void(std::string, TransferReply::Kind, rpc::Position::Reader)> reply;
     std::function<kj::Promise<void>()> retry;
+    // optional: a partner refused a write because its disk is full.
+    std::function<void(const std::string&)> diskFull = {};
 
     void requireComplete() const {
       KJ_REQUIRE(bool(resolve) && current && submit && reply && retry, "incomplete owner delivery hooks");

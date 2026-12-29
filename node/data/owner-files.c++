@@ -55,8 +55,12 @@ OwnerEvidence OwnerFiles::append(const Commit& entry, bool flush) {
   KJ_REQUIRE(saved.registered && !saved.settled && n > saved.published &&
       (n - 1 <= std::max(saved.exposed, saved.published) || directory.exists(path(n - 1))),
       "unprepared or discontinuous owner log");
-  journal::install(directory, path(n), entry, {}, n > saved.exposed, flush);
-  if (!flush) late.written();
+  auto together = flush ? late.together : nullptr;
+  late.record(path(n), false);
+  bool fresh = journal::install(directory, path(n), entry, {}, n > saved.exposed, flush && !together);
+  if (!fresh) late.record(path(n), true);
+  if (together) together->written(directory, path(n), fresh);
+  else if (!flush) late.written();
   saved.exposed = std::max(saved.exposed, n);
   return saved;
 }

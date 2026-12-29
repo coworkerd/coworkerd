@@ -407,6 +407,30 @@ private:
 
   uint64_t nowMs() const { return (service.timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS; }
 
+  // Locators that lead nowhere any more (§11), each removed by its exact name
+  // and beside the work. What fails stays for a pass over the lost owners.
+  std::deque<data::AlarmLocator> obsolete;
+  unsigned removers = 0;
+  void remove(data::AlarmLocator name) {
+    obsolete.push_back(std::move(name));
+    if (removers < 8) selections.add(removeObsolete());
+  }
+  kj::Promise<void> removeObsolete() {
+    ++removers;
+    KJ_DEFER(--removers);
+    auto locators = data::makeLocatorStore(*service.store,
+        [this, original = std::weak_ptr(session)] { return !original.expired() && service.eligible(); });
+    while (!obsolete.empty()) {
+      auto name = std::move(obsolete.front());
+      obsolete.pop_front();
+      try {
+        co_await locators->removeLocator(std::move(name));
+      } catch (kj::Exception& error) {
+        service.taskFailed(kj::mv(error));
+      }
+    }
+  }
+
   data::PartnerTurns turns;
 
   DurableShards& service;
@@ -474,7 +498,7 @@ private:
         const auto& next = owner.binding->winner();
         KJ_REQUIRE(prior.has_value() && next.number == prior->number + 1 && next.number == answer.candidate &&
             next.owner.nodeEpoch == epoch && current(owner.key) == next.number, "obsolete partner change");
-        opened(owner.key, next, answer.status, prior->number);
+        opened(owner.key, next, answer.status, prior, true);
         owner.adopt(next);
       },
       [this](std::optional<uint64_t> ms) {
@@ -515,13 +539,14 @@ private:
   // OwnerRestart borrows the grant and membership reader. The route
   // waiter may disappear at any await, including after sending the PUT.
   struct Return {
-    data::TermRecord proposal;
+    data::TermRecord before, proposal;
     std::unique_ptr<data::NodeGrant> grant;
     std::shared_ptr<data::BucketMembers> members;
     std::optional<data::OwnerRestart> restart;
-    Return(data::TermRecord proposal, std::unique_ptr<data::NodeGrant> grant,
+    Return(data::TermRecord before, data::TermRecord proposal, std::unique_ptr<data::NodeGrant> grant,
         std::shared_ptr<data::BucketMembers> members)
-        : proposal(std::move(proposal)), grant(std::move(grant)), members(std::move(members)) {}
+        : before(std::move(before)), proposal(std::move(proposal)), grant(std::move(grant)),
+          members(std::move(members)) {}
   };
   std::map<Key, std::shared_ptr<Return>> returning;
 
@@ -566,48 +591,28 @@ private:
     return reader;
   }
 
-  data::RecordRemoval recordLocator(data::Shard shard, uint64_t epoch) {
-    if (data::testDeleteAlarmCandidates()) return {};
-    return [this, shard, epoch](const std::string& name) {
-      service.log("alarm-would-remove", shard.namespaceId, shard.number,
-          "\"key\":" + json::quote(name) + ",\"term\":" + std::to_string(epoch));
-    };
-  }
-
   kj::Promise<void> scanHints(data::Shard shard, uint64_t epoch) {
     auto grant = co_await service.dataGrant(shard);
     if (current({shard.namespaceId, shard.number}) == epoch)
       co_await grant->scanAlarmHints(epoch);
-    // Include partner changes within one live membership epoch, which
-    // the lost-owner sweep deliberately skips.
-    if (data::testAlarmCleanup() && epoch > 1 && current({shard.namespaceId, shard.number}) == epoch) {
-      try {
-        co_await grant->retireLocator(epoch, {}, recordLocator(shard, epoch));
-      } catch (kj::Exception& error) {
-        // A failed predecessor check must not restart the whole hint scan.
-        service.taskFailed(kj::mv(error));
-      }
-    }
   }
 
-  // The last term of a shard that nobody uses: released, and no alarm waits
-  // under it. Everything of it was in the bucket before the mark, the hints
-  // too. The next request finds the shard by its key, so no clue up to this
-  // term leads anywhere any more (§11).
+  // Sees to it that the shard gets an owner if it needs one. Returns the term
+  // up to which its locators lead nowhere any more (§11): the one before the
+  // latest, if that has a locator of its own, or the latest of a shard that
+  // nobody uses. That one is released, and no alarm waits under it.
+  // Everything of it was in the bucket before the mark, the hints too, and
+  // the next request finds the shard by its key.
   // Sets `wanted` if the shard needed an owner. The next pass shows whether
   // it has one.
   kj::Promise<std::optional<uint64_t>> follow(data::AlarmLocator clue, data::Member self,
       data::LocatorStore& locators, bool& wanted) {
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->routes);
-    if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) {
-      if (!data::testAlarmCleanup() || control->reportingLocator(clue.shard, epoch, data::key(clue))) co_return {};
-    }
+    // What serves here has confirmed its locator before.
+    if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) co_return epoch - 1;
     auto grant = co_await service.dataGrant(clue.shard);
-    if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) {
-      if (data::testAlarmCleanup()) co_await grant->retireLocator(epoch, clue, recordLocator(clue.shard, epoch));
-      co_return {};
-    }
+    if (auto epoch = current({clue.shard.namespaceId, clue.shard.number})) co_return epoch - 1;
     data::TermChecks checks;
     checks.live = [&] { return service.ownEpoch() == self.nodeEpoch; };
     auto terms = grant->terms(std::move(checks));
@@ -615,18 +620,11 @@ private:
     if (!co_await terms.active(clue.shard)) co_return {};
     auto tip = co_await terms.tip(clue.shard);
     KJ_REQUIRE(!tip.damaged && tip.term && tip.term->number >= clue.shardEpoch, "missing locator history");
-    if (tip.end) {
-      if (tip.end->kind == data::EndMark::RELEASED && !co_await alarmWaits(clue.shard)) {
-        KJ_REQUIRE(service.ownEpoch() == self.nodeEpoch, "obsolete look at a released shard");
-        co_return tip.term->number;
-      }
-    } else if (auto it = observed.find(tip.term->owner.nodeId); it != observed.end() &&
-        tip.term->owner.nodeId != self.nodeId && it->second == std::to_string(tip.term->owner.nodeEpoch)) {
-      // This node's own list shows the owner alive. Its loss starts a new pass.
-      co_return {};
+    if (tip.end && tip.end->kind == data::EndMark::RELEASED && !co_await alarmWaits(clue.shard)) {
+      KJ_REQUIRE(service.ownEpoch() == self.nodeEpoch, "obsolete look at a released shard");
+      co_return tip.term->number;
     }
-    auto members = readMembers(*control, self);
-    auto ordered = co_await members->read(clue.shard);
+    std::vector<data::Member> ordered;
     data::LocatorRecovery<decltype(terms)> recovery(terms, {
       [&](const data::Member& owner) { return data::ownerLost(ordered, owner); },
       [&](data::TermRecord latest) -> kj::Promise<void> {
@@ -636,9 +634,19 @@ private:
       },
       [&](data::AlarmLocator name) { return locators.locatorPresent(std::move(name)); }
     });
+    std::optional<uint64_t> through;
+    if (clue.shardEpoch == tip.term->number || co_await recovery.replacement(clue, tip.term))
+      through = tip.term->number - 1;
+    if (auto it = observed.find(tip.term->owner.nodeId); !tip.end && it != observed.end() &&
+        tip.term->owner.nodeId != self.nodeId && it->second == std::to_string(tip.term->owner.nodeEpoch)) {
+      // This node's own list shows the owner alive. Its loss starts a new pass.
+      co_return through;
+    }
+    auto members = readMembers(*control, self);
+    ordered = co_await members->read(clue.shard);
     wanted = true;
     co_await recovery.follow(std::move(clue), self);
-    co_return {};
+    co_return through;
   }
 
   kj::Promise<bool> alarmWaits(const data::Shard& shard) {
@@ -724,19 +732,16 @@ private:
     // The first clue of a shard decides for all of them in this pass.
     struct Clues {
       std::vector<data::AlarmLocator> names;
-      std::optional<uint64_t> unusedSince;
+      uint64_t through = 0;
       bool decided = false;
     };
     std::map<Key, Clues> seen;
-    size_t read = 0, unused = 0;
+    size_t read = 0, old = 0;
     std::deque<data::AlarmLocator> queue;
-    // Exact names, no later term's. Failed or cut off, the rest waits for the next pass.
-    auto forget = [&](Clues& clues) -> kj::Promise<void> {
-      while (clues.unusedSince && !clues.names.empty() && live()) {
-        auto name = std::move(clues.names.back());
-        clues.names.pop_back();
-        if (name.shardEpoch <= *clues.unusedSince) co_await locators->removeLocator(std::move(name));
-      }
+    auto forget = [&](data::AlarmLocator name, uint64_t through) {
+      if (name.shardEpoch > through) return;
+      ++old;
+      remove(std::move(name));
     };
     uint32_t active = 0;
     auto drain = [&]() -> kj::Promise<void> {
@@ -747,20 +752,11 @@ private:
         queue.pop_front();
         try {
           Key key{clue.shard.namespaceId, clue.shard.number};
-          auto name = clue;
-          auto since = co_await follow(std::move(clue), self, *locators, left);
-          if (auto it = seen.find(key); it != seen.end()) {
-            auto& clues = it->second;
-            clues.decided = true;
-            if (since) {
-              ++unused;
-              clues.unusedSince = since;
-              clues.names.push_back(std::move(name));
-              co_await forget(clues);
-            } else {
-              clues.names.clear();
-            }
-          }
+          auto& clues = seen.at(key);
+          clues.names.push_back(clue);
+          clues.through = (co_await follow(std::move(clue), self, *locators, left)).value_or(0);
+          clues.decided = true;
+          for (auto& name: std::exchange(clues.names, {})) forget(std::move(name), clues.through);
         } catch (kj::Exception& error) {
           left = true;
           service.taskFailed(kj::mv(error));
@@ -778,20 +774,19 @@ private:
       ++read;
       // A takeover is per shard. Each obsolete clue has its own name,
       // including late PUTs after the predecessor check on OPEN.
-      if (auto held = current(key)) {
-        if (clue.shardEpoch >= held) return;
-      } else if (auto [it, first] = seen.try_emplace(key); !first) {
-        if (!it->second.decided || it->second.unusedSince) it->second.names.push_back(std::move(clue));
+      if (auto held = current(key)) return forget(std::move(clue), held - 1);
+      if (auto [it, first] = seen.try_emplace(key); !first) {
+        if (it->second.decided) forget(std::move(clue), it->second.through);
+        else it->second.names.push_back(std::move(clue));
         return;
       }
       queue.push_back(std::move(clue));
       if (active < concurrency) jobs.add(drain());
     });
     if (!jobs.isEmpty()) co_await jobs.onEmpty();
-    for (auto& [_, clues]: seen) co_await forget(clues);
     if (!live()) co_return true;
     service.log("alarm-discovery", "", 0, "\"locators\":" + std::to_string(read) +
-        ",\"unused\":" + std::to_string(unused));
+        ",\"old\":" + std::to_string(old));
     // Snapshot before yielding. OPEN and new requests can modify the set.
     if (!revisits.empty()) {
       std::vector<data::Shard> batch;
@@ -802,13 +797,16 @@ private:
   }
 
   ShardRoute opened(const Key& key, const data::TermRecord& proposal, data::Takeover::Status status,
-      uint64_t continuedFrom = 0) {
+      const std::optional<data::TermRecord>& before, bool continues = false) {
     if (status == data::Takeover::WAITING)
       return ShardRoute::refuse(503, "DO_SHARD_WAITING", "waiting for the previous term to finish");
     if (status != data::Takeover::OPEN || current(key) != proposal.number)
       return ShardRoute::refuse(409, "DO_SHARD_EPOCH_MISMATCH", "the selected term could not open");
     unresolved.erase(key);
     revisits.erase(key);
+    // The term that serves now has confirmed a locator of its own.
+    if (before && before->number < proposal.number) remove(data::termLocator(*before));
+    const uint64_t continuedFrom = continues ? before->number : 0;
     auto& self = proposal.owner;
     const std::string reason = proposal.number == 1 ? "first" : "takeover";
     // The kernel name and SQLite path follow the original opening.
@@ -847,7 +845,7 @@ private:
       co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "previous owner released to a successor");
     }
     if (answer->status == data::Takeover::OPEN) monitor(key, std::move(attempt->grant), attempt->proposal);
-    co_return opened(key, attempt->proposal, answer->status);
+    co_return opened(key, attempt->proposal, answer->status, attempt->before);
   }
 
   kj::Promise<ShardRoute> select(Key key, std::weak_ptr<const uint8_t> original, const char*& step,
@@ -1045,9 +1043,9 @@ private:
         if (control->waits) control->waits->observeChain(shard, data::ShardWaitTracker::Chain::EXHAUSTED);
         co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "exhausted shard");
       }
-      auto policy = data::quorum(ordered.size(), inputs.policy.partners, inputs.policy.confirmations);
-      proposal = {shard, previous + 1, self, instance, termNonce(),
-          data::choosePartners(ordered, self.nodeId, {}, policy.partners), policy.confirmations};
+      auto fresh = data::freshPartners(ordered, snapshot.draining, self.nodeId,
+          inputs.policy.partners, inputs.policy.confirmations);
+      proposal = {shard, previous + 1, self, instance, termNonce(), std::move(fresh.ids), fresh.confirmations};
     }
     claim.begin(proposal);
     if (originalOwner) {
@@ -1064,7 +1062,7 @@ private:
       KJ_REQUIRE(directory->boundNodeId() == self.nodeId && directory->recorded(*originalOwner) &&
           directory->recorded(current) && live() && grant->live(), "unverified partnered return");
     }
-    claim.selection = std::move(ordered);
+    claim.selection = std::move(snapshot);
     claim.sending = [this, key, original, originalOwner, proof = claim.candidate](
         const data::TermRecord& proposal, bool sending) {
       KJ_REQUIRE(!original.expired(), "obsolete selection");
@@ -1078,7 +1076,7 @@ private:
     };
     if (restart && !originalOwner) {
       auto work = returnWork();
-      auto attempt = std::make_shared<Return>(proposal, std::move(grant), std::move(members));
+      auto attempt = std::make_shared<Return>(*latest, proposal, std::move(grant), std::move(members));
       attempt->restart.emplace(*attempt->grant, *attempt->members, std::move(claim), std::move(finish),
           *inputs.directory, state::NodeRegistration{self.nodeId, instance, self.nodeEpoch},
           *inputs.departure, *latest, proposal, std::move(work), inputs.policy);
@@ -1096,7 +1094,7 @@ private:
         tip.end && tip.end->kind == data::EndMark::RELEASED && !unresolved.contains(key))
       co_return co_await select(key, original, step, {}, reselections - 1);
     if (answer.status == data::Takeover::OPEN) monitor(key, std::move(grant), proposal);
-    co_return opened(key, proposal, answer.status);
+    co_return opened(key, proposal, answer.status, latest);
   }
 
   // Cancel before the maps and session used by settle() are destroyed.
