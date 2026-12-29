@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.15 (2026-12-29)
+
+Upgrade from 0.7.4 to 0.7.14, one node at a time. The bucket does not change. You can go back to 0.7.14. See the
+[0.7.15 release notes](docs/releases/0.7.15.md).
+
+- An owner without partners writes the records that already wait for its disk with one flush. With two nodes, objects stood still
+  for seconds and calls ended as uncertain while the other node was away.
+  [#1191](https://github.com/coworkerd/coworkerd/pull/1191)
+- The node that takes over the shards of a stopping one no longer chooses that one as the only partner. With two nodes each write
+  to such a shard waited 5 seconds and ended as uncertain. [#1192](https://github.com/coworkerd/coworkerd/pull/1192)
+- A stopping node no longer asks the object store for what it knows before each upload. A node with many databases that were
+  written just before stops sooner. [#1188](https://github.com/coworkerd/coworkerd/pull/1188)
+
 ## 0.7.14 (2026-12-29)
 
 Upgrade from 0.7.4 to 0.7.13, one node at a time. The bucket does not change. You can go back to 0.7.13. See the
