@@ -232,13 +232,13 @@ std::optional<std::string> SecretDictionary::admit(const std::string& tenant, co
   if (values.empty()) return std::nullopt;
   if (const auto cooled = cooledUntilMs.find(tenant); durable && cooled != cooledUntilMs.end()) {
     const auto pinned = pinnedUnknown.find(tenant);
-    if (nowMs < cooled->second && pinned != pinnedUnknown.end() && pinned->second > limits.rotateEarlierBytes) {
+    if (nowMs < cooled->second && pinned != pinnedUnknown.end() && pinned->second > limits.recoveryThresholdBytes) {
       countRefusal(tenant, Refusal::COOLED);
       return "this tenant's earlier secret values grow too fast on this node's Durable Object process (" + kib(pinned->second) +
-          " pinned; it was rotated for them less than an hour ago): its Durable Object calls with secrets are refused here "
+          " pinned; it restarted for them less than an hour ago): its Durable Object calls with secrets are refused here "
           "for about " + std::to_string(static_cast<uint64_t>(std::ceil((cooled->second - nowMs) / 1000))) + " s";
     }
-    if (nowMs >= cooled->second || pinned == pinnedUnknown.end() || pinned->second <= limits.rotateEarlierBytes)
+    if (nowMs >= cooled->second || pinned == pinnedUnknown.end() || pinned->second <= limits.recoveryThresholdBytes)
       cooledUntilMs.erase(cooled);
   }
   if (const auto earlier = earlierBytes(tenant); earlier > limits.tenantEarlierBytes) {
@@ -331,14 +331,14 @@ void SecretDictionary::collect(double nowMs, const std::vector<Residents>& resid
   }
   if (changed) ++revision;
   if (publishedBytes > liveBytes && nowMs - lastCompactMs >= limits.compactEveryMs) compact(nowMs);
-  rotatePinned(nowMs, residents);
+  recoverPinned(nowMs, residents);
 }
 
 // A current generation that names no isolates, where one tenant's earlier values
-// passed rotateEarlierBytes: the node rotates it (once for that generation, at
-// most once every rotationIntervalMs per slot); its values go after the grace.
-void SecretDictionary::rotatePinned(double nowMs, const std::vector<Residents>& residents) {
-  std::erase_if(rotated, [&](const auto& entry) {
+// passed recoveryThresholdBytes: the node retires it (once for that generation, at
+// most once every recoveryIntervalMs per slot); its values go after the grace.
+void SecretDictionary::recoverPinned(double nowMs, const std::vector<Residents>& residents) {
+  std::erase_if(recovering, [&](const auto& entry) {
     return std::none_of(residents.begin(), residents.end(), [&](const auto& r) {
       return r.processId == entry.first.first && r.generation == entry.first.second;
     });
@@ -353,29 +353,29 @@ void SecretDictionary::rotatePinned(double nowMs, const std::vector<Residents>& 
       for (const auto& value : holder.values)
         if (now == currentView().end() || !now->second.contains(value)) pinned[holder.tenant].insert(value);
     }
-    bool requested = !sink.rotate || rotated.contains({generation.processId, generation.generation});
-    const auto last = lastRotationMs.find(generation.processId);
-    if (last != lastRotationMs.end() && nowMs - last->second < limits.rotationIntervalMs) requested = true;
+    bool requested = !sink.recover || recovering.contains({generation.processId, generation.generation});
+    const auto last = lastRecoveryMs.find(generation.processId);
+    if (last != lastRecoveryMs.end() && nowMs - last->second < limits.recoveryIntervalMs) requested = true;
     for (const auto& [tenant, values] : pinned) {
       size_t bytes = 0;
       for (const auto& value : values) bytes += bytesOf(value);
       pinnedUnknown[tenant] += bytes;
-      if (bytes <= limits.rotateEarlierBytes || requested) continue;
-      // The same tenant again within the cooldown: no rotation, its Durable Object calls wait instead.
-      if (const auto caused = tenantRotationMs.find(tenant);
-          caused != tenantRotationMs.end() && nowMs - caused->second < limits.tenantRotationCooldownMs) {
-        const auto until = caused->second + limits.tenantRotationCooldownMs;
-        if (cooledUntilMs[tenant] != until) ++rotationsSuppressed;
+      if (bytes <= limits.recoveryThresholdBytes || requested) continue;
+      // The same tenant again within the cooldown: no recovery, its Durable Object calls wait instead.
+      if (const auto caused = tenantRecoveryMs.find(tenant);
+          caused != tenantRecoveryMs.end() && nowMs - caused->second < limits.tenantRecoveryCooldownMs) {
+        const auto until = caused->second + limits.tenantRecoveryCooldownMs;
+        if (cooledUntilMs[tenant] != until) ++recoveriesSuppressed;
         cooledUntilMs[tenant] = until;
         continue;
       }
       requested = true;
-      rotated[{generation.processId, generation.generation}] = nowMs;
-      lastRotationMs[generation.processId] = nowMs;
-      tenantRotationMs[tenant] = nowMs;
+      recovering[{generation.processId, generation.generation}] = nowMs;
+      lastRecoveryMs[generation.processId] = nowMs;
+      tenantRecoveryMs[tenant] = nowMs;
       cooledUntilMs.erase(tenant);
-      ++rotationsRequested;
-      sink.rotate(generation.processId, generation.generation, "secret dictionary: " + kib(bytes) +
+      ++recoveriesRequested;
+      sink.recover(generation.processId, generation.generation, "secret dictionary: " + kib(bytes) +
           " of a tenant's earlier secret values pinned in a generation that names no isolates");
     }
   }
@@ -412,12 +412,12 @@ std::string SecretDictionary::json(double nowMs) const {
   std::ostringstream out;
   out << "{\"bytes\":" << liveBytes << ",\"values\":" << livePatterns << ",\"limitBytes\":" << limits.nodeBytes
       << ",\"limitValues\":" << limits.nodePatterns << ",\"tenantShareBytes\":" << shareBytes()
-      << ",\"tenantEarlierLimitBytes\":" << limits.tenantEarlierBytes << ",\"rotateEarlierBytes\":" << limits.rotateEarlierBytes
+      << ",\"tenantEarlierLimitBytes\":" << limits.tenantEarlierBytes << ",\"recoveryThresholdBytes\":" << limits.recoveryThresholdBytes
       << ",\"earlierBytes\":" << earlier << ",\"holders\":" << holders.size() << ",\"heldValues\":" << held.size()
       << ",\"publishedBytes\":" << publishedBytes << ",\"compactions\":" << compactions
       << ",\"sharedGeneration\":" << usage.generation << ",\"sharedBytes\":" << usage.bytes
-      << ",\"sinkFailures\":" << sinkFailures << ",\"rotationsRequested\":" << rotationsRequested
-      << ",\"rotationsSuppressed\":" << rotationsSuppressed << ",\"cooledTenants\":" << cooledUntilMs.size()
+      << ",\"sinkFailures\":" << sinkFailures << ",\"recoveriesRequested\":" << recoveriesRequested
+      << ",\"recoveriesSuppressed\":" << recoveriesSuppressed << ",\"cooledTenants\":" << cooledUntilMs.size()
       << ",\"refused\":{\"full\":" << refusedFull << ",\"share\":" << refusedShare << ",\"earlier\":" << refusedEarlier
       << ",\"cooled\":" << refusedCooled << "},\"tenants\":[";
   for (size_t i = 0; i < ordered.size() && i < 16; ++i) {

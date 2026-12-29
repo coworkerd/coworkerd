@@ -243,7 +243,6 @@ add_library(coworkerd-control
 target_link_libraries(coworkerd-control PUBLIC common)
 add_executable(coworkerd-apiserver
   apiserver/main.c++
-  apiserver/rotation-tool.c++
 )
 target_include_directories(coworkerd-apiserver PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apiserver")
 target_link_libraries(coworkerd-apiserver PRIVATE coworkerd-control)
@@ -368,12 +367,12 @@ add_test(NAME node-log-generations COMMAND coworkerd-log-cleaning-test generatio
 add_test(NAME node-secret-rotations COMMAND coworkerd-log-cleaning-test secret-rotations)
 add_test(NAME node-secret-limits COMMAND coworkerd-log-cleaning-test secret-limits)
 add_test(NAME node-secret-share COMMAND coworkerd-log-cleaning-test secret-share)
-add_test(NAME node-secret-pinned-rotation COMMAND coworkerd-log-cleaning-test secret-pinned-rotation)
-add_test(NAME node-secret-rotation-cooldown COMMAND coworkerd-log-cleaning-test secret-rotation-cooldown)
+add_test(NAME node-secret-pinned-recovery COMMAND coworkerd-log-cleaning-test secret-pinned-recovery)
+add_test(NAME node-secret-recovery-cooldown COMMAND coworkerd-log-cleaning-test secret-recovery-cooldown)
 add_test(NAME node-log-stale COMMAND coworkerd-log-cleaning-test stale-lines)
 set_tests_properties(node-log-stream node-log-many-values PROPERTIES TIMEOUT 30)
 set_tests_properties(node-log-generations node-secret-rotations node-secret-limits node-secret-share
-  node-secret-pinned-rotation node-secret-rotation-cooldown node-log-stale PROPERTIES TIMEOUT 60)
+  node-secret-pinned-recovery node-secret-recovery-cooldown node-log-stale PROPERTIES TIMEOUT 60)
 add_executable(coworkerd-node-contract-test EXCLUDE_FROM_ALL
   node/node-contract-test.c++ node/memory-watermark.c++ node/bundle-cache.c++ node/tenants.c++
   node/desired-state.c++)
@@ -696,10 +695,14 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}")
     set_tests_properties(node-threaded-durable-launch PROPERTIES TIMEOUT 20)
-    add_test(NAME node-shared-application-planned-rotation COMMAND "${COWORKERD_TEST_NODE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
-      "${COWORKERD_TEST_THREADED_PATH}" shared-application-planned-rotation)
-    set_tests_properties(node-shared-application-planned-rotation PROPERTIES TIMEOUT 30)
+    add_test(NAME node-process-supervision COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/process-supervision.test.mjs" "$<TARGET_FILE:coworkerd>"
+      "${COWORKERD_TEST_THREADED_PATH}" "$<TARGET_FILE:coworkerd-apiserver>")
+    set_tests_properties(node-process-supervision PROPERTIES TIMEOUT 45)
+    add_test(NAME node-thread-start-recovery COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/process-supervision.test.mjs" "$<TARGET_FILE:coworkerd>"
+      "${COWORKERD_TEST_THREADED_PATH}" "$<TARGET_FILE:coworkerd-apiserver>" thread-starts)
+    set_tests_properties(node-thread-start-recovery PROPERTIES TIMEOUT 60)
     add_test(NAME node-shared-application-cold-placement COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/threaded-durable-launch.test.mjs" "$<TARGET_FILE:coworkerd>"
       "${COWORKERD_TEST_THREADED_PATH}" shared-application-cold-placement)

@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <atomic>
+#include <chrono>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -361,10 +362,10 @@ void interrupt(kj::WaitScope& wait, Disk& disk, const std::filesystem::path& dir
   KJ_REQUIRE(disk.admissionClosed());
 }
 
-struct FileTurnGate {
-  std::promise<void> taken, resume;
+struct FileGate {
+  std::promise<void> started, release;
 };
-std::atomic<FileTurnGate*> held{nullptr};
+std::atomic<FileGate*> held{nullptr};  // The file worker stops at its next look at the clock.
 
 // New records of a term without partners that wait in the queue of the file
 // worker reach the disk together. Any other job finds the earlier ones there.
@@ -380,8 +381,8 @@ void ownRecords(kj::AsyncIoContext& io, const ObjectStoreConfig& store, const st
       io.provider->getTimer(), *io.lowLevelProvider, {}, {});
   auto lease = std::make_shared<NodeLease>(60000, 5000, []() -> double {
     if (auto gate = held.exchange(nullptr)) {
-      gate->taken.set_value();
-      gate->resume.get_future().wait();
+      gate->started.set_value();
+      gate->release.get_future().wait();
     }
     return leaseClockMs();
   });
@@ -406,16 +407,15 @@ void ownRecords(kj::AsyncIoContext& io, const ObjectStoreConfig& store, const st
   using Reply = std::shared_ptr<const OwnerFileReply>;
   // Holds the worker in the first job until all of them are in its queue.
   auto queued = [&](unsigned expected, auto enqueue) {
-    FileTurnGate gate;
+    FileGate gate;
     held = &gate;
     kj::Vector<kj::Promise<Reply>> sent;
-    auto taken = gate.taken.get_future();
-    enqueue(sent, taken);
+    enqueue(sent, gate.started.get_future());
 #if __linux__
     auto before = flushes.load();
 #endif
     for (auto& reply: sent) KJ_REQUIRE(!reply.poll(wait), "answered before the disk had it");
-    gate.resume.set_value();
+    gate.release.set_value();
     auto replies = kj::joinPromises(sent.releaseAsArray()).wait(wait);
 #if __linux__
     KJ_REQUIRE(flushes - before == expected, flushes.load(), before, expected);
@@ -426,13 +426,15 @@ void ownRecords(kj::AsyncIoContext& io, const ObjectStoreConfig& store, const st
 
   // Twelve records and the directory twice: once for what the worker took
   // first, once for all the others.
-  auto replies = queued(12 + 2, [&](auto& sent, auto& taken) {
+  auto replies = queued(12 + 2, [&](auto& sent, auto started) {
     for (uint64_t n = 1; n <= 4; ++n) {
       for (uint32_t number: {0, 1, 2}) {
         sent.add(send(number, commit(number, n)));
-        // The file worker chooses a batch before reading the clock. Without
-        // this acknowledgement all twelve can legally land in a single turn.
-        if (sent.size() == 1) taken.wait();
+        // The file worker chooses a whole batch before reading the clock.
+        // Let it take the first record alone before queuing the other eleven.
+        if (sent.size() == 1) {
+          KJ_REQUIRE((started.wait_for(std::chrono::seconds(5)) == std::future_status::ready));
+        }
       }
     }
   });
@@ -443,7 +445,7 @@ void ownRecords(kj::AsyncIoContext& io, const ObjectStoreConfig& store, const st
   }
   // The question for record 5 is behind it in the queue and gets it. The
   // records behind the question do not hold it up.
-  replies = queued(2 + 3, [&](auto& sent, auto&) {
+  replies = queued(2 + 3, [&](auto& sent, auto) {
     sent.add(send(0, commit(0, 5)));
     sent.add(send(0, RetainedCommit{5, false}));
     sent.add(send(0, commit(0, 6)));
@@ -451,7 +453,7 @@ void ownRecords(kj::AsyncIoContext& io, const ObjectStoreConfig& store, const st
   });
   KJ_REQUIRE(replies[1]->retained.has_value() && replies[1]->retained->number == 5);
   // With partners nobody waits for the disk.
-  queued(0, [&](auto& sent, auto&) { sent.add(send(2, commit(2, 5), false)); });
+  queued(0, [&](auto& sent, auto) { sent.add(send(2, commit(2, 5), false)); });
 #if __linux__
   brokenDisk = true;
   kj::Vector<kj::Promise<Reply>> lost;
@@ -460,7 +462,7 @@ void ownRecords(kj::AsyncIoContext& io, const ObjectStoreConfig& store, const st
   brokenDisk = false;
   KJ_REQUIRE(!there(0, 7) && !there(1, 6));
 #endif
-  queued(2, [&](auto& sent, auto&) { sent.add(send(0, commit(0, 7))); });
+  queued(2, [&](auto& sent, auto) { sent.add(send(0, commit(0, 7))); });
   KJ_REQUIRE(there(0, 7) && there(2, 5));
 }
 }  // namespace

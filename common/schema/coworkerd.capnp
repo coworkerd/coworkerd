@@ -651,8 +651,7 @@ struct ServerConfig {
   # The Server's exit: how long it waits for its in-flight call trees after
   # announcing that it drains; 0 turns the drain off (exit at once).
   drainTimeoutMs @22 :UInt32 = 30000;
-  # Process rotation; COWORKERD_ROTATION_* environment variables override each field.
-  rotation @23 :RotationConfig;
+  unused23 @23 :Data;  # Retain the old pointer ordinal for wire compatibility.
   # The load check: before a version's first dispatch to a workerd process (and again once
   # the last check there is older than the placement idle period), the Server loads it there as a
   # trial does and dispatches only if it loads; a failure is an explicit refusal, LOAD_FAILED.
@@ -1052,21 +1051,6 @@ struct ProcessPoolConfig {
   unused18 @18 :Void;
   # How long a stateless execution thread remains available after its last task drains.
   ordinaryCopyLingerMs @19 :UInt32 = 1000;
-}
-
-struct RotationConfig {
-  # How long a previous generation's in-flight calls and request contexts get to finish.
-  drainTimeoutMs @0 :UInt32 = 30000;
-  # SIGKILL this long after SIGTERM.
-  termGraceMs @1 :UInt32 = 5000;
-  # How often the workerd executable is checked for a change; 0 turns that trigger off.
-  binaryCheckMs @2 :UInt32 = 1000;
-  # Reserved for the removed maxAgeMs, maxRequests and residentBytes settings.
-  unused3 @3 :Void;
-  unused4 @4 :Void;
-  unused5 @5 :Void;
-  # First retry after a failed automatic rotation (then doubling).
-  retryMs @6 :UInt32 = 5000;
 }
 
 # Written by workerd resource enforcement, then matched against live invocations.

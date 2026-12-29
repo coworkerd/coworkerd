@@ -15,8 +15,9 @@ import projectSeconds from './project-seconds.mjs';
 import { addFaultCases } from './faults/register.mjs';
 import { firstSmokeOptions, runFirstSmoke } from './faults/first-smoke.mjs';
 import { partitionOptions, runPartition } from './faults/partition.mjs';
-import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
+import { fixedNodeDescriptors } from './descriptor-budget.mjs';
 import { configureControlPlaneAddresses, controlPlaneAddresses } from './control-plane-addresses.mjs';
+import { immediateShutdown, immediateShutdownOptions } from './process-shutdown.mjs';
 import { configureNodeAddresses, nodeAddresses } from './node-addresses.mjs';
 import { configureNodeStateSummary, nodeStateSummary } from './node-state-summary.mjs';
 import { configureEgressLimits, egressLimits } from './egress-limits.mjs';
@@ -30,7 +31,7 @@ import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generat
 import { statelessCpuGrowth } from './stateless-cpu-growth.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
 import { statelessCpuBilling, billingCpuQuota, billingWorker } from './stateless-cpu-billing.mjs';
-import { statelessOrigin, statelessRotation, statelessMemoryRotation, statelessWaits, statelessWarmOwner, statelessColdWait, statelessColdCancel,
+import { statelessOrigin, statelessRecovery, statelessWaits, statelessWarmOwner, statelessColdWait, statelessColdCancel,
   statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers, statelessTenantWaitingIsolation }
   from './stateless-copy-lifecycle.mjs';
 import { statelessPlacementOptions, statelessPlacementReceipt } from './stateless-placement-receipt.mjs';
@@ -234,7 +235,7 @@ function defaultSuites() {
       }),
       nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
     } },
-    // Forwarding rotates the execution process and stops the recovery relay.
+    // Forwarding stops the recovery relay.
     { selected: [['websocket-forwarded-placement', forwardedWebSocket]], options: {
       delayRecoveryPeers: true,
       configureNode: node => ({
@@ -590,13 +591,6 @@ function defaultSuites() {
       singleNode: true,
       configureNode: () => ({ quarantineProcesses: 0 }),
     } },
-    // The RSS line is just one byte above the 72 MiB startup minimum, so
-    // even an idle generation must exit before the next one can start.
-    { selected: [['stateless-memory-rotation', statelessMemoryRotation]], options: {
-      singleNode: true,
-      configureNode: () => ({ quarantineProcesses: 0, durableObjects: { processes: 0, peers: 0 },
-        processPool: { count: 1, threadedMemoryBytes: 80 * 1024 ** 2 + 1 } }),
-    } },
     // The receipt check pauses the home node.
     { selected: [['stateless-frozen-peer-receipt', statelessFrozenPeerReceipt]],
       options: frozenPeerReceiptOptions },
@@ -752,7 +746,7 @@ function defaultSuites() {
     ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
       selected: [['websocket-parked-home-peer-proof', parkedWebSocketHomePeerProof]],
       options: {
-        controlDurableLifecycle: true, durableFixtureNodes: ['node-1', 'node-2'],
+        holdPeerAcks: true, controlDurableLifecycle: true, durableFixtureNodes: ['node-1', 'node-2'],
         configureNode: () => ({
           ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
         }),
@@ -793,6 +787,7 @@ function defaultSuites() {
         nodeEnvironment: () => affinityEnvironment(1),
       },
     },
+    { selected: [['process-shutdown-immediate', immediateShutdown]], options: immediateShutdownOptions },
     // The hop limit check pins a route on each of four nodes and limits their descriptors.
     { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
       fourNodes: true,
@@ -839,7 +834,9 @@ function defaultSuites() {
         nodeComposeResources: (_node, environment) => {
           const override = environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST;
           const loops = Number(override ?? 1);
-          const limit = (resource === 'memory' ? 775 : 771) + forwardingFixedDescriptors(loops);
+          // Reserve one ordinary session and two descriptors per WebSocket.
+          const sockets = resource === 'memory' ? 3 : 1;
+          const limit = fixedNodeDescriptors(loops, { count: 1 }) + 1 + 2 * sockets;
           return { ...(override === undefined && { cpus: 1 }), ulimits: { nofile: { soft: limit, hard: limit } } };
         },
         // After the trial drains, a load check could open another CONTROL session during warmup.
@@ -890,7 +887,7 @@ export async function main(args, executeSuite = runSuite) {
   let suites = defaultSuites();
   const namedOnly = [
     'durable-drain-traffic-50ms',
-    'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
+    'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-recovery',
     'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting',
     'outbound-worker-cold-cancel',
     'syscalls-observe', 'syscalls-enforce',
@@ -954,7 +951,7 @@ export async function main(args, executeSuite = runSuite) {
     if (!testBinary) throw new Error('fatal-attribution requires COWORKERD_CLUSTER_FATAL_TEST_BINARY');
     suites = [{ selected: [['fatal-attribution', fatalAttribution]], options: { fatalTestBinary: resolve(testBinary) } }];
   } else if (args.length === 2 && !list &&
-      ['stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
+      ['stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-recovery',
         'stateless-cold-wait', 'stateless-cold-cancel'].includes(selection)) {
     const testBinary = process.env.COWORKERD_CLUSTER_ORDINARY_TEST_BINARY;
     if (!testBinary) throw new Error(`${selection} requires COWORKERD_CLUSTER_ORDINARY_TEST_BINARY`);
@@ -978,7 +975,7 @@ export async function main(args, executeSuite = runSuite) {
           ingressPlacement: true, loadCheck: false, quarantineProcesses: 1, durableObjects: { processes: 0 } }),
       } }];
     } else {
-      suites = [{ selected: [[selection, statelessRotation]], options: {
+      suites = [{ selected: [[selection, statelessRecovery]], options: {
         ordinaryTestBinary, singleNode: true,
         configureNode: () => ({ quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 0 },
           sandbox: { mode: 'off', syscalls: { mode: 'off' } } }),

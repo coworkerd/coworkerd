@@ -437,7 +437,7 @@ public:
 
   // The prospective source has the base revision and computation but
   // different contents. Only that base and its verified provider can
-  // authorize a private cap while the quarantine slot rotates.
+  // authorize a trial on a ready quarantine slot.
   bool trialCurrent(const PendingPlacement& placement) const {
     const auto& pair = placement.request().views();
     auto matches = [&](const Tenant& selected) {

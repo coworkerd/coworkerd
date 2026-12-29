@@ -32,20 +32,12 @@ struct ProcessPoolConfig {
   std::optional<uint64_t> alarmWallMsForTest;
   uint32_t memoryLimitMiB = 128;
   uint32_t quarantineProcesses = 2;  // sharded by tenant, and the trial loads' processes
-  // The durable processes d0, d1, ... (durableObjects.processes): each object runs in one of them, by its id. They are
-  // not replaced with age or with requests; a rotation of one drains it before its next generation starts.
+  // The durable processes d0, d1, ... (durableObjects.processes): each object runs in one of them, by its id.
   uint32_t durableProcesses = 1;
   // 0 derives the threaded home ceiling from the per-process memory budget.
   uint32_t durableMaxHomes = 0;
   uint32_t idleEvictMs = 300000;
   uint32_t heatIdleMs = 30000;
-  // Process rotation: a slot's next generation takes new calls while the previous one drains.
-  // Set by ServerConfig.rotation; environment overrides: COWORKERD_ROTATION_{DRAIN_TIMEOUT_MS,
-  // TERM_GRACE_MS,BINARY_CHECK_MS,RETRY_MS}.
-  uint32_t rotationDrainTimeoutMs = 30000;
-  uint32_t rotationTermGraceMs = 5000;
-  uint32_t rotationBinaryCheckMs = 1000;    // 0 disables the executable-change trigger
-  uint32_t rotationRetryMs = 5000;          // first retry after a failed automatic rotation (then doubling)
   // The sandbox: each workerd started through coworkerd-launcher in its least-privilege environment
   // (launcher/PROTOCOL.md). "off" starts workerd directly; "launcher" through the launcher, and the
   // pool refuses to start when the launcher's check fails here; "auto" through the launcher when its check
@@ -76,7 +68,7 @@ struct ProcessPoolConfig {
   std::string ordinaryServer = "threaded";
   std::string threadedExecutable;
   bool threadedDurableTestStorage = false;
-  // 0 divides the execution budget among slots. A replacement shares its slot during rotation.
+  // 0 derives a process share from the node's execution memory budget across configured slots.
   uint64_t threadedMemoryBytes = 0;
   // Derived only for automatic sizing. Ordinary processes may use idle
   // execution capacity while the other roles retain their isolation limits.

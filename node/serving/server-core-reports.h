@@ -161,8 +161,9 @@ kj::Promise<coworkerd::BuiltNodeSummary> ServerCore::buildNodeSummary() const {
        << ",\"drain\":{\"draining\":" << (drain.draining ? "true" : "false")
        << ",\"phase\":\"" << jsonEscape(drain.phase) << "\"}"
        << ",\"deployment\":";
+  // Keep the legacy empty object for mixed-version /v1 readers.
   std::string tail = ",\"processes\":" + proc.processesJson + ",\"configuration\":" + proc.configurationJson +
-      ",\"sandbox\":" + proc.sandboxJson + ",\"rotation\":" + proc.rotationJson + "}";
+      ",\"sandbox\":" + proc.sandboxJson + ",\"rotation\":{}}";
   if (tenantCatalog) {
     auto deployment = tenantCatalog->memberDeployment(body.view().size() + tail.size());
     KJ_REQUIRE(deployment.has_value(), "node summary cannot report catalog progress");

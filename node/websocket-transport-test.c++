@@ -191,10 +191,10 @@ void writer(kj::WaitScope& wait) {
   auto binary = kj::heapArray<kj::byte>(3);
   binary[0] = 0; binary[1] = 127; binary[2] = 255;
   auto bytes = writer.send(socket, kj::mv(binary));
-  auto close = writer.close(socket, 1001, "rotation");
+  auto close = writer.close(socket, 1001, "recovery");
   writer.close(socket, 1011, "duplicate").wait(wait);
   writer.send(socket, kj::str("after close")).wait(wait);
-  KJ_REQUIRE(writer.hasClosed() && writer.sentCode() == 1001 && writer.sentReason() == "rotation");
+  KJ_REQUIRE(writer.hasClosed() && writer.sentCode() == 1001 && writer.sentReason() == "recovery");
   KJ_REQUIRE(!close.poll(wait) && socket.started.size() == 1 && socket.started[0] == "text");
   socket.release(); text.wait(wait);
   KJ_REQUIRE(!close.poll(wait) && socket.started.size() == 2 && socket.finished[0] == "first");
@@ -202,7 +202,7 @@ void writer(kj::WaitScope& wait) {
   KJ_REQUIRE(!close.poll(wait) && socket.started.size() == 3 && socket.codes.size() == 1);
   socket.release(); close.wait(wait);
   KJ_REQUIRE(socket.finished.size() == 3 && socket.finished[1] == std::string("\0\x7f\xff", 3) &&
-      socket.finished[2] == "rotation", "queued owned frames must survive backpressure through close");
+      socket.finished[2] == "recovery", "queued owned frames must survive backpressure through close");
 
   GatedSocket subscribed;
   WebSocketWriter retained;
@@ -433,7 +433,7 @@ void relayClose(kj::WaitScope& wait) {
     if (drain) {
       auto buffered = client.ends[0]->send(kj::StringPtr("before drain")); buffered.wait(wait);
       KJ_REQUIRE(!running.poll(wait) && transport.state().toWorker == 1);
-      transport.goAway("drain"); transport.goAway("rotation");
+      transport.goAway("drain"); transport.goAway("recovery");
       auto a = client.ends[0]->receive().wait(wait);
       auto queued = worker.ends[1]->receive().wait(wait);
       KJ_REQUIRE(queued.get<kj::String>() == "before drain", "drain close must follow the blocked data write");

@@ -339,12 +339,12 @@ private:
       const auto secretsRefused = unavailable.empty() ? server.admitSecrets(*version, false, source.get()) : std::nullopt;
       std::shared_ptr<coworkerd::ProcessCall> process;
       if (unavailable.empty() && !secretsRefused && (!placement || catalog->trialCurrent(*placement))) {
-        process = server.trialProcess(version->workerId, source.get());
+        process = server.trialProcess(version->workerId);
         if (!process && placement) {
           auto startedWait = monotonicTimeMs();
-          if (co_await server.waitForTrial(*source, *placement, deadline) &&
+          if (co_await server.verifyTrial(*placement, deadline) &&
               monotonicTimeMs() < deadline && catalog->trialCurrent(*placement)) {
-            process = server.trialProcess(version->workerId, source.get());
+            process = server.trialProcess(version->workerId);
           }
           waitMs += monotonicTimeMs() - startedWait;
         }

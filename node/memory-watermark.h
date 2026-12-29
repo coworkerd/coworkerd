@@ -8,21 +8,8 @@
 
 namespace coworkerd {
 
-// The daemon keeps one fifth. Generations of a slot share its remaining allowance.
-constexpr uint64_t executionSlotMemory(uint64_t nodeBytes, uint64_t slots) {
-  return slots == 0 ? 0 : (nodeBytes - nodeBytes / 5) / slots;
-}
-
 // Mirrors the native ordinary and quarantine RSS guard.
 uint64_t ordinaryProcessRssAdmissionLine(uint64_t processBudget);
-inline constexpr uint64_t ORDINARY_STARTUP_MINIMUM = 72ull << 20;
-
-// A missing sample cannot establish spare capacity for an overlap. Subtract
-// only after checking the old RSS to keep the comparison overflow-safe.
-inline bool ordinaryGenerationsFit(uint64_t budget, uint64_t oldRss, uint64_t nextRss) {
-  const auto line = ordinaryProcessRssAdmissionLine(budget);
-  return oldRss && nextRss && oldRss <= line && nextRss <= line - oldRss;
-}
 
 class ProcessRssWarning {
 public:

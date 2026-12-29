@@ -616,11 +616,11 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
       if (const auto* fixture = std::getenv("COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST")) {
         auto gate = kj::str(fixture, threadedDurable ? ".durable" : ".ordinary");
         if (access(gate.cStr(), F_OK) == 0) {
-          fprintf(stderr, "[native-shared-rotation-test] queued %s generation=%llu\n",
+          fprintf(stderr, "[native-shared-queue-test] queued %s generation=%llu\n",
               operation->invocationId.c_str(), (unsigned long long)operation->generation);
           const auto deadline = timer->now() + 5 * kj::SECONDS;
           do {
-            KJ_REQUIRE(timer->now() < deadline, "native shared rotation test gate timed out");
+            KJ_REQUIRE(timer->now() < deadline, "native shared queue test gate timed out");
             co_await timer->afterDelay(5 * kj::MILLISECONDS);
           } while (access(gate.cStr(), F_OK) == 0);
         }

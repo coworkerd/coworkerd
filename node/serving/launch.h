@@ -239,22 +239,18 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
   pool.threadedMemoryBytes = environmentUnsigned("COWORKERD_THREADED_MEMORY_BYTES", pool.threadedMemoryBytes, UINT64_MAX);
   planOrdinarySandbox(pool);
   const auto [nodeBytes, memorySource] = coworkerd::MemoryWatermark::nodeMemory(config.memoryBudgetBytes);
-  const auto ordinaryProcesses = uint64_t(pool.count) + pool.quarantineProcesses;
-  const auto slots = ordinaryProcesses + pool.durableProcesses;
-  const auto memoryShare = coworkerd::executionSlotMemory(nodeBytes, slots);
+  const coworkerd::ExecutionSlots slots{uint64_t(pool.count) + pool.quarantineProcesses, pool.durableProcesses};
+  const auto memoryShare = slots.memoryShare(nodeBytes);
   if (pool.threadedMemoryBytes == 0) {
     pool.threadedMemoryBytes = memoryShare;
-    if (slots > 1 && pool.count > 0)
+    if (slots.count() > 1 && pool.count > 0)
       pool.executionPoolBytes = nodeBytes - nodeBytes / 5;
   }
-  KJ_REQUIRE(slots == 0 ||
+  KJ_REQUIRE(slots.count() == 0 ||
       (pool.threadedMemoryBytes > 0 && pool.threadedMemoryBytes <= memoryShare),
       "native process memory budget exceeds its node share", memorySource.c_str());
-  // Overlapping generations still need real host tasks and descriptors.
-  const auto nativeGenerations = ordinaryProcesses == 0 ? 0 : ordinaryProcesses + 1;
-  if (nativeGenerations != 0 || pool.durableProcesses != 0) {
-    const auto durableGenerations = pool.durableProcesses == 0 ? 0 : uint64_t(pool.durableProcesses) + 1;
-    auto fixedThreads = 32 + nativeGenerations * 27 + durableGenerations * 32;
+  if (slots.count()) {
+    auto fixedThreads = slots.fixedThreads();
     uint64_t uidThreads = 0;
 #ifdef __linux__
     // RLIMIT_NPROC counts every existing thread of the real UID, including
@@ -295,14 +291,14 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
     }
 #endif
     const auto taskHeadroom = std::min(uidHeadroom, cgroupHeadroom);
-    if (durableGenerations != 0) {
+    if (slots.durable != 0) {
       const auto homeTasks = coworkerd::remainingBudget(taskHeadroom, fixedThreads) /
-          (nativeGenerations + durableGenerations);
+          slots.count();
       const auto plan = coworkerd::planDurableHomes(
           pool.threadedMemoryBytes, pool.durableMaxHomes, homeTasks);
       KJ_REQUIRE(plan.ceiling > 0, "insufficient host task capacity for one home per durable generation");
       pool.durableMaxHomes = plan.ceiling;
-      fixedThreads += durableGenerations * plan.threadsPerGeneration;
+      fixedThreads += slots.durable * plan.threadsPerGeneration;
     }
     const auto threadsRequired = fixedThreads;
     KJ_REQUIRE(threadsRequired <= uidHeadroom, "insufficient host thread hard limit",
@@ -315,17 +311,12 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
       KJ_SYSCALL(setrlimit(RLIMIT_NPROC, &processLimit), "cannot set thread soft limit", uidRequired);
     }
   }
-  if (nativeGenerations != 0) {
-    constexpr auto minimumMemory = coworkerd::ORDINARY_STARTUP_MINIMUM;
+  if (slots.ordinary != 0) {
+    constexpr uint64_t minimumMemory = 72ull << 20;
     KJ_REQUIRE(coworkerd::ordinaryProcessRssAdmissionLine(pool.threadedMemoryBytes) > minimumMemory,
         "native process memory budget leaves no room for a Worker", minimumMemory, pool.threadedMemoryBytes);
   }
-  for (auto [name, field] : {std::pair{"COWORKERD_IDLE_EVICT_MS", &pool.idleEvictMs},
-                             std::pair{"COWORKERD_ROTATION_DRAIN_TIMEOUT_MS", &pool.rotationDrainTimeoutMs},
-                             std::pair{"COWORKERD_ROTATION_TERM_GRACE_MS", &pool.rotationTermGraceMs},
-                             std::pair{"COWORKERD_ROTATION_BINARY_CHECK_MS", &pool.rotationBinaryCheckMs},
-                             std::pair{"COWORKERD_ROTATION_RETRY_MS", &pool.rotationRetryMs}})
-    *field = static_cast<uint32_t>(environmentUnsigned(name, *field, UINT32_MAX));
+  pool.idleEvictMs = static_cast<uint32_t>(environmentUnsigned("COWORKERD_IDLE_EVICT_MS", pool.idleEvictMs, UINT32_MAX));
   if (const char* mode = std::getenv("COWORKERD_SANDBOX_MODE")) pool.sandboxMode = mode;
   if (const char* mode = std::getenv("COWORKERD_SANDBOX_SYSCALLS")) pool.syscallsMode = mode;
   if (const char* path = std::getenv("COWORKERD_SANDBOX_ALLOWLIST")) pool.allowlistPath = path;

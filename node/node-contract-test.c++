@@ -1968,6 +1968,12 @@ void durableHomePlan() {
 }
 
 void durableAdmissionBudget() {
+  constexpr ExecutionSlots defaults{3, 1}, constrained{1, 1}, empty{0, 0}, onlyDurable{0, 1};
+  static_assert(defaults.memoryShare(10ull << 30) == 2ull << 30 && defaults.fixedThreads() == 145);
+  static_assert(constrained.memoryShare(1280ull << 20) == 512ull << 20 && constrained.fixedThreads() == 91);
+  static_assert(empty.memoryShare(UINT64_MAX) == 0 && poolDescriptors(0, 0) == 256);
+  static_assert(onlyDurable.memoryShare(100) == 80 && onlyDurable.fixedThreads() == 64);
+  static_assert(poolDescriptors(3, 1) == 770 && poolDescriptors(1, 1) == 514);
   const auto descriptors = poolDescriptors(0, 1);
   KJ_REQUIRE(descriptors == 256 + 128 + 2);
   const auto hardLimit = descriptors + OTHER_INGRESS_DESCRIPTORS + DESCRIPTORS_PER_WEBSOCKET;
@@ -3171,20 +3177,6 @@ void nativeConfig() {
 }
 
 void processRssWarning() {
-  constexpr uint64_t node = 3500ull << 20;
-  constexpr auto single = executionSlotMemory(node, 1);
-  KJ_REQUIRE(single == (2800ull << 20));
-  KJ_REQUIRE(executionSlotMemory(node, 4) == (700ull << 20));
-  KJ_REQUIRE(executionSlotMemory(node, 0) == 0);
-  const auto line = ordinaryProcessRssAdmissionLine(single);
-  KJ_REQUIRE(line == (2520ull << 20));
-  KJ_REQUIRE(ordinaryGenerationsFit(single, line - ORDINARY_STARTUP_MINIMUM, ORDINARY_STARTUP_MINIMUM));
-  KJ_REQUIRE(!ordinaryGenerationsFit(single, line - ORDINARY_STARTUP_MINIMUM + 1, ORDINARY_STARTUP_MINIMUM));
-  KJ_REQUIRE(ordinaryGenerationsFit(single, line / 2, line / 2));
-  KJ_REQUIRE(!ordinaryGenerationsFit(single, line / 2, line / 2 + 1));
-  KJ_REQUIRE(!ordinaryGenerationsFit(single, 0, 1) && !ordinaryGenerationsFit(single, 1, 0));
-  KJ_REQUIRE(!ordinaryGenerationsFit(single, UINT64_MAX, 1));
-
   KJ_REQUIRE(ordinaryProcessRssAdmissionLine(343597383) == 309237645);
   KJ_REQUIRE(ordinaryProcessRssAdmissionLine(64ull << 20) == 60397978);
   KJ_REQUIRE(ordinaryProcessRssAdmissionLine(1ull << 30) == 966367642);

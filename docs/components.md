@@ -6,7 +6,7 @@ This document is for operators and contributors who need to know what runs where
 
 | Component | Form | Responsible for | Not responsible for |
 | --- | --- | --- | --- |
-| `coworkerd` | The node daemon, one per stack directory | The ingress and the management endpoints; placement per call and forwarding to peers; the pool of workerd processes with its watchdog, limits, suspects, quarantine, eviction and rotation; per-tenant logs and usage; its membership, suspects and usage in the object store; following the desired state | Writing tenants, credentials or deployments; talking to `cowctl` |
+| `coworkerd` | The node daemon, one per stack directory | The ingress and the management endpoints; placement per call and forwarding to peers; the pool of workerd processes with its watchdog, limits, suspects, quarantine, eviction and slot recovery; per-tenant logs and usage; its membership, suspects and usage in the object store; following the desired state | Writing tenants, credentials or deployments; talking to `cowctl` |
 | `coworkerd-apiserver` | The control plane, an executable of its own | The `/v1` API; tenants and credentials; validation and trial loads of new versions; publishing code packages to object storage; writing the desired state; collecting state and logs from the nodes and summing usage from the object store; the operations tool `coworkerd-apiserver tool` | Running tenant code; serving tenant requests |
 | `coworkerd-launcher` | A small C program, built only for Linux | Setting up the least-privilege environment of one workerd process and installing its system call filter, then executing workerd | Anything else |
 | `coworkerd-threaded` | Built from the pinned workerd fork commit | Loading Worker packages and environments, dispatching HTTP and RPC, running Durable Objects on home threads and enforcing execution limits | Placement, state, policy |
@@ -101,7 +101,7 @@ Durable objects run in a separate category of workerd processes, `d0`, `d1`, …
 | Directory | Contents |
 | --- | --- |
 | `node/` | The node daemon: the ingress, placement and peers (`serving/`, one translation unit with `main.c++`, which starts the node), the process pool, the asynchronous logs, membership on the object store, following the desired state, the code cache, tenants, usage, suspects, the memory watermark, egress, peer authentication and the storage check |
-| `apiserver/` | The control plane: `/v1`, tenants and credentials, the mirror of the desired state and its write protocol, the deployment tool, the rotation tool |
+| `apiserver/` | The control plane: `/v1`, tenants and credentials, the mirror of the desired state and its write protocol, the deployment and drain tools |
 | `common/` | Shared by both: the object storage client and the state on it (revision sequences, the membership's objects, the tenant manifests and indexes, sealed secrets), the deployment state, code packages, tenancy, configuration, log cleaning and the log writer, JSON helpers and the Cap'n Proto schema |
 | `launcher/` | `coworkerd-launcher` and the description of its protocol with the node |
 | `cli/` | `cowctl` and the wrangler adapter |

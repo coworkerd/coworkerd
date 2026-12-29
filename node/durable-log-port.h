@@ -211,6 +211,7 @@ public:
   // Set once by the data entry point before launching a process.
   void useWriterChannels();
   bool writerCurrent(const std::string& processId, uint64_t generation) const;
+  bool writerLost(const std::string& processId, uint64_t generation) const;
   void writerStarted(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd nodeEnd);
 
   // A heartbeat of the current epoch settled: confirmations that waited for it are judged again.

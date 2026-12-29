@@ -306,7 +306,7 @@ protected:
       const WebSocketRelay::Identity& identity, double duration) {
     auto ingress = ended;
     if (ended.cause == "ingress-lost") ingress.cause = "client-lost";
-    else if (ended.cause == "rotation" || ended.cause == "limit" || ended.cause == "worker-lost") {
+    else if (ended.cause == "recovery" || ended.cause == "limit" || ended.cause == "worker-lost") {
       if (ingress.direction == "node") ingress.direction = "worker";
       ingress.cause.clear();
     }

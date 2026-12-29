@@ -316,7 +316,7 @@ std::optional<coworkerd::ExecutionGrant> ServerCore::releasePeerExecution(RootPr
 ServerCore::ExecutionPreparation ServerCore::prepareRoot(std::shared_ptr<const VersionDefinition> version, std::string kind,
     SharedVersionPins pins, double deadline, std::shared_ptr<AdmissionSlot> slot, const LoadCheck& check,
     std::shared_ptr<coworkerd::RequestLease> requestLease, bool mailbox) {
-  auto process = selectProcess(version->workerId, slot.get());
+  auto process = selectProcess(version->workerId);
   const auto nowMonotonicMs = monotonicTimeMs();
   expireLeases(nowMonotonicMs);
   auto sequence = check.sequence ? check.sequence : nextSequence++;
@@ -426,10 +426,9 @@ std::shared_ptr<const VersionDefinition> ServerCore::databaseVersion(const std::
 ServerCore::PreparedDurable ServerCore::prepareDurable(const VersionDefinition& version, const DurableTarget& target, AdmissionSlot& slot,
     const coworkerd::ProcessCall* retired, std::shared_ptr<const WorkerSource> platformBinding) {
   std::shared_ptr<coworkerd::ProcessCall> process;
-  const auto memoryMiB = requiredMemory(slot.workerSource.get());
-  if (!retired) process = runtime.selectDurable(target.key(), memoryMiB);
+  if (!retired) process = runtime.selectDurable(target.key());
   else if (runtime.durableProcessFor(target.key()) == retired->processId)
-    process = runtime.selectReplacement(*retired, memoryMiB);
+    process = runtime.selectReplacement(*retired);
   if (!process) {
     throw ProcessUnavailable{};
   }
@@ -530,11 +529,8 @@ ServerCore::RootPreparation ServerCore::prepareDurableExecution(std::shared_ptr<
                 << ",\"status\":" << checked.status << ",\"code\":\"" << jsonEscape(checked.code)
                 << "\",\"reason\":\"" << jsonEscape(cleanReason(checked.reason)) << "\"}" << std::endl;
       if (takesCalls && (checked.channelMissing || checked.generationMustClose)) {
-        try { runtime.requestAutomaticRotation(process->processId, checked.channelMissing ? "channel" : "object-definition-drain"); }
-        catch (...) {
-          std::cout << "[do-channel-rotation-failed] {\"processId\":\"" << process->processId
-                    << "\",\"generation\":" << process->generation << "}" << std::endl;
-        }
+        runtime.recover(process->processId, process->generation,
+            checked.channelMissing ? "channel" : "object-definition-drain");
       }
       throw DurableDispatchRefused{std::move(checked)};
     }
@@ -598,7 +594,7 @@ ServerCore::ExecutionPreparation ServerCore::prepareAllocated(
     const coworkerd::ProcessCall* retired, bool mailbox) {
   if (slot) { slot->timing = allocation.timing; slot->entrypoint = allocation.entrypoint; slot->nativeProps = allocation.nativeProps; }
   KJ_REQUIRE(!allocation.nativeProps || slot, "loopback props require an invocation admission slot");
-  auto process = selectProcess(version->workerId, slot.get(), retired);
+  auto process = selectProcess(version->workerId, retired);
   auto sequence = retired ? retired->invocationSequence : check.sequence ? check.sequence : nextSequence++;
   auto invocationId = this->invocationId(sequence);
   auto source = slot ? std::move(slot->workerSource) : nullptr;
@@ -641,7 +637,7 @@ ServerCore::ExecutionPreparation ServerCore::prepareForwarded(
     SharedVersionPins pins, std::shared_ptr<AdmissionSlot> slot,
     bool ingressRoot, std::string ingressServerId, const LoadCheck& check,
     std::shared_ptr<coworkerd::RequestLease> requestLease, bool mailbox) {
-  auto process = selectProcess(version->workerId, slot.get());
+  auto process = selectProcess(version->workerId);
   const auto nowMonotonicMs = monotonicTimeMs();
   expireLeases(nowMonotonicMs);
   if (expiresAtMonotonicMs <= nowMonotonicMs) {
@@ -1241,8 +1237,6 @@ std::string ServerCore::encodeDescriptor(
   // here as well, before reading any file-backed dispatch state.
   const bool tenantWorker = workerLoads.has_value() && !(durable && durable->platformClass);
   KJ_REQUIRE((source != nullptr) == tenantWorker, "wrong Worker deployment for descriptor");
-  if (source && !runtime.covers(process, requiredMemory(source)))
-    throw ProcessUnavailable{runtime.quarantined(version.workerId)};
   auto encodeJson = [&](rpc::InvocationDescriptor::Reader descriptor,
                         const coworkerd::PlainPlanCache::Plan* plan = nullptr) {
     auto value = coworkerd::encodeInvocation(descriptor);

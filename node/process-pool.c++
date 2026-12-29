@@ -1,7 +1,6 @@
 #include "control-native-execution.h"
 #include "process-culprit.h"
 #include "process-pool.h"
-#include "catalog/generation-demand.h"
 #include "native-resource-plan.h"
 #include "request-lease.h"
 #include "native-execution-transport.h"
@@ -85,11 +84,14 @@ namespace {
 // Supervisor cadence for reading limit events (status, exits and failures read on demand).
 constexpr double LIMIT_EVENT_SYNC_MS = 1000;
 // A finished invocation without a `completed` row is forgotten after this long, or sooner
-// beyond the cap; only a rotation's drain waits for open contexts, at most its drain period.
+// beyond the cap. Process and node drains also check the kernel lifecycle snapshot.
 constexpr double CONTEXT_RETENTION_MS = 600000;
 constexpr size_t CONTEXT_CAP = 65536;
-constexpr size_t ROTATION_HISTORY = 256, ROTATION_REQUESTS = 4096;
-constexpr uint64_t ROTATION_BACKOFF_MAX_MS = 300000;
+constexpr double RECOVERY_DRAIN_MS = 30000;
+constexpr double TERMINATION_GRACE_MS = 5000;
+// The kernel warns while it still has a reserve. Preserve the previous
+// ordinary drain allowance for requests admitted before the warning.
+constexpr double THREAD_START_DRAIN_MS = 300000 + TERMINATION_GRACE_MS;
 double mono() { return std::chrono::duration<double, std::milli>(
     std::chrono::steady_clock::now().time_since_epoch()).count(); }
 uint64_t wall() { return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -393,7 +395,6 @@ public:
     auto found = results.find(value.key());
     return found == results.end() ? std::string() : found->second;
   }
-  std::pair<uint64_t, uint64_t> counts() const { std::lock_guard lock(mutex); return {hashed, failed}; }
   // The digest of a file, computed now on the calling thread (a small file: the launcher at startup).
   static std::string digestOf(int fd) {
     std::string key, digest;
@@ -407,9 +408,7 @@ private:
   std::deque<Job> jobs;
   std::set<std::string> queued;
   std::map<std::string, std::string> results;
-  uint64_t hashed = 0, failed = 0;
   bool stopping = false;
-  std::atomic<bool> stop{false};
   std::thread worker;
   void loop() {
     for (;;) {
@@ -417,7 +416,7 @@ private:
       {
         std::unique_lock lock(mutex);
         wake.wait(lock, [&] { return stopping || !jobs.empty(); });
-        if (stopping) { stop = true; return; }
+        if (stopping) return;
         job = std::move(jobs.front());
         jobs.pop_front();
       }
@@ -431,7 +430,8 @@ private:
       }
       std::lock_guard lock(mutex);
       queued.erase(job.key);
-      if (ok) { results[key] = digest; ++hashed; } else ++failed;
+      if (ok) results[key] = digest;
+      else if (job.fd >= 0) results[job.key] = "unreadable";
     }
   }
   bool hash(const std::string& path, std::string& key, std::string& digest) {
@@ -867,9 +867,10 @@ struct ProcessGeneration {
   int parentWrite = -1;
   std::shared_ptr<DurableBudgetRegistry> durableBudgets;
   std::string state = "starting", lastReason;
-  // Rotation: spawned as a slot's next generation; switched away from (takes no new calls);
-  // closing (connections closed, SIGTERM sent); and whether the exit was the rotation's own doing.
-  bool rotation = false, retiring = false, closing = false, plannedExit = false;
+  bool closing = false, plannedExit = false;
+  double recoveryStarted = 0, recoveryDrainMs = RECOVERY_DRAIN_MS, terminatedAt = 0;
+  // After waitpid, a persistent slot stays unavailable until LOG settles its last writer.
+  bool handoffPending = false;
   std::string exitStatus;
   double spawnedAt = mono(), readyAt = 0, nextProbeAt = 0, exitedAt = 0;
   uint64_t spawnedAtUnixMs = wall(), readyAtUnixMs = 0, exitedAtUnixMs = 0;
@@ -940,7 +941,6 @@ struct ProcessGeneration {
   LifecycleView lifecycle;
   uint64_t lastCloseCheckPublication = 0;
   uint64_t lastThreadStartPublication = 0;
-  bool rotateForThreadStarts = false;
   bool storageCloseUnconfirmed = false;
   // Tenant request contexts. workerd writes a `completed` row when a request's context
   // ends -- after its waitUntil work, whether or not it ran JavaScript, limits or not -- so
@@ -957,9 +957,6 @@ struct ProcessGeneration {
   uint64_t contextsCompleted = 0, contextsDropped = 0;
   double lastCallFinishedAt = 0;
   double drainLifecycleCheck = 0;  // the Server drain's lifecycle reads
-  // The workerd file the Server opened for this generation: its identity, which becomes the
-  // generation's `binary` once the generation is ready (an identity is attached after the probe).
-  BinarySignature spawnBinary, binary;
   // The sandbox: started through the launcher; this Server's end of its status socket until the
   // launcher's end closed; what it wrote (its `exec` record, or the `failed` one); what /proc showed once
   // ready. The notification listener of the observe mode, which the launcher sent over that socket,
@@ -1447,7 +1444,7 @@ public:
   struct Slot {
     std::string id;
     bool quarantine = false, durable = false, configurationFailed = false;
-    uint64_t generation = 0, restarts = 0, exits = 0, rotations = 0;
+    uint64_t generation = 0, restarts = 0, exits = 0;
     uint32_t failures = 0;
     double restartAt = 0;
     uint64_t lastExitAtUnixMs = 0, lastExitedGeneration = 0;
@@ -1457,50 +1454,13 @@ public:
     // Launches that failed before workerd ran (the launcher's `failed` record, or no `exec` one).
     uint64_t launchFailures = 0;
     std::string lastLaunchFailure = "null";
-    // With the allowlist on, a spawn waits briefly for the digest of the workerd file it would run, so a
-    // file this Server has not hashed yet is not launched against a list it cannot be compared with.
-    double digestWaitSince = 0;
     std::string lastExitCategory = "none";
     std::set<std::string> invalidatedIsolates;
     std::set<std::string> memoryInvalidated;
-    // Dispatch target; the next generation while a rotation starts it; previous generations
-    // draining or closing. Only `current` is ever selected.
-    std::shared_ptr<ProcessGeneration> current, incoming;
-    std::vector<std::shared_ptr<ProcessGeneration>> retiring;
-    std::optional<catalog::GenerationDemand> demand;
+    // Keep the exited child here through storage handoff and restart backoff.
+    std::shared_ptr<ProcessGeneration> current;
   };
-  struct RotationRequest {
-    size_t slot;
-    std::string reason;
-    double requestedAt;
-    uint64_t requestedAtUnixMs;
-    std::vector<uint64_t> ids;
-    uint64_t generation;  // Zero for requests that follow the slot across restarts.
-  };
-  // At most one per machine: start the next generation, switch dispatch to it, drain the
-  // previous one, close it (connections, SIGTERM, SIGKILL after a grace).
-  struct Rotation {
-    uint64_t id = 0;
-    size_t slot = 0;
-    std::string reason, phase = "starting", outcome, failure, drainOutcome = "none";
-    std::vector<uint64_t> requestIds;
-    std::shared_ptr<ProcessGeneration> old, next;
-    double requestedAt = 0, startedAt = 0, switchedAt = 0, drainedAt = 0, terminatedAt = 0, finishedAt = 0, lastLifecycleCheck = 0;
-    uint64_t requestedAtUnixMs = 0, startedAtUnixMs = 0, switchedAtUnixMs = 0, drainedAtUnixMs = 0, terminatedAtUnixMs = 0,
-        finishedAtUnixMs = 0;
-    uint32_t inFlightAtSwitch = 0, killedCalls = 0;
-    size_t contextsAtSwitch = 0, backgroundAtSwitch = 0, killedContexts = 0;
-    uint64_t clearedContexts = 0;
-    bool backgroundVisible = false, sigkill = false;
-    bool drainFirst = false, overlapPaused = false;
-    double lastOverlapSample = 0;
-    std::string oldBinarySha256, oldLifecycle = "null";
-    // The WebSocket connections of the previous generation told at the switch to go away (1001).
-    uint32_t webSocketsClosed = 0;
-  };
-  // A generation stops taking calls (a rotation's switch): its WebSocket connections are told to go away, as many as the
-  // callback returns (set by the node, setRetiring).
-  std::function<uint32_t(const std::string&, uint64_t)> retiring;
+  RetirementCallback retiring;
   ProcessPoolConfig config;
   std::shared_ptr<InvocationSocketBudget> ordinaryBudget;
   // The first ingress request often uses another loop after CONTROL has
@@ -1519,8 +1479,6 @@ public:
   uint64_t quarantineDispatches = 0, trialDispatches = 0, durableDispatches = 0;
   // The Durable Object log channel of each durable generation (node/durable-log.h).
   kj::Maybe<ProcessPool::DurableChannel> durableChannel;
-  // The generations that have exited while the durable log still handles what they wrote. Their exit signals wait for it.
-  std::vector<std::shared_ptr<ProcessGeneration>> ending;
   DurableLogConfig durableLog;
   std::shared_ptr<TenantCpu> cpuUsage = std::make_shared<TenantCpu>();
   std::vector<Slot> slots;
@@ -1553,34 +1511,27 @@ public:
   struct WorkerMemoryStats { uint64_t terminated = 0, culprit = 0, peakUsedBytes = 0; };
   std::map<std::string, WorkerCpuStats> workerCpuStats;
   std::map<std::string, WorkerMemoryStats> workerMemoryStats;
-  // Rotation state.
-  std::deque<RotationRequest> rotationQueue;
-  std::unique_ptr<Rotation> rotation;
-  std::deque<std::pair<uint64_t, std::string>> rotationHistory;
-  struct RequestState { std::string status; uint64_t rotationId = 0; };
-  std::map<uint64_t, RequestState> rotationRequests;
-  std::map<std::string, uint64_t> rotationCounts, rotationReasons;
-  uint64_t nextRotationId = 1, nextRequestId = 1;
-  double automaticRetryAt = 0, nextBinaryCheck = 0, nextLauncherCheck = 0;
-  double nextThreadStartCheck = 0;
-  uint64_t automaticBackoffMs = 0;
+  double nextLauncherCheck = 0, nextThreadStartCheck = 0;
   BinaryHasher hasher;
   // The limits each Worker names, as the node resolves them (the Worker's own, else its tenant's
   // default); empty before the node sets the view, and 0 for a Worker that names none, where this node's own
-  // values apply. The processes apply them per isolate, so the pool uses them to read the limit rows a
-  // process writes -- each row carries the limit it was measured against -- and the largest memory limit to
-  // size a new generation's process-wide WebAssembly memory cap.
+  // values apply. Limit event rows name the limit in force at execution.
   ProcessPool::WorkerLimitsView workerLimits;
   std::function<kj::Promise<void>()> rootMaintenance;
   bool maintainingRoots = false;
   std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnation;
   std::function<void()> summaryChangeCallback;
   double nextRootMaintenance = 0;
-  BinarySignature configuredBinary;
-  uint64_t binaryChecks = 0, binaryChanges = 0, binaryChangedAtUnixMs = 0;
+  kj::OwnFd programFd;
+#ifdef __linux__
+  kj::OwnFd resetLauncher;
+  bool script = false;
+#endif
+  BinarySignature programSignature;
+  std::string programSha256;
   // The sandbox. The launcher is pinned at startup: this Server starts every process with the file it
   // checked then (through its descriptor), so a launcher replaced on disk -- one of another release -- is
-  // never mixed in; that change only raises a restart hint, and no rotation.
+  // never mixed in. A change only raises a restart hint.
   struct Sandbox {
     std::string mode, reason = "not set up";
     bool active = false;
@@ -1611,7 +1562,6 @@ public:
       size_t calls = 0;
       std::map<int, std::string> names;
       // The workerd file this Server checked the list against, and its digest (computed once, at startup).
-      BinarySignature programSignature;
       std::string programSha256;
       // What the observe mode has reported, over this Server's life: per call number, with the thread
       // names it came from, and when. Bounded by SYSCALL_OBSERVED_CAP distinct numbers.
@@ -1653,8 +1603,7 @@ public:
   kj::TaskSet pendingAdmissions{*this};
   std::shared_ptr<int> directCloseLifetime = std::make_shared<int>(0);
   bool stopping = false;
-  // Server exit: no rotation starts once shutting down; nothing is started,
-  // restarted or rotated once closing.
+  // From beginShutdown onward even a crash during drain leaves an empty slot.
   bool shuttingDown = false, closingAll = false;
   // The durable processes were closed for the node's exit (closeDurable()): none starts again.
   bool durableClosed = false;
@@ -1695,11 +1644,7 @@ public:
       this->config.quarantineProcesses = static_cast<uint32_t>(parsed);
     }
     for (const auto& setting : {std::pair{"COWORKERD_IDLE_EVICT_MS", &this->config.idleEvictMs},
-                               std::pair{"COWORKERD_THREADED_RESIDENT_LIMIT", &this->config.threadedResidentLimit},
-                               std::pair{"COWORKERD_ROTATION_DRAIN_TIMEOUT_MS", &this->config.rotationDrainTimeoutMs},
-                               std::pair{"COWORKERD_ROTATION_TERM_GRACE_MS", &this->config.rotationTermGraceMs},
-                               std::pair{"COWORKERD_ROTATION_BINARY_CHECK_MS", &this->config.rotationBinaryCheckMs},
-                               std::pair{"COWORKERD_ROTATION_RETRY_MS", &this->config.rotationRetryMs}}) {
+                               std::pair{"COWORKERD_THREADED_RESIDENT_LIMIT", &this->config.threadedResidentLimit}}) {
       if (auto* text = std::getenv(setting.first)) {
         char* end = nullptr; auto value = std::strtoull(text, &end, 10);
         KJ_REQUIRE(*text && *text != '-' && end && !*end && value <= UINT32_MAX, "invalid process pool override", setting.first);
@@ -1754,8 +1699,25 @@ public:
                  path.c_str(), error ? strerror(error) : "the socket accepts connections");
       std::filesystem::remove(entry.path());
     }
+    // Pin once, before the sandbox checks. Linux direct execution uses this
+    // descriptor. The sandbox launcher checks its read-only bind against it.
+    programFd = kj::OwnFd(raised(::open(this->config.threadedExecutable.c_str(), O_RDONLY | O_CLOEXEC)));
+    struct stat info;
+    KJ_REQUIRE(programFd.get() >= 0 && fstat(programFd.get(), &info) == 0 && S_ISREG(info.st_mode),
+        "cannot open the threaded executable", this->config.threadedExecutable.c_str());
+    programSignature = signatureOf(info);
+    programSha256 = BinaryHasher::digestOf(programFd.get());
+    KJ_REQUIRE(!programSha256.empty(), "cannot hash the threaded executable");
     setUpSandbox();
-    configuredBinary = statSignature(this->config.threadedExecutable);
+#ifdef __linux__
+    // Test and profiling scripts need a path that the interpreter can
+    // reopen after exec closes the child's descriptors.
+    char magic[2];
+    script = pread(programFd.get(), magic, sizeof(magic), 0) == 2 && magic[0] == '#' && magic[1] == '!';
+    if (!sandbox.active && access(sandbox.launcherPath.c_str(), X_OK) == 0) {
+      resetLauncher = kj::OwnFd(raised(::open(sandbox.launcherPath.c_str(), O_RDONLY | O_CLOEXEC)));
+    }
+#endif
     std::cout << "[process-pool] {\"event\":\"channels\",\"runDirectory\":\"" << escape(runDirectory)
         << "\",\"binding\":\"" << escape(this->bindingAddress) << "\",\"source\":\"" << escape(this->sourceAddress)
         << "\""
@@ -1765,11 +1727,11 @@ public:
     directCloseLifetime.reset();
     stopping = true;
     // SIGKILL is deterministic even when a child is stuck in native or tenant code.
-    for (auto& s : slots) eachGeneration(s, [](const auto& p) {
+    for (auto& s : slots) withCurrent(s, [](const auto& p) {
       p->retireExecution();
       if (p->pid > 0) kill(p->pid, SIGKILL);
     });
-    for (auto& s : slots) eachGeneration(s, [](const auto& p) {
+    for (auto& s : slots) withCurrent(s, [](const auto& p) {
       if (p->pid == 0) return;
       int status;
       while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
@@ -1792,22 +1754,11 @@ public:
     effective.cpuMs = std::min(effective.cpuMs, durable ? ProcessPoolConfig::DURABLE_CPU_CEILING_MS : 300000u);
     return effective;
   }
-  // A new generation's WebAssembly memory cap: a process-wide V8 flag, so it is the largest limit any Worker
-  // here may run under rather than one Worker's. An isolate's own heap constraint and its counting allocator
-  // are exact (patch 0005), and this only keeps a single WebAssembly memory from growing past the largest
-  // limit of the moment; a generation started before a Worker with a higher limit arrives keeps the cap it
-  // was started with until it rotates, which the state endpoint reports per generation.
+  // The pinned kernel limits a single Wasm memory to 65,536 64-KiB pages.
+  // Guard regions leave less space for reservations. The isolate allocator
+  // charges committed pages against each Worker's own limit in both modes.
   uint32_t wasmMemoryCapMiB() const {
-    uint32_t cap = config.memoryLimitMiB;
-    if (workerLimits.maxMemoryMiB) cap = std::max(cap, workerLimits.maxMemoryMiB());
-    // With a V8 sandbox per isolate a Wasm memory reserves its maximum in the sandbox's 4 GiB
-    // buffer half, which also holds the isolate's 2 GiB ArrayBuffer pool: never uncapped there.
-    if (config.sandboxWasmCapMiB && (cap == 0 || cap > config.sandboxWasmCapMiB)) cap = config.sandboxWasmCapMiB;
-    return cap;
-  }
-  uint32_t spawnCap(const Slot& slot) const {
-    const auto published = wasmMemoryCapMiB();
-    return slot.demand ? slot.demand->spawnCap(mono(), published) : published;
+    return config.sandboxWasmCapMiB ? std::min(4096u, config.sandboxWasmCapMiB) : 4096u;
   }
   // Where the durable processes keep their objects (workerd's localDisk storage): <stack>/do.
   std::string durableDirectory() const { return directory + "/do"; }
@@ -1819,11 +1770,8 @@ public:
     auto order = rendezvousOrder(objectKey, ids);
     return order.empty() ? std::string() : order.front();
   }
-  // Every generation of a slot not yet released: current, incoming, retiring.
-  template <typename Function> static void eachGeneration(const Slot& s, Function&& function) {
+  template <typename Function> static void withCurrent(const Slot& s, Function&& function) {
     if (s.current) function(s.current);
-    if (s.incoming) function(s.incoming);
-    for (const auto& p : s.retiring) function(p);
   }
   void event(const ProcessGeneration& p, const char* event, const std::string& reason = "") {
     std::cout << "[process] {\"event\":\"" << event << "\",\"processId\":\"" << p.id
@@ -1849,7 +1797,7 @@ public:
         << diskLauncherSha256() << "\",\"changedOnDisk\":" << (b.changedOnDisk ? "true" : "false") << "},\"pendingRestart\":";
     if (b.changedOnDisk) {
       out << "{\"reason\":\"the launcher file changed on disk; this Server keeps starting workerd with the launcher it checked at "
-             "startup (no rotation); restart the Server to use the new one\",\"startedWithSha256\":\"" << b.launcherSha256
+             "startup; restart the Server to use the new one\",\"startedWithSha256\":\"" << b.launcherSha256
           << "\",\"diskSha256\":\"" << diskLauncherSha256() << "\",\"changedAtUnixMs\":" << b.changedAtUnixMs << "}";
     } else {
       out << "null";
@@ -1932,27 +1880,37 @@ public:
     out << "]},\"wasmMemoryCapMiB\":" << p.wasmMemoryCapMiB << ",\"observed\":" << p.observedSandbox << "}";
     return out.str();
   }
-  // The digest of a workerd file this Server may launch: the one it hashed when it loaded the allowlist,
-  // or, for a file replaced since, the background hasher's. Empty while a replaced file is not hashed yet.
-  std::string programDigest(const BinarySignature& signature) const {
-    if (!signature.valid) return {};
-    const auto& s = sandbox.syscalls;
-    if (s.programSignature.valid && signature == s.programSignature) return s.programSha256;
-    return hasher.lookup(signature);
-  }
-  // A workerd file this Server cannot name yet is not launched against the allowlist: the pair would
-  // be refused and the slot would record a launch failure for a file that may well be the right one. The
-  // digest lands from the background hasher within a moment, and the slot tries again; after five seconds
-  // the spawn goes ahead and the launcher reports the pair it was given.
-  bool launchReady(Slot& s) {
-    if (!sandbox.active || !sandbox.syscalls.active) return true;
-    const auto& program = config.threadedExecutable;
-    const auto signature = statSignature(program);
-    if (!signature.valid || !programDigest(signature).empty()) { s.digestWaitSince = 0; return true; }
-    hasher.request(program, signature);
-    const auto now = mono();
-    if (s.digestWaitSince == 0) s.digestWaitSince = now;
-    return now - s.digestWaitSince > 5000;
+  bool launchReady(Slot& slot) {
+    // Replacing a pathname can change ctime on the pinned inode. Recheck its
+    // bytes off-loop in that case. Never run a file modified in place.
+    struct stat info;
+    if (fstat(programFd.get(), &info) == 0) {
+      const auto signature = signatureOf(info);
+#ifdef __linux__
+      // A bind source must be in the launcher's mount namespace. If the
+      // pathname no longer names this inode, no retry can safely restore it.
+      // The launcher also compares the bound inode to close the stat/bind race.
+      if (!sandbox.active || statSignature(config.threadedExecutable) == signature) {
+        if (signature == programSignature) return true;
+        auto digest = hasher.lookup(signature);
+        if (digest.empty()) {
+          hasher.request(programFd.get(), signature);
+          return false;
+        }
+        if (digest == programSha256) {
+          programSignature = signature;
+          return true;
+        }
+      }
+#else
+      if (signature == programSignature && statSignature(config.threadedExecutable) == signature) return true;
+#endif
+    }
+    slot.configurationFailed = true;
+    slot.lastExitCategory = "configuration";
+    slot.lastReason = "cannot verify the startup executable. Drain and restart the node with a matching release";
+    KJ_LOG(ERROR, slot.id.c_str(), slot.lastReason.c_str());
+    return false;
   }
 #ifdef __linux__
   // The interpreter and libraries of the workerd file open as `fd`, once per file.
@@ -2079,7 +2037,7 @@ public:
   // Loads the allowlist the launcher is to install and checks that it belongs to the workerd this
   // Server runs: the file says which workerd it was generated for, and `programFd` is the file itself.
   // Throws for every reason the filter cannot go on; the caller decides what that means for the mode.
-  void loadAllowlist(int programFd, const BinarySignature& programSignature) {
+  void loadAllowlist() {
     auto& s = sandbox.syscalls;
     s.mode = config.syscallsMode;
     if (s.mode == "off") {
@@ -2102,13 +2060,7 @@ public:
     s.calls = parsed.calls.size();
     s.names = parsed.names;
     s.workerdSha256 = parsed.workerdSha256;
-    // The digest of the workerd this Server launches, computed once here (the background hasher's answer
-    // comes too late for the first spawn, and every launch is compared against this one).
-    s.programSignature = programSignature;
-    s.programSha256 = BinaryHasher::digestOf(programFd);
-    if (s.programSha256.empty()) {
-      throw std::runtime_error("cannot hash the threaded executable " + config.threadedExecutable);
-    }
+    s.programSha256 = programSha256;
     // The list has to cover the bytes this Server runs; which of its digests that is, is recorded.
     if (std::find(s.workerdSha256.begin(), s.workerdSha256.end(), s.programSha256) == s.workerdSha256.end()) {
       std::string named;
@@ -2200,15 +2152,9 @@ public:
       b.launcherSha256 = BinaryHasher::digestOf(b.launcherFd);
       std::filesystem::create_directories(b.root);
       std::filesystem::permissions(b.root, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace);
-      const auto& executable = config.threadedExecutable;
-      const int program = ::open(executable.c_str(), O_RDONLY | O_CLOEXEC);
-      if (program < 0) throw std::runtime_error("cannot open the threaded executable " + executable + ": " + strerror(errno));
-      const int raisedProgram = raised(program);
-      auto closeProgram = kj::defer([raisedProgram] { ::close(raisedProgram); });
-      struct stat programInfo;
-      if (fstat(raisedProgram, &programInfo) != 0) throw std::runtime_error("cannot stat the workerd executable");
+      const int raisedProgram = programFd.get();
       try {
-        resolveSharedObjects(raisedProgram, signatureOf(programInfo));
+        resolveSharedObjects(raisedProgram, programSignature);
       } catch (const kj::Exception& error) {
         throw std::runtime_error(error.getDescription().cStr());
       }
@@ -2216,7 +2162,7 @@ public:
       // failure does not take the layers that do work with it: the filter stays off with its reason, and
       // `launcher` -- the mode that guarantees the sandbox -- refuses to start below.
       try {
-        loadAllowlist(raisedProgram, signatureOf(programInfo));
+        loadAllowlist();
       } catch (const std::exception& error) {
         b.syscalls.active = false;
         b.syscalls.reason = error.what();
@@ -2330,18 +2276,17 @@ public:
       sandbox.changedOnDisk = true; sandbox.changedAtUnixMs = wall();
       std::cout << "[sandbox] {\"event\":\"launcher-changed\",\"path\":\"" << escape(sandbox.launcherPath) << "\",\"startedWithSha256\":\""
           << sandbox.launcherSha256 << "\",\"diskSha256\":\"" << digest << "\",\"observedAtUnixMs\":" << sandbox.changedAtUnixMs
-          << ",\"note\":\"no rotation; restart the Server to use it\"}" << std::endl;
+          << ",\"note\":\"restart the Server to use it\"}" << std::endl;
     } else if (!changed && sandbox.changedOnDisk && !digest.empty()) {
       sandbox.changedOnDisk = false;
     }
   }
-  // A rotation spawns the slot's next generation beside the current one; each generation has its
-  // own socket name, so the two never collide.
-  void spawn(Slot& s, size_t index, bool rotation = false) {
+  void spawn(Slot& s, size_t index) {
+    KJ_REQUIRE(!s.current || (!s.current->pid && !s.current->handoffPending), "slot still occupied");
     auto p = std::make_shared<ProcessGeneration>();
     p->durableTestStorage = s.durable && config.threadedDurableTestStorage;
     const auto& executable = config.threadedExecutable;
-    p->id = s.id; p->quarantine = s.quarantine; p->durable = s.durable; p->generation = ++s.generation; p->rotation = rotation;
+    p->id = s.id; p->quarantine = s.quarantine; p->durable = s.durable; p->generation = ++s.generation;
     p->cpuUsage = cpuUsage;
     p->timer = &provider.getTimer();
     p->socketName = p->id + "-" + std::to_string(p->generation) + ".sock";
@@ -2357,10 +2302,10 @@ public:
     const int listener = listenUnix(p->socketPath, SOMAXCONN);
     auto closeListener = kj::defer([listener] { ::close(listener); });
     const int lifecycle = p->lifecycle.create(s.durable || s.quarantine ? 0 : config.executionPoolBytes);
-    // The last sample includes every predecessor but never this new PID.
+    // The last sample may still include the previous PID, but never this new one.
     if (executionSampleNs) p->lifecycle.publishPeers(executionSampleNs, executionRssBytes);
     auto closeLifecycle = kj::defer([lifecycle] { ::close(lifecycle); });
-    if (!rotation && p->generation > 1) ++s.restarts;
+    if (p->generation > 1) ++s.restarts;
     auto signal = kj::newPromiseAndFulfiller<void>();
     p->exited = kj::mv(signal.fulfiller); p->exitSignal = kj::mv(signal.promise).fork();
     if (!egressAddress.empty()) {
@@ -2369,7 +2314,7 @@ public:
       static const char* digits = "0123456789abcdef";
       for (auto byte : random) { p->egressToken.push_back(digits[byte >> 4]); p->egressToken.push_back(digits[byte & 15]); }
     }
-    p->wasmMemoryCapMiB = spawnCap(s);
+    p->wasmMemoryCapMiB = wasmMemoryCapMiB();
     posix_spawn_file_actions_t actions;
     KJ_REQUIRE(posix_spawn_file_actions_init(&actions) == 0);
     auto cleanupActions = kj::defer([&] { posix_spawn_file_actions_destroy(&actions); });
@@ -2412,27 +2357,11 @@ public:
       for (int fd : {ends[0], durableLogFd}) KJ_SYSCALL(::fcntl(fd, F_SETFD, FD_CLOEXEC));
       inherit<DURABLE_LOG_FD>(actions, durableLogFd);
     }
-    // The workerd file this generation runs, opened by the Server itself: the generation's identity is
-    // this descriptor's (no /proc/<pid>/exe, whose path differs in the launcher's mount namespace), and the
-    // launcher binds exactly this file. Hashed through the descriptor, off the event loop, once per file.
-    const int program = raised(::open(executable.c_str(), O_RDONLY | O_CLOEXEC));
-    KJ_REQUIRE(program >= 0, "cannot open the workerd executable", executable.c_str(), strerror(errno));
-    auto closeProgram = kj::defer([program] { ::close(program); });
-    struct stat programInfo;
-    KJ_REQUIRE(fstat(program, &programInfo) == 0, "cannot stat the workerd executable", executable.c_str());
-    p->spawnBinary = signatureOf(programInfo);
-    hasher.request(program, p->spawnBinary);
+    const int program = programFd.get();
     int statusWrite = -1;
     auto closeStatusWrite = kj::defer([&statusWrite] { if (statusWrite >= 0) ::close(statusWrite); });
 #ifdef __linux__
     if (sandbox.active) {
-      try {
-        resolveSharedObjects(program, p->spawnBinary);
-      } catch (const kj::Exception& error) {
-        // A workerd file whose libraries cannot be resolved: the previous list is used, and the launch shows it.
-        std::cout << "[sandbox] {\"event\":\"warning\",\"warning\":\"cannot resolve the workerd executable's libraries\",\"reason\":\""
-            << escape(error.getDescription().cStr()) << "\"}" << std::endl;
-      }
       int fds[2];
       // A socket, not a pipe: the launcher writes its records with sendmsg, and in the observe mode of the
       // allowlist that record carries the filter's notification listener (PROTOCOL.md).
@@ -2551,24 +2480,34 @@ public:
     bool thpResetViaLauncher = false;
 #ifdef __linux__
     if (p->launched) {
-      args = launcherCommand(false, args, programDigest(p->spawnBinary), p->durable && !p->durableTestStorage);
+      args = launcherCommand(false, args, programSha256, p->durable && !p->durableTestStorage);
       file = launcherExecutable();
       ++sandbox.launches;
       thpResetViaLauncher = true;
     } else {
       // The daemon disables THP, which survives exec. Use only the launcher's reset step when
       // sandbox layers are off or unavailable, so workerd still inherits the host's THP default.
-      if (access(sandbox.launcherPath.c_str(), X_OK) == 0) {
-        std::vector<std::string> unsandboxed = {sandbox.launcherPath, "--"};
+      // A script interpreter must be able to reopen the file after exec.
+      file = script ? "/proc/" + std::to_string(getpid()) + "/fd/" + std::to_string(program)
+                    : "/proc/self/fd/" + std::to_string(program);
+      if (resetLauncher.get() >= 0) {
+        std::vector<std::string> unsandboxed = {sandbox.launcherPath};
+        if (script) {
+          args.front() = file;
+        } else {
+          inherit<LAUNCHER_PROGRAM_FD>(actions, program);
+          args.front() = "/proc/self/fd/" + std::to_string(LAUNCHER_PROGRAM_FD);
+          unsandboxed.insert(unsandboxed.end(), {"--program-fd", std::to_string(LAUNCHER_PROGRAM_FD)});
+        }
+        unsandboxed.push_back("--");
         unsandboxed.insert(unsandboxed.end(), args.begin(), args.end());
         args = std::move(unsandboxed);
-        file = sandbox.launcherPath;
+        file = "/proc/self/fd/" + std::to_string(resetLauncher.get());
         thpResetViaLauncher = true;
       } else if (!sandbox.thpInheritanceWarned) {
-        const int error = errno;
         sandbox.thpInheritanceWarned = true;
         std::cout << "[sandbox] {\"event\":\"warning\",\"warning\":\"workerd inherits the daemon's THP disable flag because the launcher is unavailable\",\"launcherPath\":\""
-            << escape(sandbox.launcherPath) << "\",\"reason\":\"" << escape(strerror(error)) << "\"}" << std::endl;
+            << escape(sandbox.launcherPath) << "\"}" << std::endl;
       }
     }
 #endif
@@ -2578,7 +2517,11 @@ public:
     auto error = posix_spawn(&p->pid, file.c_str(), &actions, &attr, argv.data(), childEnv.data());
     if (error != 0) ::unlink(p->socketPath.c_str());
     KJ_REQUIRE(error == 0, "cannot spawn workerd", error);
-    // Not before: a generation that did not start has no channel that anybody would have to end.
+    // From the successful spawn onward the supervisor must own the child,
+    // even if registering a channel or scheduling a watcher fails.
+    s.current = p;
+    p->spawnPid = p->pid;
+    event(*p, "spawn");
     KJ_IF_SOME(channel, durableChannel) {
       if (durableLogFd >= 0) {
         p->expectedWal = channel.launch(durableChannelId(*p), p->generation, p->pid, kj::mv(durableLogNodeEnd));
@@ -2586,16 +2529,9 @@ public:
       }
     }
     sandbox.thpResetViaLauncher = thpResetViaLauncher;
-    p->spawnPid = p->pid;
     p->nextEventSync = mono() + LIMIT_EVENT_SYNC_MS;
     if (piped) WorkerdOutput::attach(output, index, p->id, processClassCode(*p), p->generation, p->pid);
-    if (rotation) {
-      s.incoming = p;
-    } else {
-      s.current = p;
-      writePidFiles(*p, index);
-    }
-    event(*p, "spawn", rotation ? "rotation" : "");
+    writePidFiles(*p, index);
     tasks.add(watchEvents(p));
     if (p->durableBudgets) tasks.add(watchDurableBudgets(p));
 #ifdef __linux__
@@ -2783,7 +2719,7 @@ public:
     }
   }
   kj::Promise<void> initialize(std::shared_ptr<ProcessGeneration> p) {
-    const auto until = mono() + 15000;
+    const auto until = p->spawnedAt + 15000;
     auto text = "unix:" + p->socketPath;
     p->probeAddress = co_await provider.getNetwork().parseAddress(text.c_str());
     p->probeClient = kj::newHttpClient(provider.getTimer(), headers, *p->probeAddress);
@@ -2837,16 +2773,10 @@ public:
         }
         p->threadedProtocol = p->durable ? 3 : 5;
         p->contextsVisible = true;
-        if (!p->binary.valid) {
-          // The generation's identity attaches once it answered its probe: it is the workerd
-          // file the Server opened for it at the spawn -- what the launcher bound, or what posix_spawn
-          // executed -- not /proc/<pid>/exe, whose path differs in the launcher's mount namespace.
-          p->binary = p->spawnBinary;
 #ifdef __linux__
-          if (p->launched) p->readLaunch();
-          p->observedSandbox = observeSandbox(p->pid);
+        if (p->launched) p->readLaunch();
+        p->observedSandbox = observeSandbox(p->pid);
 #endif
-        }
         auto r = std::make_shared<NativeExecutionTransport>();
         r->timer = &provider.getTimer();
         auto destination = std::make_shared<ExecutionDestination>(p->id, p->generation, text,
@@ -2863,9 +2793,12 @@ public:
         r->durableControl = destination->durableControl;
         r->deferredDeletes = &tasks;
         r->pendingAdmissions = &pendingAdmissions;
-        // parseAddress yielded: an aborted rotation or shutdown must not
-        // publish a fresh accepting destination after retiring this process.
-        if (p->pid == 0 || p->retiring || p->closing || p->state == "killed") co_return;
+        // parseAddress yielded. A late completion cannot undo shutdown or recovery.
+        if (p->pid == 0 || p->closing || p->state != "starting") co_return;
+        if (p->logged && !KJ_ASSERT_NONNULL(durableChannel).current(p->id, p->generation)) {
+          killProcess(*p, "durable channel lost during startup", mono() - p->spawnedAt);
+          co_return;
+        }
         p->destination = std::move(destination);
         p->runtime = r;
         p->state = "ready"; p->readyAt = mono(); p->readyAtUnixMs = wall(); p->nextProbeAt = mono();
@@ -2873,7 +2806,7 @@ public:
       } catch (const kj::Exception&) {}
       co_await provider.getTimer().afterDelay(20 * kj::MILLISECONDS);
     }
-    if (p->pid > 0) killProcess(*p, "startup timeout", mono() - p->spawnedAt);
+    if (p->pid > 0 && !p->closing) killProcess(*p, "startup timeout", mono() - p->spawnedAt);
   }
   kj::Promise<void> probe(std::shared_ptr<ProcessGeneration> p) {
     auto clearPending = kj::defer([p] { p->probePending = false; });
@@ -2893,8 +2826,8 @@ public:
       if (p->pid == 0 || p->state == "killed" || p->closing) co_return;
       if (p->probeDelays.size() == 1024) p->probeDelays.pop_front();
       p->probeDelays.push_back(mono() - p->probeAttemptAt);
-      // A draining generation answers probes but never becomes selectable again.
-      p->state = p->retiring ? "draining" : "ready"; p->nextProbeAt = mono() + config.probeIntervalMs;
+      // A late probe must never make a draining or dead generation selectable.
+      p->nextProbeAt = mono() + config.probeIntervalMs;
     } catch (const kj::Exception&) {
       ++p->probeFailures;
       p->nextProbeAt = mono() + config.probeIntervalMs;
@@ -2902,9 +2835,9 @@ public:
   }
   void maybeProbe(const std::shared_ptr<ProcessGeneration>& p) {
     if (!config.watchdog || !p || p->closing || p->probePending || mono() < p->nextProbeAt) return;
-    if (p->state != "ready" && p->state != "draining") return;
+    if (p->state != "ready") return;
     p->probePending = true; p->probeAttemptAt = mono();
-      tasks.add(probe(p));
+    tasks.add(probe(p));
   }
   void maybeMaintainRoots() {
     const auto now = mono();
@@ -2958,12 +2891,12 @@ public:
       p.probationCompletions.clear();
     }
   }
-  void syncEvents() { for (auto& s : slots) eachGeneration(s, [&](const auto& p) { applyEvents(s, *p); }); }
+  void syncEvents() { for (auto& s : slots) withCurrent(s, [&](const auto& p) { applyEvents(s, *p); }); }
   // The supervisor cadence: each live generation's events at most once per LIMIT_EVENT_SYNC_MS.
   void syncDueEvents() {
     observeOomKills();
     const auto now = mono();
-    for (auto& s : slots) eachGeneration(s, [&](const auto& p) {
+    for (auto& s : slots) withCurrent(s, [&](const auto& p) {
       if (p->pid == 0 || now < p->nextEventSync) return;
       applyEvents(s, *p);
       if (!p->threadedCulpritHandled && !p->culpritRow.empty()) {
@@ -2974,8 +2907,8 @@ public:
           capnp::JsonCodec().decode(kj::StringPtr(offender.c_str()), report);
           suspects.confirm(report.getWorkerId().cStr(), p->id, p->generation, report.getInvocationId().cStr());
           p->threadedCulpritHandled = true;
-          if (s.current == p && !shuttingDown && !closingAll) enqueueAutomatic(size_t(&s - slots.data()), "cpu-culprit");
-          event(*p, "culprit-drain", "thread CPU termination grace exceeded");
+          event(*p, "culprit", "thread CPU termination grace exceeded");
+          killProcess(*p, "cpu-culprit", 0, offender);
         }
       }
       p->pruneContexts(now);
@@ -3086,13 +3019,14 @@ public:
         },
         [this](const std::string& worker) { ++workerCpuStats[worker].culprit; });
   }
-  void killProcess(ProcessGeneration& p, const std::string& reason, double duration) {
+  void killProcess(ProcessGeneration& p, const std::string& reason, double duration, std::string offender = {}) {
     if (p.pid == 0 || p.state == "killed") return;
     std::ostringstream out; out << std::setprecision(17) << "{\"processId\":\"" << p.id
         << "\",\"processClass\":\"" << processClass(p)
         << "\",\"generation\":" << p.generation << ",\"pid\":" << p.pid << ",\"reason\":\"" << escape(reason)
         << "\",\"stuckDurationMs\":" << duration << ",\"observedAtUnixMs\":" << wall() << ",\"inFlight\":" << p.inFlightJson();
-    auto offender = culprit(p);
+    // Confirming the watchdog row charges the worker exactly once.
+    if (offender.empty()) offender = culprit(p);
     out << ",\"culprit\":" << offender << ",\"culpritStatus\":\""
         << (offender == "null" ? "undetermined" : "confirmed") << "\"}";
     if (kills.size() == 32) kills.pop_front();
@@ -3122,8 +3056,10 @@ public:
     if (channelExits.size() == 32) channelExits.pop_front();
     channelExits.push_back(out.str());
   }
-  // Observes the exit of any generation of the slot. Only the current generation is restarted;
-  // a generation the rotation closed itself leaves the slot's exit record untouched.
+  void backoff(Slot& s) {
+    auto delay = std::min<uint64_t>(uint64_t(config.restartBackoffMs) << std::min(s.failures++, 16u), config.restartMaxMs);
+    s.restartAt = mono() + delay;
+  }
   void reap(Slot& s, const std::shared_ptr<ProcessGeneration>& p) {
     int status; auto exited = waitpid(p->pid, &status, WNOHANG);
     if (exited != p->pid) return;
@@ -3168,34 +3104,35 @@ public:
     }
     auto reason = p->lastReason.empty() ? p->exitStatus : p->lastReason;
     event(*p, "exit", reason);
+    event(*p, "reap", p->exitStatus);
     p->pid = 0; p->state = "exited"; p->lastReason = reason;
     if (summaryChangeCallback) summaryChangeCallback();
     p->exitedAt = mono(); p->exitedAtUnixMs = wall();
     if (p->logged) {
-      ending.push_back(p);
+      p->handoffPending = true;
       tasks.add(KJ_ASSERT_NONNULL(durableChannel).ended(durableChannelId(*p)).then([this, p]() {
-        std::erase(ending, p);
+        p->handoffPending = false;
+        event(*p, "storage-released");
         p->exited->fulfill();
       }, [this, p](kj::Exception&& error) {
-        std::erase(ending, p);
+        // Do not admit a second writer on a failed handoff.
+        p->state = "storage-failed";
+        p->lastReason = "storage handoff failed. Drain and restart the node";
+        event(*p, "storage-failed", p->lastReason);
         p->exited->reject(kj::mv(error));
       }));
     } else {
       p->exited->fulfill();
     }
-    if (rotation && rotation->old == p) {
-      // The last resident set workerd published before the exit (workerd exits without tearing
-      // isolates down, so the generation's lifecycle record ends here).
-      auto lifecycle = p->lifecycle.read();
-      if (!lifecycle.empty() && lifecycle.front() == '{' && lifecycle.back() == '}') rotation->oldLifecycle = lifecycle;
-    }
     if (p->plannedExit) return;
     s.lastReason = reason; ++s.exits;
     s.lastExitedGeneration = p->generation; s.lastExitAtUnixMs = wall();
-    if (p != s.current) return;
     if (p->readyAt > 0 && mono() - p->readyAt > config.stuckTimeoutMs) s.failures = 0;
-    auto delay = std::min<uint64_t>(uint64_t(config.restartBackoffMs) << std::min(s.failures++, 16u), config.restartMaxMs);
-    s.restartAt = mono() + delay;
+    backoff(s);
+    // A direct exit skips recover(). A managed socket can be idle with no
+    // pending call to observe the loss of its attached home.
+    if (p->durable && p->readyAt > 0 && p->recoveryStarted == 0 && retiring)
+      retiring(p->id, p->generation, Retirement::CRASH);
   }
   // Process state for dispatch decisions; no file is opened or read here except at an exit. One request asks
   // several times in one turn of the event loop (available, select, ...); nothing this reads
@@ -3203,18 +3140,12 @@ public:
   coworkerd::OncePerTurn refreshTurn{tasks};
   void refresh() {
     if (!refreshTurn.first()) return;
-    for (auto& s : slots) eachGeneration(s, [&](const auto& p) {
+    for (auto& s : slots) withCurrent(s, [&](const auto& p) {
 #ifdef __linux__
       drainSyscallObservations(*p);
 #endif
       if (p->pid > 0) reap(s, p);
     });
-  }
-  uint32_t boundedMemory(uint32_t memoryMiB) const {
-    return config.sandboxWasmCapMiB ? std::min(memoryMiB, config.sandboxWasmCapMiB) : memoryMiB;
-  }
-  bool covers(const ProcessGeneration& p, uint32_t memoryMiB) const {
-    return !p.wasmMemoryCapMiB || p.wasmMemoryCapMiB >= boundedMemory(memoryMiB);
   }
   uint64_t executionRssBytes = 0, executionSampleNs = 0;
   static uint64_t monotonicNs() {
@@ -3222,46 +3153,14 @@ public:
     KJ_SYSCALL(clock_gettime(CLOCK_MONOTONIC, &time));
     return uint64_t(time.tv_sec) * 1000000000 + time.tv_nsec;
   }
-  bool readyForDispatch(const ProcessGeneration& p, uint32_t memoryMiB = 0) const {
+  bool readyForDispatch(const ProcessGeneration& p) const {
     // Ordinary children perform this check locally and initiate idle eviction.
     // Keep the other roles within both their own limits and the shared envelope.
     if (config.executionPoolBytes && (p.durable || p.quarantine) &&
         (executionRssBytes > ordinaryProcessRssAdmissionLine(config.executionPoolBytes) ||
             (executionSampleNs && monotonicNs() - executionSampleNs > 1500000000))) return false;
-    if (rotation && rotation->overlapPaused && rotation->old->pid > 0 &&
-        slots[rotation->slot].current.get() == &p) return false;
-    return covers(p, memoryMiB) && p.pid > 0 && p.state == "ready" && p.runtime &&
+    return p.pid > 0 && reportedState(p) == "ready" && p.runtime &&
         (!p.durableBudgets || p.durableBudgets->control->isConnected());
-  }
-  // ---- Rotation ----
-  void track(uint64_t id, const std::string& status, uint64_t rotationId = 0) {
-    rotationRequests[id] = {status, rotationId};
-    while (rotationRequests.size() > ROTATION_REQUESTS) rotationRequests.erase(rotationRequests.begin());
-  }
-  bool queuedOrActive(size_t slot) const {
-    if (rotation && rotation->slot == slot) return true;
-    return std::any_of(rotationQueue.begin(), rotationQueue.end(), [&](const auto& r) { return r.slot == slot; });
-  }
-  uint64_t enqueue(size_t slot, const std::string& reason, uint64_t generation = 0) {
-    const auto id = nextRequestId++;
-    ++rotationCounts["requested"]; ++rotationReasons[reason];
-    track(id, "queued");
-    std::cout << "[process-rotation] {\"event\":\"request\",\"requestId\":" << id << ",\"processId\":\"" << slots[slot].id
-        << "\",\"reason\":\"" << reason << "\",\"observedAtUnixMs\":" << wall() << "}" << std::endl;
-    // One queued rotation per slot; a manual request makes a queued automatic one unconditional.
-    for (auto& queued : rotationQueue) if (queued.slot == slot) {
-      if (reason == "manual") {
-        queued.reason = reason;
-        queued.generation = 0;
-      }
-      queued.ids.push_back(id);
-      return id;
-    }
-    rotationQueue.push_back({slot, reason, mono(), wall(), {id}, generation});
-    return id;
-  }
-  void enqueueAutomatic(size_t slot, const std::string& reason) {
-    if (!queuedOrActive(slot)) enqueue(slot, reason);
   }
   static bool reportsUnconfirmedClose(std::string_view snapshot) {
     try {
@@ -3290,8 +3189,6 @@ public:
         reports.emplace_back(std::move(snapshot), std::move(marker));
         generations.push_back(process);
       };
-      // An existing rotation already replaces its old generation. Observe close failures during its drain too.
-      if (rotation) collect(rotation->old);
       for (const auto& slot : slots) if (slot.current && slot.current->state == "ready") collect(slot.current);
       if (!reports.empty()) {
         auto observed = co_await backgroundValue([reports = std::move(reports)] {
@@ -3306,65 +3203,69 @@ public:
           }
           return unconfirmed;
         });
-        // Commit the result to the generation that supplied it even if its slot has since changed hands.
-        for (auto index : observed) generations[index]->storageCloseUnconfirmed = true;
+        for (auto index : observed) {
+          auto& p = generations[index];
+          if (p->pid && p->state == "ready") {
+            p->storageCloseUnconfirmed = true;
+            recover(*p, "unconfirmed-close");
+          }
+        }
       }
       co_await provider.getTimer().afterDelay(100 * kj::MILLISECONDS);
     }
   }
-  void triggerUnconfirmedCloseRotations() {
-    if (durableClosed) return;
-    for (size_t i = 0; i < slots.size(); ++i) {
-      const auto& p = slots[i].current;
-      if (p && p->state == "ready" && p->storageCloseUnconfirmed && !queuedOrActive(i)) {
-        enqueue(i, "unconfirmed-close", p->generation);
-      }
+  // Stop dispatch immediately. Only the supervisor can fill the slot, after
+  // waitpid, any durable handoff, and the normal restart backoff.
+  bool recover(ProcessGeneration& p, const std::string& reason, double drainMs = RECOVERY_DRAIN_MS) {
+    if (shuttingDown || closingAll || (p.durable && durableClosed) || p.pid <= 0 || p.state != "ready") return false;
+    p.state = "draining";
+    p.recoveryStarted = mono();
+    p.recoveryDrainMs = drainMs;
+    p.lastReason = reason;
+    p.retireExecution();
+    if (p.runtime && !requestExecutionDrain(p)) p.runtime->retireSharedSessions();
+    event(p, "drain", reason);
+    if (retiring) {
+      // WAL EOF can arrive before waitpid observes the same crash.
+      const bool lost = p.logged && KJ_ASSERT_NONNULL(durableChannel).lost(p.id, p.generation);
+      retiring(p.id, p.generation, lost ? Retirement::WRITER_LOST : Retirement::RECOVERY);
     }
+    return true;
   }
-  // The slot's current generation runs other bytes than the configured executable.
-  bool binaryMismatch(size_t index) const {
-    const auto& p = slots[index].current;
-    if (!p || p->pid == 0 || !p->binary.valid) return false;
-    const auto expected = configuredBinary;
-    const auto digest = hasher.lookup(expected);
-    if (digest.empty() || p->binary == expected) return false;
-    auto running = hasher.lookup(p->binary);
-    return !running.empty() && running != digest;
-  }
-  void triggers(double now) {
-    // The launcher is not a rotation trigger: its change on disk only raises the restart hint.
-    if (sandbox.active && now >= nextLauncherCheck) {
-      nextLauncherCheck = now + 1000;
-      checkLauncher();
+
+  void supervise(const std::shared_ptr<ProcessGeneration>& p, double now, bool checkThreads) {
+    if (!p || p->pid <= 0 || closingAll || (p->durable && durableClosed)) return;
+    if (p->state == "starting" && now - p->spawnedAt >= 15000) {
+      killProcess(*p, "startup timeout", now - p->spawnedAt);
+      return;
     }
-    if (config.rotationBinaryCheckMs && now >= nextBinaryCheck) {
-      nextBinaryCheck = now + config.rotationBinaryCheckMs;
-      ++binaryChecks;
-      const auto& executable = config.threadedExecutable;
-      auto signature = statSignature(executable);
-      if (signature.valid && !(signature == configuredBinary)) {
-        ++binaryChanges; binaryChangedAtUnixMs = wall();
-        automaticRetryAt = 0; automaticBackoffMs = 0;
-        std::cout << "[process-binary] {\"event\":\"changed\",\"path\":\"" << escape(executable)
-            << "\",\"observedAtUnixMs\":" << binaryChangedAtUnixMs << "}" << std::endl;
-        configuredBinary = signature;
-      }
-      hasher.request(executable, configuredBinary);
-    }
-    if (now < automaticRetryAt) return;
-    if (config.rotationBinaryCheckMs) {
-      for (size_t i = 0; i < slots.size(); ++i) if (binaryMismatch(i)) enqueueAutomatic(i, "binary");
-    }
-    const bool checkThreadStarts = now >= nextThreadStartCheck;
-    if (checkThreadStarts) nextThreadStartCheck = now + 500;
-    for (size_t i = 0; i < slots.size(); ++i) {
-      const auto& p = slots[i].current;
-      if (!p || p->pid == 0 || p->readyAt == 0 || slots[i].durable) continue;
-      if (checkThreadStarts && !p->rotateForThreadStarts) {
+    if (p->state == "ready") {
+      if (p->logged && !KJ_ASSERT_NONNULL(durableChannel).current(p->id, p->generation))
+        recover(*p, "channel");
+      if (!p->durable && checkThreads) {
+        // The 0.7.16 kernel signals the thread ID reserve with this wire field.
         const auto snapshot = p->lifecycle.read(&p->lastThreadStartPublication);
-        p->rotateForThreadStarts = snapshot.find("\"rotateForThreadStarts\":true") != std::string::npos;
+        if (snapshot.find("\"rotateForThreadStarts\":true") != std::string::npos)
+          recover(*p, "thread-starts", THREAD_START_DRAIN_MS);
       }
-      if (p->rotateForThreadStarts) enqueueAutomatic(i, "thread-starts");
+    }
+    if (p->state == "draining") {
+      if (now - p->recoveryStarted >= p->recoveryDrainMs) {
+        killProcess(*p, p->lastReason + ": drain timeout", now - p->recoveryStarted);
+        return;
+      }
+      uint64_t cleared = 0;
+      if (p->probePending || (p->runtime && p->runtime->awaitingSharedDrain()) ||
+          !generationDrained(*p, p->recoveryStarted, now, p->recoveryDrainMs, p->drainLifecycleCheck, cleared) ||
+          !canTerminateWriter(p)) return;
+      p->closing = true;
+      p->state = "closing";
+      closeConnections(*p);
+      ::kill(p->pid, SIGTERM);
+      p->terminatedAt = now;
+      event(*p, "terminate", p->lastReason);
+    } else if (p->terminatedAt && now - p->terminatedAt >= TERMINATION_GRACE_MS) {
+      killProcess(*p, p->lastReason + ": termination grace expired", now - p->terminatedAt);
     }
   }
 
@@ -3379,11 +3280,10 @@ public:
       std::vector<std::shared_ptr<ProcessGeneration>> processes;
       std::vector<int> pids;
       for (const auto& slot : slots) {
-        eachGeneration(slot, [&](const auto& p) {
-          if (p->pid <= 0 || (!pooled && (p != slot.current || p->state != "ready"))) return;
-          processes.push_back(p);
-          pids.push_back(p->pid);
-        });
+        const auto& p = slot.current;
+        if (!p || p->pid <= 0 || (!pooled && p->state != "ready")) continue;
+        processes.push_back(p);
+        pids.push_back(p->pid);
       }
       if (pids.empty()) continue;
       const auto sampledAtNs = monotonicNs();
@@ -3427,20 +3327,6 @@ public:
       }
     }
   }
-  void rotationTick() {
-    // Closing the pool at the Server's exit takes over every generation.
-    if (closingAll) return;
-    // Exited generations no rotation still refers to are released.
-    for (auto& s : slots) std::erase_if(s.retiring, [&](const auto& p) { return p->pid == 0 && !(rotation && rotation->old == p); });
-    if (!shuttingDown) {
-      triggerUnconfirmedCloseRotations();
-      triggers(mono());
-    }
-    const auto now = mono();
-    if (!rotation && !shuttingDown) startNext(now);
-  }
-  // A rotation still in progress when the pool closes: its generations stay
-  // tracked (the next one joins `retiring`) and are closed with all the others.
   // The close of every generation of the slots `which` picks: the Server's connections first, then SIGTERM, then SIGKILL
   // after the termination grace (closeAll(), closeDurable()); resolves with the record once all exited.
   kj::Promise<std::string> closeGenerations(std::function<bool(const Slot&)> which, double deadline = 0);
@@ -3448,179 +3334,19 @@ public:
   static std::string durableChannelId(const ProcessGeneration& process) {
     return process.id + "-" + std::to_string(process.generation);
   }
-  bool durableStorageDrained(const std::shared_ptr<ProcessGeneration>& process) {
-    if (!process->logged) return true;
+  bool canTerminateWriter(const std::shared_ptr<ProcessGeneration>& process) {
+    if (!process->logged || process->storageDrained) return true;
+    auto& channel = KJ_ASSERT_NONNULL(durableChannel);
+    // Recheck even after asking a live writer to close. Loss lets us
+    // terminate once local work settles. Reap still waits for ended()
+    // before the supervisor can reuse the slot.
+    if (channel.lost(process->id, process->generation)) return true;
     if (!std::exchange(process->storageDrainAsked, true)) {
-      // Without an answer the generation ends at the limit of its drain.
-      tasks.add(KJ_ASSERT_NONNULL(durableChannel).drain(durableChannelId(*process)).then([process]() {
+      tasks.add(channel.drain(durableChannelId(*process)).then([process]() {
         process->storageDrained = true;
       }));
     }
-    return process->storageDrained;
-  }
-  void abortRotation(double now, const std::string& why = "the Server is shutting down") {
-    auto& r = *rotation;
-    auto& s = slots[r.slot];
-    r.outcome = "aborted"; r.failure = why;
-    r.finishedAt = now; r.finishedAtUnixMs = wall();
-    if (s.incoming) {
-      s.incoming->retiring = true;
-      s.incoming->retireExecution();
-      if (s.incoming->runtime != nullptr) s.incoming->runtime->retireSharedSessions();
-      s.retiring.push_back(s.incoming);
-      s.incoming = nullptr;
-    }
-    r.phase = "done";
-    auto record = recordJson(r);
-    std::cout << "[process-rotation] {\"event\":\"aborted\",\"record\":" << record << "}" << std::endl;
-    rotationHistory.emplace_back(r.id, record);
-    while (rotationHistory.size() > ROTATION_HISTORY) rotationHistory.pop_front();
-    ++rotationCounts["aborted"];
-    for (auto id : r.requestIds) track(id, "aborted", r.id);
-    rotation.reset();
-  }
-  // A different slot may have taken over since the waiter's last
-  // check. A durable object can use only its home slot.
-  bool needsMemoryRotation(const Slot& slot, double now) const {
-    if (!slot.demand || !slot.current) return false;
-    auto cap = slot.current->wasmMemoryCapMiB;
-    if (!cap) return false;
-    if (!slot.durable) {
-      for (const auto& other: slots) {
-        if (other.durable || other.quarantine != slot.quarantine || !other.current ||
-            !readyForDispatch(*other.current)) continue;
-        if (!other.current->wasmMemoryCapMiB) return false;
-        cap = std::max(cap, other.current->wasmMemoryCapMiB);
-      }
-    }
-    return slot.demand->needed(now, cap, wasmMemoryCapMiB());
-  }
-  // The first queued rotation whose slot has a ready current generation; one at a time.
-  void startNext(double now) {
-    if (rotationQueue.empty()) return;
-    for (auto it = rotationQueue.begin(); it != rotationQueue.end(); ++it) {
-      auto& s = slots[it->slot];
-      const bool expired = it->generation && (durableClosed || !s.current || s.current->pid == 0 ||
-          s.current->generation != it->generation || s.current->closing);
-      if (!expired && (s.incoming || !s.current || s.current->pid == 0 || s.current->state != "ready")) continue;
-      auto request = std::move(*it);
-      rotationQueue.erase(it);
-      if (expired || (request.reason == "binary" && !binaryMismatch(request.slot)) ||
-          (request.reason == "worker-memory" && !needsMemoryRotation(s, now))) {
-        for (auto id : request.ids) track(id, "skipped");
-        ++rotationCounts["skipped"];
-        std::cout << "[process-rotation] {\"event\":\"skipped\",\"processId\":\"" << s.id
-            << "\",\"reason\":\"" << request.reason << "\",\"observedAtUnixMs\":" << wall() << "}" << std::endl;
-        return;
-      }
-      begin(std::move(request), now);
-      return;
-    }
-  }
-  void begin(RotationRequest request, double now) {
-    auto& s = slots[request.slot];
-    rotation = std::make_unique<Rotation>();
-    auto& r = *rotation;
-    r.id = nextRotationId++; r.slot = request.slot; r.reason = request.reason; r.requestIds = std::move(request.ids);
-    r.requestedAt = request.requestedAt; r.requestedAtUnixMs = request.requestedAtUnixMs;
-    r.startedAt = now; r.startedAtUnixMs = wall(); r.old = s.current;
-    r.backgroundVisible = s.current->contextsVisible;
-    r.oldBinarySha256 = hasher.lookup(s.current->binary);
-    for (auto id : r.requestIds) track(id, "active", r.id);
-    ++rotationCounts["started"];
-    std::cout << "[process-rotation] {\"event\":\"start\",\"rotationId\":" << r.id << ",\"processId\":\"" << s.id
-        << "\",\"reason\":\"" << r.reason << "\",\"oldGeneration\":" << s.current->generation
-        << ",\"observedAtUnixMs\":" << r.startedAtUnixMs << "}" << std::endl;
-    // Durable objects must close their databases before another generation opens them.
-    r.drainFirst = s.durable;
-    if (r.drainFirst) switchOver(now);
-  }
-  // Keep /proc reads off the control loop and out of dispatch. Only the pool
-  // monitor advances rotations. Shutdown may cancel one while a read is pending.
-  kj::Promise<void> advanceRotation() {
-    auto& r = *rotation;
-    const auto id = r.id;
-    const auto oldPid = r.old->pid;
-    if (!r.drainFirst && !r.next) {
-      auto rss = co_await backgroundValue([oldPid] { return MemoryWatermark::residentBytes(oldPid); });
-      if (!rotation || rotation->id != id || closingAll) co_return;
-      // Waiting for an old process to free resident Workers can stall forever.
-      // Reuse the durable drain-first path if startup cannot fit alongside it.
-      if (r.old->pid > 0 && !ordinaryGenerationsFit(config.threadedMemoryBytes, rss, ORDINARY_STARTUP_MINIMUM)) {
-        r.drainFirst = true;
-        switchOver(mono());
-      } else {
-        try {
-          auto& s = slots[r.slot];
-          spawn(s, r.slot, true);
-          r.next = s.incoming;
-        } catch (const kj::Exception& error) {
-          finish(mono(), "failed", std::string("cannot start the next generation: ") + error.getDescription().cStr());
-        }
-      }
-      co_return;
-    }
-    if (!r.drainFirst && oldPid > 0) {
-      const bool switching = r.phase == "starting";
-      const auto& next = switching ? r.next : slots[r.slot].current;
-      if (next && next->pid > 0 && next->state == "ready" &&
-          (switching || mono() - r.lastOverlapSample >= config.probeIntervalMs)) {
-        const auto fits = co_await backgroundValue([oldPid, pid = next->pid, budget = config.threadedMemoryBytes] {
-          return ordinaryGenerationsFit(budget, MemoryWatermark::residentBytes(oldPid),
-              MemoryWatermark::residentBytes(pid));
-        });
-        if (!rotation || rotation->id != id || closingAll) co_return;
-        r.overlapPaused = !fits;
-        r.lastOverlapSample = mono();
-      }
-    }
-    advance(mono());
-  }
-  // New calls go to the next generation from here on; the previous one takes none.
-  void switchOver(double now) {
-    auto& r = *rotation;
-    auto& s = slots[r.slot];
-    auto old = s.current, next = s.incoming;
-    r.switchedAt = now; r.switchedAtUnixMs = wall();
-    s.current = next; s.incoming = nullptr;
-    if (next) {
-      writePidFiles(*next, r.slot);
-      event(*next, "switch", r.reason);
-    }
-    r.phase = "draining";
-    if (old && old->pid > 0) {
-      old->pullEvents();
-      r.inFlightAtSwitch = old->inFlight;
-      r.contextsAtSwitch = old->openContexts.size();
-      r.backgroundAtSwitch = old->backgroundContexts();
-      old->retiring = true;
-      old->retireExecution();
-      if (old->runtime != nullptr) {
-        // Keep this loop's session references until the child's fence is acknowledged.
-        if (!requestExecutionDrain(*old)) {
-          KJ_LOG(WARNING, "could not start native execution drain", old->id.c_str(), old->generation);
-          old->runtime->retireSharedSessions();
-        }
-      }
-      if (old->state == "ready") old->state = "draining";
-      s.retiring.push_back(old);
-      event(*old, "drain", r.reason);
-      if (retiring) r.webSocketsClosed = retiring(old->id, old->generation);
-    } else {
-      // The previous generation exited while the next one started: nothing to drain.
-      r.drainOutcome = "gone";
-    }
-  }
-  // Drained: no call in flight and, where workerd reports it, no open request context.
-  bool drained(Rotation& r, double now) {
-    if (r.old->runtime != nullptr && r.old->runtime->awaitingSharedDrain()) return false;
-    return generationDrained(*r.old, r.switchedAt, now, drainAllowance(*r.old), r.lastLifecycleCheck, r.clearedContexts);
-  }
-  uint64_t drainAllowance(const ProcessGeneration& process) const {
-    if (!process.durable || process.durableTestStorage) {
-      return std::max<uint64_t>(config.rotationDrainTimeoutMs, uint64_t(300000) + config.rotationTermGraceMs);
-    }
-    return config.rotationDrainTimeoutMs;
+    return false;
   }
   // The same criterion for any generation; `since` stands for the moment it stopped taking
   // new calls. The Server's exit applies it to every live generation.
@@ -3648,225 +3374,12 @@ public:
     p.probeClient = nullptr;
     p.probeAddress = nullptr;
   }
-  void advance(double now) {
-    auto& r = *rotation;
-    if (r.phase == "starting") {
-      if (!r.next || r.next->pid == 0) {
-        finish(now, "failed", "the next generation exited before it was ready: " + (r.next ? r.next->lastReason : std::string()));
-        return;
-      }
-      if (r.next->state != "ready") return;
-      switchOver(now);
-    }
-    if (r.phase == "draining") {
-      if (!r.old || r.old->pid == 0) {
-        if (r.drainOutcome == "none") r.drainOutcome = "exited";
-        r.drainedAt = now; r.drainedAtUnixMs = wall();
-        if (r.drainFirst) { r.phase = "closing"; advance(now); return; }
-        finish(now, "completed");
-        return;
-      }
-      if (drained(r, now) && durableStorageDrained(r.old)) {
-        r.drainOutcome = r.old->contextsVisible ? "drained" : "waited";
-        r.drainedAt = now; r.drainedAtUnixMs = wall();
-        r.old->closing = true; r.old->plannedExit = true;
-        if (r.old->state != "killed") r.old->state = "closing";
-        r.phase = "closing";
-      } else if (now - r.switchedAt >= drainAllowance(*r.old)) {
-        // What is still in flight is lost with the process and gets RESULT_UNCERTAIN.
-        r.drainOutcome = "timeout";
-        r.drainedAt = now; r.drainedAtUnixMs = wall();
-        r.killedCalls = r.old->inFlight; r.killedContexts = r.old->backgroundContexts();
-        r.old->closing = true; r.old->plannedExit = true;
-        killProcess(*r.old, "rotation drain timeout", now - r.switchedAt);
-        r.sigkill = true; r.terminatedAt = now; r.terminatedAtUnixMs = wall();
-        r.phase = "closing";
-        return;
-      } else {
-        return;
-      }
-    }
-    if (r.phase == "starting-next") {
-      // A generation started after its predecessor exited.
-      if (!r.next || r.next->pid == 0) {
-        finish(now, "failed", "the next generation exited before it was ready: " + (r.next ? r.next->lastReason : std::string()));
-        return;
-      }
-      if (r.next->state != "ready") return;
-      auto& s = slots[r.slot];
-      s.current = r.next; s.incoming = nullptr;
-      writePidFiles(*r.next, r.slot);
-      event(*r.next, "switch", r.reason);
-      r.phase = "switched";
-      finish(now, "completed");
-      return;
-    }
-    if (r.phase == "closing") {
-      if (r.old->pid == 0) {
-        if (r.drainFirst) {
-          try {
-            spawn(slots[r.slot], r.slot, true);
-            r.next = slots[r.slot].incoming;
-            r.phase = "starting-next";
-          } catch (const kj::Exception& error) {
-            finish(now, "failed", std::string("cannot start the next generation: ") + error.getDescription().cStr());
-          }
-          return;
-        }
-        finish(now, "completed");
-        return;
-      }
-      if (r.terminatedAt == 0) {
-        // The Server holds connections to it; workerd's drain waits for them, so close them first.
-        if (r.old->probePending) return;
-        closeConnections(*r.old);
-        ::kill(r.old->pid, SIGTERM);
-        r.terminatedAt = now; r.terminatedAtUnixMs = wall();
-        event(*r.old, "terminate", "rotation");
-        return;
-      }
-      if (!r.sigkill && now - r.terminatedAt >= config.rotationTermGraceMs) {
-        r.sigkill = true;
-        ::kill(r.old->pid, SIGKILL);
-        event(*r.old, "kill", "rotation termination grace expired");
-      }
-    }
-  }
-  std::string recordJson(const Rotation& r) const {
-    const auto& s = slots[r.slot];
-    std::ostringstream out;
-    out << std::setprecision(17);
-    auto since = [](double later, double earlier) { return later > 0 && earlier > 0 ? later - earlier : 0.0; };
-    out << "{\"rotationId\":" << r.id << ",\"processId\":\"" << s.id << "\",\"processClass\":\""
-        << processClass(s) << "\",\"reason\":\"" << r.reason << "\",\"requestIds\":[";
-    for (size_t i = 0; i < r.requestIds.size(); ++i) out << (i ? "," : "") << r.requestIds[i];
-    out << "],\"drainFirst\":" << (r.drainFirst ? "true" : "false")
-        << ",\"overlapPaused\":" << (r.overlapPaused && r.old && r.old->pid > 0 ? "true" : "false")
-        << ",\"phase\":\"" << r.phase << "\",\"outcome\":\"" << r.outcome << "\",\"failure\":\"" << escape(r.failure)
-        << "\",\"oldGeneration\":" << (r.old ? r.old->generation : 0) << ",\"oldPid\":" << (r.old ? r.old->spawnPid : 0)
-        << ",\"oldSocket\":\"" << (r.old ? r.old->socketName : "") << "\",\"oldBinarySha256\":\"" << r.oldBinarySha256
-        << "\",\"newGeneration\":" << (r.next ? r.next->generation : 0) << ",\"newPid\":" << (r.next ? r.next->spawnPid : 0)
-        << ",\"newSocket\":\"" << (r.next ? r.next->socketName : "") << "\",\"newBinarySha256\":\"" << (r.next ? hasher.lookup(r.next->binary) : "")
-        << "\",\"requestedAtUnixMs\":" << r.requestedAtUnixMs << ",\"startedAtUnixMs\":" << r.startedAtUnixMs
-        << ",\"readyAtUnixMs\":" << (r.next ? r.next->readyAtUnixMs : 0) << ",\"switchedAtUnixMs\":" << r.switchedAtUnixMs
-        << ",\"drainedAtUnixMs\":" << r.drainedAtUnixMs << ",\"terminatedAtUnixMs\":" << r.terminatedAtUnixMs
-        << ",\"oldExitedAtUnixMs\":" << (r.old ? r.old->exitedAtUnixMs : 0) << ",\"finishedAtUnixMs\":" << r.finishedAtUnixMs
-        << ",\"queuedMs\":" << since(r.startedAt, r.requestedAt)
-        << ",\"startupMs\":" << (r.next ? since(r.next->readyAt, r.startedAt) : 0.0)
-        << ",\"drainMs\":" << since(r.drainedAt, r.switchedAt)
-        << ",\"closeMs\":" << (r.old ? since(r.old->exitedAt, r.drainedAt) : 0.0)
-        << ",\"terminateToExitMs\":" << (r.old ? since(r.old->exitedAt, r.terminatedAt) : 0.0)
-        << ",\"durationMs\":" << (r.finishedAt > 0 ? r.finishedAt : mono()) - r.startedAt
-        << ",\"inFlightAtSwitch\":" << r.inFlightAtSwitch << ",\"contextsAtSwitch\":" << r.contextsAtSwitch
-        << ",\"backgroundAtSwitch\":" << r.backgroundAtSwitch << ",\"backgroundVisible\":" << (r.backgroundVisible ? "true" : "false")
-        << ",\"contextAccounting\":\"" << (s.durable ? "not-applicable-to-durable" : "invocation") << '"'
-        << ",\"drainOutcome\":\"" << r.drainOutcome << "\",\"killedCalls\":" << r.killedCalls
-        << ",\"killedContexts\":" << r.killedContexts << ",\"clearedContexts\":" << r.clearedContexts
-        << ",\"sigkill\":" << (r.sigkill ? "true" : "false") << ",\"webSocketsClosed\":" << r.webSocketsClosed
-        << ",\"oldExit\":\"" << (r.old ? escape(r.old->exitStatus) : "") << "\",\"oldExitReason\":\"" << (r.old ? escape(r.old->lastReason) : "")
-        << "\",\"oldDispatched\":" << (r.old ? r.old->dispatched : 0)
-        << ",\"newDispatched\":" << (r.next ? r.next->dispatched : 0)
-        << ",\"newColdLoadsAtCompletion\":" << coldLoads(r.next) << ",\"oldLifecycleAtExit\":" << r.oldLifecycle << "}";
-    return out.str();
-  }
-  // Isolates the generation has created so far (its lifecycle snapshot), i.e. its cold loads.
-  int64_t coldLoads(const std::shared_ptr<ProcessGeneration>& p) const {
-    if (!p) return -1;
-    auto text = p->lifecycle.read();
-    auto at = text.find("\"createdIsolates\":");
-    if (at == std::string::npos) return -1;
-    return std::strtoll(text.c_str() + at + 18, nullptr, 10);
-  }
-  void finish(double now, const std::string& outcome, const std::string& failure = "") {
-    auto& r = *rotation;
-    auto& s = slots[r.slot];
-    r.outcome = outcome; r.failure = failure;
-    r.finishedAt = now; r.finishedAtUnixMs = wall();
-    if (r.phase == "starting" || r.phase == "starting-next") {
-      // The next generation never took over (it exited, or never started).
-      if (r.next && r.next->pid > 0) {
-        r.next->plannedExit = true;
-        killProcess(*r.next, "rotation failed", now - r.startedAt);
-        s.retiring.push_back(r.next);
-      }
-      s.incoming = nullptr;
-    } else if (r.old) {
-      // An exited generation is released with its last reference; its port is free again.
-      std::erase(s.retiring, r.old);
-    }
-    r.phase = "done";
-    auto record = recordJson(r);
-    std::cout << "[process-rotation] {\"event\":\"" << outcome << "\",\"record\":" << record << "}" << std::endl;
-    rotationHistory.emplace_back(r.id, record);
-    while (rotationHistory.size() > ROTATION_HISTORY) rotationHistory.pop_front();
-    ++rotationCounts[outcome];
-    if (r.drainOutcome == "timeout") ++rotationCounts["drainTimeouts"];
-    rotationCounts["killedCalls"] += r.killedCalls;
-    rotationCounts["killedContexts"] += r.killedContexts;
-    for (auto id : r.requestIds) track(id, outcome, r.id);
-    if (outcome == "completed") {
-      ++s.rotations;
-      if (r.reason != "manual") { automaticBackoffMs = 0; automaticRetryAt = 0; }
-    } else if (r.reason != "manual") {
-      automaticBackoffMs = automaticBackoffMs ? std::min<uint64_t>(automaticBackoffMs * 2, ROTATION_BACKOFF_MAX_MS) : config.rotationRetryMs;
-      automaticRetryAt = now + double(automaticBackoffMs);
-    }
-    rotation.reset();
-  }
-  // Admission still needs the current generation to request a channel
-  // rotation. A successful HTTP probe alone cannot make it serve objects.
   std::string_view reportedState(const ProcessGeneration& p) const {
     if (p.logged && p.state == "ready" && !KJ_ASSERT_NONNULL(durableChannel).current(p.id, p.generation))
       return "channel-ended";
     return p.state;
   }
 
-  std::string generationJson(const std::shared_ptr<ProcessGeneration>& p) const {
-    if (!p) return "null";
-    std::ostringstream out;
-    out << std::setprecision(17) << "{\"generation\":" << p->generation << ",\"pid\":" << p->pid << ",\"socket\":\"" << p->socketName << "\""
-        << ",\"state\":\"" << reportedState(*p) << "\",\"inFlight\":" << p->inFlight << ",\"dispatchedCount\":" << p->dispatched
-        << ",\"openContexts\":" << p->openContexts.size() << ",\"backgroundContexts\":" << p->backgroundContexts()
-        << ",\"binarySha256\":\"" << hasher.lookup(p->binary) << "\",\"residentBytes\":" << MemoryWatermark::residentBytes(p->pid)
-        << ",\"spawnedAtUnixMs\":" << p->spawnedAtUnixMs << ",\"readyAtUnixMs\":" << p->readyAtUnixMs
-        << ",\"probeFailures\":" << p->probeFailures << ",\"lastReason\":\"" << escape(p->lastReason)
-        << "\",\"sandbox\":" << generationSandboxJson(*p) << "}";
-    return out.str();
-  }
-  // The state endpoint carries the latest records; /__coworkerd/rotation carries the whole history.
-  std::string rotationStateJson(size_t recentLimit = ROTATION_HISTORY) const {
-    std::ostringstream out;
-    out << std::setprecision(17) << "{\"configuration\":{\"drainTimeoutMs\":" << config.rotationDrainTimeoutMs
-        << ",\"termGraceMs\":" << config.rotationTermGraceMs << ",\"binaryCheckMs\":" << config.rotationBinaryCheckMs
-        << ",\"maxAgeMs\":0,\"maxRequests\":0,\"residentBytes\":0,\"residentBytesSource\":\"removed\""
-        << ",\"retryMs\":" << config.rotationRetryMs
-        << ",\"concurrency\":1},\"binary\":{\"path\":\"" << escape(config.threadedExecutable)
-        << "\",\"sha256\":\"" << hasher.lookup(configuredBinary)
-        << "\",\"checks\":" << binaryChecks << ",\"changes\":" << binaryChanges << ",\"changedAtUnixMs\":" << binaryChangedAtUnixMs
-        << ",\"hashes\":" << hasher.counts().first << ",\"hashFailures\":" << hasher.counts().second
-        << "},\"automaticBackoffMs\":" << automaticBackoffMs << ",\"inProgress\":";
-    if (rotation) out << recordJson(*rotation); else out << "null";
-    out << ",\"queue\":[";
-    for (size_t i = 0; i < rotationQueue.size(); ++i) {
-      const auto& q = rotationQueue[i];
-      out << (i ? "," : "") << "{\"processId\":\"" << slots[q.slot].id << "\",\"reason\":\"" << q.reason
-          << "\",\"requestedAtUnixMs\":" << q.requestedAtUnixMs << ",\"requestIds\":[";
-      for (size_t j = 0; j < q.ids.size(); ++j) out << (j ? "," : "") << q.ids[j];
-      out << "]}";
-    }
-    out << "],\"counts\":{";
-    size_t i = 0;
-    for (const auto& [name, value] : rotationCounts) out << (i++ ? "," : "") << '"' << name << "\":" << value;
-    out << "},\"requestedByReason\":{";
-    i = 0;
-    for (const auto& [name, value] : rotationReasons) out << (i++ ? "," : "") << '"' << name << "\":" << value;
-    out << "},\"recent\":[";
-    i = 0;
-    const size_t skip = rotationHistory.size() > recentLimit ? rotationHistory.size() - recentLimit : 0;
-    for (const auto& [id, record] : rotationHistory) if (i++ >= skip) out << (i > skip + 1 ? "," : "") << record;
-    out << "]}";
-    return out.str();
-  }
 };
 
 ProcessPool::ProcessPool(ProcessPoolConfig config,
@@ -3886,23 +3399,34 @@ kj::Promise<void> ProcessPool::run() {
   while (true) {
     impl->refresh();
     const auto heatNow = mono();
-    for (auto& slot : impl->slots) Impl::eachGeneration(slot, [&](const auto& process) {
+    for (auto& slot : impl->slots) Impl::withCurrent(slot, [&](const auto& process) {
       process->heat.expire(heatNow, impl->config.heatIdleMs);
     });
     impl->syncDueEvents();
-    impl->rotationTick();
-    if (impl->rotation && !impl->closingAll) co_await impl->advanceRotation();
+    if (impl->sandbox.active && heatNow >= impl->nextLauncherCheck) {
+      impl->nextLauncherCheck = heatNow + 1000;
+      impl->checkLauncher();
+    }
+    const bool checkThreads = heatNow >= impl->nextThreadStartCheck;
+    if (checkThreads) impl->nextThreadStartCheck = heatNow + 500;
     for (size_t i = 0; i < impl->slots.size(); ++i) {
       auto& s = impl->slots[i];
-      // A rotation's next generation takes over the slot instead of a restart; a closing
-      // pool (the Server's exit) starts nothing; with the allowlist on, a workerd file this Server has
-      // not hashed yet waits for its digest rather than being launched against a list.
-      // A drain-first rotation starts its own successor after the old process exits.
-      const bool rotating = impl->rotation && impl->rotation->slot == i && impl->rotation->drainFirst;
-      if ((!s.current || s.current->pid == 0) && !s.incoming && !rotating && !s.configurationFailed && mono() >= s.restartAt && !impl->closingAll
-          && !(s.durable && impl->durableClosed) && impl->launchReady(s)) impl->spawn(s, i);
+      impl->supervise(s.current, heatNow, checkThreads);
+      if ((!s.current || (!s.current->pid && !s.current->handoffPending)) && !s.configurationFailed &&
+          !impl->shuttingDown && !impl->closingAll && !(s.durable && impl->durableClosed) &&
+          heatNow >= s.restartAt && impl->launchReady(s)) {
+        try {
+          impl->spawn(s, i);
+        } catch (const kj::Exception& error) {
+          ++s.launchFailures;
+          s.lastReason = error.getDescription().cStr();
+          s.lastExitCategory = "launch";
+          KJ_LOG(ERROR, "slot launch failed", s.id.c_str(), s.lastReason.c_str());
+          if (s.current && s.current->pid > 0) impl->killProcess(*s.current, "child setup failed", 0);
+          else impl->backoff(s);
+        }
+      }
       impl->maybeProbe(s.current);
-      for (const auto& p : s.retiring) impl->maybeProbe(p);
     }
     impl->maybeMaintainRoots();
     co_await impl->provider.getTimer().afterDelay(10 * kj::MILLISECONDS);
@@ -3919,76 +3443,27 @@ std::shared_ptr<NativeExecutionByteBudget> ProcessPool::invocationMemoryBudget()
   return impl->sharedMemory;
 }
 
-bool ProcessPool::covers(const ProcessCall& call, uint32_t memoryMiB) const {
-  return impl->covers(*call.process, memoryMiB);
-}
-bool ProcessPool::available(const std::string& worker, uint32_t memoryMiB) {
+bool ProcessPool::available(const std::string& worker) {
   impl->refresh();
   const auto quarantine = quarantined(worker);
   for (const auto& s : impl->slots)
-    if (!s.durable && s.quarantine == quarantine && s.current && impl->readyForDispatch(*s.current, memoryMiB))
+    if (!s.durable && s.quarantine == quarantine && s.current && impl->readyForDispatch(*s.current))
       return true;
   return false;
-}
-kj::Promise<bool> ProcessPool::waitForMemory(std::string worker, uint32_t memoryMiB,
-    double deadline, std::string durableKey, TrialCap trial) {
-  using catalog::GenerationDemand;
-  using catalog::Placement;
-  const bool durable = !durableKey.empty();
-  const auto home = durable ? impl->durableSlotFor(durableKey) : std::string();
-  const auto& config = impl->config;
-  const auto required = impl->boundedMemory(memoryMiB);
-  GenerationDemand::Trial proposal;
-  if (trial) proposal = [&] { return trial(config.memoryLimitMiB, config.sandboxWasmCapMiB); };
-  std::optional<GenerationDemand::Wait> wait;
-  Impl::Slot* target = nullptr;
-  for (;;) {
-    const auto now = mono();
-    if (!(now < deadline) || impl->shuttingDown || impl->closingAll ||
-        (durable && impl->durableClosed)) co_return false;
-    impl->refresh();
-    const bool quarantine = trial ? config.quarantineProcesses > 0 : quarantined(worker);
-    Impl::Slot* first = nullptr;
-    for (auto& s: impl->slots) {
-      if (s.durable != durable || (durable ? s.id != home : s.quarantine != quarantine)) continue;
-      if (!s.current || !impl->readyForDispatch(*s.current)) continue;
-      if (impl->covers(*s.current, required)) co_return true;
-      // Share one rotation across rising demands, regardless of Worker
-      // affinity. The eventual dispatch still uses the rendezvous order.
-      if (!first) first = &s;
-    }
-    if (!first && !target) co_return false;
-    if (first) {
-      if (first != target) {
-        target = first;
-        if (!target->demand) target->demand.emplace(config.rotationRetryMs);
-        wait.emplace(*target->demand, deadline, required, proposal);
-      }
-      const size_t index = target - impl->slots.data();
-      const auto action = wait->check(now, target->current->wasmMemoryCapMiB,
-          impl->wasmMemoryCapMiB(), now < impl->automaticRetryAt || impl->queuedOrActive(index));
-      if (action == Placement::REFUSE) co_return false;
-      if (action == Placement::REQUEST_ROTATION) impl->enqueueAutomatic(index, "worker-memory");
-    }
-    // Share the supervisor cadence. A durable slot may have no current
-    // generation while it drains. Keep the admission and original deadline.
-    const auto delay = std::min(10.0, deadline - mono());
-    if (!(delay > 0)) co_return false;
-    co_await impl->provider.getTimer().afterDelay(int64_t(std::ceil(delay * 1000)) * kj::MICROSECONDS);
-  }
 }
 uint32_t ProcessPool::durableProcesses() const { return impl->config.durableProcesses; }
 std::string ProcessPool::durableProcessFor(const std::string& objectKey) const { return impl->durableSlotFor(objectKey); }
 bool ProcessPool::durableCloseRecoveryPending(const std::string& objectKey) const {
-  const auto& rotation = impl->rotation;
-  return rotation && rotation->old && rotation->old->storageCloseUnconfirmed && rotation->old->pid > 0 &&
-      rotation->old->id == impl->durableSlotFor(objectKey);
+  const auto id = impl->durableSlotFor(objectKey);
+  for (const auto& s : impl->slots)
+    if (s.id == id && s.current) return s.current->storageCloseUnconfirmed;
+  return false;
 }
-bool ProcessPool::durableAvailable(const std::string& objectKey, uint32_t memoryMiB) {
+bool ProcessPool::durableAvailable(const std::string& objectKey) {
   impl->refresh();
   const auto id = impl->durableSlotFor(objectKey);
   for (const auto& s : impl->slots)
-    if (s.durable && s.id == id && s.current && impl->readyForDispatch(*s.current, memoryMiB)) return true;
+    if (s.durable && s.id == id && s.current && impl->readyForDispatch(*s.current)) return true;
   return false;
 }
 std::shared_ptr<ProcessCall> ProcessPool::admitDurableAttempt(std::shared_ptr<ProcessGeneration> process) {
@@ -4002,25 +3477,25 @@ std::shared_ptr<ProcessCall> ProcessPool::admitDurableAttempt(std::shared_ptr<Pr
   ++impl->durableDispatches;
   return call;
 }
-std::shared_ptr<ProcessCall> ProcessPool::selectDurable(const std::string& objectKey, uint32_t memoryMiB) {
+std::shared_ptr<ProcessCall> ProcessPool::selectDurable(const std::string& objectKey) {
   impl->refresh();
   const auto id = impl->durableSlotFor(objectKey);
   for (const auto& s : impl->slots) {
-    if (s.durable && s.id == id && s.current && impl->readyForDispatch(*s.current, memoryMiB)) {
+    if (s.durable && s.id == id && s.current && impl->readyForDispatch(*s.current)) {
       return admitDurableAttempt(s.current);
     }
   }
   return {};
 }
 
-std::shared_ptr<ProcessCall> ProcessPool::selectReplacement(const ProcessCall& retired, uint32_t memoryMiB) {
+std::shared_ptr<ProcessCall> ProcessPool::selectReplacement(const ProcessCall& retired) {
   KJ_REQUIRE(retired.preExecutionRefusal == PreExecutionRefusal::RETIRING,
       "process replacement requires a retiring refusal");
   impl->refresh();
   for (const auto& slot: impl->slots) {
     const auto& current = slot.current;
     if (slot.id != retired.processId || !current || current->generation <= retired.generation ||
-        !impl->readyForDispatch(*current, memoryMiB)) continue;
+        !impl->readyForDispatch(*current)) continue;
     if (!slot.durable && slot.quarantine != quarantined(retired.workerId)) return {};
     if (slot.quarantine) ++impl->quarantineDispatches;
     if (slot.durable) return admitDurableAttempt(current);
@@ -4037,17 +3512,16 @@ bool ProcessPool::takesCalls(const ProcessCall& call) {
 uint32_t ProcessPool::durableInFlight() {
   impl->refresh();
   uint32_t calls = 0;
-  for (const auto& s : impl->slots) if (s.durable) Impl::eachGeneration(s, [&](const auto& p) { if (p->pid > 0) calls += p->inFlight; });
+  for (const auto& s : impl->slots) if (s.durable) Impl::withCurrent(s, [&](const auto& p) { if (p->pid > 0) calls += p->inFlight; });
   return calls;
 }
 uint32_t ProcessPool::resetDurable(const std::string& reason) {
   impl->refresh();
   if (impl->closingAll || impl->durableClosed) return 0;
-  if (impl->rotation && impl->slots[impl->rotation->slot].durable) impl->abortRotation(mono(), reason);
   uint32_t killed = 0;
   for (auto& s : impl->slots) {
     if (!s.durable) continue;
-    Impl::eachGeneration(s, [&](const auto& p) {
+    Impl::withCurrent(s, [&](const auto& p) {
       if (p->pid == 0 || p->state == "killed") return;
       // Planned: the slot is not charged a failure, and its next generation starts as soon as this one is reaped.
       p->closing = true; p->plannedExit = true;
@@ -4061,13 +3535,13 @@ uint32_t ProcessPool::resetDurable(const std::string& reason) {
 
 void ProcessPool::setDurableChannel(kj::Maybe<DurableChannel> channel, const DurableLogConfig& settings) {
   KJ_IF_SOME(endpoint, channel) {
-    KJ_REQUIRE(bool(endpoint.spawned) && endpoint.ended && endpoint.drain && endpoint.current,
+    KJ_REQUIRE(bool(endpoint.spawned) && endpoint.ended && endpoint.drain && endpoint.current && endpoint.lost,
         "a durable process needs a registered writer receiver");
   }
   impl->durableChannel = kj::mv(channel);
   impl->durableLog = settings;
 }
-void ProcessPool::setRetiring(std::function<uint32_t(const std::string&, uint64_t)> callback) {
+void ProcessPool::setRetiring(RetirementCallback callback) {
   impl->retiring = std::move(callback);
 }
 void ProcessPool::enableEgress(std::string address, kj::Maybe<kj::OwnFd> roots) {
@@ -4078,13 +3552,9 @@ void ProcessPool::enableEgress(std::string address, kj::Maybe<kj::OwnFd> roots) 
 std::optional<EgressSource> ProcessPool::egressSource(const std::string& token) const {
   if (token.size() != 32) return std::nullopt;
   for (const auto& slot : impl->slots) {
-    for (const auto* generation : {&slot.current, &slot.incoming}) {
-      if (*generation && (*generation)->egressToken == token)
-        return EgressSource{(*generation)->id, (*generation)->generation, (*generation)->durable};
-    }
-    for (const auto& generation : slot.retiring)
-      if (generation && generation->egressToken == token)
-        return EgressSource{generation->id, generation->generation, generation->durable};
+    const auto& generation = slot.current;
+    if (generation && generation->pid > 0 && generation->egressToken == token)
+      return EgressSource{generation->id, generation->generation, generation->durable};
   }
   return std::nullopt;
 }
@@ -4136,36 +3606,36 @@ static std::string placementKey(const std::string& worker, bool quarantine) {
   return quarantine && !tenant.empty() ? tenant : worker;
 }
 std::shared_ptr<ProcessGeneration> ProcessPool::ordinaryProcess(
-    const std::string& worker, bool quarantine, uint32_t memoryMiB) const {
+    const std::string& worker, bool quarantine) const {
   std::vector<std::string> ids;
   for (const auto& s : impl->slots) if (!s.durable && s.quarantine == quarantine && s.current && s.current->pid > 0) ids.push_back(s.id);
   if (ids.size() > 1) ids = rendezvousOrder(placementKey(worker, quarantine), ids);
   for (const auto& id : ids) for (const auto& s : impl->slots) {
-    if (s.id == id && s.current && impl->readyForDispatch(*s.current, memoryMiB)) return s.current;
+    if (s.id == id && s.current && impl->readyForDispatch(*s.current)) return s.current;
   }
   return {};
 }
-std::shared_ptr<ProcessCall> ProcessPool::select(const std::string& worker, uint32_t memoryMiB) {
+std::shared_ptr<ProcessCall> ProcessPool::select(const std::string& worker) {
   impl->refresh();
   const auto quarantine = quarantined(worker);
-  auto process = ordinaryProcess(worker, quarantine, memoryMiB);
+  auto process = ordinaryProcess(worker, quarantine);
   if (!process) return {};
   if (quarantine) ++impl->quarantineDispatches;
   return std::shared_ptr<ProcessCall>(new ProcessCall(process));
 }
 std::optional<std::pair<std::string, uint64_t>> ProcessPool::threadedGenerationHint(
-    const std::string& worker, uint32_t memoryMiB) const {
-  auto process = ordinaryProcess(worker, quarantined(worker), memoryMiB);
+    const std::string& worker) const {
+  auto process = ordinaryProcess(worker, quarantined(worker));
   if (process) return std::pair{process->id, process->generation};
   return std::nullopt;
 }
 // A trial load's process: the tenant's quarantine shard, never an ordinary process -- a version
 // that crashes its process while loading takes no ordinary request with it. Without quarantine processes (configured
 // to 0) the ordinary selection.
-std::shared_ptr<ProcessCall> ProcessPool::selectTrial(const std::string& worker, uint32_t memoryMiB) {
-  if (impl->config.quarantineProcesses == 0) return select(worker, memoryMiB);
+std::shared_ptr<ProcessCall> ProcessPool::selectTrial(const std::string& worker) {
+  if (impl->config.quarantineProcesses == 0) return select(worker);
   impl->refresh();
-  auto process = ordinaryProcess(worker, true, memoryMiB);
+  auto process = ordinaryProcess(worker, true);
   if (!process) return {};
   ++impl->trialDispatches;
   return std::shared_ptr<ProcessCall>(new ProcessCall(process));
@@ -4240,19 +3710,19 @@ struct StateLifecycleResult {
 
 std::map<std::string, uint64_t> ProcessPool::residentIsolatesByTenant() const {
   LifecycleCount result;
-  for (const auto& s : impl->slots) Impl::eachGeneration(s, [&](const auto& p) {
+  for (const auto& s : impl->slots) Impl::withCurrent(s, [&](const auto& p) {
     if (p->pid > 0) addLifecycle(p->lifecycle.read(), result);
   });
   return std::move(result.counts);
 }
 std::vector<SecretDictionary::Residents> ProcessPool::residentPlans() const {
   std::vector<SecretDictionary::Residents> result;
-  for (const auto& s : impl->slots) Impl::eachGeneration(s, [&](const auto& p) {
+  for (const auto& s : impl->slots) Impl::withCurrent(s, [&](const auto& p) {
     if (p->pid <= 0) return;
     auto& entry = result.emplace_back();
     entry.processId = p->id;
     entry.generation = p->generation;
-    entry.current = p == s.current;
+    entry.current = p->state == "ready";
     const auto snapshot = p->lifecycle.read();
     if (snapshot.empty() || snapshot.front() != '{') return;
     try {
@@ -4429,7 +3899,7 @@ void ProcessPool::beginExecutionTracking(const std::shared_ptr<ProcessCall>& cal
   ++p->dispatched;
   p->heat.touch(hash, mono());
   // Object contexts outlive replies. Their instance labels and observed background
-  // activity let rotation wait for remaining work without waiting for idle actors.
+  // activity let recovery wait for remaining work without waiting for idle actors.
   if (p->contextsVisible && !p->durable) {
     const auto ticket = p->quarantine && call->invocationId.find("-invocation-") != std::string::npos
         ? impl->suspects.probationTicket(tenantOf(call->workerId)) : 0;
@@ -4471,7 +3941,7 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
   for (const auto& slot : impl->slots) {
     {
       eventLoopTrace::Span span(eventLoopTrace::STATE_POOL);
-      Impl::eachGeneration(slot, [&](const auto& p) {
+      Impl::withCurrent(slot, [&](const auto& p) {
         if (p->pid > 0) inputs.push_back({p->pid, p->lifecycle.read()});
       });
     }
@@ -4492,7 +3962,7 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
   const auto nativePeak = impl->sharedMemory->peak();
   uint64_t nativeQueued = 0, nativeWriting = 0;
   for (const auto& slot: impl->slots) {
-    Impl::eachGeneration(slot, [&](const auto& process) {
+    Impl::withCurrent(slot, [&](const auto& process) {
       if (process->runtime) process->runtime->addSharedWriteBytes(nativeQueued, nativeWriting);
     });
   }
@@ -4568,23 +4038,20 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
         << ",\"probeAttempts\":" << (p ? p->probeAttempts : 0)
         << ",\"probeFailures\":" << (p ? p->probeFailures : 0)
         << ",\"lastExitedGeneration\":" << s.lastExitedGeneration << ",\"lastExitAtUnixMs\":" << s.lastExitAtUnixMs
-        << ",\"lastReason\":\"" << escape(p && !p->lastReason.empty() ? p->lastReason : s.lastReason) << "\",\"inFlight\":" << (p ? p->inFlight : 0)
+        << ",\"lastReason\":\"" << escape(p && p->state != "exited" && !p->lastReason.empty() ? p->lastReason : s.lastReason) << "\",\"inFlight\":" << (p ? p->inFlight : 0)
         << ",\"admissionInFlight\":" << (p ? p->admissionInFlight() : 0)
         << ",\"lastExitCategory\":\"" << s.lastExitCategory << "\",\"memoryTerminatedRequests\":" << s.memoryTerminatedRequests
         << ",\"memoryInvalidatedIsolates\":" << s.memoryInvalidatedIsolates << ",\"memoryReloadedIsolates\":" << s.memoryReloadedIsolates
         << ",\"spawnedAtUnixMs\":" << (p ? p->spawnedAtUnixMs : 0) << ",\"readyElapsedMs\":" << (p && p->readyAt ? p->readyAt - p->spawnedAt : 0)
         << ",\"heatTableSize\":" << (p ? p->heat.size() : 0)
-        << ",\"socket\":\"" << (p ? p->socketName : "") << "\",\"binarySha256\":\"" << (p ? impl->hasher.lookup(p->binary) : "")
+        << ",\"socket\":\"" << (p ? p->socketName : "") << "\",\"binarySha256\":\"" << (p && p->readyAt ? impl->programSha256 : "")
         << "\",\"dispatchedCount\":" << (p ? p->dispatched : 0) << ",\"openContexts\":" << (p ? p->openContexts.size() : 0)
         << ",\"contextsVisible\":" << (p && p->contextsVisible ? "true" : "false")
         << ",\"contextAccounting\":\"" << (s.durable ? "not-applicable-to-durable" : "invocation") << '"'
         << ",\"contextsCompleted\":" << (p ? p->contextsCompleted : 0) << ",\"contextsDropped\":" << (p ? p->contextsDropped : 0)
-        << ",\"rotationCount\":" << s.rotations << ",\"sandbox\":" << (p ? impl->generationSandboxJson(*p) : "null")
+        << ",\"sandbox\":" << (p ? impl->generationSandboxJson(*p) : "null")
         << ",\"launchFailures\":" << s.launchFailures << ",\"lastLaunchFailure\":" << s.lastLaunchFailure
-        << ",\"incoming\":" << impl->generationJson(s.incoming) << ",\"retiring\":[";
-    for (size_t j = 0; j < s.retiring.size(); ++j) out << (j ? "," : "") << impl->generationJson(s.retiring[j]);
-    out << "],\"output\":" << WorkerdOutput::processJson(slotIndex)
-        << ",\"limitEvents\":";
+        << ",\"output\":" << WorkerdOutput::processJson(slotIndex) << ",\"limitEvents\":";
     if (p && p->eventChannel) out << p->channelJson();
     else out << "null";
     out
@@ -4649,7 +4116,7 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
   out << "],\"quarantineDispatches\":" << impl->quarantineDispatches << ",\"trialDispatches\":" << impl->trialDispatches
       << ",\"durableDispatches\":" << impl->durableDispatches
       << ",\"suspects\":" << impl->suspects.json()
-      << ",\"output\":" << WorkerdOutput::stateJson() << ",\"rotation\":" << impl->rotationStateJson(16)
+      << ",\"output\":" << WorkerdOutput::stateJson()
       << ",\"shuttingDown\":" << (impl->shuttingDown ? "true" : "false") << ",\"closing\":" << (impl->closingAll ? "true" : "false")
       << "}";
   co_return std::move(out).str();
@@ -4667,8 +4134,8 @@ std::string ProcessPool::summaryFingerprint() const {
   for (const auto& s : impl->slots) {
     auto p = s.current;
     out << s.id << ':' << processClass(s) << ':' << (p ? p->generation : s.generation) << ':'
-        << (p ? p->pid : 0) << ':' << (p ? impl->reportedState(*p) : "starting") << ':' << s.restarts << ':' << s.rotations << ':'
-        << (p ? p->spawnedAtUnixMs : 0) << ':' << (p ? impl->hasher.lookup(p->binary) : "") << ';';
+        << (p ? p->pid : 0) << ':' << (p ? impl->reportedState(*p) : "starting") << ':' << s.restarts << ':'
+        << (p ? p->spawnedAtUnixMs : 0) << ':' << (p && p->readyAt ? impl->programSha256 : "") << ';';
   }
   return out.str();
 }
@@ -4718,7 +4185,6 @@ kj::Promise<ProcessPool::SummarySnapshot> ProcessPool::summarySnapshot() const {
      << "\",\"active\":" << (impl->sandbox.active ? "true" : "false")
      << ",\"reason\":\"" << escape(impl->sandbox.reason) << "\"}";
   snapshot.sandboxJson = sb.str();
-  snapshot.rotationJson = "{}";
 
   std::ostringstream procs;
   procs << "[";
@@ -4733,9 +4199,9 @@ kj::Promise<ProcessPool::SummarySnapshot> ProcessPool::summarySnapshot() const {
           << "\",\"residentBytes\":" << residentBytes(p ? p->pid : 0)
           << ",\"inFlight\":" << (p ? p->inFlight : 0)
           << ",\"restartCount\":" << s.restarts
-          << ",\"rotationCount\":" << s.rotations
+          << ",\"rotationCount\":0"  // Compatibility with older /v1 readers.
           << ",\"spawnedAtUnixMs\":" << (p ? p->spawnedAtUnixMs : 0)
-          << ",\"binarySha256\":\"" << (p ? impl->hasher.lookup(p->binary) : "") << "\"}";
+          << ",\"binarySha256\":\"" << (p && p->readyAt ? impl->programSha256 : "") << "\"}";
   }
   procs << "]";
   snapshot.processesJson = procs.str();
@@ -4777,57 +4243,12 @@ std::string ProcessPool::placementJson(const std::vector<std::string>& workers) 
   }
   out << ']'; return out.str();
 }
-void ProcessPool::requestAutomaticRotation(const std::string& processId, const std::string& reason) {
-  KJ_REQUIRE(!impl->shuttingDown, "the Server is draining for its exit; no rotation starts");
-  auto found = std::find_if(impl->slots.begin(), impl->slots.end(), [&](const auto& slot) { return slot.id == processId; });
-  KJ_REQUIRE(found != impl->slots.end(), "unknown process slot", processId.c_str());
-  impl->enqueueAutomatic(size_t(found - impl->slots.begin()), reason);
-}
-
-std::string ProcessPool::requestRotation(const std::vector<std::string>& processIds, const std::string& reason) {
-  KJ_REQUIRE(!impl->shuttingDown, "the Server is draining for its exit; no rotation starts");
-  std::vector<size_t> targets;
-  if (processIds.empty()) for (size_t i = 0; i < impl->slots.size(); ++i) targets.push_back(i);
-  for (const auto& id : processIds) {
-    auto found = std::find_if(impl->slots.begin(), impl->slots.end(), [&](const auto& s) { return s.id == id; });
-    KJ_REQUIRE(found != impl->slots.end(), "unknown process slot", id.c_str());
-    if (std::find(targets.begin(), targets.end(), size_t(found - impl->slots.begin())) == targets.end())
-      targets.push_back(found - impl->slots.begin());
+bool ProcessPool::recover(const std::string& processId, uint64_t generation, const std::string& reason) {
+  for (const auto& slot : impl->slots) {
+    const auto& p = slot.current;
+    if (slot.id == processId && p && p->generation == generation) return impl->recover(*p, reason);
   }
-  for (auto index: targets) {
-    const auto& slot = impl->slots[index];
-  }
-  std::ostringstream out;
-  out << "{\"requests\":[";
-  for (size_t i = 0; i < targets.size(); ++i) {
-    auto id = impl->enqueue(targets[i], reason);
-    out << (i ? "," : "") << "{\"requestId\":" << id << ",\"processId\":\"" << impl->slots[targets[i]].id << "\"}";
-  }
-  out << "],\"rotation\":" << impl->rotationStateJson(16) << "}";
-  return out.str();
-}
-std::string ProcessPool::rotationJson(const std::vector<uint64_t>& requestIds) const {
-  if (requestIds.empty()) return impl->rotationStateJson();
-  std::set<uint64_t> rotations;
-  size_t pending = 0, failed = 0, unknown = 0;
-  std::ostringstream out;
-  out << "{\"requests\":[";
-  for (size_t i = 0; i < requestIds.size(); ++i) {
-    auto found = impl->rotationRequests.find(requestIds[i]);
-    std::string status = found == impl->rotationRequests.end() ? "unknown" : found->second.status;
-    if (status == "queued" || status == "active") ++pending;
-    else if (status == "failed") ++failed;
-    else if (status == "unknown") ++unknown;
-    if (found != impl->rotationRequests.end() && found->second.rotationId) rotations.insert(found->second.rotationId);
-    out << (i ? "," : "") << "{\"requestId\":" << requestIds[i] << ",\"status\":\"" << status << "\",\"rotationId\":"
-        << (found == impl->rotationRequests.end() ? 0 : found->second.rotationId) << "}";
-  }
-  out << "],\"pending\":" << pending << ",\"failed\":" << failed << ",\"unknown\":" << unknown << ",\"records\":[";
-  size_t n = 0;
-  for (const auto& [id, record] : impl->rotationHistory) if (rotations.count(id)) out << (n++ ? "," : "") << record;
-  if (impl->rotation && rotations.count(impl->rotation->id)) out << (n++ ? "," : "") << impl->recordJson(*impl->rotation);
-  out << "]}";
-  return out.str();
+  return false;
 }
 
 void ProcessPool::beginShutdown() { impl->shuttingDown = true; }
@@ -4839,7 +4260,7 @@ ProcessPool::DrainState ProcessPool::drainState(double since, uint32_t periodMs)
   bool idle = true;
   std::ostringstream generations;
   size_t n = 0;
-  for (auto& s : impl->slots) Impl::eachGeneration(s, [&](const auto& p) {
+  for (auto& s : impl->slots) Impl::withCurrent(s, [&](const auto& p) {
     if (p->pid == 0) return;
     ++result.liveGenerations;
     const bool drained = impl->generationDrained(*p, since, now, periodMs, p->drainLifecycleCheck, impl->shutdownClearedContexts);
@@ -4869,10 +4290,9 @@ ProcessPool::Killed ProcessPool::killBusy(double since, uint32_t periodMs, const
   impl->refresh();
   // What is killed here is not restarted: the pool is closed next.
   impl->shuttingDown = impl->closingAll = true;
-  if (impl->rotation) impl->abortRotation(mono());
   Killed killed;
   const auto now = mono();
-  for (auto& s : impl->slots) Impl::eachGeneration(s, [&](const auto& p) {
+  for (auto& s : impl->slots) Impl::withCurrent(s, [&](const auto& p) {
     if (p->pid == 0 || p->state == "killed") return;
     if (impl->generationDrained(*p, since, now, periodMs, p->drainLifecycleCheck, impl->shutdownClearedContexts)) return;
     // The calls still in flight are lost with the process (RESULT_UNCERTAIN).
@@ -4886,14 +4306,12 @@ ProcessPool::Killed ProcessPool::killBusy(double since, uint32_t periodMs, const
 kj::Promise<std::string> ProcessPool::closeAll() {
   impl->refresh();
   impl->shuttingDown = impl->closingAll = true;
-  if (impl->rotation) impl->abortRotation(mono());
   return impl->closeGenerations([](const Impl::Slot&) { return true; });
 }
 
 kj::Promise<std::string> ProcessPool::closeDurable(double deadline) {
   impl->refresh();
   impl->durableClosed = true;
-  if (impl->rotation && impl->slots[impl->rotation->slot].durable) impl->abortRotation(mono());
   // Shard release also waits for the bounded Native activity aggregate. The
   // same deadline bounds this wait and the node's drain. After it expires the
   // processes still close, so sealing and shard release can always proceed.
@@ -4905,7 +4323,7 @@ kj::Promise<std::string> ProcessPool::closeDurable(double deadline) {
     impl->refresh();
     quiet = true;
     const auto now = mono();
-    for (auto& s : impl->slots) if (s.durable) Impl::eachGeneration(s, [&](const auto& p) {
+    for (auto& s : impl->slots) if (s.durable) Impl::withCurrent(s, [&](const auto& p) {
       if (p->pid == 0 || p->state == "killed") return;
       quiet = impl->generationDrained(*p, since, now, period, checked[p.get()], impl->shutdownClearedContexts) && quiet;
     });
@@ -4917,7 +4335,7 @@ kj::Promise<std::string> ProcessPool::closeDurable(double deadline) {
   remaining << std::setprecision(17) << "{\"startedAtMonotonicMs\":" << since << ",\"deadlineMonotonicMs\":" << deadline
             << ",\"finishedAtMonotonicMs\":" << mono() << ",\"deadlineReached\":" << (!quiet ? "true" : "false") << ",\"generations\":[";
   size_t count = 0;
-  for (const auto& s : impl->slots) if (s.durable) Impl::eachGeneration(s, [&](const auto& p) {
+  for (const auto& s : impl->slots) if (s.durable) Impl::withCurrent(s, [&](const auto& p) {
     const auto snapshot = p->lifecycle.readDrain();
     const bool fresh = snapshot && snapshot->observedMs >= std::max(since, p->lastCallFinishedAt);
     if (p->inFlight == 0 && fresh && !snapshot->active && !snapshot->background && !snapshot->unknown) return;
@@ -4948,14 +4366,14 @@ kj::Promise<std::string> ProcessPool::Impl::closeGenerations(std::function<bool(
   std::vector<Closing> closing;
   for (auto& s : impl->slots) {
     if (!which(s)) continue;
-    Impl::eachGeneration(s, [&](const auto& p) {
+    Impl::withCurrent(s, [&](const auto& p) {
       if (p->pid == 0) return;
       p->closing = true; p->plannedExit = true;
       if (p->state != "killed") p->state = "closing";
       closing.push_back({p});
     });
   }
-  // The rotation's close of each generation, all at once: the Server's connections first (workerd's
+  // Close every selected child: the Server's connections first (workerd's
   // drain waits for them, and an in-flight probe finishes first), then SIGTERM, then SIGKILL
   // after the termination grace.
   while (true) {
@@ -4966,18 +4384,18 @@ kj::Promise<std::string> ProcessPool::Impl::closeGenerations(std::function<bool(
       if (c.p->pid == 0) continue;
       exited = false;
       if (c.terminatedAt == 0) {
-        if (c.p->probePending) continue;
-        if (now < deadline && !impl->durableStorageDrained(c.p)) continue;
+        if (c.p->probePending && now - started < TERMINATION_GRACE_MS) continue;
+        if (now < deadline && !impl->canTerminateWriter(c.p)) continue;
         // A generation that never became ready is still in its startup probe, which owns
         // the probe client: it only gets the signal (its startup then ends with the exit).
-        if (c.p->readyAt > 0) impl->closeConnections(*c.p);
+        if (c.p->readyAt > 0 && !c.p->probePending) impl->closeConnections(*c.p);
         if (c.p->state != "killed") {
           ::kill(c.p->pid, SIGTERM);
           c.signalled = true;
           impl->event(*c.p, "terminate", "server shutdown");
         }
         c.terminatedAt = now; c.terminatedAtUnixMs = wall();
-      } else if (!c.sigkill && c.signalled && now - c.terminatedAt >= impl->config.rotationTermGraceMs) {
+      } else if (!c.sigkill && c.signalled && now - c.terminatedAt >= TERMINATION_GRACE_MS) {
         c.sigkill = true;
         ::kill(c.p->pid, SIGKILL);
         impl->event(*c.p, "kill", "server shutdown termination grace expired");
@@ -5005,9 +4423,8 @@ kj::Promise<std::string> ProcessPool::Impl::closeGenerations(std::function<bool(
 ProcessPool::Killed ProcessPool::killAll(const std::string& reason) {
   impl->refresh();
   impl->shuttingDown = impl->closingAll = true;
-  if (impl->rotation) impl->abortRotation(mono());
   Killed killed;
-  for (auto& s : impl->slots) Impl::eachGeneration(s, [&](const auto& p) {
+  for (auto& s : impl->slots) Impl::withCurrent(s, [&](const auto& p) {
     if (p->pid == 0 || p->state == "killed") return;
     killed.calls += p->inFlight; killed.contexts += p->backgroundContexts(); ++killed.processes;
     p->closing = true; p->plannedExit = true;
@@ -5029,18 +4446,13 @@ std::string ProcessPool::memoryJson() const {
   strings("recentLaunchFailures", impl->recentLaunchFailures);  // Latest 32 failed launches.
   strings("recentDenials", impl->sandbox.syscalls.recentDenials);  // Latest 32 syscall denials.
   out.count("unattributedOomKills", impl->unattributedOomKills.size());  // Expire after OOM_ATTRIBUTION_MS at supervision.
-  out.count("rotationQueue", impl->rotationQueue.size());  // Pending requests, removed when rotation starts/cancels.
-  uint64_t historyBytes = 0;
-  for (const auto& [id, r] : impl->rotationHistory) historyBytes += r.size();
-  out.count("rotationHistory", impl->rotationHistory.size(), historyBytes);  // Latest 256 completed rotations.
-  out.count("rotationRequests", impl->rotationRequests.size());  // Request status table capped at 4096.
   uint64_t dispatched = 0, dispatchBytes = 0, delays = 0, calls = 0, contexts = 0, generations = 0;
-  for (const auto& s : impl->slots) Impl::eachGeneration(s, [&](const auto& p) {
+  for (const auto& s : impl->slots) Impl::withCurrent(s, [&](const auto& p) {
     ++generations; calls += p->calls.size(); contexts += p->openContexts.size();
     dispatched += p->recentDispatched.size(); delays += p->probeDelays.size();
     for (const auto& r : p->recentDispatched) dispatchBytes += r.workerId.size() + r.versionId.size() + r.invocationId.size();
   });
-  out.count("generations", generations);  // Current/starting/retiring generations; retired ones reaped after exit.
+  out.count("generations", generations);  // At most one per slot.
   out.count("recentDispatched", dispatched, dispatchBytes);  // At most 4096 identities per live generation.
   out.count("probeDelays", delays, delays * sizeof(double));  // At most 1024 probe samples per live generation.
   out.count("calls", calls);  // In-flight calls only; removed on completion/exit.

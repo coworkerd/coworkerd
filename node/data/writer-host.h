@@ -96,7 +96,7 @@ public:
       std::function<void()> channelLost);
   kj::Promise<void> reaped(std::string channel);
   kj::Promise<void> watchWriterCutForTest(std::filesystem::path path);
-  kj::Promise<void> rotate(const std::string& channel);
+  kj::Promise<void> drainChannel(const std::string& channel);
   kj::Maybe<kj::Promise<void>> pendingOpen(const DurableLog::ObjectIdentity&,
       const std::string& processId, uint64_t generation);
   DurableLog::ObjectReady reserve(uint64_t hold, const DurableLog::ObjectIdentity&, const std::string& processId,

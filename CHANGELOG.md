@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.17 (unreleased)
+
+- [#1200](https://github.com/coworkerd/coworkerd/issues/1200) removes live process rotation.
+  Deployments, rollbacks and Worker limit changes keep healthy children running. After a failure
+  the supervisor reaps the child and completes any storage handoff before restarting its slot.
+  Execution slots share the same node memory budget without a spare process.
+- Remove `rotation` and `COWORKERD_ROTATION_*` before upgrading. Replace one complete node package
+  at a time. See the [upgrade and rollback instructions](docs/releases/0.7.17.md).
+
 ## 0.7.16 (2026-12-29)
 
 Upgrade from 0.7.4 to 0.7.15, one node at a time. The bucket does not change. You can go back to 0.7.15. See the

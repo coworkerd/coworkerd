@@ -587,7 +587,13 @@ kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<u
   Channel channel(*this, socket, std::move(deadline), std::move(selectLimit), std::move(channelLost));
   running = &channel;
   KJ_DEFER(running = nullptr);
-  co_await channel.read().exclusiveJoin(kj::mv(channel.failure.promise));
+  try {
+    co_await channel.read().exclusiveJoin(kj::mv(channel.failure.promise));
+  } catch (const kj::Exception&) {
+    // A protocol error can end the reader without an EOF.
+    channel.failed("reader failed");
+    throw;
+  }
 }
 
 struct ProcessWriters::Reader {
