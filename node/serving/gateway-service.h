@@ -120,10 +120,17 @@ public:
     selected->http->wait.finish();
     life->releasedAtNanos = selected->releasedAtNanos;
     try {
-      co_return co_await prepareLocalIngress(std::move(selected), life, opener).exclusiveJoin(
-          server.ingressCutoff().then([]() -> std::optional<coworkerd::PreparedIngressResult> {
+      // Once the receiving loop has committed a native grant, its execution
+      // policy owns the cutoff. Never race that execution with a second HTTP
+      // response from the placement coroutine.
+      using Result = std::optional<coworkerd::PreparedIngressResult>;
+      auto cutoff = server.ingressCutoff().then([]() -> kj::Promise<Result> {
         KJ_FAIL_REQUIRE("drain cutoff resolved without rejection");
-      }));
+      }, [attempts = selected->attempts](kj::Exception&& error) -> kj::Promise<Result> {
+        if (!attempts->endPlacement()) return kj::NEVER_DONE;
+        return kj::mv(error);
+      });
+      co_return co_await prepareLocalIngress(std::move(selected), life, opener).exclusiveJoin(kj::mv(cutoff));
     } catch (const kj::Exception& error) {
       if (ServerCore::drainCut(error)) {
         server.countCutIngress();

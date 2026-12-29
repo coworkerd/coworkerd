@@ -11,6 +11,7 @@
 
 #include <kj/compat/http.h>
 #include <capnp/message.h>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -86,6 +87,20 @@ inline std::string ingressPath(const std::string& url) { return url.substr(0, ur
 // or cancellation can take ownership of the pending delivery.
 class IngressAttemptMailbox {
 public:
+  // A public local grant may start HTTP as soon as the target accepts it.
+  // The only competing decision is withdrawal (e.g. the drain deadline).
+  // A refusal never calls commitLocal(): CONTROL can still offer another
+  // candidate. Neither side can override a decision that has already won.
+  bool commitLocal() noexcept {
+    auto expected = Decision::PENDING;
+    return decision.compare_exchange_strong(expected, Decision::LOCAL);
+  }
+  bool endPlacement() noexcept {
+    auto expected = Decision::PENDING;
+    return decision.compare_exchange_strong(expected, Decision::ENDED) || expected == Decision::ENDED;
+  }
+  bool pendingPlacement() const noexcept { return decision.load() == Decision::PENDING; }
+
   std::shared_ptr<ManagedSocketWriteSlot> socketOutput() {
     std::lock_guard lock(mutex);
     if (!output) output = std::make_shared<ManagedSocketWriteSlot>();
@@ -111,6 +126,8 @@ public:
     withdraw(ticket);
   }
 private:
+  enum class Decision : uint8_t { PENDING, LOCAL, ENDED };
+  std::atomic<Decision> decision = Decision::PENDING;
   using Delivery = ExecutionGrantHandoff::Delivery;
   std::unique_ptr<Delivery> withdraw(uint64_t ticket) {
     std::lock_guard lock(mutex);

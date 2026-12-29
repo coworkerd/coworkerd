@@ -1742,7 +1742,8 @@ public:
   kj::Promise<void> open(uint64_t ticket, v1::rpc::IngressExecutionControl::Client control,
       kj::Maybe<v1::rpc::CallerLease::Client> callerLease = kj::none, CallerLeaseSnapshot initial = {},
       std::shared_ptr<PublicExecution> local = {},
-      std::optional<ExecutionGrantHandoff::Delivery> delivery = {}) {
+      std::optional<ExecutionGrantHandoff::Delivery> delivery = {},
+      std::function<bool()> commit = {}) {
     KJ_REQUIRE(!withdrawn && !opening && !accepted, "ingress attempt cancelled, overlapping or already accepted");
     opening = true;
     KJ_DEFER(opening = false);
@@ -1794,6 +1795,13 @@ public:
       throw;
     }
     opened.ready = kj::READY_NOW;
+    // Commit in this turn. A separate continuation would let a concurrent
+    // stop drop the callback after acceptance but before the HTTP decision.
+    if (commit && !commit()) {
+      opening = false;
+      releaseRequest();
+      throw KJ_EXCEPTION(DISCONNECTED, "native receipt arrived after withdrawal");
+    }
     accepted = true;
   }
   kj::Promise<void> openPeer(uint64_t ticket, v1::rpc::IngressExecutionControl::Client control,
@@ -2145,6 +2153,7 @@ public:
   bool peerObject = false;
   BindingPreparationOwner::Props fallbackProps() const { return props; }
   bool hasAccepted() const { return accepted; }
+  IngressAttemptMailbox& placement() const { return *selected->attempts; }
   std::unique_ptr<IngressExecutionHttp::Reservation> takeReservation() { return std::move(reserved); }
 private:
   void syncPeerCounters() {
@@ -2735,9 +2744,9 @@ private:
   CoarseTwoPartyServer rpc;
 };
 
-// One pair per forwarding loop. Only the request snapshot and the owned
-// execution grant move between loops. An outstanding answer owns its own
-// cancellation. Neither loop waits synchronously for its counterpart.
+// One pair per forwarding loop. A local offer delegates the right to start
+// HTTP upon native acceptance. The return to CONTROL settles placement and
+// records that decision; only a rejection can ask CONTROL to choose again.
 class PublicControl;
 class PublicIngress;
 using PublicHandle = LoopHandle<PublicControl>;
@@ -2771,7 +2780,7 @@ public:
     }
   }
 
-  kj::Promise<PublicResult> prepare(uint64_t request, std::shared_ptr<const SelectedIngressRequest> selected);
+  kj::Promise<std::optional<PublicResult>> prepare(uint64_t request, std::shared_ptr<const SelectedIngressRequest> selected);
   void watch(uint64_t id);
   void stopWatching(uint64_t id) {
     auto& entry = entries.at(id);
@@ -2843,16 +2852,25 @@ public:
     KJ_REQUIRE(selected->http.has_value() && !selected->isInternalCall() && !selected->grantReturn);
     KJ_REQUIRE(last != UINT64_MAX, "public request id exhausted");
     const auto id = ++last;
-    attempts.emplace(id, attempt);
+    auto [iter, inserted] = attempts.try_emplace(id, Pending{attempt, {}});
+    KJ_REQUIRE(inserted);
     KJ_DEFER(attempts.erase(id));
-    co_return co_await end.askWithCancel<PublicResult>(queues.control, release,
+    co_return co_await end.askDelegated<PublicResult>(queues.control, release, iter->second.reply,
         [](PublicControl& control, uint64_t id, std::shared_ptr<const SelectedIngressRequest> request) {
       return control.prepare(id, std::move(request));
     }, id, std::move(selected));
   }
   kj::Promise<void> open(uint64_t id, PublicHandle handle, PublicGrant grant) {
     auto attempt = find(id);
-    return attempt->open(0, nullptr, kj::none, {}, execution(kj::mv(handle), true), grant.take()).attach(kj::mv(attempt));
+    auto commit = [this, id] {
+      auto it = attempts.find(id);
+      if (it == attempts.end() || !it->second.attempt->placement().commitLocal()) return false;
+      // The accepting loop has the HTTP endpoint. Return only the receipt
+      // to CONTROL. Cancellation or a drain cutoff can no longer retry it.
+      return it->second.reply.fulfill(PublicResult(Preparation::OPENED_NATIVE, PublicHandle{}, std::nullopt));
+    };
+    return attempt->open(0, nullptr, kj::none, {}, execution(kj::mv(handle), true), grant.take(), commit)
+        .attach(kj::mv(attempt));
   }
   kj::Promise<void> openPeer(uint64_t id, PublicHandle handle, uint64_t ticket) {
     auto attempt = find(id);
@@ -2873,15 +2891,20 @@ public:
 
 private:
   class Execution;
+  struct Pending {
+    std::shared_ptr<AcceptingIngressAttempt> attempt;
+    LoopEnd<PublicIngress>::LocalReply<PublicResult> reply;
+  };
   std::shared_ptr<AcceptingIngressAttempt> find(uint64_t id) {
     auto iter = attempts.find(id);
-    KJ_REQUIRE(iter != attempts.end(), "ingress preparation withdrawn");
-    return iter->second;
+    KJ_REQUIRE(iter != attempts.end() && iter->second.attempt->placement().pendingPlacement(),
+        "ingress preparation withdrawn");
+    return iter->second.attempt;
   }
   PublicQueues queues;
   v1::rpc::SelectedIngress::Client gateway;
   uint64_t last = 0;
-  std::unordered_map<uint64_t, std::shared_ptr<AcceptingIngressAttempt>> attempts;
+  std::unordered_map<uint64_t, Pending> attempts;
   std::unordered_map<uint64_t, kj::Own<kj::PromiseFulfiller<void>>> watches;
   std::unordered_map<uint64_t, std::function<void(std::string)>> closeSocket;
   LoopEnd<PublicIngress> end;
@@ -3007,14 +3030,16 @@ public:
   Opener(PublicControl& control, uint64_t request, const SelectedIngressRequest& selected)
       : control(control), request(request), selected(selected) {}
   kj::Promise<void> open(PreparedIngressExecution execution) override {
-    KJ_REQUIRE(selected.releasedAtNanos->load(std::memory_order_acquire) < 0, "ingress placement caller cancelled");
+    KJ_REQUIRE(selected.attempts->pendingPlacement() &&
+        selected.releasedAtNanos->load(std::memory_order_acquire) < 0, "ingress placement caller cancelled");
     auto handle = control.retain(kj::mv(execution.policy));
     KJ_REQUIRE(bool(handle), "node ingress attempt memory");
     PublicGrant grant(std::move(execution.grant), control.memory);
     KJ_REQUIRE(grant.acquired(), "node ingress attempt delivery memory");
     const auto id = handle.number();
-    auto opening = control.end.ask<void>(control.queues.ingress, [](PublicIngress& ingress, uint64_t id,
-        PublicHandle handle, PublicGrant grant) {
+    auto opening = control.end.askWithCancel<void>(control.queues.ingress,
+        [decision = selected.attempts]() noexcept { decision->endPlacement(); },
+        [](PublicIngress& ingress, uint64_t id, PublicHandle handle, PublicGrant grant) {
       return ingress.open(id, kj::mv(handle), std::move(grant));
     }, request, kj::mv(handle), std::move(grant));
     control.watch(id);
@@ -3024,7 +3049,7 @@ public:
   kj::Promise<RemotePeerAttemptResult> openPeer(
       RemotePeerAttempt attempt, kj::Own<IngressExecutionPolicy> policy) override {
     KJ_REQUIRE(control.peers && (!attempt.object || !attempt.object->socketOffer) &&
-        selected.releasedAtNanos->load(std::memory_order_acquire) < 0);
+        selected.attempts->pendingPlacement() && selected.releasedAtNanos->load(std::memory_order_acquire) < 0);
     auto handle = control.retain(kj::mv(policy));
     if (!handle) {
       co_return RemotePeerAttemptResult{RemotePeerAttemptResult::Outcome::LOCAL_OVERLOAD, std::nullopt,
@@ -3062,12 +3087,15 @@ PublicHandle PublicControl::retain(kj::Own<IngressExecutionPolicy> policy) {
   return keep({kj::refcounted<IngressRecord>(kj::mv(policy), std::move(credit)), {}});
 }
 
-kj::Promise<PublicResult> PublicControl::prepare(
+kj::Promise<std::optional<PublicResult>> PublicControl::prepare(
     uint64_t request, std::shared_ptr<const SelectedIngressRequest> selected) {
   const auto cancelled = [&] { return selected->releasedAtNanos->load(std::memory_order_acquire) >= 0; };
   if (cancelled()) co_return PublicResult(Preparation::CANCELLED, PublicHandle{}, std::nullopt);
   Opener opener(*this, request, *selected);
   auto result = co_await owner.prepareSelectedWithTransport(selected, opener);
+  // A local receipt settled the originating question on the accepting
+  // thread. This coroutine still finishes placement accounting on CONTROL.
+  if (!selected->attempts->endPlacement()) co_return std::nullopt;
   if (cancelled()) co_return PublicResult(Preparation::CANCELLED, PublicHandle{}, std::nullopt);
   if (!result || std::holds_alternative<PreparedIngressHttp>(*result)) {
     auto service = result ? kj::heap<SelectedRequestService>(owner, std::move(selected),
