@@ -333,8 +333,12 @@ interface NativeExecutionDrainObserver @0xdbb3f96b35a336ee {
 
 # These capabilities are exchanged only on the authenticated native execution hop.
 interface NativeWebSocket @0xcb9b494aff84a76f extends (import "/capnp/compat/http-over-capnp.capnp".WebSocket) {
-  startMessage @0 (sequence :UInt64, text :Bool, bytes :UInt32)
-      -> (body :import "/capnp/compat/byte-stream.capnp".ByteStream, receipt :NativeMessageReceipt);
+  # A complete message fitting one fragment may travel on the open itself.
+  # Only a positive receipt confirms delivery. An old receiver ignores complete
+  # and returns the body for this same sequence. Never replay a lost receipt.
+  startMessage @0 (sequence :UInt64, text :Bool, bytes :UInt32, complete :Data)
+      -> (body :import "/capnp/compat/byte-stream.capnp".ByteStream, receipt :NativeMessageReceipt,
+          delivered :Bool);
 }
 
 interface NativeMessageReceipt @0xb368f1a846b7cbd9 {

@@ -724,7 +724,7 @@ private:
 };
 
 void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'731,
-    kj::Duration completionTimeout = 2 * kj::SECONDS) {
+    kj::Duration completionTimeout = 2 * kj::SECONDS, bool cancelComplete = false) {
   namespace native = coworkerd::native;
   int pair[2];
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
@@ -764,6 +764,24 @@ void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'
   }
   KJ_REQUIRE(messages == 2);
   {
+    if (cancelComplete) {
+      // The receipt must be callable across a real two-party stream before
+      // startMessage returns. Otherwise a stalled writer could never be aborted.
+      auto start = receiver.startMessageRequest();
+      start.setSequence(3);
+      start.setBytes(binaryBytes);
+      auto bytes = start.initComplete(binaryBytes);
+      std::memset(bytes.begin(), 73, bytes.size());
+      auto pending = start.send();
+      const auto limit = timer.now() + completionTimeout;
+      while (!stalled && timer.now() < limit) timer.afterDelay(kj::MILLISECONDS).wait(wait);
+      KJ_REQUIRE(stalled && !pending.poll(wait) && messages == 3 && used[0] > 0);
+      timer.timeoutAfter(completionTimeout, pending.getReceipt().abortRequest().send()).wait(wait);
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none);
+      KJ_REQUIRE(used[0] == 0 && used[1] == 0);
+      hold.fulfiller->fulfill();
+      return;
+    }
     auto request = source.sendDataRequest();
     auto data = request.initData(binaryBytes);
     std::memset(data.begin(), 73, data.size());
@@ -772,7 +790,8 @@ void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'
     while (!stalled && timer.now() < limit) timer.afterDelay(kj::MILLISECONDS).wait(wait);
     KJ_REQUIRE(stalled, "the complete binary message reached the slow consumer");
     const auto socketWindow = sending->writeCredits().window;
-    const auto window = socketWindow + socketWindow / 128 + 2 * (native::BulkTransport::FRAGMENT_BYTES + 512);
+    const auto window = binaryBytes <= native::BulkTransport::FRAGMENT_BYTES ? binaryBytes + 4096 :
+        socketWindow + socketWindow / 128 + 2 * (native::BulkTransport::FRAGMENT_BYTES + 512);
     KJ_REQUIRE(messages == 3 && !completed.poll(wait));
     KJ_REQUIRE(used[0] == 2 * binaryBytes + (16 << 10) && used[1] == binaryBytes + (16 << 10) + window);
     hold.fulfiller->fulfill();
@@ -1036,6 +1055,8 @@ int main() {
   run("registration unavailable", reportRegistrationUnavailable);
   run("one-shot WebSocket offer", exerciseSocketOffer);
   run("native WebSocket", [] { exerciseNativeWebSocket(); });
+  run("native single fragment", [] { exerciseNativeWebSocket(8193, 8192); });
+  run("native complete cancellation", [] { exerciseNativeWebSocket(8192, 23, 2 * kj::SECONDS, true); });
   // The advertised logical-message maximum crosses the bounded native wire
   // window in fragments. Both payload kinds retain credit until delivery.
   // This is a byte/credit/ordering test, not a throughput bound. Its two
