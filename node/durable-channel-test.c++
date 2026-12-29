@@ -2655,7 +2655,6 @@ struct DurableLogChannelTest {
     part("doubt-quiet-answer", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::ANSWERED_IN_DOUBT); });
     part("doubt-quiet-partner", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::PARTNER_FIRST); });
     part("doubt-coverage", [&](auto root) { coverageInDoubt(io, root); });
-    part("partner-after-failed-disk", [&](auto root) { partnerAfterFailedDisk(io, root); });
     part("late-after-orderly-change", [&](auto root) { lateAfterOrderlyChange(io, root, false); });
     part("late-after-a-notice", [&](auto root) { lateAfterOrderlyChange(io, root, false, true); });
     part("late-admitted-before-the-change", [&](auto root) { lateAfterOrderlyChange(io, root, true); });
@@ -3224,38 +3223,6 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(cluster.disk() == before, "a late record of the earlier term left a file");
     cluster.restartPartner();
     KJ_REQUIRE(cluster.disk() == before, "the restart changed the journal");
-  }
-
-  // The partner's disk fails in the middle of a write, and what is there cannot be read back. Then the partner does not
-  // know what it holds and confirms nothing. Once the disk works, it goes on by itself.
-  static void partnerAfterFailedDisk(kj::AsyncIoContext& io, const std::filesystem::path& root) {
-    auto& ws = io.waitScope;
-    FenceCluster cluster(io, root);
-    FenceOwner owner(cluster);
-    KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED);
-    KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED);
-    const auto view = onSide(*cluster.b.port, [](LogSide& side) { return side.log.partnerQueue().view; });
-    const auto usable = [&] { return view->usable(); };
-    // A directory in the place of the third record: it can neither be written nor read.
-    std::filesystem::path third;
-    for (auto& entry : std::filesystem::directory_iterator(root / "b" / "partner-records")) {
-      auto name = entry.path().string();
-      if (auto at = name.rfind(".2.record"); at != name.npos) third = name.substr(0, at) + ".3.record";
-    }
-    KJ_REQUIRE(!third.empty() && usable());
-    std::filesystem::create_directory(third);
-    auto pending = owner.write('3');
-    auto answer = owner.answer(3);
-    KJ_REQUIRE(answer.starts_with("error") && owner.confirmed() == 2 && !pending.poll(ws) && !usable(), answer.c_str());
-    owner.again(3);
-    KJ_REQUIRE(owner.answers.back().starts_with("error") && !usable(), owner.answers.back().c_str());
-    std::filesystem::remove(third);
-    // The owner sends it again and again, each second.
-    waitUntil(io, [&] {
-      owner.again(3);
-      return owner.answers.back() == "confirmed 3";
-    }, "the partner did not come back");
-    KJ_REQUIRE(usable() && pending.wait(ws) == data::Confirmation::CONFIRMED);
   }
 
   // The worker that writes the partner's records stands still from the call until the returned hold goes away. It

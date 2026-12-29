@@ -16,9 +16,6 @@ public:
   bool fenced(const Shard&, Term) const;
   bool admissionClosed() const;
   Commit read(const PartnerPosition&) const;
-  // False after a failure whose outcome could not be read back. Then all of the
-  // above throw, until a later job has read the directory again.
-  bool usable() const;
 
 private:
   friend class PartnerWorker;
@@ -43,11 +40,9 @@ struct PartnerSettlement { PartnerPosition position; };
 struct PartnerSupersession { PartnerPosition position; };
 struct PartnerBarrier { PartnerPosition position; };
 struct PartnerClose {};
-struct PartnerReopen {};  // only reads the directory again, if that is needed
 struct PartnerRoster { Shard shard; Term term; std::string cursor; uint32_t limit; };
 using PartnerMutation = std::variant<PartnerWrite, PartnerTrim, PartnerDiscard, PartnerBarrier,
-    PartnerClosure, PartnerSettlement, PartnerSupersession, PartnerScope, PartnerClose, PartnerRoster,
-    PartnerReopen>;
+    PartnerClosure, PartnerSettlement, PartnerSupersession, PartnerScope, PartnerClose, PartnerRoster>;
 using PartnerResult = std::variant<std::monostate, PartnerRecovery, PartnerPage, std::string>;
 
 struct PartnerQueue {
@@ -95,10 +90,6 @@ public:
   std::optional<PartnerRecovery> lookup(const PartnerPosition&) const override;
   RecoveryPage recover(const std::optional<PartnerScope>&, std::string cursor, uint32_t limit) const override;
   Commit readCommit(const PartnerPosition&) const override;
-
-protected:
-  bool usable() const { return queue.view->usable(); }
-  kj::Promise<void> reopen() { return queue.submit(PartnerReopen{}).ignoreResult(); }
 
 private:
   PartnerQueue queue;

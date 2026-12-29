@@ -1,5 +1,4 @@
 #include "node-admission.h"
-#include "../disk-full.h"
 
 #include <kj/io.h>
 
@@ -206,12 +205,7 @@ public:
       if (gate->stoppedForGood()) halt();
       co_return ok && current(record);
     } catch (const kj::Exception& error) {
-      // The identity is not in doubt if only the disk has no room for the new
-      // registration. Nothing was sent then, and the caller tries again.
-      if (!isStorageFailure(error) && !diskFull(error)) {
-        if (!stopped) KJ_LOG(ERROR, "this node stops, it cannot register", error);
-        halt();
-      }
+      if (!isStorageFailure(error)) halt();
       throw;
     }
   }

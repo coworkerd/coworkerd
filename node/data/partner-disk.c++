@@ -22,7 +22,6 @@ PartnerResult PartnerWorker::run(PartnerMutation mutation) {
   // One FIFO owns the files. A barrier waits out all earlier copies,
   // including writes whose waiters disconnected before the worker ran.
   if (!usable) restore();
-  if (std::holds_alternative<PartnerReopen>(mutation)) return {};
   if (auto* page = std::get_if<PartnerRoster>(&mutation)) {
     return files.uploadedFor(page->shard, page->term, std::move(page->cursor), page->limit);
   }

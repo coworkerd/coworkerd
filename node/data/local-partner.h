@@ -98,11 +98,6 @@ private:
   std::shared_ptr<NamespaceRevocations> revocations;
   static constexpr size_t INVENTORY_PAGE = 32;
   bool full = false;  // the last append found no room on the disk
-  bool reopening = false;
-  // A write that fails in the middle closes the list of what this partner
-  // holds, if the disk does not even take the positions. No append and no
-  // round gets past that. So ask again until the disk works.
-  kj::Promise<void> reopenList();
   bool scanning = false;
   bool draining = false;
   // Namespaces that CONTROL has called live in this registration of the node.

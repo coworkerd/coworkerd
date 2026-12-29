@@ -713,12 +713,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // an admitted transaction must still match the original proof bit.
     if (offset == 0 && n - 1 > stream.through && !meta.prefixInBucket)
       return PartnerReply{PartnerReply::OUT_OF_ORDER, {}, id.position(stream.through)};
-    // Never reuse a position while the previous worker can still write. Do not
-    // leave it to the next tick to find out, the owner sends this again soon.
-    if (!stream.workerCharges.empty()) {
-      if (!stream.settling) tasks.add(settleWorkers(id, stream));
-      return PartnerReply{PartnerReply::FULL, {}};
-    }
+    // Never reuse a position while the previous worker can still write.
+    if (!stream.workerCharges.empty()) return PartnerReply{PartnerReply::FULL, {}};
     std::optional<Charge> charge;
     std::string assembled;
     if (offset == 0) {
