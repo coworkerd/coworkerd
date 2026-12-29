@@ -932,6 +932,7 @@ kj::Promise<void> WriterHost::install(Opening input) {
         .confirmationFailed = [this] { ++log.confirmFailures; },
         .recordLimitRefused = [this] { ++log.recordLimitRefusals; },
         .quotaRefused = [this] { ++log.quotaRefusals; },
+        .uploadsBehind = [this] { log.reportUploadsBehind(budget->outstanding()); },
         .reopen = [weak = std::weak_ptr<Writer>(streams.at(key))](std::weak_ptr<const IdleClose> idle)
             -> kj::Promise<std::optional<NodeImage>> {
           auto current = weak.lock();

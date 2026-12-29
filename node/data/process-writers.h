@@ -61,6 +61,7 @@ public:
     std::function<void()> recordLimitRefused;
     // The local gate decides this before any grant leaves LOG.
     std::function<void()> quotaRefused;
+    std::function<void()> uploadsBehind;  // refused: the node waits for its uploads
     // Only its owner can authorize another open of the same file.
     std::function<kj::Promise<std::optional<NodeImage>>(std::weak_ptr<const IdleClose>)> reopen;
   };

@@ -55,10 +55,13 @@ public:
   admission::Answer answer(admission::Action action, WriteAttempt attempt, bool current);
   void disconnect() noexcept;
   bool pending() const { return waiting.has_value(); }
+  // Why the last proposal was refused, if it was. The answer does not say it.
+  std::optional<Refusal> refused() const { return denied; }
 
 private:
   OwnerWrites& writes;
   std::optional<WriteAttempt> waiting;
+  std::optional<Refusal> denied;
   bool exposed = false, checked = false;
 };
 

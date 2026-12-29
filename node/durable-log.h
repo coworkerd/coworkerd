@@ -236,6 +236,8 @@ public:
   void dropDatabases(const std::optional<std::string>& namespaceId = {});
   // This node or a partner could not store a write for lack of room.
   void reportFullDisk(const std::string& node);
+  // Writes are refused until more of what this node has written is in the bucket.
+  void reportUploadsBehind(uint64_t bytes);
 
 private:
   // What this node's own objects of the tenant hold.
@@ -334,13 +336,14 @@ private:
   uint64_t recordsTaken = 0, framesTaken = 0, bytesTaken = 0;
   uint64_t objectFailures = 0, quotaRefusals = 0, leaseLosses = 0;
   uint64_t filesDropped = 0;
-  // By node: when the last line about its full disk was written, and how many
-  // more there would have been since.
-  struct FullDisk {
+  // At most one line a minute for each subject. It carries the number of those
+  // that were left out before it.
+  void logRarely(const std::string& event, const std::string& subject, std::function<std::string()> fields);
+  struct Repeated {
     std::optional<kj::TimePoint> logged;
     uint64_t more = 0;
   };
-  std::map<std::string, FullDisk> fullDisks;
+  std::map<std::pair<std::string, std::string>, Repeated> repeated;
   double confirmMsTotal = 0;
   std::vector<double> confirmSamples;
   std::shared_ptr<std::atomic<bool>> dropping = std::make_shared<std::atomic<bool>>(false);  // set: leave the rest

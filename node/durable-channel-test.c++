@@ -1,4 +1,5 @@
 #include "inter-node-generation.h"
+#include "disk-full.h"
 #include "durable-log.h"
 #include "binding-rpc.h"
 #include "execution-grant-handoff.h"
@@ -961,6 +962,23 @@ struct DurableLogChannelTest {
         "a deleted namespace took a neighbor's databases along");
     onLog(port, [&](DurableLog& log) { log.dropDatabases(); });
     awaitDropped(6);
+    // A full disk is said by name, and not again and again.
+    onLog(port, [&](DurableLog& log) {
+      KJ_REQUIRE(diskFull(KJ_EXCEPTION(OVERLOADED, "write(fd): No space left on device")) &&
+          !diskFull(KJ_EXCEPTION(FAILED, "write(fd): Input/output error")));
+      std::vector<std::string> lines;
+      auto line = std::exchange(log.hooks.line, [&](std::string entry) { lines.push_back(std::move(entry)); });
+      for (int i = 0; i < 3; ++i) log.reportFullDisk("node");
+      log.reportFullDisk("other");
+      log.reportUploadsBehind(5);
+      log.hooks.line = std::move(line);
+      auto has = [&](size_t n, const std::string& part) { return lines.at(n).find(part) != std::string::npos; };
+      KJ_REQUIRE(lines.size() == 3 && has(0, "\"event\":\"disk-full\"") && has(0, "\"node\":\"node\"") &&
+          has(0, "\"freeBytes\"") && has(0, temp) && has(1, "\"node\":\"other\"") && !has(1, "\"freeBytes\"") &&
+          has(2, "\"event\":\"uploads-behind\"") && has(2, "\"notUploadedBytes\":\"5\""), lines.size());
+      auto& [logged, more] = log.repeated.at({"disk-full", "node"});
+      KJ_REQUIRE(logged && more == 2);
+    });
     // At its start the node removes the journal of a term that a later one replaced.
     {
       auto records = kj::newDiskFilesystem()->getRoot().openSubdir(kj::Path::parse(owner.string().substr(1).c_str()),

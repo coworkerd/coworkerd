@@ -901,25 +901,37 @@ kj::Promise<void> DurableLog::dropReplaced() {
   if (removed) log("replaced-records-dropped", "\"files\":" + std::to_string(removed));
 }
 
-// At most one line a minute for each node, with the number of the others.
-void DurableLog::reportFullDisk(const std::string& node) {
-  auto& [logged, more] = fullDisks[node];
+void DurableLog::logRarely(const std::string& event, const std::string& subject,
+    std::function<std::string()> fields) {
+  auto& [logged, more] = repeated[{event, subject}];
   const auto now = timer.now();
   if (logged && now - *logged < 60 * kj::SECONDS) {
     ++more;
     return;
   }
-  auto fields = "\"level\":\"error\",\"node\":" + quote(node);
-  if (node == settings.nodeId) {
-    std::error_code code;
-    auto space = std::filesystem::space(settings.stackDirectory, code);
-    fields += ",\"directory\":" + quote(settings.stackDirectory.string());
-    if (!code) fields += ",\"freeBytes\":\"" + std::to_string(space.available) + "\"";
-  }
-  if (more) fields += ",\"more\":" + std::to_string(more);
-  log("disk-full", fields + ",\"reason\":\"The disk of this node is full. It cannot store writes until there is room.\"");
+  log(event, "\"level\":\"error\"," + fields() + ",\"more\":" + std::to_string(more));
   logged = now;
   more = 0;
+}
+
+void DurableLog::reportFullDisk(const std::string& node) {
+  logRarely("disk-full", node, [&] {
+    auto fields = "\"node\":" + quote(node);
+    if (node == settings.nodeId) {
+      std::error_code code;
+      auto space = std::filesystem::space(settings.stackDirectory, code);
+      fields += ",\"directory\":" + quote(settings.stackDirectory.string());
+      if (!code) fields += ",\"freeBytes\":\"" + std::to_string(space.available) + "\"";
+    }
+    return fields + ",\"reason\":\"The disk of this node is full. It cannot store writes until there is room.\"";
+  });
+}
+
+void DurableLog::reportUploadsBehind(uint64_t bytes) {
+  logRarely("uploads-behind", {}, [&] {
+    return "\"notUploadedBytes\":\"" + std::to_string(bytes) + "\",\"reason\":\"Too much of what this node has written "
+        "is not in the object store yet. It refuses writes until the uploads catch up.\"";
+  });
 }
 
 kj::Promise<void> DurableLog::run() {

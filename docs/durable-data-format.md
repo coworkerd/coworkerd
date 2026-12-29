@@ -1414,9 +1414,9 @@ name in `owner-superseded/YYYY-MM-DD/`, using the current UTC day. Sync the
 links and their parent directories. Failure leaves the suffix in the live
 journal and refuses the open. The `owner-settled` event gives the directory,
 shard, term, database prefix, inclusive first and last positions and proof
-`line-without-original`. These copies supply no replay, vote or credit and
-are outside the live disk budget. Only at startup remove directories older
-than seven full days by name. A cleanup error warns once and startup continues.
+`line-without-original`. These copies supply no replay, vote or credit. At
+startup, and whenever more records are set aside, remove directories older
+than seven full days by name. A cleanup error warns once and the node goes on.
 
 Persist the terminal position and reason before removing the excluded suffix
 from the live journal and removing the stream's coverage index.
@@ -1577,6 +1577,15 @@ determines placement. A name alone cannot establish that registration.
 | 188 | 1 | One when this send proves coverage through the preceding commit, otherwise zero |
 | 189 | 8 | Zero |
 
+When the node refuses a term of a shard, every earlier term of the shard has
+been finished: the refused one could only begin after that. Nobody asks for the
+databases of an earlier term again, and the refusal covers its appends. So the
+node then removes the heads of the earlier terms whose records are all in the
+bucket by lines 3 and 4, and whose closed facets are settled. A stream that still
+owes a record keeps its files. At its start the node does the same for all
+shards, and there also removes the settlements of earlier terms and what a run
+that ended in the middle of a write has left (`.kj-tmp.*`, `*.head~`).
+
 Each head, fence, supersession and closure file starts with the ASCII line `COWPAR01`
 and a line containing its exact file name. Only a head has the following
 six unsigned decimal lines, plus three more for a closed facet.
@@ -1619,10 +1628,10 @@ beyond that position or records without the head. Resume interrupted removals
 and keep the settlement and fence. This supplies neither an upload or notice
 advance nor a finish vote for the shard term.
 
-The links are outside the live disk budget and still occupy physical space.
-Recovery never reads them as evidence. At startup remove only day directories
-older than seven UTC days. A cleanup failure produces one warning and startup
-continues. The `partner-settled` event names the directory for a cut, a snapshot or a merge.
+The links still occupy physical space. Recovery never reads them as evidence.
+At startup, and whenever more records are set aside, remove only day
+directories older than seven UTC days. A cleanup failure produces one warning
+and the node goes on. The `partner-settled` event names the directory for a cut, a snapshot or a merge.
 The node's `partnerSettlements` counts successful ranges by proof and conflicts
 separately since process start.
 
