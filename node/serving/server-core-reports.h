@@ -353,6 +353,14 @@ kj::Promise<std::string> ServerCore::stateJson(std::string peerConnectionsJson, 
   std::vector<std::pair<std::string, InvocationLeaseState>> stateLeases;
   stateLeases.reserve(leases.records().size());
   for (const auto& [id, lease] : leases.records()) {
+    // Sample a shared account's published position before copying its row.
+    // A closing socket is handled by the terminal path outside this traversal.
+    if (lease.held) {
+      if (auto source = lease.socketReports.lock(); source && source->sharedProgress() &&
+          source->publishedThrough() > lease.socketMessageSequence && !source->publishedEnd()) {
+        recordSocketMessage(id, lease.generation, source->publishedFrame(), true);
+      }
+    }
     pinTables.insert(lease.pins.get());
     pinReferences += lease.pins->size();
     stateLeases.emplace_back(id, lease);

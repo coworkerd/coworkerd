@@ -175,7 +175,7 @@ public:
     const bool execution = role == WebSocketRegistry::Role::EXECUTION;
     if (execution && !settlementObserved) {
       using End = coworkerd::WebSocketPolicyReports::WorkerEnd;
-      auto result = reports.workerEnd();
+      auto result = reports->workerEnd();
       if (result == End::TIMED_OUT) {
         settledTiming("websocket-workerd-grace-expired");
         settlementObserved = true;
@@ -188,7 +188,7 @@ public:
     if (!registered) return;
     if (execution) server.receiveSocketMessage(invocation, leaseGeneration, progress.latest, true);
     if (progress.closed) {
-      if (auto terminal = reports.takeTerminal()) close(*terminal);
+      if (auto terminal = reports->takeTerminal()) close(*terminal);
     }
   }
   void goAway(const std::string& cause) override {
@@ -204,7 +204,7 @@ public:
 
 protected:
   AcceptingSocketRegistration(ServerCore& server, const AdmissionSlot* slot,
-      const PreparedIngressLifetime* life, Reports& reports)
+      const PreparedIngressLifetime* life, const std::shared_ptr<Reports>& reports)
       : server(server), reports(reports), invocation(slot ? slot->process->invocationId : life->socket->treeId),
         leaseGeneration(slot ? slot->leaseGeneration : InvocationLeaseGeneration{}) {}
 
@@ -268,7 +268,7 @@ protected:
   // accepting loop published a terminal observation.
   void finish(const std::shared_ptr<std::atomic<int64_t>>& marker) {
     if (!registered) return;
-    if (auto terminal = reports.takeTerminal()) {
+    if (auto terminal = reports->takeTerminal()) {
       close(*terminal);
     } else {
       const auto observedAt = marker ? marker->load(std::memory_order_acquire) : -1;
@@ -289,8 +289,8 @@ protected:
       settlementObserved = true;
     }
     // Destruction can take the terminal before consume() runs.
-    server.applyPublishedSocketEnd(invocation);
-    server.unregisterSocketReports(invocation);
+    reports->retireProgress();
+    server.applyPublishedSocketEnd(invocation, leaseGeneration);
     return ended;
   }
 
@@ -312,7 +312,7 @@ protected:
   }
 
   ServerCore& server;
-  Reports& reports;
+  std::shared_ptr<Reports> reports;
   std::string invocation;
   InvocationLeaseGeneration leaseGeneration;
   double startedAt = 0;
@@ -340,7 +340,7 @@ public:
         slot.root && !slot.durable && !slot.peerIngressUpgrade.has_value() && !slot.notExecuted;
   }
 
-  OrdinarySocketRegistration(ServerCore& server, AdmissionSlot& slot, PreparedIngressLifetime& life, Reports& reports)
+  OrdinarySocketRegistration(ServerCore& server, AdmissionSlot& slot, PreparedIngressLifetime& life, const std::shared_ptr<Reports>& reports)
       : AcceptingSocketRegistration(server, &slot, &life, reports), releasedAtNanos(life.releasedAtNanos) {}
   ~OrdinarySocketRegistration() override { finish(releasedAtNanos); }
 
@@ -391,7 +391,7 @@ private:
 class TransferableSocketRegistration final: public AcceptingSocketRegistration {
 public:
   TransferableSocketRegistration(ServerCore& server, std::shared_ptr<AdmissionSlot> slot,
-      std::shared_ptr<PreparedIngressLifetime> life, Reports& reports, double preparedAt = monotonicTimeMs())
+      std::shared_ptr<PreparedIngressLifetime> life, const std::shared_ptr<Reports>& reports, double preparedAt = monotonicTimeMs())
       : AcceptingSocketRegistration(server, slot.get(), life.get(), reports),
         slot(std::move(slot)), life(std::move(life)), preparedAt(preparedAt) {}
   ~TransferableSocketRegistration() override {
@@ -866,7 +866,7 @@ public:
         "ingress has no reserved WebSocket preparation");
     server.drainExecutionReports();
     if (life && slot && OrdinarySocketRegistration::eligible(*slot, *life, handoffNonce)) {
-      auto registration = std::make_unique<OrdinarySocketRegistration>(server, *slot, *life, *socketReports);
+      auto registration = std::make_unique<OrdinarySocketRegistration>(server, *slot, *life, socketReports);
       auto opened = registration->open(*slot, *life, protocol, kj::mv(owner));
       socket = std::move(registration);
       // Native reports still carry the exact HTTP terminal timestamps.
@@ -877,7 +877,7 @@ public:
       std::string().swap(target);
       return opened;
     }
-    auto registration = std::make_unique<TransferableSocketRegistration>(server, slot, life, *socketReports, preparedAt);
+    auto registration = std::make_unique<TransferableSocketRegistration>(server, slot, life, socketReports, preparedAt);
     auto opened = registration->open(protocol, kj::mv(owner), handoffNonce, std::move(peerOutput));
     socket = std::move(registration);
     return opened;
@@ -1015,7 +1015,7 @@ public:
       rpc::IngressExecutionControl::AcceptingWebSocket::Client owner, std::string_view handoffNonce) override {
     KJ_REQUIRE(socketReports != nullptr && life->socket != nullptr && life->socket->forwarded && socket == nullptr,
         "peer ingress has no reserved WebSocket preparation");
-    auto registration = std::make_unique<TransferableSocketRegistration>(server, nullptr, life, *socketReports);
+    auto registration = std::make_unique<TransferableSocketRegistration>(server, nullptr, life, socketReports);
     auto opened = registration->open(protocol, kj::mv(owner), handoffNonce);
     socket = std::move(registration);
     return opened;

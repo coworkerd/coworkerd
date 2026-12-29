@@ -119,7 +119,13 @@ kj::Promise<void> ServerCore::whenLeaseExpires(double expiresAtMonotonicMs,
 
 void ServerCore::receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation,
     coworkerd::WebSocketFrameObservation frame, bool coalesced) {
-  if (coalesced && applyPublishedSocketEnd(invocationId)) return;
+  if (coalesced && applyPublishedSocketEnd(invocationId, generation)) return;
+  recordSocketMessage(invocationId, generation, frame, coalesced);
+}
+
+// This step never erases leases and can also run during a state snapshot.
+void ServerCore::recordSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation,
+    coworkerd::WebSocketFrameObservation frame, bool coalesced) {
   const auto delay = kj::max(timer.now() - frame.observedAt, 0 * kj::NANOSECONDS);
   const auto deadline = monotonicTimeMs() - (delay / kj::NANOSECONDS) / 1'000'000.0 + leaseConfig.ttlMs;
   auto startLogEvent = [&] {
@@ -132,25 +138,24 @@ void ServerCore::receiveSocketMessage(const std::string& invocationId, Invocatio
   if (result == coworkerd::InvocationLeases::SocketMessage::RENEWED) ++renewedLeases;
 }
 
-bool ServerCore::applyPublishedSocketEnd(const std::string& id) {
-  auto found = socketReports.find(id);
-  if (found == socketReports.end()) return false;
-  return leases.applyPublishedSocketEnd(id, found->second.generation,
-      *found->second.source, monotonicTimeMs(), [&](uint64_t through) {
-    advanceSocketLogEvent(id, found->second.generation, through);
+bool ServerCore::applyPublishedSocketEnd(const std::string& id, InvocationLeaseGeneration expected) {
+  auto* lease = leases.find(id);
+  if (!lease || !lease->held || (expected != InvocationLeaseGeneration{} && lease->generation != expected)) return false;
+  auto reports = lease->socketReports.lock();
+  if (!reports) return false;
+  auto generation = lease->generation;
+  return leases.applyPublishedSocketEnd(id, generation, *reports, monotonicTimeMs(), [&](uint64_t through) {
+    advanceSocketLogEvent(id, generation, through);
   });
 }
 
 void ServerCore::observeSocketLogEvents(const std::string& id) {
-  auto found = socketReports.find(id);
-  if (found == socketReports.end()) return;
-  const auto& report = found->second;
   const auto* lease = leases.find(id);
-  if (lease == nullptr || lease->generation != report.generation || !lease->held || lease->requestLease->isClosed()) return;
-  // Source HTTP uses a different connection from Binding and progress RPCs.
-  // Advance only the log cursor here. The next Binding must still see the
-  // budget refill at the point where it was queued by the accepting loop.
-  advanceSocketLogEvent(id, report.generation, report.source->publishedThrough());
+  if (!lease || !lease->held || lease->requestLease->isClosed()) return;
+  // A log line and a Binding can arrive on independent connections.
+  if (auto source = lease->socketReports.lock(); source && source->advanceLog(source->publishedThrough())) {
+    nextLogEvent(id);
+  }
 }
 
 void ServerCore::pruneLogEvents() {

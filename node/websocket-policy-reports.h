@@ -62,6 +62,19 @@ public:
     return std::make_unique<EnqueuedDebit>(identity->account, database);
   }
 
+  // After handoff, Binding, egress, logs and snapshots read the same
+  // publication. No per-frame callback to the control loop is required.
+  bool sharedProgress() const { return accountReady.load(std::memory_order_acquire); }
+
+  // Only the control loop consumes the cursor. A delayed observation for
+  // the same message must not reset its log budget twice.
+  bool advanceLog(uint64_t through) {
+    if (through <= logThrough) return false;
+    logThrough = through;
+    return true;
+  }
+  void retireProgress() { accountReady.store(false, std::memory_order_release); }
+
   bool publish(WebSocketFrameObservation frame) {
     if (progress.closed || frame.sequence <= progress.latest.sequence) return false;
     // Transport publishes each frame. Only the RPC notifications coalesce.
@@ -132,6 +145,7 @@ private:
   };
   std::optional<Identity> identity;
   std::atomic<bool> accountReady{false};
+  uint64_t logThrough = 0;
   Progress progress;
   std::atomic<WorkerEnd> worker{WorkerEnd::PENDING};
   std::atomic<uint64_t> published{0};

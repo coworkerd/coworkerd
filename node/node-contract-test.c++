@@ -2543,6 +2543,48 @@ void invocationLeaseLifecycle() {
     leases.expire(32'000);
   }
 
+  // A local endpoint publishes without a per-frame CONTROL callback.
+  // A later snapshot must neither grant the budget twice nor advance
+  // logging twice. A new invocation must not inherit the old source.
+  {
+    const auto generation = leases.add("local-publication", make());
+    leases.holdBudget("local-publication", generation);
+    leases.holdSocket("local-publication", generation, 130, std::make_shared<RequestLease>(timer));
+    auto& lease = *leases.find("local-publication");
+    auto reports = WebSocketPolicyReports::reserve(std::make_shared<NativeExecutionByteBudget>(4096));
+    KJ_REQUIRE(reports != nullptr && !reports->sharedProgress());
+    reports->bindAccount(lease.budget, "tree", 100, true);
+    lease.socketReports = reports;
+    KJ_REQUIRE(reports->sharedProgress());
+    for (uint64_t i = 1; i <= 3; ++i) {
+      KJ_REQUIRE(reports->publish({i, timer.now()}));
+      KJ_REQUIRE(lease.budget.debit(true) == BudgetDebit::charged);
+      KJ_REQUIRE(lease.budget.balance().subrequests == 3);
+    }
+    auto frame = reports->publishedFrame();
+    KJ_REQUIRE(frame.sequence == 3 && frame.observedAt == timer.now() && lease.socketMessageSequence == 0);
+    KJ_REQUIRE(reports->advanceLog(3));
+    KJ_REQUIRE(leases.receiveSocketProgress("local-publication", generation, frame.sequence, 200, [&] {
+      KJ_REQUIRE(!reports->advanceLog(3) && !reports->advanceLog(2));
+    }) == SocketMessage::RENEWED);
+    KJ_REQUIRE(lease.budget.balance().subrequests == 3 && lease.expiresAtMonotonicMs == 200);
+    KJ_REQUIRE(reports->close({timer.now(), false, 1000, 3}));
+    reports->retireProgress();
+    KJ_REQUIRE(!reports->sharedProgress());
+    KJ_REQUIRE(leases.applyPublishedSocketEnd("local-publication", generation, *reports, 200, [](uint64_t) {
+      KJ_FAIL_REQUIRE("duplicate observation at close");
+    }));
+    KJ_REQUIRE(!lease.held && lease.socketReports.expired());
+    leases.releaseBudget("local-publication", generation, 201);
+    const auto replacement = leases.add("local-publication", make());
+    leases.holdSocket("local-publication", replacement, 300, std::make_shared<RequestLease>(timer));
+    KJ_REQUIRE(leases.receiveSocketProgress("local-publication", generation, 4, 400, [] {
+      KJ_FAIL_REQUIRE("late frame applied to a replacement invocation");
+    }) == SocketMessage::STALE);
+    KJ_REQUIRE(leases.find("local-publication")->socketReports.expired());
+    leases.releaseSocket("local-publication", replacement, timer.now(), 301);
+  }
+
   // CONTROL first sees the last message and the clean close together when
   // the call caused by the message arrives. Only that message can refill.
   {

@@ -3141,7 +3141,11 @@ private:
     }
   }
   void publish(WebSocketFrameObservation frame) {
-    if (!reportFailed && reports->publish(frame)) notify();
+    if (reportFailed || !reports->publish(frame)) return;
+    // Only a locally adopted endpoint with a shared account can publish
+    // without another control call. Close and worker termination always notify.
+    if (ownedKey && endpointOwner != kj::none && reports->sharedProgress()) return;
+    notify();
   }
   void notify() {
     if (sending || reportFailed) return;

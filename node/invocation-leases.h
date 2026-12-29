@@ -53,6 +53,9 @@ struct InvocationLeaseState {
   // The shard of the Durable Object whose event this is: its raw connections end when this node no longer holds it.
   std::optional<std::pair<std::string, uint32_t>> durableShard;
   uint64_t socketMessageSequence = 0;
+  // Only the current generation can publish progress. Copies taken for
+  // diagnostics must not extend the transport's lifetime.
+  std::weak_ptr<WebSocketPolicyReports> socketReports;
   // The execution, including its loader callback, retains the admitted
   // tenant closure independently of subsequent catalog publications.
   std::shared_ptr<const catalog::WorkerSource> workerSource;
@@ -225,6 +228,7 @@ public:
     auto lease = current(id, generation);
     if (lease == leases.end() || !lease->second.held) return;
     auto& state = lease->second;
+    state.socketReports.reset();
     state.held = false;
     state.socketDraining = true;
     // A queued terminal report can consume some or all of the one drain

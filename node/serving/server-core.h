@@ -496,31 +496,30 @@ public:
     return lease != nullptr && lease->generation == generation && lease->held;
   }
   void registerSocketReports(const std::string& id,
-      coworkerd::WebSocketPolicyReports& source, InvocationLeaseGeneration generation) {
+      const std::shared_ptr<coworkerd::WebSocketPolicyReports>& source, InvocationLeaseGeneration generation) {
     auto* lease = leases.find(id);
-    KJ_REQUIRE(lease && lease->generation == generation && lease->held);
+    KJ_REQUIRE(lease && lease->generation == generation && lease->held && lease->socketReports.expired());
     if (!leaseConfig.naive()) {
-      source.bindAccount(lease->budget, lease->treeId, lease->presentedExpiresAtMonotonicMs,
+      source->bindAccount(lease->budget, lease->treeId, lease->presentedExpiresAtMonotonicMs,
           lease->depth < MAX_BINDING_DEPTH);
     }
-    KJ_REQUIRE(socketReports.emplace(id, SocketReportSource{&source, generation}).second,
-        "duplicate accepting WebSocket reports");
+    lease->socketReports = source;
   }
-  void unregisterSocketReports(const std::string& id) { socketReports.erase(id); }
-  bool applyPublishedSocketEnd(const std::string& id);
+  bool applyPublishedSocketEnd(const std::string& id, InvocationLeaseGeneration expected = {});
+  void recordSocketMessage(const std::string& id, InvocationLeaseGeneration generation,
+      coworkerd::WebSocketFrameObservation frame, bool coalesced);
   void applySocketBindingObservation(const std::string& id, const coworkerd::WebSocketBindingObservation& observation) {
-    auto found = socketReports.find(id);
-    if (found != socketReports.end() && found->second.source == observation.source.get()) {
-      receiveSocketMessage(id, found->second.generation, observation.through, true);
+    auto* lease = leases.find(id);
+    if (lease && lease->held && observation.source && lease->socketReports.lock() == observation.source) {
+      receiveSocketMessage(id, lease->generation, observation.through, true);
     }
   }
 
   void observeSocketLogEvents(const std::string& id);
   void advanceSocketLogEvent(const std::string& id, InvocationLeaseGeneration generation, uint64_t through) {
-    auto found = socketReports.find(id);
-    if (found == socketReports.end() || generation != found->second.generation || through <= found->second.logThrough) return;
-    found->second.logThrough = through;
-    nextLogEvent(id);
+    auto* lease = leases.find(id);
+    if (!lease || !lease->held || generation != lease->generation) return;
+    if (auto reports = lease->socketReports.lock(); reports && reports->advanceLog(through)) nextLogEvent(id);
   }
 
   // ---- A Worker's log lines: 256 KB an event ----
@@ -1302,12 +1301,6 @@ private:
   coworkerd::InvocationLeases leases;
   std::optional<WorkerLoads> workerLoads;
   coworkerd::catalog::GatewayIngress* tenantCatalog = nullptr;
-  struct SocketReportSource {
-    const coworkerd::WebSocketPolicyReports* source;
-    InvocationLeaseGeneration generation;
-    uint64_t logThrough = 0;
-  };
-  std::map<std::string, SocketReportSource> socketReports;
   coworkerd::ExecutionBudgetReturns executionBudgetReturns{runtime.invocationMemoryBudget()};
   std::map<std::string, uint64_t> nextArrivalOrder;
   LeaseConfig leaseConfig;
