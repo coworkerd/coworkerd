@@ -1321,7 +1321,8 @@ only surviving copy of a confirmed write.
 whole disk; there is no limit of its own (up to 0.7.14 it refused writes at half of the disk). On a full disk it stores no
 write, neither its own nor for another node, and those calls end as uncertain. Its log then has a line
 `"event":"disk-full"`, at most once a minute, with the name of the node whose disk is full. The owner of the object logs
-the same when a partner refuses a write for that reason. Once there is room, writes go on.
+the same when a partner refuses a write for that reason. Once there is room, writes go on. A node that starts with a full
+disk cannot register. It says so in its log, tries again, and serves once there is room.
 
 A node removes local files that it cannot use any more: when it starts, the database files of its earlier runs, and all the
 time the small records of an owner or a partner that a later one has replaced. It does not evict databases by idle time or

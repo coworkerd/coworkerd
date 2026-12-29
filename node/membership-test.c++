@@ -31,7 +31,21 @@
 #include <vector>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
+
+// The disk has no room for the files that this program writes itself.
+static bool fullDisk = false;
+extern "C" ssize_t write(int fd, const void* bytes, size_t size) {
+  struct stat info;
+  if (fullDisk && fstat(fd, &info) == 0 && S_ISREG(info.st_mode)) {
+    errno = ENOSPC;
+    return -1;
+  }
+  iovec whole{const_cast<void*>(bytes), size};
+  return writev(fd, &whole, 1);
+}
 
 namespace coworkerd {
 namespace {
@@ -369,6 +383,12 @@ void testRegistrationDirectory() {
     auto wrong = first;
     wrong.nodeId = "east";
     KJ_REQUIRE(!activate(binding, wrong), "accepted foreign node");
+    // Without room for the registration the node does not stop. It says so to
+    // the caller, which tries again.
+    fullDisk = true;
+    rejects([&] { activate(binding, first); });
+    fullDisk = false;
+    KJ_REQUIRE(!stops && !authority.writes && !binding.current(first), "a full disk stopped the node");
     KJ_REQUIRE(activate(binding, first) && binding.current(first) && before == firstBytes &&
         !binding.current(wrong) && authority.writes == 1 && !authority.pending && !stops,
         "first publication lacked its identity");

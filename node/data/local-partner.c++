@@ -107,6 +107,7 @@ kj::Promise<void> LocalPartner::drainForDeparture(SessionStart start, Lookup loo
 }
 
 kj::Promise<void> LocalPartner::tick(SessionStart start, Lookup lookup) {
+  if (!usable()) commands.add(reopenList());
   // A later timer can run the journal with the proofs already obtained
   // even if a different registration is still outstanding on CONTROL.
   std::vector<kj::Own<void>> scopes;
@@ -204,7 +205,22 @@ kj::Promise<void> LocalPartner::appendAndFlush(const Commit& commit, bool prefix
   } catch (const kj::Exception& error) {
     full = coworkerd::diskFull(error);
     if (full) log.reportFullDisk(log.settings.nodeId);
+    if (!usable()) commands.add(reopenList());
     throw;
+  }
+}
+
+kj::Promise<void> LocalPartner::reopenList() {
+  if (reopening) co_return;
+  reopening = true;
+  KJ_DEFER(reopening = false);
+  while (!usable()) {
+    try {
+      co_await reopen();
+    } catch (const kj::Exception&) {
+      // The failed write has said why.
+    }
+    if (!usable()) co_await log.timer.afterDelay(1 * kj::SECONDS);
   }
 }
 

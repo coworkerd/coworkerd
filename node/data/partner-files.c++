@@ -719,6 +719,11 @@ void PartnerFileIndex::install(const PartnerFiles& files) {
   ready = true;
 }
 
+bool PartnerFileIndex::usable() const {
+  std::lock_guard lock(mutex);
+  return ready;
+}
+
 void PartnerFileIndex::invalidate() {
   std::lock_guard lock(mutex);
   ready = false;

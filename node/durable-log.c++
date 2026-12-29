@@ -446,11 +446,11 @@ private:
           emptied.push_back(stream);
       }
       removed.clear();
-      roundFailed = error != kj::none;
+      const bool again = std::exchange(roundFailed, error != kj::none);
       KJ_IF_SOME(e, error) {
         // A later round that succeeds says nothing about this one. Write the
         // positions again and leave the files that they cover to the next start.
-        KJ_LOG(ERROR, "cannot write the Durable Object records back to the disk", e);
+        if (!again) KJ_LOG(ERROR, "cannot write the Durable Object records back to the disk", e);
         done.clear();
         replacements.merge(next);  // A newer one of the same file stays.
       }
@@ -979,7 +979,7 @@ void DurableLog::reportFullDisk(const std::string& node) {
       fields += ",\"directory\":" + quote(settings.stackDirectory.string());
       if (!code) fields += ",\"freeBytes\":\"" + std::to_string(space.available) + "\"";
     }
-    return fields + ",\"reason\":\"The disk of this node is full. It cannot store writes until there is room.\"";
+    return fields + ",\"reason\":" + quote("The disk of " + node + " is full. It cannot store writes until there is room.");
   });
 }
 
