@@ -1,4 +1,5 @@
 #include "worker-history.h"
+#include "disk-full.h"
 
 #include <openssl/rand.h>
 #include <openssl/sha.h>
@@ -65,7 +66,7 @@ bool writeAll(int fd, std::string_view bytes, TenantLogs::Write send = ::write) 
   return true;
 }
 
-bool full() { return errno == ENOSPC || errno == EDQUOT; }
+bool full() { return diskFull(errno); }
 
 std::string newEpoch() {
   uint64_t epoch;

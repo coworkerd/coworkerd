@@ -218,6 +218,7 @@ struct ProcessWriters::Slot {
       proposedAlarm = offer.alarmDueUnixMs;
       auto result = gate.propose(std::move(offer), image.writerCurrent());
       if (result == admission::Answer::QUOTA && reports.quotaRefused) reports.quotaRefused();
+      if (gate.refused() == Refusal::NODE_UNUPLOADED_BYTES && reports.uploadsBehind) reports.uploadsBehind();
       if (result != admission::Answer::ACCEPT) return status(result);
       // SQLite is at the final publication check. Reserve and check in
       // the same log-loop turn, before emitting the only grant.

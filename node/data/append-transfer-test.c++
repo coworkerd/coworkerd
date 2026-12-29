@@ -457,14 +457,18 @@ void setPosition(rpc::Position::Builder out, uint32_t number) {
 }
 
 kj::Promise<rpc::AppendResult::Which> piece(rpc::DataLogSink::Client& sink, std::string_view order,
-    size_t offset, uint32_t number = db.number) {
+    size_t offset, uint32_t number = db.number, std::string* why = nullptr) {
   auto call = sink.appendRequest();
   auto part = call.initPart();
   setPosition(part.initPosition(), number);
   part.setOffset(offset);
   part.setTotalBytes(order.size());
   part.setFrames(kj::arrayPtr(order.data() + offset, 1).asBytes());
-  return call.send().then([](auto reply) { return reply.getResult().which(); });
+  return call.send().then([why](auto reply) {
+    auto result = reply.getResult();
+    if (why && result.isRefused()) *why = result.getRefused().cStr();
+    return result.which();
+  });
 }
 
 void generations(kj::WaitScope& wait) {
@@ -700,6 +704,14 @@ void partnerReplies(kj::WaitScope& wait) {
   auto resume = open(receiver);
   expect(piece(resume, "1", 0).wait(wait) == R::RESUME_FROM && replyKind == PartnerReply::OUT_OF_ORDER,
       "treated a gap as a vote");
+  // Only a full disk is named. The other end tells the operator whose it is.
+  for (auto status: {PartnerReply::FULL, PartnerReply::DISK_FULL}) {
+    log.reply = PartnerReply{status, {}};
+    auto sink = open(receiver);
+    std::string why;
+    expect(piece(sink, "1", 0, db.number, &why).wait(wait) == R::REFUSED &&
+        (why == DISK_FULL.cStr()) == (status == PartnerReply::DISK_FULL), "wrong reason of a refusal");
+  }
   auto invalid = [&](PartnerReply reply) {
     log.reply = reply;
     auto sink = open(receiver);

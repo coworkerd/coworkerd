@@ -226,8 +226,6 @@ struct DurableLogConfig {
   uint64_t snapshotBytes = 64u << 20;
   uint32_t snapshotIntervalMs = 86400000;
   uint64_t snapshotPartBytes = 16u << 20;
-  uint64_t diskBytes = 0;  // 0: half of the stack's filesystem, measured at startup
-  bool diskBytesDefault = true;
   uint64_t peerBufferBytes = 256u << 20;
   uint64_t objectBytes = 10ull << 30;
   uint64_t sqlDatabaseSpillBytes = 1ull << 30;

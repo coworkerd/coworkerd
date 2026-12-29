@@ -35,7 +35,7 @@ struct Notices {
   bool stall = false;
   std::vector<std::vector<bool>> pieces;
   uint64_t uploaded = 0;
-  enum Result { VOTE, GAP, DECLINE } result = VOTE;
+  enum Result { VOTE, GAP, DECLINE, NO_ROOM } result = VOTE;
   std::vector<uint64_t> received;
   std::function<void()> beforeReply;
 };
@@ -55,6 +55,8 @@ struct Sink final: rpc::DataLogSink::Server {
     auto result = context.getResults().initResult();
     if (notices.result == Notices::DECLINE) {
       result.setRefused("full");
+    } else if (notices.result == Notices::NO_ROOM) {
+      result.setRefused(DISK_FULL);
     } else if (notices.result == Notices::GAP) {
       result.setResumeFrom(pos);
       result.getResumeFrom().setCommit(4);
@@ -328,8 +330,11 @@ void transfer(kj::WaitScope& wait) {
   KJ_REQUIRE(gap.kind == TransferReply::RESUME && gap.through == 4);
   f.notices.result = Notices::DECLINE;
   auto refused = f.send().wait(wait);
-  KJ_REQUIRE(refused.kind == TransferReply::NONE && !refused.through);
-  KJ_REQUIRE(f.notices.pieces == std::vector<std::vector<bool>>({{}, {true, true}, {false}, {false}}));
+  KJ_REQUIRE(refused.kind == TransferReply::NONE && !refused.through && !refused.diskFull);
+  f.notices.result = Notices::NO_ROOM;
+  auto noRoom = f.send().wait(wait);
+  KJ_REQUIRE(noRoom.kind == TransferReply::NONE && noRoom.diskFull);
+  KJ_REQUIRE(f.notices.pieces == std::vector<std::vector<bool>>({{}, {true, true}, {false}, {false}, {false}}));
   KJ_REQUIRE(f.changes.size() == 1 && ack.current());
   f.events.lost();
   KJ_REQUIRE(!ack.current() && !gap.current() && !notice.current());
@@ -479,6 +484,7 @@ void relay(kj::WaitScope& wait) {
   std::optional<PeerIdentity> resolved = remote;
   std::vector<std::pair<TransferReply::Kind, uint64_t>> answers;
   std::vector<uint64_t> notices;
+  std::vector<std::string> full;
   std::vector<std::weak_ptr<const Commit>> copies;
   std::function<void()> afterAnswer, atReply;
   bool fail = false;
@@ -514,7 +520,8 @@ void relay(kj::WaitScope& wait) {
       answers.emplace_back(kind, pos.getCommit());
       if (atReply) atReply();
     },
-    [&] { return kj::mv(retry.promise); }
+    [&] { return kj::mv(retry.promise); },
+    [&](const std::string& name) { full.push_back(name); }
   });
   auto send = [&] { return delivery.send(other.nodeId, commit, true); };
   resolved.reset();
@@ -551,7 +558,10 @@ void relay(kj::WaitScope& wait) {
       f.notices.pieces == std::vector<std::vector<bool>>({{true}, {false}}));
   f.notices.result = Notices::DECLINE;
   send().wait(wait);
-  KJ_REQUIRE(answers.size() == 2);
+  KJ_REQUIRE(answers.size() == 2 && full.empty());
+  f.notices.result = Notices::NO_ROOM;
+  send().wait(wait);
+  KJ_REQUIRE(answers.size() == 2 && full == std::vector{other.nodeId});
   f.notices.result = Notices::GAP;
   // OwnerLog::resume can cancel the operation whose reply it is handling.
   auto called = kj::newPromiseAndFulfiller<void>();

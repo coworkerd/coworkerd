@@ -1,4 +1,5 @@
 #include "inter-node-generation.h"
+#include "disk-full.h"
 #include "durable-log.h"
 #include "binding-rpc.h"
 #include "execution-grant-handoff.h"
@@ -902,7 +903,25 @@ struct DurableLogChannelTest {
     store.directory = std::filesystem::path(temp) / "store";
     store.endpoint = "unused";
     MembershipView membership;
+    // What an earlier run left. Its last removal was cut short.
+    auto cache = std::filesystem::path(temp) / "do", dropped = cache / "dropped";
+    const std::string first(64, 'a'), second(64, 'b');
+    auto put = [&](const std::filesystem::path& file) {
+      std::filesystem::create_directories(file.parent_path());
+      std::ofstream(file) << "test";
+    };
+    auto image = [&](const std::string& ns, const char* name) { return cache / rootNamespaceUniqueKey(ns) / name; };
+    for (auto name: {"1.sqlite", "1.sqlite-wal"}) put(image(first, name));
+    put(image(second, "2.sqlite"));
+    put(dropped / "left" / "3.sqlite");
+    for (auto name: {"cache.json", "format"}) put(cache / name);
     DurableLogPort port({"node", "instance", temp, {}}, store, io.provider->getTimer(), membership, {});
+    auto awaitDropped = [&](uint64_t files) {
+      while (onLog(port, [](DurableLog& log) { return log.filesDropped; }) < files) {
+        io.provider->getTimer().afterDelay(1 * kj::MILLISECONDS).wait(io.waitScope);
+      }
+      KJ_REQUIRE(onLog(port, [](DurableLog& log) { return log.filesDropped; }) == files && std::filesystem::is_empty(dropped));
+    };
     const auto owner = std::filesystem::path(temp) / "owner-records";
     const auto partner = std::filesystem::path(temp) / "partner-records";
     for (auto& directory: {owner, partner}) {
@@ -930,47 +949,52 @@ struct DurableLogChannelTest {
     });
     asked.get();
     duringLog(port, [&](DurableLog&) { return kj::mv(opening); }).wait(io.waitScope);
-    auto cache = std::filesystem::path(temp) / "do";
     KJ_REQUIRE(written == std::vector<uint64_t>({1, 2, 4}) && !std::filesystem::exists(cache / "log"));
     KJ_REQUIRE(readFile(owner / "retained") == std::string(4096, 'a') &&
         readFile(partner / "retained") == std::string(4096, 'a'));
-    KJ_REQUIRE(onLog(port, [](DurableLog& log) { return log.diskUsedBytes; }) ==
-        std::filesystem::file_size(cache / "cache.json") + 8192);
-
-    // A fault before or after the walk must not hide new bytes from FULL.
-    for (int failAt: {1, 2}) {
-      std::ofstream(cache / "test.sqlite", std::ios::app) << "test";
-      duringLog(port, [failAt](DurableLog& log) -> kj::Promise<void> {
-        auto original = std::move(log.hooks.idleImages);
-        auto line = std::move(log.hooks.line);
-        KJ_DEFER({ log.hooks.idleImages = std::move(original); log.hooks.line = std::move(line); });
-        std::vector<std::string> faults;
-        bool reject = true;
-        log.hooks.line = [&](std::string entry) {
-          if (entry.find("database-preview-failed") == std::string::npos) return line(std::move(entry));
-          KJ_REQUIRE(!reject, "simulated log failure");
-          faults.push_back(std::move(entry));
-        };
-        int calls = 0;
-        log.hooks.idleImages = [&] {
-          KJ_REQUIRE(++calls != failAt, "simulated cache inventory failure");
-          return data::CacheInventory{{"do/test.sqlite", {"test", 1, 1, 0}}};
-        };
-        // A failed diagnostic must not fail the walk or prevent a retry.
-        co_await log.sampleDiskUsage();
-        reject = false;
-        for (int pass = 0; pass < 2; ++pass) {
-          calls = 0;
-          co_await log.sampleDiskUsage();
-          KJ_REQUIRE(calls == failAt && log.reportedImages.empty() && faults.size() == 1);
-        }
-        auto stage = failAt == 1 ? "\"stage\":\"inventory\"" : "\"stage\":\"report\"";
-        KJ_REQUIRE(faults.front().find(stage) != std::string::npos);
-      }).wait(io.waitScope);
-      KJ_REQUIRE(onLog(port, [](DurableLog& log) { return log.diskUsedBytes; }) ==
-          std::filesystem::file_size(cache / "cache.json") + 8192 + 4 * failAt);
-      // A healthy pass re-arms the diagnostic for the next outage.
-      duringLog(port, [](DurableLog& log) { return log.sampleDiskUsage(); }).wait(io.waitScope);
+    KJ_REQUIRE(!std::filesystem::exists(cache / "cache.json") && std::filesystem::exists(cache / "format"));
+    awaitDropped(4);
+    put(image(first, "4.sqlite"));
+    put(image(second, "5.sqlite"));
+    onLog(port, [&](DurableLog& log) { log.dropDatabases(first); });
+    awaitDropped(5);
+    KJ_REQUIRE(!std::filesystem::exists(image(first, "")) && std::filesystem::exists(image(second, "5.sqlite")),
+        "a deleted namespace took a neighbor's databases along");
+    onLog(port, [&](DurableLog& log) { log.dropDatabases(); });
+    awaitDropped(6);
+    // A full disk is said by name, and not again and again.
+    onLog(port, [&](DurableLog& log) {
+      KJ_REQUIRE(diskFull(KJ_EXCEPTION(OVERLOADED, "write(fd): No space left on device")) &&
+          !diskFull(KJ_EXCEPTION(FAILED, "write(fd): Input/output error")));
+      std::vector<std::string> lines;
+      auto line = std::exchange(log.hooks.line, [&](std::string entry) { lines.push_back(std::move(entry)); });
+      for (int i = 0; i < 3; ++i) log.reportFullDisk("node");
+      log.reportFullDisk("other");
+      log.reportUploadsBehind(5);
+      log.hooks.line = std::move(line);
+      auto has = [&](size_t n, const std::string& part) { return lines.at(n).find(part) != std::string::npos; };
+      KJ_REQUIRE(lines.size() == 3 && has(0, "\"event\":\"disk-full\"") && has(0, "\"node\":\"node\"") &&
+          has(0, "\"freeBytes\"") && has(0, temp) && has(1, "\"node\":\"other\"") && !has(1, "\"freeBytes\"") &&
+          has(2, "\"event\":\"uploads-behind\"") && has(2, "\"notUploadedBytes\":\"5\""), lines.size());
+      auto& [logged, more] = log.repeated.at({"disk-full", "node"});
+      KJ_REQUIRE(logged.has_value() && more == 2);
+    });
+    // At its start the node removes the journal of a term that a later one replaced.
+    {
+      auto records = kj::newDiskFilesystem()->getRoot().openSubdir(kj::Path::parse(owner.string().substr(1).c_str()),
+          kj::WriteMode::MODIFY);
+      const data::Database db{{first, second}, 0};
+      auto journal = [&](data::Term term) { return owner / (data::ownerStem(db, term) + ".recovery"); };
+      for (data::Term term: {3, 4}) {
+        data::RecoveryJournal saved(*records, db, term);
+        saved.registered({first, "tenant", state::NamespaceRegistration::CLASS, 1, 1});
+        saved.published({db, {data::File::SMALL_LOG, 1, 1, term}});
+      }
+      for (auto& directory: {owner, partner}) std::ofstream(directory / ".kj-tmp.1.2.x") << "cut short";
+      duringLog(port, [](DurableLog& log) { return log.restoreJournals().ignoreResult(); }).wait(io.waitScope);
+      for (int i = 0; i < 400 && std::filesystem::exists(journal(3)); ++i) ::usleep(5000);
+      KJ_REQUIRE(!std::filesystem::exists(journal(3)) && std::filesystem::exists(journal(4)) &&
+          !std::filesystem::exists(owner / ".kj-tmp.1.2.x") && !std::filesystem::exists(partner / ".kj-tmp.1.2.x"));
     }
 
     KJ_REQUIRE(!running.poll(io.waitScope));
@@ -2271,18 +2295,22 @@ struct DurableLogChannelTest {
       registration = cluster.a.port->dataControl->peers.ticket(cluster.term.owner);
       registered->requireAuthority([this] { return openAndLeased(this->cluster.term); });
       registered->persistWith([this](data::OwnerAction action) { return persist(std::move(action)); });
-      data::FileKey cut{cluster.db, {data::File::CUT, 1, 1, 1}};
+      open(1);
+    }
+    // An empty database is opened under this term.
+    void open(data::Term term) {
+      data::FileKey cut{cluster.db, {data::File::CUT, 1, 1, term}};
       std::vector<ListedObject> listing{{data::key(cut)}};
       auto history = std::get<data::VerifiedHistory>(data::VerifiedHistory::resolve(cluster.db, listing, {}));
       persist(data::OwnerBase{cut.file, std::make_shared<data::ReplayResult>(history,
-          data::RecoveredImage{{0, 0, 4096, 0}, {4096, {}}}, data::ReplayFd{})}).wait(cluster.io.waitScope);
+          data::RecoveredImage{{0, 0, 4096, 0}, {4096, {}}}, data::ReplayFd{})}, term).wait(cluster.io.waitScope);
     }
     ~FenceOwner() noexcept override = default;
 
-    kj::Promise<void> persist(data::OwnerAction action) {
+    kj::Promise<void> persist(data::OwnerAction action, data::Term term = 1) {
       auto& port = *cluster.a.port;
       auto job = std::make_shared<const data::OwnerFileJob>(data::OwnerFileJob{cluster.term.owner, registration,
-          data::listenerNamespace(), cluster.db, 1, cluster.scope.number, std::move(action)});
+          data::listenerNamespace(), cluster.db, term, cluster.scope.number, std::move(action)});
       auto answer = co_await port.end.ask<std::shared_ptr<const data::OwnerFileReply>>(port.shared.toLog,
           [](LogSide& side, std::shared_ptr<const data::OwnerFileJob> job) {
         return side.log.ownerFiles(std::move(job));
@@ -2476,6 +2504,53 @@ struct DurableLogChannelTest {
     for (int i = 0; i < 1000 && c.owner.records(); ++i) ::usleep(5000);
     KJ_REQUIRE(c.owner.records() == 0);
   }
+  // When a database is opened under a later term, its journal of the earlier one goes, and only after the records of
+  // that term. One that the bucket still lacks a record of stays until the next start. So does one whose record is on
+  // the disk although the journal says that the bucket has it. Without the journal the next start would fail.
+  static void replacedJournal(kj::AsyncIoContext& io, const std::filesystem::path& root, bool unremoved) {
+    DoubtCase c(io, root);
+    auto journal = [&](data::Term term) {
+      return std::filesystem::exists(root / "a" / "owner-records" / (data::ownerStem(c.cluster.db, term) + ".recovery"));
+    };
+    auto gone = [&](data::Term term) {
+      for (int i = 0; i < 400 && journal(term); ++i) {
+        KJ_REQUIRE(term != 1 || !c.owner.records() || journal(1), "a record without its journal");
+        ::usleep(5000);
+      }
+      return !journal(term);
+    };
+    if (unremoved) {
+      auto fs = kj::newDiskFilesystem();
+      auto directory = fs->getRoot().openSubdir(
+          kj::Path::parse((root / "a" / "owner-records").string().substr(1).c_str()), kj::WriteMode::MODIFY);
+      data::RecoveryJournal(*directory, c.cluster.db, 1).published({c.cluster.db, {data::File::SMALL_LOG, 1, 1, 1}});
+    }
+    c.owner.open(2);
+    c.owner.open(3);
+    KJ_REQUIRE(gone(2) && journal(3) && c.owner.records() == 1);
+    // Every later opening makes rounds, and none of them takes it.
+    c.owner.open(4);
+    KJ_REQUIRE(gone(3) && journal(1), "removed the journal of a record that is on the disk");
+    if (unremoved) return;
+    c.owner.persist(data::OwnerCoverage{{c.cluster.db, {data::File::SMALL_LOG, 1, 1, 1}}, 0}).wait(io.waitScope);
+    for (int i = 0; i < 400 && c.owner.records(); ++i) ::usleep(5000);
+    KJ_REQUIRE(journal(1) && journal(4) && !c.owner.records());
+  }
+  // The bucket has everything of the earlier term, but its record leaves the disk only now.
+  static void coveredJournal(kj::AsyncIoContext& io, const std::filesystem::path& root) {
+    DoubtCase c(io, root);
+    auto journal = root / "a" / "owner-records" / (data::ownerStem(c.cluster.db, 1) + ".recovery");
+    for (int i = 0; i < 2; ++i) {
+      c.owner.persist(data::OwnerCoverage{{c.cluster.db, {data::File::SMALL_LOG, 1, 1, 1}}, 0}).wait(io.waitScope);
+    }
+    c.owner.open(2);
+    for (int i = 0; i < 400 && std::filesystem::exists(journal); ++i) {
+      bool record = c.owner.records();
+      KJ_REQUIRE(!record || std::filesystem::exists(journal), "a record without its journal");
+      ::usleep(1000);
+    }
+    KJ_REQUIRE(!std::filesystem::exists(journal) && !c.owner.records());
+  }
   template <typename T>
   static kj::Promise<T> timerLimit(kj::Timer& timer, kj::Promise<T> promise) {
     return timer.timeoutAfter(10 * kj::SECONDS, kj::mv(promise));
@@ -2580,6 +2655,12 @@ struct DurableLogChannelTest {
     part("doubt-quiet-answer", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::ANSWERED_IN_DOUBT); });
     part("doubt-quiet-partner", [&](auto root) { quietAfterDoubt(io, root, OnItsWay::PARTNER_FIRST); });
     part("doubt-coverage", [&](auto root) { coverageInDoubt(io, root); });
+    part("late-after-orderly-change", [&](auto root) { lateAfterOrderlyChange(io, root, false); });
+    part("late-after-a-notice", [&](auto root) { lateAfterOrderlyChange(io, root, false, true); });
+    part("late-admitted-before-the-change", [&](auto root) { lateAfterOrderlyChange(io, root, true); });
+    part("replaced-journal", [&](auto root) { replacedJournal(io, root, false); });
+    part("replaced-journal-record", [&](auto root) { replacedJournal(io, root, true); });
+    part("covered-journal", [&](auto root) { coveredJournal(io, root); });
     part("doubt-partner-task", [&](auto root) { partnerTaskInDoubt(io, root); });
     part("doubt-keeps-without-getting", [&](auto root) { keepsWithoutGetting(io, root); });
     part("switched-off", [&](auto root) { grantsSwitchedOff(io, root); });
@@ -3057,6 +3138,91 @@ struct DurableLogChannelTest {
         "the owner counted an append that was admitted before the fence", answer.c_str());
     KJ_REQUIRE(cluster.disk() == before, "an append that was admitted before the fence reached the disk after it");
     KJ_REQUIRE(cluster.journal().termOver == 1 && !cluster.held());
+  }
+
+  // The owner changes its partners in order: nobody asks this partner to refuse the earlier term. With the first record
+  // of the later term its files of the earlier one go, and no late record brings one back. Either the bucket refuses it,
+  // or it was admitted before the later term came and the journal does.
+  // `noticed`: the owner opened a database with a history. It tells first what the bucket has.
+  static void lateAfterOrderlyChange(kj::AsyncIoContext& io, const std::filesystem::path& root, bool admitted,
+      bool noticed = false) {
+    auto& ws = io.waitScope;
+    FenceCluster cluster(io, root);
+    FenceOwner owner(cluster);
+    auto& store = cluster.server.store;
+    auto& control = *cluster.b.port->dataControl;
+    data::Member self{"b", 9};
+    data::PartnerAuthority authority{{cluster.server.bucket, self, control.peers.ticket(self)},
+        data::listenerNamespace(), control.revocations};
+    const auto uploaded = [&](data::Term term, uint64_t through) {
+      duringSide(*cluster.b.port, [&](LogSide& side) -> kj::Promise<void> {
+        auto hold = side.partner().hold(authority);
+        co_await side.partner().journal().uploaded({cluster.db, cluster.scope.number, term, through}, 1);
+      }).wait(ws);
+    };
+    const auto files = [&](data::Term term) {
+      auto stem = cluster.scope.namespaceId + "-" + std::to_string(cluster.scope.number) + "-" + data::termDigits(term) + "-";
+      return std::ranges::count_if(cluster.disk(), [&](auto& file) { return file.first.starts_with(stem); });
+    };
+    KJ_REQUIRE(owner.write('1').wait(ws) == data::Confirmation::CONFIRMED);
+    KJ_REQUIRE(owner.write('2').wait(ws) == data::Confirmation::CONFIRMED && cluster.held() == 1);
+    uploaded(1, 2);
+    KJ_REQUIRE(files(1) == 1);
+
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    kj::Promise<void> late = kj::READY_NOW;
+    const auto again = [&] {
+      return owner.delivery.send("b", owner.sent.at(1).first, false).catch_([](kj::Exception&&) {}).eagerlyEvaluate(nullptr);
+    };
+    bool listed = false;
+    if (admitted) {
+      control.grants->endNode();
+      store.late = [&](const std::string& prefix) -> std::optional<kj::Promise<void>> {
+        if (listed || !prefix.ends_with("/terms/")) return std::nullopt;
+        listed = true;
+        return kj::mv(gate.promise);
+      };
+      late = again();
+      waitUntil(io, [&] { return listed; }, "the late append did not ask for the terms");
+    }
+
+    auto second = cluster.term;
+    second.number = 2;
+    second.nonce = std::string(32, 'b');
+    auto& format = cluster.server.bucket.format;
+    store.objects.emplace(cluster.ended, data::encodeEnd({cluster.scope, 1, {"a", 7}, data::EndMark::CONTINUED}, format));
+    store.objects.emplace(data::key(data::TermKey{cluster.scope, 2, data::TermKey::TERM}), data::encodeTerm(second, format));
+    data::OwnerDelivery later(cluster.db, second, cluster.server.bucket, {
+        [&](const std::string& id) -> kj::Promise<std::optional<data::PeerIdentity>> { co_return cluster.a.port->dataPeer(id); },
+        [](bool) { return true; },
+        [&](std::shared_ptr<const data::OwnerTransfer> job) { return owner.submit(std::move(job)); },
+        [](std::string, data::TransferReply::Kind, data::rpc::Position::Reader) {},
+        [] { return kj::Promise<void>(kj::NEVER_DONE); }});
+    if (noticed) {
+      uploaded(2, 1);
+      waitUntil(io, [&] { return files(1) == 0; }, "the files of the earlier term stayed after a notice");
+      KJ_REQUIRE(files(2) == 1);
+    }
+    auto first = owner.sent.at(1).first;
+    first.term = 2;
+    later.send("b", first, false).wait(ws);
+    KJ_REQUIRE(owner.answers.back() == "confirmed 1", owner.answers.back().c_str());
+    if (!noticed) uploaded(2, 1);
+    const auto before = cluster.disk();
+    KJ_REQUIRE(files(1) == 0 && files(2) == 1 && !cluster.fenced(), "the files of the earlier term stayed");
+
+    const auto count = owner.answers.size();
+    if (admitted) gate.fulfiller->fulfill();
+    else late = again();
+    late.wait(ws);
+    std::cout << "[partner] late record of the earlier term, " << (admitted ? "admitted before" : "sent after") << ": owner got: "
+        << owner.answers.back() << std::endl;
+    KJ_REQUIRE(owner.answers.size() == count + 1 && owner.answers.back().find(
+        admitted ? "a later term of the shard has begun" : "superseded partner term") != std::string::npos,
+        owner.answers.back().c_str());
+    KJ_REQUIRE(cluster.disk() == before, "a late record of the earlier term left a file");
+    cluster.restartPartner();
+    KJ_REQUIRE(cluster.disk() == before, "the restart changed the journal");
   }
 
   // The worker that writes the partner's records stands still from the call until the returned hold goes away. It

@@ -265,6 +265,8 @@ public:
   // no upload, confirmation, withdrawal or reuse of a number. The budget
   // and recovery adapter must outlive the operation.
   virtual kj::Promise<bool> settleDeleted(Database, Term, DeletionRecovery&) = 0;
+  // Bytes that are not in the bucket yet, reservations included.
+  virtual uint64_t outstanding() const { return 0; }
 };
 std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes = 4ull << 30);
 

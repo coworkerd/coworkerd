@@ -714,8 +714,7 @@ struct ServerConfig {
     snapshotBytes @6 :UInt64 = 67108864;
     snapshotIntervalMs @7 :UInt32 = 86400000;
     snapshotPartBytes @8 :UInt64 = 16777216;
-    # Once this machine's Durable Object files and logs take diskBytes, the node refuses records from the owners it is a
-    # partner of. No file is removed to make room (#952). 0: half of the filesystem the stack is on, measured at startup.
+    # No effect since 0.7.15 (#952). A node uses the disk that it has.
     diskBytes @9 :UInt64 = 0;
     # What one node buffers for the owners it is a peer of. Past it the owners' writes are refused, so their callers get
     # STORAGE_UNAVAILABLE rather than an unbounded buffer here.

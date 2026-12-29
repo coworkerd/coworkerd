@@ -99,7 +99,8 @@ struct PartnerReply {
   // AppendResult.refused with no cumulative position. It neither leaves
   // an acknowledgement pending nor durably closes the owner's term.
   // ADMISSION_CLOSED refuses all terms on permanent departure.
-  enum Status { PENDING, FLUSHED, TERM_OVER, FULL, INVALID, LEASE_EXPIRED, OUT_OF_ORDER, ADMISSION_CLOSED };
+  // FULL is a limit on memory. DISK_FULL is a write that did not fit on the disk.
+  enum Status { PENDING, FLUSHED, TERM_OVER, FULL, INVALID, LEASE_EXPIRED, OUT_OF_ORDER, ADMISSION_CLOSED, DISK_FULL };
   Status status;
   std::optional<PartnerPosition> cumulative;
   std::optional<PartnerPosition> resumeFrom = std::nullopt;  // only OUT_OF_ORDER, not an ACK
@@ -141,8 +142,9 @@ struct PartnerListingPage {
 class PartnerIO {
 public:
   virtual ~PartnerIO() = default;
-  // Observe changes on append and tick. A fake can suspend a group flush
-  // or drop all unsynced bytes. Never acknowledge a failed flush.
+  // Whether the last append found no room. Each append tries again, so this
+  // ends by itself. A fake can suspend a group flush or drop all unsynced
+  // bytes. Never acknowledge a failed flush.
   virtual bool diskFull() const = 0;
   // Bucket §9 and durable §10. REGISTERED requires a live registration
   // with its stable shard count and no observed deletion. MARKED_DELETED
