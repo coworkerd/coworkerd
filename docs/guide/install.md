@@ -1110,7 +1110,7 @@ thread-and-slot model. The [execution model](../execution-model.md#baselines-and
 records intermediate builds and comparisons.
 
 [waiting-session-profile]: https://github.com/coworkerd/coworkerd/tree/024f4285ad23890d2f5f5debabec3a52de774ff5/docs/measurements/208-session-switch-2026-12-02
-[waiting-route-readings]: ../measurements/204-waiting-routes/README.md
+[waiting-route-readings]: https://github.com/coworkerd/coworkerd/blob/5476d4a246e7d344c4fef60ddf139609e7ea1f4c/docs/measurements/204-waiting-routes/README.md
 
 ### Invocation budgets
 
