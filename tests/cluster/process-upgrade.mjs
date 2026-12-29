@@ -471,8 +471,14 @@ async function storageFaults(cluster, tenant, checked) {
   const loss = join(cluster.directory, 'loss');
   let child = await state(node);
   for (const stopped of [false, true]) {
-    assert.equal(child.inFlight, 0);
-    const before = child;
+    // The write response can reach the client before dispatch accounting settles.
+    const before = await eventually('acknowledged writer is idle', async () => {
+      const current = await state(node);
+      assert.equal(current.generation, child.generation);
+      assert.equal(current.state, 'ready');
+      assert.equal(current.inFlight, 0);
+      return current;
+    }, { interval: 20, timeout: 3000 });
     if (stopped) process.kill(before.pid, 'SIGSTOP');
     const start = performance.now();
     try {
@@ -490,7 +496,6 @@ async function storageFaults(cluster, tenant, checked) {
     console.log('WAL cut through read and write', JSON.stringify({ stopped, elapsedMs, value }));
     if (stopped) assert.ok(elapsedMs >= 30000 && elapsedMs < 45000);
     else assert.ok(elapsedMs < 10000, 'idle writer waited for an impossible close acknowledgement');
-    child = await state(node);
   }
   const report = join(cluster.directory, 'unconfirmed-close-d0-' + child.generation);
   await writeFile(report, '');
