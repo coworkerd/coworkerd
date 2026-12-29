@@ -69,9 +69,11 @@ export default { async fetch(request, env, ctx) {
     return env.CHILD.fetch('https://child/');
   }
   if (path === 'background') {
-    ctx.waitUntil(scheduler.wait(150).then(async () => {
+    const direction = new URL(request.url).search.slice(1);
+    ctx.waitUntil(scheduler.wait(500).then(async () => {
+      const started = Date.now();
       const result = await env.CHILD.fetch('https://child/');
-      console.log('background-' + await result.text() + '-' + new URL(request.url).search.slice(1));
+      console.log('background-' + await result.text() + '-' + direction + '-' + started);
     }));
     return new Response('accepted');
   }
@@ -260,15 +262,23 @@ async function roll(cluster, tenant, url, checked, boot, control) {
         assert.equal(await checked(node, 'background?' + direction), 'accepted');
         const began = performance.now();
         const stopped = stop(node);
-        await eventually('drain started', () => assert.match(log.log.slice(-5000), /\[server-drain\]/),
-          { interval: 10, timeout: 3000 });
+        const announced = await eventually('drain started', () => {
+          const line = log.log.split('\n').slice(0, -1).find(l => l.startsWith('[server-drain] '));
+          assert.ok(line);
+          const event = JSON.parse(line.slice('[server-drain] '.length));
+          assert.equal(event.event, 'announce');
+          return event.atUnixMs;
+        }, { interval: 10, timeout: 3000 });
         await writer.close();
         assert.equal(await held, 'child', 'accepted subcall during drain');
         assert.deepEqual(await stopped, [0, null]);
         const closeCode = (await closed)[0];
         assert.equal(closeCode, 1001);
         const output = await readFile(join(cluster.directory, node, 'logs', 'workerd.log'), 'utf8');
-        assert.ok(output.includes('background-child-' + direction), 'waitUntil subcall during drain: ' + output.slice(-500));
+        const task = output.match(new RegExp('background-child-' + direction + '-([0-9]+)'));
+        assert.ok(task, 'waitUntil subcall missing: ' + output.slice(-500));
+        const backgroundAfterDrainMs = Number(task[1]) - announced;
+        assert.ok(backgroundAfterDrainMs > 0, 'waitUntil started its subcall before the drain announcement');
         const readyMs = await boot(node, bin);
         const elapsedMs = Math.round(performance.now() - began);
         await waitForDurableMembership(cluster);
@@ -278,7 +288,7 @@ async function roll(cluster, tenant, url, checked, boot, control) {
         again.ws.close();
         await again.closed;
         console.log(JSON.stringify({ nodes: cluster.nodes.length, direction, node, readyMs, elapsedMs, gapMs,
-          closeCode, reconnect: true, ...stats }));
+          closeCode, reconnect: true, backgroundAfterDrainMs, ...stats }));
       } finally {
         done = true;
         await traffic;
