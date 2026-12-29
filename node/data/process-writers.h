@@ -134,7 +134,7 @@ public:
   bool close(const WriterRoute&, bool codeUpdated = false);
   bool ready() const { return negotiated && !stopped; }
   void disconnect() noexcept;
-  // Rotation refuses new selections and asks attached roots to close.
+  // Draining refuses new selections and asks attached roots to close.
   // A failed connection cannot prove close. Its process must exit.
   void drain(std::function<void()> closed);
   // Called after reaping and an evalLast turn. Consume only the bytes

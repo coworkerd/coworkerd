@@ -261,7 +261,6 @@ void changes() {
   check(!runtime.finish(first, "late", true), "superseded prefetch won");
   check(runtime.finish(work.back(), "retry", true) && runtime.current("a")->retry, "lost retry");
   check(runtime.current("c") == unrelated && !runtime.current("cold"), "unrelated tenant touched");
-  check(runtime.maxNamedMemoryMiB() == 256, "maximum");
   auto before = runtime.current("a");
   auto provider = runtime.current("b");
   auto recheck = loaded("b", 1, 256);
@@ -270,14 +269,13 @@ void changes() {
       runtime.current("a") == before && before->error == "retry" && before->retry, "identical read reset retry");
   runtime.evict("b");
   check(runtime.current("a") == before, "eviction looked like deletion");
-  check(runtime.maxNamedMemoryMiB() == 256, "duplicate maximum lost");
   check(runtime.deleted("b", callers).size() == 1 && !runtime.current("a")->error, "deletion skipped caller");
   check(runtime.publish(loaded("c", 2, 48), {}).size() == 1, "replacement lost");
-  check(runtime.publish(c, {}).empty() && runtime.maxNamedMemoryMiB() == 128, "stale publish won");
+  check(runtime.publish(c, {}).empty(), "stale publish won");
   check(runtime.retain(b)->view() == b && !runtime.current("b"), "retained view republished");
   runtime.evict("a");
   runtime.evict("c");
-  check(runtime.maxNamedMemoryMiB() == 0 && !runtime.finish(unrelated, {}, false), "late eviction reply");
+  check(!runtime.finish(unrelated, {}, false), "late eviction reply");
 }
 
 // What open connections are judged by. Only a change of the grant, of the attachment or a deletion shows in it.
@@ -467,19 +465,6 @@ void trialInputs(kj::WaitScope& wait, const Tenant& old, const Tenant& next) {
   Access catalog;
   auto placement = PendingPlacement::admit(catalog, std::get<RuntimeRequest>(std::move(*result)));
   check(placement && catalog.held["a"] == 1 && catalog.held["b"] == 1, "missing trial placement pin");
-  auto required = placement->requiredMiB(64, 1024);
-  check(required == 256, "trial placed with published limit");
-  GenerationGate slot(5000);
-  uint32_t running = generationCap(64, runtime.maxNamedMemoryMiB(), 1024);
-  auto checkSlot = [&](uint64_t now, bool rotating) {
-    return slot.check(now, 500, required, {&running, 1}, placement->nextCap(runtime, 64, 1024), rotating);
-  };
-  check(running == 128 && checkSlot(0, false) == Placement::REQUEST_ROTATION,
-      "trial did not request covering generation");
-  check(checkSlot(1, true) == Placement::WAIT, "trial used undersized generation");
-  running = placement->nextCap(runtime, 64, 1024);
-  check(running == 256 && checkSlot(2, false) == Placement::COVERED &&
-      placement->nextCap(runtime, 64, 192) == 192, "trial generation did not cover demand");
   const auto& request = placement->request();
   auto open = [](const auto& key, const auto&) { return key.name; };
   auto bound = runtime.bind(request, {}, open);
@@ -500,7 +485,7 @@ void trialInputs(kj::WaitScope& wait, const Tenant& old, const Tenant& next) {
   placement.reset();
   check(!catalog.held["a"] && !catalog.held["b"], "trial leaked placement pins");
   auto live = runtime.bind(RuntimeRequest(runtime, {old, "app"}, {old, {}}), {}, open);
-  check(runtime.current("a") == ticket && runtime.maxNamedMemoryMiB() == 128 &&
+  check(runtime.current("a") == ticket &&
       !runtime.current("b") && !ticket->revision->version("app", "next") &&
       live.source.workers.at("a/app").limits.memoryMiB == 128 &&
       live.source.workers.at("a/app").pin.versionId == "v", "trial changed live deployment");
@@ -617,7 +602,7 @@ void forwardedWorkers(kj::WaitScope& wait) {
   }).wait(wait);
   Access catalog;
   auto placement = PendingPlacement::admit(catalog, std::get<RuntimeRequest>(std::move(prepared)));
-  check(placement && placement->requiredMiB(64, 1024) == 128, "missing root lost tenant limit");
+  check(placement != nullptr, "missing root lost placement");
   check(fetched == 1, "child tenant definition");
   auto forwarded = runtime.bind(placement->request(), node, open, read);
   const auto& added = forwarded.source.workers.at("a/added");
@@ -645,7 +630,7 @@ void forwardedWorkers(kj::WaitScope& wait) {
       children.workers.at("a/app").limits.subrequests == 31, "node fallback child");
   auto pending = PendingPlacement::admit(catalog, RuntimeRequest(other,
       {empty, "added", locks}, {empty, {}}));
-  check(pending && pending->requiredMiB(64, 1024) == 64 &&
+  check(pending &&
       other.bind(pending->request(), node, open, read).source.workers.at("a/added").limits == fallback,
       "node fallback root");
 
@@ -681,12 +666,12 @@ void forwardedWorkers(kj::WaitScope& wait) {
   auto current = runtime.publish(next, {}).front()->revision;
   auto fresh = PendingPlacement::admit(catalog, RuntimeRequest(runtime,
       {next, "added", locks}, {next, {}}));
-  check(fresh && fresh->requiredMiB(64, 1024) == 256 &&
+  check(fresh &&
       runtime.bind(fresh->request(), node, open, read).source.workers.at("a/added").limits == caughtUp,
       "revision 8 root");
   check(bindRuntime(current, "app", node, open, *locks, read).workers.at("a/added").limits == caughtUp,
       "revision 8 child");
-  check(*locks == sent && placement->requiredMiB(64, 1024) == 128 &&
+  check(*locks == sent &&
       runtime.bind(placement->request(), node, open, read).source.workers.at("a/added").limits == behind,
       "held revision or pins changed");
 }
@@ -812,26 +797,14 @@ void unnamed() {
   RuntimeConsumers runtime;
   Access catalog;
   runtime.publish(loaded("b", 1, 128), {});
-  auto cap = generationCap(0, runtime.maxNamedMemoryMiB(), 1024);
   auto a = loaded("a", 1, 0);
   runtime.publish(a, {});
   auto request = PendingPlacement::admit(catalog, RuntimeRequest(runtime, {a, "app"}, {a, {}}));
   check(request != nullptr, "resident request refused");
-  GenerationGate gate(5000);
-  check(cap == 128 && request->requiredMiB(0, 1024) == 0, "unset requirement became sandbox maximum");
-  check(request->requiredMiB(96, 1024) == 96, "lost node default");
-  for (bool evict : {false, true}) {
-    if (evict) runtime.evict("b");
-    auto next = generationCap(0, runtime.maxNamedMemoryMiB(), 1024);
-    check(next == (evict ? 1024 : 128) &&
-        gate.check(1, 100, request->requiredMiB(0, 1024), {&cap, 1}, next, false) == Placement::COVERED,
-        "unnamed Worker refused on covering generation");
-  }
 }
 
 void placement() {
   Access catalog;
-  GenerationGate gate(5000);
   RuntimeConsumers runtime;
   auto a = loaded("a", 1, 0), b = loaded("b", 1, 0);
   a->manifest.outbound = TenantOutbound{"b/app", "entry"};
@@ -839,51 +812,12 @@ void placement() {
   {
     auto held = PendingPlacement::admit(catalog, RuntimeRequest(runtime, {a, "app"}, {a, b}));
     check(catalog.held["a"] == 1 && catalog.held["b"] == 1, "missing placement pin");
-    const uint32_t small[] = {128};
-    check(held->nextCap(runtime, 64, 256) == 64, "ordinary request raised next cap");
-    auto needed = held->requiredMiB(64, 256);
-    check(needed == 256 && generationCap(64, 384, 256) == 256 &&
-        generationCap(0, 0, 256) == 256 && generationCap(128, 64, 0) == 128, "sandbox cap");
-    check(gate.check(0, 500, needed, small, 256, false) == Placement::REQUEST_ROTATION, "no request");
-    check(gate.check(1, 500, 64, small, 256, true) == Placement::COVERED, "small request blocked");
-    check(gate.check(2, 500, needed, small, 128, false) == Placement::WAIT, "undersized dispatch");
-    check(gate.check(500, 500, needed, small, 128, false) == Placement::REFUSE, "extended wait");
-    check(gate.check(6000, 7000, needed, small, 128, false) == Placement::WAIT, "retired cap revived");
-    const uint32_t ready[] = {128, 256};
-    check(gate.check(6000, 7000, needed, ready, 128, false) == Placement::COVERED, "covering slot ignored");
+    check(held != nullptr, "outbound placement refused");
   }
   check(!catalog.held["a"] && !catalog.held["b"], "leaked placement pin");
   a->manifest.workers.at("app").active->limits.memoryMiB = 512;
   auto override = PendingPlacement::admit(catalog, RuntimeRequest(runtime, {a, "app"}, {a, b}));
-  check(override && override->requiredMiB(64, 1024) == 512, "Worker override lost");
-  for (uint32_t retry : {0u, 1u, 5000u}) {
-    GenerationGate boundary(retry);
-    const uint32_t small[] = {128};
-    auto checkAt = [&](uint64_t now, bool queued = false) {
-      return boundary.check(now, 10000, 512, small, 512, queued);
-    };
-    auto interval = std::max(1u, retry);
-    check(checkAt(7, true) == Placement::WAIT, "duplicate queued rotation");
-    check(checkAt(7) == Placement::REQUEST_ROTATION && checkAt(7 + interval - 1) == Placement::WAIT &&
-        checkAt(7 + interval) == Placement::REQUEST_ROTATION, "retry boundary");
-  }
-  // A new maximum every 10 ms, even with instantaneous pool rotations.
-  GenerationGate slot(5000);
-  uint32_t running = 128;
-  unsigned starts = 0;
-  for (uint32_t i = 1; i <= 1200; ++i) {
-    auto now = i * 10;
-    auto need = 128 + i;
-    auto action = slot.check(now, now + 1000, need, {&running, 1}, generationCap(128, need, 0), false);
-    if (action == Placement::REQUEST_ROTATION) {
-      running = need;
-      ++starts;
-    } else check(action == Placement::WAIT, "ascending maximum dispatched early");
-  }
-  check(starts == 3, "unbounded generation starts");
-  const uint32_t uncapped[] = {0};
-  check(slot.check(12001, 12002, 4096, uncapped, 0, false) == Placement::COVERED, "zero cap");
-  check(slot.check(12001, 12002, 0, {&running, 1}, 0, false) == Placement::COVERED, "no minimum");
+  check(override != nullptr, "placement with Worker override refused");
 }
 
 struct Reader final : state::NamespaceReader {
@@ -1253,9 +1187,6 @@ void coldPolicy(kj::WaitScope& wait) {
   check(catalog.loadedIds() == std::vector<std::string>{"b", "default"}, "cold policy did not evict source");
   RuntimeConsumers runtime;
   RuntimeRequest ready(runtime, {source, "app"}, {source, policy});
-  const uint32_t running[] = {128};
-  GenerationGate gate(5000);
-  check(gate.check(0, 100, 128, running, 64, false) == Placement::COVERED, "expected covering slot");
   check(!PendingPlacement::admit(catalog, ready), "evicted source admitted");
   auto again = std::get<Tenant>(catalog.byId("a").wait(wait));
   check(!PendingPlacement::admit(catalog, RuntimeRequest(runtime, {again, "app"}, {again, policy})),

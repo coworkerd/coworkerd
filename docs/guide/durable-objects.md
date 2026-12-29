@@ -332,7 +332,7 @@ compiled defaults.
 
 If SQLite cannot confirm that a connection closed, the threaded child fences that storage identity
 for the rest of its process generation. It reports the count in `lifecycle.durableAdmission.unconfirmedCloseIdentities`.
-The node queues a rotation for that generation. When rotation starts, it stops admitting new calls to
+The node stops admitting new calls to
 every object served by that process, across all tenants. Calls refused for the unconfirmed close or
 while that generation is draining receive `503 DO_UNAVAILABLE` with `dispatched: false` and
 `retryable: true`. Calls already admitted can finish and confirm their writes. New calls can succeed
@@ -341,23 +341,20 @@ The node starts a successor only after reaping the old process. The next open us
 recovery path, including WAL repair when needed, to recover confirmed data.
 
 The child publishes lifecycle status about once a second, and the node checks for new publications
-every 100 ms. Rotation can wait behind another rotation on the node.
-`rotation.drainTimeoutMs` (30,000 ms by default) bounds draining. If a connection never sends
-`CLOSED`, the node waits for that timeout, then kills and reaps the old child. After a successful drain,
-`rotation.termGraceMs` (5,000 ms by default) gives the child time to exit after `SIGTERM` before `SIGKILL`.
+every 100 ms. The node allows up to 30 seconds for the child to drain. If a connection never sends
+`CLOSED`, the node kills and reaps the old child. After a successful drain, the child has five
+seconds to exit after `SIGTERM` before `SIGKILL`. The supervisor waits for the WAL writer handoff
+before it can reuse the slot. A failed handoff leaves the slot unavailable.
 Reaping, successor startup, and any storage rebuild add to the time before the object answers.
 `durableObjects.confirmTimeoutMs` sets the deadline for pending write confirmations during drain.
 If another writer still holds the opening, the selected process can return `503 DO_RECOVERING`
 before execution. Retry once the owner has verified the database and installed the new writer.
-The management endpoint `/__coworkerd/rotation` records the `unconfirmed-close` reason and the queue,
-drain, exit, and readiness timing.
+Inspect `processes.entries` at `/__coworkerd/state` for `lastReason` and `lastExitedGeneration`.
+The node logs `exit`, `reap`, `storage-released`, `spawn` and `ready` in order.
+Never replay a dispatched write on `RESULT_UNCERTAIN`. Check the stored result first.
 
-The [cluster fixture](https://github.com/coworkerd/coworkerd/blob/main/tests/cluster/README.md#threaded-unconfirmed-close-recovery) reports the time
-from injecting a lifecycle report to reading the confirmed value. It uses a three-node cluster and releases
-two held peer acknowledgements during drain. Its controlled report permits a normal storage close and
-measures graceful rotation with `drainTimeoutMs` set to 3,000 ms and `termGraceMs` set to 1,000 ms.
-One Linux ARM64 Docker run took 0.87 s from the report to readback, including the fixture's
-acknowledgement hold and 25 ms polling interval.
+The [cluster fixture](https://github.com/coworkerd/coworkerd/blob/main/tests/cluster/README.md#threaded-unconfirmed-close-recovery)
+holds two peer acknowledgements during drain and verifies the confirmed value after recovery.
 
 ## 7. When ownership changes
 
@@ -576,7 +573,7 @@ database is empty. Wait for success before writing new data or recreating facets
 A retry also removes new data and facets added between attempts.
 
 **The files stay in the bucket.** After `deleteAll()` or `ctx.facets.delete()` nothing can
-read the old data through coworkerd, but up to 0.7.16 its files stay in the bucket until the
+read the old data through coworkerd, but up to 0.7.17 its files stay in the bucket until the
 whole class is deleted ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)). If the data
 has to be gone from the bucket, delete the class.
 

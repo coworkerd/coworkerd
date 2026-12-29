@@ -177,7 +177,7 @@ export function abandon() {
   return current.output.tail();
 }
 
-// The Server's own records from its standard output: [process], [process-launch], [process-rotation],
+// The Server's own records from its standard output: [process], [process-launch],
 // [process-binary], [sandbox], [server] lines.
 export function lines(text) {
   return parse(text === undefined ? (server?.output.records ?? []) : text.split("\n").filter(l => RECORD.test(l)));

@@ -82,7 +82,7 @@ reads/s** on Native (7,478 replies), or **1.349×** Native to Object.
 - **Throughput.** One warm database with one outstanding request per client, at 1 and 8 clients. Each
   cell admits work for 10 seconds and counts all validated completions, dividing by the full elapsed
   time including the last requests. The read and insert cells reuse the same warm database.
-- **Memory.** Seed 500 databases with one small table and row, rotate the durable child, and reopen the
+- **Memory.** Seed 500 databases with one small table and row, restart the durable child, and reopen the
   requested number from confirmed storage. Take five idle `/proc/PID/smaps_rollup` samples at each count
   and report median RSS and PSS. Verify the durable PID, generation, zero in-flight work and live root
   and home count at the beginning and end of each sampling window. The density criterion uses the 0–500

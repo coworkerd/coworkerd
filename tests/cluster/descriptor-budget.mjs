@@ -10,3 +10,10 @@ export function forwardingFixedDescriptors(loops) {
   const portReservations = 2;
   return portReservations + (loops === 0 ? 0 : 2 * (loops - 1) + 2 * loops + loops + 4 * loops);
 }
+
+// The process pool reserves one share for each configured child. Durable
+// writers also own both ends of a wake pipe. Ingress keeps its own margin.
+export function fixedNodeDescriptors(loops, { count, quarantineProcesses = 0, durableProcesses = 0 }) {
+  const pool = 256 + 128 * (count + quarantineProcesses + durableProcesses) + 2 * durableProcesses;
+  return pool + 256 + forwardingFixedDescriptors(loops);
+}

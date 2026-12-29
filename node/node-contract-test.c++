@@ -1936,6 +1936,12 @@ void durableHomePlan() {
 }
 
 void durableAdmissionBudget() {
+  constexpr ExecutionSlots defaults{3, 1}, constrained{1, 1}, empty{0, 0}, onlyDurable{0, 1};
+  static_assert(defaults.memoryShare(10ull << 30) == 2ull << 30 && defaults.fixedThreads() == 145);
+  static_assert(constrained.memoryShare(1280ull << 20) == 512ull << 20 && constrained.fixedThreads() == 91);
+  static_assert(empty.memoryShare(UINT64_MAX) == 0 && poolDescriptors(0, 0) == 256);
+  static_assert(onlyDurable.memoryShare(100) == 80 && onlyDurable.fixedThreads() == 64);
+  static_assert(poolDescriptors(3, 1) == 770 && poolDescriptors(1, 1) == 514);
   const auto descriptors = poolDescriptors(0, 1);
   KJ_REQUIRE(descriptors == 256 + 128 + 2);
   const auto hardLimit = descriptors + OTHER_INGRESS_DESCRIPTORS + DESCRIPTORS_PER_WEBSOCKET;

@@ -23,7 +23,11 @@ series; Coworkerd adds what a shared, multi-tenant cluster needs around it:
 
 Accounts, billing and user interfaces are left to the platform on top. [Components and boundaries](docs/components.md) describes how the pieces fit together.
 
-## Status: 0.7.16
+## Status: 0.7.17
+
+[0.7.17](docs/releases/0.7.17.md) keeps healthy execution processes running across application
+deploys and rolls out platform upgrades one node at a time. Remove the `rotation` configuration
+block and all `COWORKERD_ROTATION_*` environment variables before upgrading.
 
 Stateless Workers, Durable Objects and databases all use one backend, the threaded server. The package ships
 `coworkerd-threaded`, the node daemon, the control plane, the launcher and `cowctl`. The container image, for both
@@ -105,11 +109,11 @@ Boundaries to know about:
 ## Trying it
 
 With Docker Engine 28 or newer, Docker Compose v2 and Node.js 22.5 or newer, a cluster, a tenant and a first deployed
-Worker from the current 0.7.16 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
+Worker from the current 0.7.17 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
 
 ```bash
-tar -xzf coworkerd-0.7.16-linux-arm64.tar.gz
-cd coworkerd-0.7.16-linux-arm64 && export PATH="$PWD/bin:$PATH"
+tar -xzf coworkerd-0.7.17-linux-arm64.tar.gz
+cd coworkerd-0.7.17-linux-arm64 && export PATH="$PWD/bin:$PATH"
 (cd docker && docker compose --profile cluster up -d --wait)
 ```
 
@@ -151,7 +155,7 @@ the error codes in [docs/guide/errors.md](docs/guide/errors.md).
 [docs/architecture.md](docs/architecture.md) (boundaries, concepts, execution model),
 [docs/components.md](docs/components.md), [docs/control-plane-api.md](docs/control-plane-api.md),
 [docs/cluster-state.md](docs/cluster-state.md) (membership, deployment state, code distribution, placement),
-[docs/process-isolation.md](docs/process-isolation.md) (processes, limits, quarantine, rotation, sandbox),
+[docs/process-isolation.md](docs/process-isolation.md) (processes, limits, quarantine, recovery, sandbox),
 [docs/egress-and-auth.md](docs/egress-and-auth.md) and [docs/compatibility.md](docs/compatibility.md) (how wrangler projects are converted and run).
 
 ## Contributing and security

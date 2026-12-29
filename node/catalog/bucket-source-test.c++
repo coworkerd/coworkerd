@@ -1,6 +1,5 @@
 #include "bucket-accounting.h"
 #include "bucket-source.h"
-#include "generation-demand.h"
 #include "http-ingress.h"
 #include "live-catalog.h"
 #include "node-deployment.h"
@@ -3081,7 +3080,7 @@ void httpAdmission(kj::WaitScope& wait) {
       held.execution.source.workers.at("a/site").limits.memoryMiB == 128, "incorrect prepared selection");
 
   n.store.publish(active("b"));
-  check(held.placement && held.placement->requiredMiB(128, 0) == 128 &&
+  check(held.placement &&
       std::get<LookupError>(n.live.tenants().byId("b").wait(wait)) == LookupError::CACHE_FULL,
       "placement did not retain its source");
   held.placement.reset();
@@ -3570,72 +3569,6 @@ void deploymentStatus(kj::WaitScope& wait) {
   inspect(true, 0, 0, false, 2);
 }
 
-void generationDemand() {
-  // Cold traffic after startup can raise the maximum on every request.
-  // Even an immediate successful switch must respect the slot interval.
-  GenerationDemand slot(5000);
-  uint32_t running = 64;
-  std::vector<unsigned> requests;
-  for (unsigned i = 0; i < 1200; ++i) {
-    const double now = i * 10;
-    const auto required = 128 + i;
-    GenerationDemand::Wait held(slot, now + 35, required);
-    auto action = held.check(now, running, required, false);
-    if (action == Placement::REQUEST_ROTATION) {
-      requests.push_back(i);
-      check(slot.needed(now, running, required), "lost live generation request");
-      running = slot.spawnCap(now, required);
-    } else {
-      check(action == Placement::WAIT, "undersized generation became eligible");
-    }
-    GenerationDemand::Wait small(slot, now + 1, 64);
-    check(small.check(now, running, required, true) == Placement::COVERED &&
-        held.check(now + 35, running, required, false) == Placement::REFUSE,
-        "queued rotation delayed a fit or extended a deadline");
-  }
-  check(requests == std::vector<unsigned>{0, 500, 1000} && !slot.needed(12000, 64, 2048),
-      "unbounded rotation or canceled request retained");
-
-  GenerationDemand slot2(5000);
-  {
-    GenerationDemand::Wait stale(slot2, 30, 768);
-    check(stale.check(1, 64, 512, false) == Placement::WAIT && !slot2.needed(1, 64, 512) &&
-        slot2.spawnCap(1, 512) == 512, "retired limit raised a cap");
-    check(stale.check(2, 64, 768, true) == Placement::WAIT &&
-        stale.check(3, 64, 768, false) == Placement::REQUEST_ROTATION,
-        "in-flight rotation charged a new interval");
-    check(!slot2.needed(3, 768, 768) && !slot2.needed(3, 0, 768) &&
-        !slot2.needed(30, 64, 768) && slot2.needed(29, 64, 0),
-        "missed an expiry or uncapped generation");
-  }
-  check(!slot2.needed(4, 64, 768), "canceled placement left a start");
-  uint32_t published = 128;
-  bool current = true;
-  auto trial = [&]() -> std::optional<uint32_t> {
-    if (!current) return {};
-    return std::max(256u, published);
-  };
-  GenerationDemand quarantine(5000);
-  GenerationDemand::Wait first(quarantine, 60, 256, trial);
-  check(first.check(5, 128, published, false) == Placement::REQUEST_ROTATION &&
-      quarantine.needed(5, 128, published) && !quarantine.needed(5, 256, published) &&
-      quarantine.spawnCap(5, published) == 256 && slot2.spawnCap(5, published) == 128,
-      "private demand did not stay with its slot");
-  {
-    GenerationDemand::Wait second(quarantine, 40, 512, [] { return 512u; });
-    check(quarantine.spawnCap(39, published) == 512 && quarantine.spawnCap(40, published) == 256 &&
-        !quarantine.needed(40, 256, published), "expired trial kept a sibling's cap high");
-  }
-  check(quarantine.spawnCap(12, published) == 256, "canceled proposal affected spawn");
-  published = 640;
-  check(quarantine.spawnCap(13, published) == 640, "spawn used the original maximum");
-  published = 128;
-  current = false;
-  check(first.check(14, 128, published, false) == Placement::REFUSE &&
-      quarantine.spawnCap(14, published) == 128 && !quarantine.needed(14, 128, published),
-      "stale trial still authorized a generation");
-}
-
 void restoreBeforePoll(kj::WaitScope& wait) {
   Node n(wait);
   const std::string source(64, 'b'), destination(64, 'c');
@@ -3772,9 +3705,8 @@ void poolLimits(kj::WaitScope& wait) {
   n.store.publish(n.tenant);
   Gateway gateway(n);
   GatewayIngress& control = gateway.ingress;
-  auto maximum = [&] { return control.installedRuntime().maxNamedMemoryMiB(); };
   auto cold = n.store.reads;
-  check(!maximum() && control.namedLimits("a/site").empty() && n.store.reads == cold,
+  check(control.namedLimits("a/site").empty() && n.store.reads == cold,
       "pool accounting loaded a cold Worker");
   check(gateway.send(wait, "/asset/to-worker").status == 204, "failed to prepare Worker");
   auto retained = gateway.worker->takeSource();
@@ -3784,7 +3716,7 @@ void poolLimits(kj::WaitScope& wait) {
   check(control.namedLimits("a/site") == WorkerLimits{31, 192, 23, 41} &&
       control.namedLimits("a/forwarded") == n.tenant.defaultLimits &&
       control.namedLimits("aa/site").empty() && control.namedLimits("a/").empty() &&
-      maximum() == 192 && n.store.reads == reads && n.store.directories.size() == lists,
+      n.store.reads == reads && n.store.directories.size() == lists,
       "pool limits missed a default, crossed tenants or accessed storage");
 
   n.tenant.revision = 2;
@@ -3793,11 +3725,11 @@ void poolLimits(kj::WaitScope& wait) {
   n.store.publish(n.tenant);
   n.live.poll(8, false, true).wait(wait);
   n.live.drain().wait(wait);
-  check(control.namedLimits("a/site") == WorkerLimits{13, 128, 23, 41} && maximum() == 128 &&
-      retained->bound().limits == WorkerLimits{31, 192, 23, 41}, "retired demand changed the new cap");
+  check(control.namedLimits("a/site") == WorkerLimits{13, 128, 23, 41} &&
+      retained->bound().limits == WorkerLimits{31, 192, 23, 41}, "a stale view changed the new limits");
   n.store.publish(active("b"));
   check(std::holds_alternative<Tenant>(n.live.tenants().byId("b").wait(wait)) &&
-      control.namedLimits("a/site").empty() && !maximum(), "pool retained an evicted Worker");
+      control.namedLimits("a/site").empty(), "pool retained an evicted Worker");
 }
 
 void residentSecrets(kj::WaitScope& wait) {
@@ -4038,7 +3970,7 @@ void trialSources(kj::WaitScope& wait) {
     check(ticket == n.live.consumers().current("a") && n.live.tenants().isCurrent(old) &&
         *old->manifest.workers.at("site").active == *n.tenant.workers.at("site").active &&
         !old->manifest.workers.contains("next") && !ticket->revision->content(site.key) &&
-        !ticket->revision->version("site", "new") && n.live.consumers().maxNamedMemoryMiB() == 128,
+        !ticket->revision->version("site", "new"),
         "trial published an edit or changed placement");
   };
   auto provider = key(TenantIdKey{"b", false});
@@ -4079,8 +4011,7 @@ void trialSources(kj::WaitScope& wait) {
       "trial skipped final tenant listing");
   auto& worker = *admitted.source;
   auto follow = worker.binding(versionPin(readDefinition(child)), false);
-  check(admitted.placement && admitted.placement->requiredMiB(64, 512) == 256 &&
-      admitted.placement->nextCap(control.installedRuntime(), 64, 512) == 256 &&
+  check(admitted.placement &&
       control.namedLimits("a/site") == n.tenant.defaultLimits &&
       worker.tenant() != old && worker.tenant()->manifest.revision == 1 &&
       worker.tenant()->manifest.computation == old->manifest.computation &&
@@ -5052,7 +4983,6 @@ int main(int argc, char** argv) {
   pendingBudget();
   deploymentReport(wait);
   deploymentStatus(wait);
-  generationDemand();
   restoreBeforePoll(wait);
   trialBeforePoll(wait);
   trialPlacement(wait);

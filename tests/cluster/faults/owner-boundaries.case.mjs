@@ -4,7 +4,7 @@ import { writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { eventually, json, request } from '../cluster.mjs';
+import { crashChild, eventually, json, request } from '../cluster.mjs';
 import { checkRows, ownerFiles, replayOwner } from './owner-history.mjs';
 
 const source = `
@@ -94,20 +94,7 @@ async function run(cluster, b) {
   const state = await cluster.state(node);
   const child = state.processes.entries.find(p => p.processClass === 'durable' && p.state === 'ready');
   assert.ok(child);
-  // Rotation retires the process. The next routed read opens the root
-  // and triggers the drain of the old writer.
-  const rotate = '/__coworkerd/rotate?process=' + child.processId;
-  const { requests: [rotation] } = json(await request(cluster.urls[node], rotate,
-    { method: 'POST', token: cluster.management }), 200, 'rotate');
-  await eventually('replacement process ready', async () => {
-    const status = '/__coworkerd/rotation?requests=' + rotation.requestId;
-    const progress = json(await request(cluster.urls[node], status, { token: cluster.management }), 200, 'drain');
-    assert.equal(progress.requests[0].status, 'completed');
-    const { processes } = await cluster.state(node);
-    const next = processes.entries.find(p => p.processId === child.processId);
-    assert.equal(next.state, 'ready');
-    assert.equal(next.generation, child.generation + 1);
-  });
+  await crashChild(cluster, node, child);
   async function inspect(db, stage) {
     const list = await control('probe', db.directory);
     const files = rootListing(db.directory, list);
