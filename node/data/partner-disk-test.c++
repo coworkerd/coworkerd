@@ -359,7 +359,10 @@ void interrupt(kj::WaitScope& wait, Disk& disk, const std::filesystem::path& dir
   KJ_REQUIRE(disk.admissionClosed());
 }
 
-std::promise<void>* held = nullptr;  // The file worker stops at its next look at the clock.
+struct FileTurnGate {
+  std::promise<void> taken, resume;
+};
+std::atomic<FileTurnGate*> held{nullptr};
 
 // New records of a term without partners that wait in the queue of the file
 // worker reach the disk together. Any other job finds the earlier ones there.
@@ -374,7 +377,10 @@ void ownRecords(kj::AsyncIoContext& io, const ObjectStoreConfig& store, const st
   DurableLog log({"receiver", "restart", stack, {}}, store, io.provider->getNetwork(),
       io.provider->getTimer(), *io.lowLevelProvider, {}, {});
   auto lease = std::make_shared<NodeLease>(60000, 5000, []() -> double {
-    if (auto gate = std::exchange(held, nullptr)) gate->get_future().wait();
+    if (auto gate = held.exchange(nullptr)) {
+      gate->taken.set_value();
+      gate->resume.get_future().wait();
+    }
     return leaseClockMs();
   });
   lease->begin(1);
@@ -398,15 +404,16 @@ void ownRecords(kj::AsyncIoContext& io, const ObjectStoreConfig& store, const st
   using Reply = std::shared_ptr<const OwnerFileReply>;
   // Holds the worker in the first job until all of them are in its queue.
   auto queued = [&](unsigned expected, auto enqueue) {
-    std::promise<void> gate;
+    FileTurnGate gate;
     held = &gate;
     kj::Vector<kj::Promise<Reply>> sent;
-    enqueue(sent);
+    auto taken = gate.taken.get_future();
+    enqueue(sent, taken);
 #if __linux__
     auto before = flushes.load();
 #endif
     for (auto& reply: sent) KJ_REQUIRE(!reply.poll(wait), "answered before the disk had it");
-    gate.set_value();
+    gate.resume.set_value();
     auto replies = kj::joinPromises(sent.releaseAsArray()).wait(wait);
 #if __linux__
     KJ_REQUIRE(flushes - before == expected, flushes.load(), before, expected);
@@ -417,9 +424,15 @@ void ownRecords(kj::AsyncIoContext& io, const ObjectStoreConfig& store, const st
 
   // Twelve records and the directory twice: once for what the worker took
   // first, once for all the others.
-  auto replies = queued(12 + 2, [&](auto& sent) {
-    for (uint64_t n = 1; n <= 4; ++n)
-      for (uint32_t number: {0, 1, 2}) sent.add(send(number, commit(number, n)));
+  auto replies = queued(12 + 2, [&](auto& sent, auto& taken) {
+    for (uint64_t n = 1; n <= 4; ++n) {
+      for (uint32_t number: {0, 1, 2}) {
+        sent.add(send(number, commit(number, n)));
+        // The file worker chooses a batch before reading the clock. Without
+        // this acknowledgement all twelve can legally land in a single turn.
+        if (sent.size() == 1) taken.wait();
+      }
+    }
   });
   for (size_t i = 0; i < replies.size(); ++i) {
     auto n = i / 3 + 1;
@@ -428,7 +441,7 @@ void ownRecords(kj::AsyncIoContext& io, const ObjectStoreConfig& store, const st
   }
   // The question for record 5 is behind it in the queue and gets it. The
   // records behind the question do not hold it up.
-  replies = queued(2 + 3, [&](auto& sent) {
+  replies = queued(2 + 3, [&](auto& sent, auto&) {
     sent.add(send(0, commit(0, 5)));
     sent.add(send(0, RetainedCommit{5, false}));
     sent.add(send(0, commit(0, 6)));
@@ -436,7 +449,7 @@ void ownRecords(kj::AsyncIoContext& io, const ObjectStoreConfig& store, const st
   });
   KJ_REQUIRE(replies[1]->retained.has_value() && replies[1]->retained->number == 5);
   // With partners nobody waits for the disk.
-  queued(0, [&](auto& sent) { sent.add(send(2, commit(2, 5), false)); });
+  queued(0, [&](auto& sent, auto&) { sent.add(send(2, commit(2, 5), false)); });
 #if __linux__
   brokenDisk = true;
   kj::Vector<kj::Promise<Reply>> lost;
@@ -445,7 +458,7 @@ void ownRecords(kj::AsyncIoContext& io, const ObjectStoreConfig& store, const st
   brokenDisk = false;
   KJ_REQUIRE(!there(0, 7) && !there(1, 6));
 #endif
-  queued(2, [&](auto& sent) { sent.add(send(0, commit(0, 7))); });
+  queued(2, [&](auto& sent, auto&) { sent.add(send(0, commit(0, 7))); });
   KJ_REQUIRE(there(0, 7) && there(2, 5));
 }
 }  // namespace
