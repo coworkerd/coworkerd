@@ -795,9 +795,9 @@ private:
     }
     // A burst of cold headers must not run every preparation chain before an
     // established Worker's ready I/O. Admission remains per request.
-    uint64_t requestBytes = 4096 + url.size() + path.size() + host.size();
+    uint64_t requestBytes = sizeof(kj::HttpHeaders) + url.size() + path.size() + host.size();
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-      requestBytes += name.size() + value.size() + 64;
+      requestBytes += name.size() + value.size() + sizeof(std::pair<std::string, std::string>);
     });
     const bool descriptorPressure = server.requestDescriptorsOverBudget();
     auto requestMemory = (prepared || descriptorPressure) ? kj::Own<coworkerd::NativeExecutionByteCredit>()

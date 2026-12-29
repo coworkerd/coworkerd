@@ -2,6 +2,7 @@
 #include "asset-layer.h"
 #include "catalog/gateway-ingress.h"
 #include "log-cleaning.h"
+#include "ingress-execution-http.h"
 
 #include <capnp/compat/http-over-capnp.h>
 #include <kj/compat/http.h>
@@ -163,7 +164,7 @@ void metadataOwnership() {
       KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
     }
     KJ_REQUIRE(mailbox.reserveControlHeaders("/__coworkerd/drain", headers).isAcquired());
-    auto tiny = std::make_shared<NativeExecutionByteBudget>(4096);
+    auto tiny = std::make_shared<NativeExecutionByteBudget>(sizeof(SelectedIngressRequest));
     KJ_REQUIRE(!captureIngressRequest(&reader, tiny, kj::HttpMethod::POST, url, headers));
     KJ_REQUIRE(!captureIngressRequest(nullptr, tiny, kj::HttpMethod::POST, url, headers));
     KJ_REQUIRE(tiny->snapshot() == NativeExecutionByteBudget::Totals{});
@@ -799,7 +800,10 @@ void stalledControl(unsigned count, bool descriptors = false, AssetExercise exer
     for (unsigned i = 0; i < INGRESS_REFUSAL_DESCRIPTORS; ++i) sockets->close(InvocationSocket::INGRESS);
     KJ_REQUIRE(!sockets->pauseIngressAccept());
   }
-  auto memory = std::make_shared<NativeExecutionByteBudget>(12288);
+  const auto selectedBytes = sizeof(SelectedIngressRequest) + IngressExecutionHttp::CLIENT_BYTES +
+      ExecutionGrantHandoff::RECORD_BYTES;
+  // Enough for one complete request including the test path and headers.
+  auto memory = std::make_shared<NativeExecutionByteBudget>(selectedBytes + 512);
   class TestAssets final: public AssetReader {
   public:
     TestAssets(InvocationSocketBudget& sockets, bool reacquire, size_t bodySize)
@@ -1017,14 +1021,14 @@ void stalledControl(unsigned count, bool descriptors = false, AssetExercise exer
           const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
           const auto selectionWaiting = [&] {
             if (assetRouting && (assetReader.indexesRead.load() != 2 || sockets->waitingIngress() != 1)) return false;
-            return memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] >= 8192;
+            return memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] >= selectedBytes;
           };
           while (!selectionWaiting() && std::chrono::steady_clock::now() < until)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
           KJ_REQUIRE(selectionWaiting(), "a miss that reaches CONTROL must acquire one wait credit");
         }
       }
-      const unsigned expected = descriptors ? 8 : 7;  // One selection and its prepaid policy client fit in the 12 KiB budget.
+      const unsigned expected = descriptors ? 8 : 7;  // One selection and its prepaid policy client fit.
       std::vector<std::string> replies(waiting.size());
       unsigned count = 0;
       const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -1083,7 +1087,7 @@ void stalledControl(unsigned count, bool descriptors = false, AssetExercise exer
   KJ_REQUIRE(refusedCount == (descriptors ? 8 : 7));
   KJ_REQUIRE(owner.forwardingRefusals == 0, "only the control owner folds the counters");
   const auto peak = memory->peak()[static_cast<size_t>(NativeExecutionBytes::INGRESS)];
-  KJ_REQUIRE((descriptors ? peak == 0 : (peak >= 4096 && peak <= memory->limit)));
+  KJ_REQUIRE((descriptors ? peak == 0 : (peak >= sizeof(SelectedIngressRequest) && peak <= memory->limit)));
   // Check both periodic collection without a later request and the final drain flush.
   if (descriptors) {
     io.provider->getTimer().afterDelay(150 * kj::MILLISECONDS).wait(io.waitScope);

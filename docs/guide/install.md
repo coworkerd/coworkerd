@@ -830,7 +830,7 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `processPool.inFlightLimit` | obsolete | Accepted for compatibility with existing files. Durable calls use memory and descriptor budgets. See [waiting-call admission](#waiting-call-admission). |
 | `processPool.ordinaryServer` | `threaded` | The execution backend for ordinary and quarantine processes. Use `threaded` when specifying this field |
 | `processPool.threadedExecutable` | `coworkerd-threaded` beside `coworkerd` | Executable for ordinary, quarantine and durable processes. Build it with `//src/workerd/threaded:coworkerd-threaded` in the matching workerd fork |
-| `processPool.threadedMemoryBytes` | `0` | Native process memory budget in bytes. `0` divides 80% of the node's actual memory budget among ordinary, quarantine and durable processes plus one replacement generation. An explicit value cannot exceed this share |
+| `processPool.threadedMemoryBytes` | `0` | Native process memory budget in bytes. `0` divides 80% of the node's actual memory budget among ordinary, quarantine and durable processes. An explicit value cannot exceed this share. During rotation the two generations share the slot. When there is insufficient room to overlap, the old generation drains and exits first. A node with a single ordinary process can briefly refuse new requests during this interval |
 | `processPool.threadedResidentLimit` | `1840` | Maximum resident Worker versions in a native process, from `1` to `1840` for this shared pointer-space build. Memory and address budgets can refuse earlier. Idle versions are evicted before a new version is admitted |
 | `processPool.ordinaryCopyLingerMs` | `1000` | How long a quiet stateless copy keeps its execution thread after its last task drains. `0` releases the thread when work drains. The warm isolate stays eligible for reuse under the existing idle and memory rules. `COWORKERD_ORDINARY_COPY_LINGER_MS` overrides this setting |
 | `quarantineProcesses` | `2` | The number of quarantine processes. A **tenant** identified as the culprit (all its Workers) is kept here for an observation period, assigned to one of them by the tenant's hash, so that a tenant crashing a quarantine process does not affect the tenants in another shard; deployment **trial loads** run here too (in the target tenant's shard), so that a new version crashing a process does not take the in-flight requests of the ordinary processes with it. `0`: no quarantine processes; suspects and trial loads both fall back to the ordinary processes (not recommended) |
@@ -1055,7 +1055,7 @@ grep -hE '^cow-ingress-[0-9]+$' /proc/"$pid"/task/*/comm | wc -l
 
 Ordinary and quarantine processes start execution threads on demand for stateless Worker copies. Calls waiting for upstream I/O, streaming or WebSocket events keep their contexts and can share a copy with other calls. The last task starts the thread's linger interval. The evaluated isolate remains available for a new owner according to its idle and memory rules.
 
-The node and native process budget their own socket descriptors. Native admission leaves 10% of the configured process memory budget as headroom, capped at 512 MiB, against measured RSS. The runtime samples every 500 ms; a missing sample or one older than 1.5 seconds refuses admission as unavailable. Above the memory admission line the child refuses new work and can reclaim idle copies. Admitted work continues within its limits. Each generation's RSS remains visible in `/__coworkerd/state`, and `[process-rss]` logs sustained RSS pressure. The native process also reserves memory and descriptors when it starts an owner. A pre-dispatch resource refusal names the limiting resource when known. CPU headroom governs growth to additional copies, and per-invocation limits continue to apply. [Execution model](../execution-model.md)
+The node and native process budget their own socket descriptors. Native admission leaves 10% of the configured process memory budget as headroom, capped at 512 MiB, against measured RSS. The runtime samples every 500 ms; a missing sample or one older than 1.5 seconds refuses admission as unavailable. Above the memory admission line the child refuses new work and can reclaim idle copies. Admitted work continues within its limits. Each generation's RSS remains visible in `/__coworkerd/state`, and `[process-rss]` logs sustained RSS pressure. Each active ordinary copy has its own OS thread and holds its descriptors until join. Touched stack and event-loop pages contribute to measured RSS. The virtual stack limit carries no separate memory charge. A pre-dispatch resource refusal names the limiting resource when known. CPU headroom governs growth to additional copies, and per-invocation limits continue to apply. [Execution model](../execution-model.md)
 
 #### Measured cost of a waiting call
 
@@ -1496,8 +1496,8 @@ Use the tenant's writer and sequence to check publication across nodes.
   `writersCut` still permits using a position that is present.
 - A pending first read or refresh for this tenant blocks confirmation. With `pendingCut: true`
   the 256 KiB summary omitted part of the list, so that node cannot confirm any tenant.
-  A missing or stale summary also leaves the node unconfirmed. For example, if all 256 default
-  catalog slots wait for refresh, 255 ids of 63 bytes plus `default` fit with 245,206 other
+  A missing or stale summary also leaves the node unconfirmed. For example, if 256 residents
+  wait for refresh, 255 ids of 63 bytes plus `default` fit with 245,206 other
   summary bytes. One more byte cuts the list.
 
 **Inspect one node** with the management token. `GET /__coworkerd/deployment` reports poll
@@ -1511,7 +1511,7 @@ absent from those maps even though it is active.
 
 Nodes start with `default` resident and load ordinary tenants on demand. If storage fails,
 a verified resident can still serve while a cold tenant, hostname or required policy lookup
-gets `503 STORAGE_UNAVAILABLE` before dispatch. For `MISS_LIMIT` respect `Retry-After`.
+gets `503 STORAGE_UNAVAILABLE` before dispatch. On older nodes returning `MISS_LIMIT`, respect `Retry-After`.
 For `CACHE_FULL` wait for capacity or try another node. See
 [tenant admission errors](errors.md#1a-tenant-catalog-admission-in-07) and
 [deployment confirmation](../control-plane-api.md#deployment-confirmation-in-07).

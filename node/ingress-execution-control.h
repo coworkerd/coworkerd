@@ -78,8 +78,8 @@ public:
   }
 };
 
-// Includes bounded failure text and the RPC server/control-block overhead.
-inline constexpr uint64_t INGRESS_CONTROL_BYTES = 8192;
+// Size of the live control record. Failure text is bounded separately.
+extern const uint64_t INGRESS_CONTROL_BYTES;
 inline constexpr size_t INGRESS_FAILURE_BYTES = 4096;
 
 std::optional<v1::rpc::IngressExecutionControl::Client> newIngressExecutionControl(

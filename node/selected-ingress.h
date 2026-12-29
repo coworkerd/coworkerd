@@ -182,7 +182,7 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
     IngressRoutingPublication::Reader& reader, std::shared_ptr<NativeExecutionByteBudget> budget,
     std::string host, std::string path, uint64_t bytes) {
   auto credit = std::make_unique<NativeExecutionByteCredit>(
-      std::move(budget), NativeExecutionBytes::INGRESS, std::max<uint64_t>(4096, bytes));
+      std::move(budget), NativeExecutionBytes::INGRESS, std::max<uint64_t>(sizeof(SelectedIngressRequest), bytes));
   if (!credit->isAcquired()) return {};
   const auto* view = reader.get();
   KJ_REQUIRE(view != nullptr, "ingress routing requires a published view");
@@ -201,7 +201,7 @@ inline std::shared_ptr<SelectedIngressRequest> captureIngressRequest(
   KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { host = value.cStr(); }
   host = ingressHost(std::move(host));
   auto path = ingressPath(url.cStr());
-  uint64_t bytes = 4096;
+  uint64_t bytes = sizeof(SelectedIngressRequest);
   const auto add = [&](uint64_t value) {
     KJ_REQUIRE(value <= UINT64_MAX - bytes, "ingress metadata size overflow");
     bytes += value;
@@ -209,9 +209,8 @@ inline std::shared_ptr<SelectedIngressRequest> captureIngressRequest(
   add(url.size()); add(host.size()); add(path.size());
   size_t headerCount = 0;
   headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-    // Cover owned string objects, their allocations and vector storage in
-    // addition to the byte payload; reserve the vector once after admission.
-    add(name.size()); add(value.size()); add(256);
+    // One string pair is stored for each header in the reserved vector.
+    add(name.size()); add(value.size()); add(sizeof(decltype(IngressHttpMetadata::headers)::value_type));
     ++headerCount;
   });
   auto credit = std::make_unique<NativeExecutionByteCredit>(budget, NativeExecutionBytes::INGRESS, bytes);
@@ -248,9 +247,9 @@ public:
   // a route selection. Keep their headers bounded even when CONTROL stalls,
   // independently of tenant pressure so state and drain remain reachable.
   NativeExecutionByteCredit reserveControlHeaders(kj::StringPtr target, const kj::HttpHeaders& headers) const {
-    uint64_t bytes = 4096 + target.size();
+    uint64_t bytes = sizeof(kj::HttpHeaders) + target.size();
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-      bytes += name.size() + value.size() + 256;
+      bytes += name.size() + value.size() + sizeof(std::pair<std::string, std::string>);
     });
     return {controlMemory, NativeExecutionBytes::INGRESS, bytes};
   }

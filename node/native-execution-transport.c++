@@ -18,17 +18,6 @@ constexpr char NATIVE_NODE_CAPACITY[] = "NATIVE_NODE_CAPACITY";
 constexpr char NATIVE_REGISTRATION_PREFACE_EXPIRED[] = "NATIVE_REGISTRATION_PREFACE_EXPIRED";
 double mono() { return std::chrono::duration<double, std::milli>(
     std::chrono::steady_clock::now().time_since_epoch()).count(); }
-uint64_t nativeEndpointBytes(int fd) {
-  auto socketBuffer = [fd](int option) {
-    int bytes = 0;
-    socklen_t size = sizeof(bytes);
-    KJ_SYSCALL(getsockopt(fd, SOL_SOCKET, option, &bytes, &size));
-    KJ_REQUIRE(size == sizeof(bytes) && bytes > 0, "invalid Unix socket buffer size");
-    return uint64_t(bytes);
-  };
-  // One cap for read-ahead, registration metadata, and the initial RPC tables.
-  return (128ull << 10) + socketBuffer(SO_SNDBUF) + socketBuffer(SO_RCVBUF);
-}
 std::string escape(const std::string& value) {
   std::string result;
   for (auto ch : value) {
@@ -246,7 +235,7 @@ kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::findSharedSession(
   } else {
     pending = std::make_shared<PendingRegistration>();
     pending->bytes = kj::heap<NativeExecutionByteCredit>(sharedMemory, NativeExecutionBytes::REGISTRATION,
-        1024 + 4 * key.size() + route.size());
+        sizeof(PendingRegistration) + key.size() + route.size());
     if (!pending->bytes->isAcquired())
       kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(OVERLOADED, "node registration memory"), NATIVE_NODE_CAPACITY));
     KJ_ASSERT(pendingSharedSessions.emplace(registration, pending).second);
@@ -314,7 +303,7 @@ kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::registerSharedSessi
     if (!threadedDurable) connecting = timer->timeoutAt(ordinaryLimit, kj::mv(connecting));
     auto stream = co_await connecting;
     auto memory = kj::heap<NativeExecutionByteCredit>(sharedMemory, NativeExecutionBytes::SESSION,
-        nativeEndpointBytes(KJ_REQUIRE_NONNULL(stream->getFd())));
+        sizeof(NativeRpcSession));
     if (!memory->isAcquired())
       kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(OVERLOADED, "node native session memory"), NATIVE_NODE_CAPACITY));
     socket->setStream(kj::mv(stream).attach(kj::mv(memory)));
@@ -593,7 +582,8 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       sharedKey.assign(key.begin(), key.size());
       sharedRoute = kj::mv(route);
       waitingBytes = kj::heap<NativeExecutionByteCredit>(sharedMemory, NativeExecutionBytes::WAITER,
-          1024 + 2 * (envelopeBytes + load.additionalBytes()) + sharedKey.size() + sharedRoute.size());
+          sizeof(NativeExecutionByteCredit) + envelopeBytes + load.additionalBytes() +
+              sharedKey.size() + sharedRoute.size());
       if (!waitingBytes->isAcquired()) {
         if (threadedDurable) recordAdmissionRefusal("node-waiter-memory");
         refuseCapacity("node waiter memory");
@@ -658,15 +648,14 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       if (!maySubmit()) throw refuseEndedLease();
       if (timer->now() >= registrationDeadline) throw refuseRegistrationDeadline();
       KJ_REQUIRE(!threadedSql || !operation->lifetime->sqlClientGone, "SQL client disconnected before native execution submission");
-      // Charge the copied invocation envelope, framing, and RPC question before
-      // Cap'n Proto builds the request, including for a fenced resubmission.
+      // Bound the envelope actually submitted, including a fenced resubmission.
       // A pre-execution fence may reselect once. Always send a complete
       // definition on that path. An ambiguous submission is never repeated.
       const auto resident = load.definition && !reselected ? connection->residentInstance(sharedKey) : 0;
       std::string full;
       if (load.definition && !resident) full = load.full(ownedDescriptor);
       const auto wire = full.empty() ? descriptor : kj::StringPtr(full.c_str(), full.size());
-      const auto openBytes = envelopeBytes - descriptor.size() + wire.size() + (4ull << 10);
+      const auto openBytes = envelopeBytes - descriptor.size() + wire.size() + sizeof(NativeRpcSession::OpenWriteCredit);
       std::shared_ptr<NativeRpcSession::OpenWriteCredit> openCredit;
       try {
         openCredit = connection->reserveOpenWrite(sharedMemory, openBytes);

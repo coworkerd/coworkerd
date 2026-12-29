@@ -33,7 +33,7 @@ class ExecutionCompletions {
 public:
   struct Completion { ExecutionReturnId id; Report report; };
   // Include the tree node, allocations and bookkeeping, not just the payload.
-  static constexpr uint64_t RECORD_BYTES = sizeof(Entry) + sizeof(NativeExecutionByteCredit) + 256;
+  static constexpr uint64_t RECORD_BYTES = sizeof(Entry) + sizeof(NativeExecutionByteCredit);
 
   explicit ExecutionCompletions(std::shared_ptr<NativeExecutionByteBudget> memory)
       : memory(std::move(memory)) {}

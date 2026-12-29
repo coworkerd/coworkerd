@@ -5,6 +5,8 @@
 #include "native-resource-plan.h"
 #include "request-lease.h"
 #include "native-execution-transport.h"
+#include "native-execution-owner.h"
+#include "native-rpc-session.h"
 #include "durable-budget-registry.h"
 #include "event-loop.h"
 #include "memory-events.h"
@@ -1373,12 +1375,12 @@ template <typename T> uint32_t processClassCode(const T& p) { return p.durable ?
 
 // This receiver and its weak ProcessCalls remain on CONTROL. Transport sources
 // know only their reserved identities/values, not this map or its callbacks.
-constexpr uint64_t DURABLE_ATTEMPT_RECORD_BYTES = 4096;
+constexpr uint64_t DURABLE_ATTEMPT_RECORD_BYTES = sizeof(ProcessCall) + sizeof(NativeExecutionByteCredit);
 
 class ControlNativeStarts {
   using Owner = ControlNativeExecution<ProcessCall>;
 public:
-  static constexpr uint64_t OWNER_BYTES = sizeof(Owner) + 256;
+  static constexpr uint64_t OWNER_BYTES = sizeof(Owner);
   static constexpr uint64_t RECORD_BYTES = NativeStartReports::RECORD_BYTES + OWNER_BYTES;
   explicit ControlNativeStarts(std::shared_ptr<NativeExecutionByteBudget> memory): reports(std::move(memory)) {}
   std::optional<NativeStartReports::Sender> reserve(const std::shared_ptr<ProcessCall>& call, uint64_t lease) {
@@ -1479,6 +1481,8 @@ public:
     size_t contextsAtSwitch = 0, backgroundAtSwitch = 0, killedContexts = 0;
     uint64_t clearedContexts = 0;
     bool backgroundVisible = false, sigkill = false;
+    bool drainFirst = false, overlapPaused = false;
+    double lastOverlapSample = 0;
     std::string oldBinarySha256, oldLifecycle = "null";
     // The WebSocket connections of the previous generation told at the switch to go away (1001).
     uint32_t webSocketsClosed = 0;
@@ -1652,10 +1656,10 @@ public:
       : config(std::move(config)),
         ordinaryBudget(std::make_shared<InvocationSocketBudget>(this->config.ordinaryNodeDescriptors,
             OTHER_ACCEPTED_STREAM_DESCRIPTORS, OTHER_PEER_SESSION_DESCRIPTORS)),
-        // The daemon's memory plan is one fifth of node memory. Leave half
-        // of that share for its other allocations during the session transition.
+        // Bound in-flight data by the daemon share. Admission also checks
+        // the actual allocator watermark before accepting new work.
         sharedMemory(std::make_shared<NativeExecutionByteBudget>(
-            MemoryWatermark::nodeMemory(configuredNodeMemory).first / 10)),
+            MemoryWatermark::nodeMemory(configuredNodeMemory).first / 5)),
         nativeStarts(std::make_shared<ControlNativeStarts>(sharedMemory)),
         directory(std::move(directory)), runDirectory(this->directory + "/run"), bindingAddress(std::move(bindingAddress)),
         sourceAddress(std::move(sourceAddress)), provider(provider), eventPort(eventPort), headers(headers), suspects(suspects) {
@@ -3200,6 +3204,8 @@ public:
     return !p.wasmMemoryCapMiB || p.wasmMemoryCapMiB >= boundedMemory(memoryMiB);
   }
   bool readyForDispatch(const ProcessGeneration& p, uint32_t memoryMiB = 0) const {
+    if (rotation && rotation->overlapPaused && rotation->old->pid > 0 &&
+        slots[rotation->slot].current.get() == &p) return false;
     return covers(p, memoryMiB) && p.pid > 0 && p.state == "ready" && p.runtime &&
         (!p.durableBudgets || p.durableBudgets->control->isConnected());
   }
@@ -3387,7 +3393,6 @@ public:
     }
     const auto now = mono();
     if (!rotation && !shuttingDown) startNext(now);
-    if (rotation) advance(now);
   }
   // A rotation still in progress when the pool closes: its generations stay
   // tracked (the next one joins `retiring`) and are closed with all the others.
@@ -3481,20 +3486,50 @@ public:
     std::cout << "[process-rotation] {\"event\":\"start\",\"rotationId\":" << r.id << ",\"processId\":\"" << s.id
         << "\",\"reason\":\"" << r.reason << "\",\"oldGeneration\":" << s.current->generation
         << ",\"observedAtUnixMs\":" << r.startedAtUnixMs << "}" << std::endl;
-    // A durable process's next generation starts only once the previous one has exited: an object runs in one process at
-    // a time, so its requests in flight finish and its facets close before any other process opens its database. Requests
-    // to its objects wait meanwhile (the node's Durable Object dispatch).
-    if (s.durable) {
-      r.phase = "draining";
-      switchOver(now);
-      return;
+    // Durable objects must close their databases before another generation opens them.
+    r.drainFirst = s.durable;
+    if (r.drainFirst) switchOver(now);
+  }
+  // Keep /proc reads off the control loop and out of dispatch. Only the pool
+  // monitor advances rotations. Shutdown may cancel one while a read is pending.
+  kj::Promise<void> advanceRotation() {
+    auto& r = *rotation;
+    const auto id = r.id;
+    const auto oldPid = r.old->pid;
+    if (!r.drainFirst && !r.next) {
+      auto rss = co_await backgroundValue([oldPid] { return MemoryWatermark::residentBytes(oldPid); });
+      if (!rotation || rotation->id != id || closingAll) co_return;
+      // Waiting for an old process to free resident Workers can stall forever.
+      // Reuse the durable drain-first path if startup cannot fit alongside it.
+      if (r.old->pid > 0 && !ordinaryGenerationsFit(config.threadedMemoryBytes, rss, ORDINARY_STARTUP_MINIMUM)) {
+        r.drainFirst = true;
+        switchOver(mono());
+      } else {
+        try {
+          auto& s = slots[r.slot];
+          spawn(s, r.slot, true);
+          r.next = s.incoming;
+        } catch (const kj::Exception& error) {
+          finish(mono(), "failed", std::string("cannot start the next generation: ") + error.getDescription().cStr());
+        }
+      }
+      co_return;
     }
-    try {
-      spawn(s, request.slot, true);
-      r.next = s.incoming;
-    } catch (const kj::Exception& error) {
-      finish(now, "failed", std::string("cannot start the next generation: ") + error.getDescription().cStr());
+    if (!r.drainFirst && oldPid > 0) {
+      const bool switching = r.phase == "starting";
+      const auto& next = switching ? r.next : slots[r.slot].current;
+      if (next && next->pid > 0 && next->state == "ready" &&
+          (switching || mono() - r.lastOverlapSample >= config.probeIntervalMs)) {
+        const auto fits = co_await backgroundValue([oldPid, pid = next->pid, budget = config.threadedMemoryBytes] {
+          return ordinaryGenerationsFit(budget, MemoryWatermark::residentBytes(oldPid),
+              MemoryWatermark::residentBytes(pid));
+        });
+        if (!rotation || rotation->id != id || closingAll) co_return;
+        r.overlapPaused = !fits;
+        r.lastOverlapSample = mono();
+      }
     }
+    advance(mono());
   }
   // New calls go to the next generation from here on; the previous one takes none.
   void switchOver(double now) {
@@ -3582,7 +3617,7 @@ public:
       if (!r.old || r.old->pid == 0) {
         if (r.drainOutcome == "none") r.drainOutcome = "exited";
         r.drainedAt = now; r.drainedAtUnixMs = wall();
-        if (slots[r.slot].durable) { r.phase = "closing"; advance(now); return; }
+        if (r.drainFirst) { r.phase = "closing"; advance(now); return; }
         finish(now, "completed");
         return;
       }
@@ -3607,7 +3642,7 @@ public:
       }
     }
     if (r.phase == "starting-next") {
-      // A durable slot's next generation, started after the previous one exited.
+      // A generation started after its predecessor exited.
       if (!r.next || r.next->pid == 0) {
         finish(now, "failed", "the next generation exited before it was ready: " + (r.next ? r.next->lastReason : std::string()));
         return;
@@ -3623,7 +3658,7 @@ public:
     }
     if (r.phase == "closing") {
       if (r.old->pid == 0) {
-        if (slots[r.slot].durable) {
+        if (r.drainFirst) {
           try {
             spawn(slots[r.slot], r.slot, true);
             r.next = slots[r.slot].incoming;
@@ -3660,7 +3695,9 @@ public:
     out << "{\"rotationId\":" << r.id << ",\"processId\":\"" << s.id << "\",\"processClass\":\""
         << processClass(s) << "\",\"reason\":\"" << r.reason << "\",\"requestIds\":[";
     for (size_t i = 0; i < r.requestIds.size(); ++i) out << (i ? "," : "") << r.requestIds[i];
-    out << "],\"phase\":\"" << r.phase << "\",\"outcome\":\"" << r.outcome << "\",\"failure\":\"" << escape(r.failure)
+    out << "],\"drainFirst\":" << (r.drainFirst ? "true" : "false")
+        << ",\"overlapPaused\":" << (r.overlapPaused && r.old && r.old->pid > 0 ? "true" : "false")
+        << ",\"phase\":\"" << r.phase << "\",\"outcome\":\"" << r.outcome << "\",\"failure\":\"" << escape(r.failure)
         << "\",\"oldGeneration\":" << (r.old ? r.old->generation : 0) << ",\"oldPid\":" << (r.old ? r.old->spawnPid : 0)
         << ",\"oldSocket\":\"" << (r.old ? r.old->socketName : "") << "\",\"oldBinarySha256\":\"" << r.oldBinarySha256
         << "\",\"newGeneration\":" << (r.next ? r.next->generation : 0) << ",\"newPid\":" << (r.next ? r.next->spawnPid : 0)
@@ -3809,13 +3846,14 @@ kj::Promise<void> ProcessPool::run() {
     });
     impl->syncDueEvents();
     impl->rotationTick();
+    if (impl->rotation && !impl->closingAll) co_await impl->advanceRotation();
     for (size_t i = 0; i < impl->slots.size(); ++i) {
       auto& s = impl->slots[i];
       // A rotation's next generation takes over the slot instead of a restart; a closing
       // pool (the Server's exit) starts nothing; with the allowlist on, a workerd file this Server has
       // not hashed yet waits for its digest rather than being launched against a list.
-      // A durable slot being rotated starts its next generation itself, once the previous one has exited.
-      const bool rotating = impl->rotation && impl->rotation->slot == i && s.durable;
+      // A drain-first rotation starts its own successor after the old process exits.
+      const bool rotating = impl->rotation && impl->rotation->slot == i && impl->rotation->drainFirst;
       if ((!s.current || s.current->pid == 0) && !s.incoming && !rotating && !s.configurationFailed && mono() >= s.restartAt && !impl->closingAll
           && !(s.durable && impl->durableClosed) && impl->launchReady(s)) impl->spawn(s, i);
       impl->maybeProbe(s.current);
@@ -3909,9 +3947,9 @@ bool ProcessPool::durableAvailable(const std::string& objectKey, uint32_t memory
   return false;
 }
 std::shared_ptr<ProcessCall> ProcessPool::admitDurableAttempt(std::shared_ptr<ProcessGeneration> process) {
-  // Holds the call record, identity strings and associated map entries until the
-  // last reference to the call is released. Pending registration and wire
-  // envelopes have their own charges.
+  // Track the fixed call and credit objects until the last reference is released.
+  // Registration and wire buffers are separate. Allocator pressure also covers
+  // dynamic identity strings and map nodes.
   auto memory = kj::heap<NativeExecutionByteCredit>(
       impl->sharedMemory, NativeExecutionBytes::ATTEMPT, DURABLE_ATTEMPT_RECORD_BYTES);
   if (!memory->isAcquired()) throw DurableAttemptMemoryRefused{};
@@ -4452,6 +4490,8 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"sessionBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::SESSION)]
       << ",\"openBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::OPEN)]
       << ",\"attemptBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)]
+      << ",\"ownerEntryBytes\":" << NativeExecutionOwner::ENTRY_BYTES
+      << ",\"openWriteRecordBytes\":" << sizeof(NativeRpcSession::OpenWriteCredit)
       << ",\"durableAttemptRecordBytes\":" << DURABLE_ATTEMPT_RECORD_BYTES
       << ",\"mailboxAttemptRecordBytes\":" <<
           ControlNativeStarts::RECORD_BYTES + ExecutionClientState::recordBytes()

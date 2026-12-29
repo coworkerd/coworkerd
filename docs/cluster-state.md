@@ -163,8 +163,8 @@ supported. File-backed static development membership has no object-store admissi
   surrounding JSON against 256 KiB. It reserves the empty progress object, adds pending ids in order,
   then writer positions, then optional statistics. Each id costs its length plus two quotes and a comma
   after the first entry. With a three-digit tenant count the empty object reserves 99 bytes.
-  The [default catalog](../node/catalog/live-catalog.h#L21-L27) holds 256 residents including `default`.
-  If deployments fill that catalog and storage stalls during a refresh, all 256 can be pending.
+  The [default catalog](../node/catalog/live-catalog.h) keeps up to 256 evictable residents in addition to
+  `default` and pinned tenants. For example, a refresh can include `default` and 255 other tenants.
   Even with 255 ids of 63 bytes each, the list and its envelope need only 16,938 bytes.
   They fit when the rest uses at most 245,206 bytes. One more byte cuts the last id.
   For example, if the rest occupies 240 KiB and the long ids sort before `default`, 246 fit.

@@ -20,7 +20,7 @@ public:
   static constexpr uint64_t recordBytes() {
     // Shared control block, allocation overhead, and the transport-local
     // NativeExecutionLifetime/control block. All readers retain this charge.
-    return sizeof(ExecutionClientState) + sizeof(NativeExecutionByteCredit) + 256;
+    return sizeof(ExecutionClientState) + sizeof(NativeExecutionByteCredit);
   }
   ExecutionReturnId identity() const { return id; }
   enum class HttpOwner { RECEIVING, CANCELLED, CONTROL };

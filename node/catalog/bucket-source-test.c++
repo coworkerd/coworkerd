@@ -1508,18 +1508,27 @@ void replies(kj::WaitScope& wait) {
   check(miss.status == 404 && answer(miss).empty(), "miss inherited retry delay");
 
   auto limits = defaultCatalogLimits(100);
-  check(limits.maxTenants == 256 && limits.missesPerWindow == limits.maxTenants &&
-      limits.windowMs == 1000, "wrong cold-start defaults");
+  check(limits.maxTenants == 256 && !limits.windowMs && limits.maxConcurrent == 256,
+      "wrong cold-start defaults");
+  limits.memoryPressure = [] { return false; };
   Node cold(wait, limits);
-  for (unsigned i = 0; i < limits.missesPerWindow; ++i) {
+  for (unsigned i = 0; i < 2 * limits.maxTenants; ++i) {
     auto id = "tenant" + std::to_string(i);
     cold.store.publish(active(id));
-    check(std::holds_alternative<Tenant>(cold.live.tenants().byId(id).wait(wait)), "cold burst denied early");
+    auto result = cold.live.tenants().byId(id).wait(wait);
+    check(std::holds_alternative<Tenant>(result), "a completed lookup blocked a cold start");
+    if (i < limits.maxTenants) cold.live.tenants().pin(std::get<Tenant>(result));
   }
+  check(cold.live.tenants().loadedIds().size() == 1 + 2 * limits.maxTenants &&
+      cold.live.tenants().missRetryAfterMs() == 0, "pins consumed cache space or a rate allowance");
   auto before = cold.store.reads;
-  check(std::get<LookupError>(cold.live.tenants().byId("next").wait(wait)) == LookupError::MISS_LIMIT &&
-      std::holds_alternative<Tenant>(cold.live.tenants().byId("tenant255").wait(wait)) &&
-      cold.store.reads == before, "node budget affected a hit or allowed another read");
+  check(std::holds_alternative<Tenant>(cold.live.tenants().byId("tenant255").wait(wait)) &&
+      cold.store.reads == before, "a pinned tenant was reloaded");
+  for (unsigned i = 0; i < limits.maxTenants; ++i) cold.live.tenants().unpin("tenant" + std::to_string(i));
+  wait.poll();
+  check(cold.live.tenants().loadedIds().size() == 1 + limits.maxTenants &&
+      !cold.live.tenants().resident("tenant256") && cold.live.tenants().resident("default"),
+      "released views escaped the LRU");
 }
 
 void contraryEvidence(kj::WaitScope& wait) {
@@ -2691,8 +2700,7 @@ struct RestartGateway final: kj::HttpService {
   kj::Promise<void> first(std::string id) {
     auto client = kj::newHttpClient(*this);
     kj::HttpHeaders headers(table);
-    // default is always resident. Include a cold hostname lookup for
-    // it so this burst spends exactly maxTenants reservations.
+    // Include a cold hostname lookup for the always-resident default tenant.
     headers.setPtr(kj::HttpHeaderId::HOST, id == "default" ? "new.test" : "entry.test");
     auto path = kj::str("/", id.c_str());
     auto request = client->request(kj::HttpMethod::GET, path, headers, uint64_t{0});

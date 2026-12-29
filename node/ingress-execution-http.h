@@ -12,7 +12,7 @@ namespace coworkerd {
 // this loop; CONTROL's mutable policy is reached only through its capability.
 class IngressExecutionHttp final: public std::enable_shared_from_this<IngressExecutionHttp> {
 public:
-  static constexpr uint64_t CLIENT_BYTES = 4096;
+  static const uint64_t CLIENT_BYTES;
 
   class Reservation {
     friend class IngressExecutionHttp;
@@ -82,7 +82,7 @@ public:
           // Retain this charge through the acknowledgement, including the map,
           // encoded request and CONTROL's transient copy of the code.
           auto credit = std::make_unique<NativeExecutionByteCredit>(memory->budget,
-              NativeExecutionBytes::BINDING, 512 + code.size());
+              NativeExecutionBytes::BINDING, sizeof(FailureCount) + code.size());
           if (credit->isAcquired())
             found = rpcFailures.emplace(code, FailureCount{0, std::move(credit)}).first;
         }
@@ -272,5 +272,8 @@ private:
   bool rpcReleased = false, rpcReporting = false, rpcReportFailed = false;
   bool openingWatched = false, wrapped = false, classified = false, completed = false, upgradeWithdrawn = false;
 };
+
+inline const uint64_t IngressExecutionHttp::CLIENT_BYTES =
+    sizeof(IngressExecutionHttp) + sizeof(IngressExecutionHttp::Reservation);
 
 }  // namespace coworkerd

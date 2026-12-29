@@ -934,8 +934,8 @@ public:
     KJ_REQUIRE(remote.getVersionPins().size() > 0 &&
         remote.getVersionPins().size() <= MAX_DEPLOYMENT_CLOSURE, "invalid remote version pin count");
 
-    uint64_t metadataBytes = 4096;
-    auto addBytes = [&](size_t n) { metadataBytes += n + 64; };
+    uint64_t metadataBytes = sizeof(SelectedIngressRequest);
+    auto addBytes = [&](size_t n) { metadataBytes += n + sizeof(std::string); };
     addBytes(remote.getWorkerId().size());
     addBytes(remote.getVersionId().size());
     addBytes(remote.getContentHash().size());
@@ -2353,7 +2353,7 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
   const auto words = remote.totalSize().wordCount;
   KJ_REQUIRE(words <= 8192, "peer object metadata exceeds limit");
   auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::INGRESS,
-      4096 + words * sizeof(capnp::word));
+      sizeof(SelectedIngressRequest) + words * sizeof(capnp::word));
   auto receiver = ExecutionGrantHandoff::reserve(memory);
   auto reservation = IngressExecutionHttp::tryReserve(memory);
   if (!credit->isAcquired() || !receiver || !reservation) {
@@ -2511,7 +2511,7 @@ public:
     KJ_REQUIRE(metadata.size() <= 65536, "Binding descriptor exceeds metadata limit");
     try {
       if (metadata.size() == 0) {
-        context.getResults().setDispatcher(kj::heap<LoopRpcDispatcher>(*this, BindingPreparationOwner::Props{}, reserveBindingMemory(memory)));
+        context.getResults().setDispatcher(kj::heap<LoopRpcDispatcher>(*this, BindingPreparationOwner::Props{}, reserveBindingMemory(memory, sizeof(LoopRpcDispatcher))));
       } else {
         context.getResults().setDispatcher(co_await prepare(std::string(metadata.cStr(), metadata.size()), {}));
       }
@@ -2527,7 +2527,7 @@ public:
     try {
       auto props = copyBindingProps(params.getCoworkerdProps(), memory);
       if (metadata.size() == 0) {
-        context.getResults().setDispatcher(kj::heap<LoopRpcDispatcher>(*this, std::move(props), reserveBindingMemory(memory)));
+        context.getResults().setDispatcher(kj::heap<LoopRpcDispatcher>(*this, std::move(props), reserveBindingMemory(memory, sizeof(LoopRpcDispatcher))));
       } else {
         context.getResults().setDispatcher(co_await prepare(std::string(metadata.cStr(), metadata.size()), std::move(props)));
       }
@@ -2557,7 +2557,7 @@ private:
   kj::Promise<v1::rpc::EventDispatcher::Client> prepare(std::string metadata, BindingPreparationOwner::Props props,
       std::shared_ptr<AcceptingIngressAttempt>* rpcAttempt = nullptr) {
     KJ_REQUIRE(metadata.size() <= 65536, "Binding descriptor exceeds metadata limit");
-    auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::BINDING, 4096 + metadata.size());
+    auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::BINDING, sizeof(SelectedIngressRequest) + metadata.size());
     auto receiver = ExecutionGrantHandoff::reserve(memory);
     auto reservation = IngressExecutionHttp::tryReserve(memory);
     if (!credit->isAcquired() || !receiver || !reservation) {
@@ -3713,7 +3713,7 @@ kj::Promise<DurableSocketResult> openManagedWebSocketFrame(v1::rpc::SelectedIngr
   ManagedWebSocketDelivery frame{std::move(id), owner, input.position, upload->metadata(),
       input.action == Action::WAKE, input.delivery->refusal};
   auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::BINDING,
-      4096 + frame.id.size());
+      sizeof(SelectedIngressRequest) + frame.id.size());
   auto receiver = ExecutionGrantHandoff::reserve(memory);
   auto reservation = IngressExecutionHttp::tryReserve(memory);
   if (!credit->isAcquired() || !receiver || !reservation) co_return DurableSocketResult{};
@@ -3768,6 +3768,8 @@ v1::rpc::SelectedIngress::Client newSelectedIngressGateway(SelectedIngressOwner&
   return kj::heap<SelectedGateway>(gateway, factory, std::move(mailbox), std::move(memory),
       bindingOwner, std::move(createPeerControl));
 }
+
+const uint64_t INGRESS_CONTROL_BYTES = sizeof(IngressExecutionControl) + sizeof(NativeExecutionByteCredit);
 
 std::optional<v1::rpc::IngressExecutionControl::Client> newIngressExecutionControl(
     kj::Own<IngressExecutionPolicy> policy, capnp::HttpOverCapnpFactory& factory,

@@ -76,7 +76,7 @@ struct ProcessPoolConfig {
   std::string ordinaryServer = "threaded";
   std::string threadedExecutable;
   bool threadedDurableTestStorage = false;
-  // 0 derives a process share from the node's actual memory budget, including a spare generation.
+  // 0 divides the execution budget among slots. A replacement shares its slot during rotation.
   uint64_t threadedMemoryBytes = 0;
   uint32_t threadedResidentLimit = 1840;
   uint32_t ordinaryCopyLingerMs = 1000;

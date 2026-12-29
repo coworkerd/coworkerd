@@ -30,7 +30,7 @@ import { dispatchGeneration, dispatchGenerationWorker } from './dispatch-generat
 import { statelessCpuGrowth } from './stateless-cpu-growth.mjs';
 import { statelessCpuNeighbor } from './stateless-cpu-neighbor.mjs';
 import { statelessCpuBilling, billingCpuQuota, billingWorker } from './stateless-cpu-billing.mjs';
-import { statelessOrigin, statelessRotation, statelessWaits, statelessWarmOwner, statelessColdWait, statelessColdCancel,
+import { statelessOrigin, statelessRotation, statelessMemoryRotation, statelessWaits, statelessWarmOwner, statelessColdWait, statelessColdCancel,
   statelessCopyGrowth, statelessCopyEviction, statelessStreamingBuffers, statelessTenantWaitingIsolation }
   from './stateless-copy-lifecycle.mjs';
 import { statelessPlacementOptions, statelessPlacementReceipt } from './stateless-placement-receipt.mjs';
@@ -589,6 +589,13 @@ function defaultSuites() {
     { selected: [['stateless-warm-owner', statelessWarmOwner]], options: {
       singleNode: true,
       configureNode: () => ({ quarantineProcesses: 0 }),
+    } },
+    // The RSS line is just one byte above the 72 MiB startup minimum, so
+    // even an idle generation must exit before the next one can start.
+    { selected: [['stateless-memory-rotation', statelessMemoryRotation]], options: {
+      singleNode: true,
+      configureNode: () => ({ quarantineProcesses: 0, durableObjects: { processes: 0, peers: 0 },
+        processPool: { count: 1, threadedMemoryBytes: 80 * 1024 ** 2 + 1 } }),
     } },
     // The receipt check pauses the home node.
     { selected: [['stateless-frozen-peer-receipt', statelessFrozenPeerReceipt]],

@@ -220,7 +220,6 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
   auto& pool = config.processPool;
   pool.threadedExecutable = fs::absolute(pool.threadedExecutable.empty()
       ? executableDirectory() / "coworkerd-threaded" : fs::path(pool.threadedExecutable)).lexically_normal().string();
-  const auto memoryBudgetBytes = config.memoryBudgetBytes;
   pool.cpuLimitMs = static_cast<uint32_t>(environmentUnsigned("COWORKERD_CPU_LIMIT_MS", pool.cpuLimitMs, UINT32_MAX));
   pool.memoryLimitMiB = static_cast<uint32_t>(environmentUnsigned("COWORKERD_MEMORY_LIMIT_MIB", pool.memoryLimitMiB, UINT32_MAX));
   pool.quarantineProcesses = static_cast<uint32_t>(environmentUnsigned("COWORKERD_QUARANTINE_PROCESSES", pool.quarantineProcesses, 256));
@@ -240,13 +239,14 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
   pool.threadedMemoryBytes = environmentUnsigned("COWORKERD_THREADED_MEMORY_BYTES", pool.threadedMemoryBytes, UINT64_MAX);
   planOrdinarySandbox(pool);
   const auto [nodeBytes, memorySource] = coworkerd::MemoryWatermark::nodeMemory(config.memoryBudgetBytes);
-  const auto generations = uint64_t(pool.count) + pool.quarantineProcesses + pool.durableProcesses + 1;
-  const auto memoryShare = (nodeBytes - nodeBytes / 5) / generations;
+  const auto ordinaryProcesses = uint64_t(pool.count) + pool.quarantineProcesses;
+  const auto slots = ordinaryProcesses + pool.durableProcesses;
+  const auto memoryShare = coworkerd::executionSlotMemory(nodeBytes, slots);
   if (pool.threadedMemoryBytes == 0) pool.threadedMemoryBytes = memoryShare;
-  KJ_REQUIRE((pool.count + pool.quarantineProcesses + pool.durableProcesses == 0) ||
+  KJ_REQUIRE(slots == 0 ||
       (pool.threadedMemoryBytes > 0 && pool.threadedMemoryBytes <= memoryShare),
       "native process memory budget exceeds its node share", memorySource.c_str());
-  const auto ordinaryProcesses = uint64_t(pool.count) + pool.quarantineProcesses;
+  // Overlapping generations still need real host tasks and descriptors.
   const auto nativeGenerations = ordinaryProcesses == 0 ? 0 : ordinaryProcesses + 1;
   if (nativeGenerations != 0 || pool.durableProcesses != 0) {
     const auto durableGenerations = pool.durableProcesses == 0 ? 0 : uint64_t(pool.durableProcesses) + 1;
@@ -312,7 +312,7 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
     }
   }
   if (nativeGenerations != 0) {
-    constexpr uint64_t minimumMemory = 72ull << 20;
+    constexpr auto minimumMemory = coworkerd::ORDINARY_STARTUP_MINIMUM;
     KJ_REQUIRE(coworkerd::ordinaryProcessRssAdmissionLine(pool.threadedMemoryBytes) > minimumMemory,
         "native process memory budget leaves no room for a Worker", minimumMemory, pool.threadedMemoryBytes);
   }

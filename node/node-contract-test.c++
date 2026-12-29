@@ -3105,6 +3105,20 @@ void nativeConfig() {
 }
 
 void processRssWarning() {
+  constexpr uint64_t node = 3500ull << 20;
+  constexpr auto single = executionSlotMemory(node, 1);
+  KJ_REQUIRE(single == (2800ull << 20));
+  KJ_REQUIRE(executionSlotMemory(node, 4) == (700ull << 20));
+  KJ_REQUIRE(executionSlotMemory(node, 0) == 0);
+  const auto line = ordinaryProcessRssAdmissionLine(single);
+  KJ_REQUIRE(line == (2520ull << 20));
+  KJ_REQUIRE(ordinaryGenerationsFit(single, line - ORDINARY_STARTUP_MINIMUM, ORDINARY_STARTUP_MINIMUM));
+  KJ_REQUIRE(!ordinaryGenerationsFit(single, line - ORDINARY_STARTUP_MINIMUM + 1, ORDINARY_STARTUP_MINIMUM));
+  KJ_REQUIRE(ordinaryGenerationsFit(single, line / 2, line / 2));
+  KJ_REQUIRE(!ordinaryGenerationsFit(single, line / 2, line / 2 + 1));
+  KJ_REQUIRE(!ordinaryGenerationsFit(single, 0, 1) && !ordinaryGenerationsFit(single, 1, 0));
+  KJ_REQUIRE(!ordinaryGenerationsFit(single, UINT64_MAX, 1));
+
   KJ_REQUIRE(ordinaryProcessRssAdmissionLine(343597383) == 309237645);
   KJ_REQUIRE(ordinaryProcessRssAdmissionLine(64ull << 20) == 60397978);
   KJ_REQUIRE(ordinaryProcessRssAdmissionLine(1ull << 30) == 966367642);

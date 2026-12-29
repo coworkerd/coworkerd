@@ -41,7 +41,7 @@ public:
     // when all connections close together. An idle socket does not need its
     // own copy of a close reason, direction or final frame counters.
     auto credit = std::make_unique<NativeExecutionByteCredit>(
-        std::move(budget), NativeExecutionBytes::INGRESS, sizeof(WebSocketPolicyReports) + sizeof(Terminal) + 256);
+        std::move(budget), NativeExecutionBytes::INGRESS, sizeof(WebSocketPolicyReports) + sizeof(Terminal));
     if (!credit->isAcquired()) return {};
     return std::shared_ptr<WebSocketPolicyReports>(new WebSocketPolicyReports(std::move(credit)));
   }

@@ -267,7 +267,7 @@ struct Fake final: CatalogSource, ContentGraph {
   }
 };
 
-constexpr CatalogLimits standard{4, 8, 100, 100, 1000, 200};
+const CatalogLimits standard{4, 8, 100, 100, 1000, 200};
 
 struct Fixture {
   Fake store;
@@ -1864,6 +1864,82 @@ void oldMisses(kj::WaitScope& wait) {
   }
 }
 
+void sampledCapacity(kj::WaitScope& wait) {
+  bool pressure = false;
+  Fixture f(wait, {1, 8, 10, 0, 0, 100, 2, [&] { return pressure; }});
+  auto& s = f.store;
+  f.start();
+  for (auto id : {"a", "b", "c", "d", "e", "f"}) s.put(id);
+  for (auto id : {"a", "b", "c"}) f.catalog.pin(expect(f.get(id), id));
+  expect(f.get("d"), "d");
+  expect(f.get("e"), "e");
+  check(!f.catalog.resident("d") && f.catalog.loadedIds().size() == 5, "wrong cache retention");
+
+  auto held = s.delay("read:f");
+  auto pending = f.catalog.byId("f");
+  check(!pending.poll(wait), "cold read did not stall");
+  pressure = true;
+  auto calls = s.total;
+  expect(f.get("a"), "a");
+  expect(f.get("e"), "e");
+  error(f.get("d"), LookupError::CACHE_FULL);
+  error(f.route("new.test", "/"), LookupError::CACHE_FULL);
+  check(s.total == calls, "memory pressure did not stop new store work");
+  held->fulfill();
+  error(pending.wait(wait), LookupError::CACHE_FULL);
+  check(!f.catalog.resident("f") && f.catalog.resident("e"), "installed a new view under pressure");
+  pressure = false;
+  expect(f.get("f"), "f");
+
+  // Pinning more views than the cache can retain must not turn a gap into
+  // one simultaneous object-store read per resident.
+  auto a = s.delay("read:a");
+  auto b = s.delay("read:b");
+  auto all = f.catalog.refresh({{{writer, 2}}, {}, true});
+  check(!all.poll(wait) && s.calls["read:a"] == 2 && s.calls["read:b"] == 2 &&
+      s.calls["read:c"] == 1, "resident recheck exceeded the read bound");
+  s.put("c", 2);
+  auto newer = f.catalog.refresh(changed("c", 2, 3));
+  check(!newer.poll(wait) && s.calls["read:c"] == 1, "duplicate refresh bypassed the queue");
+  error(f.get("d"), LookupError::CACHE_FULL);
+  a->fulfill();
+  newer.wait(wait);
+  check(s.calls["read:c"] == 2, "queued revision was read twice");
+  expect(f.get("c"), "c", 2);
+  b->fulfill();
+  all.wait(wait);
+
+  auto gate = s.delay("read:a");
+  auto other = s.delay("read:b");
+  s.now += 100;
+  {
+    auto cancel = f.catalog.recheckDue();
+    check(!cancel.poll(wait), "missing cancellation fixture");
+  }
+  check(!gate->isWaiting() && !other->isWaiting() && s.calls["read:c"] == 2,
+      "cancelled refresh kept its read or started queued work");
+  expect(f.get("d"), "d");
+  for (auto id : {"a", "b", "c"}) f.catalog.unpin(id);
+  wait.poll();
+  check(f.catalog.loadedIds().size() == 2 && f.catalog.resident("default"), "pin release leaked residents");
+
+  // A negative hit finishes its decision immediately. Its outstanding
+  // background probe still counts against the hostname read bound.
+  for (auto host : {"first.test", "second.test"}) error(f.route(host, "/"), LookupError::NOT_FOUND);
+  s.now += 10;
+  auto first = s.delay("claim:first.test");
+  auto second = s.delay("claim:second.test");
+  for (auto host : {"first.test", "second.test"}) error(f.route(host, "/"), LookupError::NOT_FOUND);
+  wait.poll();
+  error(f.route("third.test", "/"), LookupError::CACHE_FULL);
+  check(s.calls["claim:third.test"] == 0, "cold hostname bypassed pending background work");
+  first->fulfill();
+  wait.poll();
+  error(f.route("third.test", "/"), LookupError::NOT_FOUND);
+  second->fulfill();
+  wait.poll();
+}
+
 void pendingBounds(kj::WaitScope& wait) {
   Fixture f(wait, {2, 0, 0, 10, 10, 100});
   auto& s = f.store;
@@ -3092,6 +3168,7 @@ int main() {
   releaseBeforeContent(wait);
 
   coldBounds(wait);
+  sampledCapacity(wait);
   pendingBounds(wait);
   failedRechecks(wait);
 

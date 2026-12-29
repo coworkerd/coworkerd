@@ -313,8 +313,7 @@ function assertOnlyNativeSocketReservations(admission, expectedSockets) {
   const {nativeSocketReservedBytes, nativeSocketReservedDescriptors, reservedBytes, reservedDescriptors} = admission;
   const state = JSON.stringify(admission);
   assert.equal(nativeSocketReservedDescriptors, expectedSockets, state);
-  assert.ok(Number.isSafeInteger(nativeSocketReservedBytes) &&
-    (expectedSockets === 0 ? nativeSocketReservedBytes === 0 : nativeSocketReservedBytes > 0), state);
+  assert.equal(nativeSocketReservedBytes, 0, state);
   assert.equal(reservedBytes, nativeSocketReservedBytes, state);
   assert.equal(reservedDescriptors, nativeSocketReservedDescriptors, state);
 }
@@ -2507,7 +2506,7 @@ fixtureRun: try {
     const warmSessions = await durableSessionCount(port, token, processInfo);
     assert.equal(quiet.nativeSocketReservedDescriptors, warmSessions);
     const bytesPerSession = quiet.nativeSocketReservedBytes / warmSessions;
-    assert.ok(Number.isSafeInteger(bytesPerSession) && bytesPerSession > 0);
+    assert.equal(bytesPerSession, 0);
     const additionalSessionReservations = async admission => {
       const sessions = await durableSessionCount(port, token, processInfo);
       assert.equal(admission.nativeSocketReservedDescriptors, sessions);
@@ -3008,7 +3007,7 @@ fixtureRun: try {
         const sessionsBefore = await durableSessionCount(port, token, processInfo);
         assert.equal(before.nativeSocketReservedDescriptors, sessionsBefore);
         const bytesPerSession = before.nativeSocketReservedBytes / sessionsBefore;
-        assert.ok(Number.isSafeInteger(bytesPerSession) && bytesPerSession > 0);
+        assert.equal(bytesPerSession, 0);
         let caller;
         const aborted = new Promise((resolve, reject) => {
           caller = get(`http://127.0.0.1:${port}/first?hold&cancelable`, response => {

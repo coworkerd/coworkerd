@@ -30,7 +30,7 @@ private:
     const std::shared_ptr<NativeExecutionByteCredit> memory;
   };
 public:
-  static constexpr uint64_t RECORD_BYTES = sizeof(State) + 256;
+  static constexpr uint64_t RECORD_BYTES = sizeof(State);
   class Sender {
   public:
     bool isWaiting() const {
@@ -45,7 +45,7 @@ public:
       KJ_REQUIRE(!grant.direct, "CONTROL-local execution cannot cross owners");
       auto shared = state.lock();
       if (!shared) return Published::CANCELLED;
-      uint64_t bytes = sizeof(Delivery) + 256;
+      uint64_t bytes = sizeof(Delivery);
       for (const auto* text: {&grant.invocationId, &grant.processId,
           &grant.definitionHash, &grant.descriptor}) {
         KJ_REQUIRE(text->capacity() < UINT64_MAX - bytes, "grant handoff size overflow");

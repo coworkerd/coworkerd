@@ -618,7 +618,7 @@ ServerCore::Admission ServerCore::reserve(bool root, const std::string& worker) 
   if (requestDescriptorsOverBudget()) return {nodeResourceRefusal("node descriptors", root), {}};
   // Keep a dispatch's metadata for the lifetime of its slot, even after the
   // foreground response returns its active admission counter.
-  auto memory = reserveRequestMemory(root, 4096 + worker.size());
+  auto memory = reserveRequestMemory(root, sizeof(AdmissionSlot) + worker.size());
   if (memory.get() == nullptr) return {nodeResourceRefusal("node invocation memory", root), {}};
   auto slot = std::make_shared<AdmissionSlot>(
       admissionCredits.reserve(root), kj::mv(memory));

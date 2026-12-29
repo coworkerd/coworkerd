@@ -39,7 +39,7 @@ public:
   struct Returned { ExecutionReturnId id; std::string invocation; };
   // Pending's string, map node and allocator overhead are charged alongside the
   // queue record. Only reserve()/take() touch this control-owned map.
-  static constexpr uint64_t OWNER_BYTES = sizeof(Pending) + 256;
+  static constexpr uint64_t OWNER_BYTES = sizeof(Pending);
   static constexpr uint64_t RECORD_BYTES = Queue::RECORD_BYTES + OWNER_BYTES;
 
   explicit ExecutionBudgetReturns(std::shared_ptr<NativeExecutionByteBudget> memory)

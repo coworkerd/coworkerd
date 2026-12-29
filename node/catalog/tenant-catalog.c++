@@ -120,6 +120,7 @@ public:
   // Reserve a read before starting I/O, including reads which may fail.
   // Cache hits and followers of an existing load cost nothing.
   bool admit(uint64_t now, const CatalogLimits& limits) {
+    if (!limits.windowMs) return true;
     if (now - since >= limits.windowMs) {
       since = now;
       used = 0;
@@ -158,9 +159,8 @@ struct TenantCatalog::State {
   std::map<std::string, Progress> progress;
   Misses misses;
 
-  // maxTenants includes default and all ownership pins. The LRU contains
-  // only evictable entries. Request references own their immutable snapshots
-  // separately and never prevent removal from the catalog.
+  // Only evictable views enter the LRU. Request references own their
+  // immutable snapshots separately and never prevent removal.
   struct Resident {
     Tenant tenant;
     uint64_t checked, pins;
@@ -247,11 +247,30 @@ struct TenantCatalog::State {
     return true;
   }
 
+  bool full() const {
+    return (limits.memoryPressure ? lru.size() : residents.size()) >= limits.maxTenants;
+  }
+
+  bool underPressure() const { return limits.memoryPressure && limits.memoryPressure(); }
+
+  bool trimming = false;
+  void released() {
+    // Releasing a shard or a dependency can happen during teardown. Defer
+    // withdrawal callbacks until the caller has finished changing its maps.
+    if (trimming || lru.size() <= limits.maxTenants) return;
+    trimming = true;
+    rechecks.add(kj::evalLater([this] {
+      KJ_DEFER(trimming = false);
+      while (lru.size() > limits.maxTenants) evictOne();
+    }));
+  }
+
   Lookup publish(const std::string& id, Tenant tenant, bool requested, uint64_t serial) {
     auto it = residents.find(id);
     bool replacing = it != residents.end();
-    bool full = !replacing && residents.size() >= limits.maxTenants;
-    if (full && lru.empty()) return LookupError::CACHE_FULL;
+    bool evict = !replacing && full();
+    if (!replacing && id != DEFAULT_TENANT && underPressure()) return LookupError::CACHE_FULL;
+    if (evict && lru.empty()) return LookupError::CACHE_FULL;
     // complete() verified the content addressed by the manifest. Hostname
     // proofs can change independently. Reuse a live view only when both
     // match, before accept() records it or filters out superseded proofs.
@@ -266,7 +285,7 @@ struct TenantCatalog::State {
       if (!tenant) return LookupError::STORAGE_UNAVAILABLE;
     }
     if (!replacing) {
-      if (full) evictOne();
+      if (evict) evictOne();
       auto position = id == DEFAULT_TENANT ? lru.end() : lru.insert(lru.end(), id);
       it = residents.emplace(id, Resident{nullptr, 0, 0, position}).first;
     } else {
@@ -300,6 +319,8 @@ struct TenantCatalog::State {
     std::map<std::string, uint64_t> checking;
     std::set<std::string> namespaces;
     kj::Own<kj::PromiseFulfiller<void>> changed;
+    kj::Own<kj::PromiseFulfiller<void>> start;
+    std::list<Load*>::iterator position;
     kj::ForkedPromise<Lookup> result = nullptr;
 
     void invalidate(uint64_t revision) {
@@ -312,10 +333,23 @@ struct TenantCatalog::State {
     }
   };
   std::map<Name, std::shared_ptr<Load>> pending;
+  // A gap must fence every resident before yielding. Delay only its store
+  // reads, with a single cancellable entry per resident in the pending map.
+  std::list<Load*> waiting;
   size_t activeIds = 0;
 
   void finish(const Name& name) {
-    if (name.kind == Name::ID) --activeIds;
+    if (name.kind == Name::ID) {
+      --activeIds;
+      auto& load = *pending.at(name);
+      if (load.start) {
+        waiting.erase(load.position);
+      } else if (!waiting.empty()) {
+        auto start = kj::mv(waiting.front()->start);
+        waiting.pop_front();
+        start->fulfill();
+      }
+    }
     pending.erase(name);
   }
 
@@ -357,13 +391,20 @@ struct TenantCatalog::State {
       if (refresh) load->invalidate(minimum);
       else load->refreshOnly = false;
     } else {
-      if (name.kind == Name::ID && !residents.contains(name.value) && events && !events->admitsLoad())
+      const bool cold = name.kind == Name::HOST || !residents.contains(name.value);
+      if (name.kind == Name::ID && cold && events && !events->admitsLoad())
         co_return LookupError::STORAGE_UNAVAILABLE;
+      // Hits and followers have already returned or joined. Never queue
+      // work for a new name. Count background probes of old misses too.
+      if (name.kind == Name::HOST) {
+        if (pending.size() - activeIds >= limits.maxConcurrent) co_return LookupError::CACHE_FULL;
+      } else {
+        if (cold && full() && lru.empty()) co_return LookupError::CACHE_FULL;
+        if ((!refresh || cold) && activeIds >= limits.maxConcurrent) co_return LookupError::CACHE_FULL;
+      }
+      if (cold && (name.kind == Name::HOST || name.value != DEFAULT_TENANT) && underPressure())
+        co_return LookupError::CACHE_FULL;
       if (!refresh) {
-        if (name.kind == Name::ID && !residents.contains(name.value) &&
-            residents.size() >= limits.maxTenants && lru.empty())
-          co_return LookupError::CACHE_FULL;
-        if (name.kind == Name::ID && activeIds >= limits.maxTenants) co_return LookupError::CACHE_FULL;
         if (!demand || !demand->admitted) {
           if (!misses.admit(now, limits)) co_return LookupError::MISS_LIMIT;
           if (demand) demand->admitted = true;
@@ -381,7 +422,15 @@ struct TenantCatalog::State {
         if (events) load->serial = events->loading(name.value);
       }
       // Install the fork before invoking even a synchronously replying source.
-      load->result = kj::evalLater([this, name, slot = load.get()] { return run(name, *slot); }).fork();
+      auto begin = [this, name, slot = load.get()] { return run(name, *slot); };
+      if (name.kind == Name::ID && activeIds > limits.maxConcurrent) {
+        auto start = kj::newPromiseAndFulfiller<void>();
+        load->start = kj::mv(start.fulfiller);
+        load->position = waiting.insert(waiting.end(), load.get());
+        load->result = start.promise.then(kj::mv(begin)).fork();
+      } else {
+        load->result = kj::evalLater(kj::mv(begin)).fork();
+      }
     }
     ++load->waiters;
     KJ_DEFER({
@@ -403,7 +452,8 @@ struct TenantCatalog::State {
   // next use after another negativeTtlMs tries again. What it finds takes the
   // place of the miss as in any other load, with the same fences.
   void recheckMiss(const Name& name, uint64_t now) {
-    if (pending.contains(name) || (name.kind == Name::ID && activeIds >= limits.maxTenants)) return;
+    if (pending.contains(name) ||
+        (name.kind == Name::ID ? activeIds : pending.size() - activeIds) >= limits.maxConcurrent) return;
     if (!misses.due(name, now, limits) || !misses.admit(now, limits)) return;
     rechecks.add(lookup(name, true).ignoreResult());
   }
@@ -843,7 +893,7 @@ struct TenantCatalog::State {
     }
     auto watch = deciding.find(host);
     if (watch == deciding.end()) {
-      if (deciding.size() >= limits.maxTenants) co_return LookupError::CACHE_FULL;
+      if (deciding.size() >= limits.maxConcurrent) co_return LookupError::CACHE_FULL;
       watch = deciding.try_emplace(host).first;
     }
     ++watch->second.waiters;
@@ -1073,7 +1123,8 @@ struct TenantCatalog::State {
 TenantCatalog::TenantCatalog(CatalogSource& source, CatalogLimits limits, std::string defaultHost,
     const state::ContentGraph& graph, CatalogEvents* events)
     : state(std::make_unique<State>(*this, source, limits, std::move(defaultHost), graph, events)) {
-  KJ_REQUIRE(limits.maxTenants > 0 && limits.windowMs > 0, "invalid tenant catalog limits");
+  KJ_REQUIRE(limits.maxTenants && limits.maxConcurrent && (limits.windowMs || !limits.missesPerWindow),
+      "invalid tenant catalog limits");
 }
 
 TenantCatalog::~TenantCatalog() = default;
@@ -1179,7 +1230,10 @@ void TenantCatalog::unpin(std::string id) {
   if (it == state->residents.end()) return;  // deleted during ownership
   auto& item = it->second;
   KJ_REQUIRE(item.pins > 0, "unbalanced tenant unpin");
-  if (--item.pins == 0 && id != DEFAULT_TENANT) item.position = state->lru.insert(state->lru.end(), id);
+  if (--item.pins == 0 && id != DEFAULT_TENANT) {
+    item.position = state->lru.insert(state->lru.end(), id);
+    state->released();
+  }
 }
 
 void TenantCatalog::evict() { state->evictOne(); }

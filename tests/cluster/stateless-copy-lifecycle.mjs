@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { eventually, request } from './cluster.mjs';
+import { eventually, json, request } from './cluster.mjs';
 import { pinnedIngress } from './pinned-ingress.mjs';
 
 export const statelessOrigin = { tenant: 'stateless-waits', leaseMs: 30_000, delayMs: 1800 };
@@ -192,7 +192,7 @@ export async function statelessColdCancel(cluster) {
     }, { timeout: 3500, interval: 25 });
     client.abort();
     await assert.rejects(cancelled, { name: 'AbortError' });
-    await eventually('the cancelled bootstrap released its call and owner charge', async () => {
+    await eventually('the cancelled bootstrap released its call and owner descriptors', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.equal(lifecycle.copyThreads, 0);
       assert.equal(lifecycle.resourceBudget.descriptors, 0);
@@ -383,6 +383,9 @@ export async function statelessWaits(cluster) {
 
 export async function statelessRotation(cluster) {
   const url = cluster.urls[cluster.nodes[0]];
+  const { memory, processes } = await cluster.state(cluster.nodes[0]);
+  const executionBytes = memory.budgetBytes - Math.floor(memory.budgetBytes / 5);
+  assert.equal(processes.configuration.threadedMemoryBytes, Math.floor(executionBytes / processes.entries.length));
   const tenant = await cluster.tenant('stateless-rotation');
   const path = `/${tenant.name}/worker`;
   await cluster.deploy(tenant, 'worker', 'export default { fetch() { return new Response("ready"); } };');
@@ -399,8 +402,31 @@ export async function statelessRotation(cluster) {
     const { child, rotation } = await ordinary(cluster);
     assert.ok(child.generation > initial.generation);
     assert.ok(rotation.requestedByReason['thread-starts'] >= 1);
+    const record = rotation.recent.find(entry => entry.oldPid === initial.pid);
+    assert.equal(record?.outcome, 'completed');
+    assert.equal(record.drainFirst, false);
+    assert.ok(record.readyAtUnixMs <= record.oldExitedAtUnixMs);
   });
   assert.deepEqual(await request(url, path), { status: 200, text: 'ready' });
+}
+
+export async function statelessMemoryRotation(cluster) {
+  const [node] = cluster.nodes;
+  const { child: before } = await ordinary(cluster);
+  const { requests: [rotation] } = json(await request(cluster.urls[node],
+    '/__coworkerd/rotate?process=' + before.processId, { method: 'POST', token: cluster.management }),
+  200, 'request a rotation without room for two processes');
+  await eventually('the old generation exits before its replacement starts', async () => {
+    const { child, rotation: state } = await ordinary(cluster);
+    const record = state.recent.find(row => row.requestIds.includes(rotation.requestId));
+    assert.equal(record?.outcome, 'completed');
+    assert.equal(record.drainFirst, true);
+    assert.equal(record.oldPid, before.pid);
+    assert.equal(record.newPid, child.pid);
+    assert.equal(child.generation, before.generation + 1);
+    assert.equal(child.state, 'ready');
+    assert.ok(record.oldExitedAtUnixMs > 0 && child.spawnedAtUnixMs >= record.oldExitedAtUnixMs);
+  });
 }
 
 export async function statelessCopyGrowth(cluster) {
@@ -446,12 +472,12 @@ export async function statelessCopyGrowth(cluster) {
       assert.equal(lifecycle.copyThreadStarts, before.copyThreadStarts + 1);
       assert.equal(lifecycle.copyThreads, 2);
       assert.equal(lifecycle.residentWorkers.filter(copy => copy.workerId === workerId).length, 2);
-      assert.ok(lifecycle.resourceBudget.copyThreadChargeBytes > 0);
-      assert.equal(lifecycle.resourceBudget.copyThreadReservedBytes,
-        2 * lifecycle.resourceBudget.copyThreadChargeBytes);
+      assert.equal(lifecycle.resourceBudget.copyThreadChargeBytes, 0);
+      assert.equal(lifecycle.resourceBudget.copyThreadReservedBytes, 0);
+      assert.ok(lifecycle.resourceBudget.processRssBytes > 0);
     }, { timeout: 5000, interval: 50 });
     assert.equal((await busy).status, 200);
-    const quiet = await eventually('both quiet owners return their descriptors and stack reserves', async () => {
+    const quiet = await eventually('both quiet owners return their descriptors', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.equal(lifecycle.copyThreads, 0);
       assert.equal(lifecycle.resourceBudget.descriptors, 0);
