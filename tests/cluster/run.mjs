@@ -10,6 +10,7 @@ import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
   threadedAlarmRetry, threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
+import { databaseTenantTakeover } from './database-tenant-takeover.mjs';
 import { bucketCensus } from './bucket-census.mjs';
 import projectSeconds from './project-seconds.mjs';
 import { addFaultCases } from './faults/register.mjs';
@@ -858,6 +859,7 @@ function defaultSuites() {
       configureNode: node => ({ ingressPlacement: false,
         durableObjects: { processes: node === 'node-2' ? 1 : 0, peers: 0 } }),
     } },
+    { selected: [['database-tenant-takeover', databaseTenantTakeover]], weight: 3, options: { twoNodes: true } },
     { selected: [['first-smoke', runFirstSmoke]], options: firstSmokeOptions },
     { selected: [['partition-quorum', runPartition]], weight: 2, options: partitionOptions() },
     { selected: [['outbound-worker-headers', outboundWorkerHeaders]], options: {

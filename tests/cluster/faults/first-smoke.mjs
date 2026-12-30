@@ -7,7 +7,7 @@ import { eventually, json } from '../cluster.mjs';
 import { keys, route, upload } from './first-smoke-relay.mjs';
 import { hash } from '../storage/s3-request.mjs';
 
-export const firstSmokeOptions = {
+export const smokeRelayOptions = {
   singleNode: true,
   nodeComposeResources: { cpus: 2 },
   composeOverlay: fileURLToPath(new URL('./first-smoke.yml', import.meta.url)),
@@ -16,6 +16,22 @@ export const firstSmokeOptions = {
     storage: { endpoint: 'http://smoke-relay:8335', credentialsFile: '/var/lib/coworkerd-secrets/server.json' },
   }),
 };
+
+// Keep the node volume and identity, but make the first request after
+// restart prove all its reads even if the trial fetched the same bytes.
+export function withColdRestart(options) {
+  const cacheDirectory = '/tmp/cold-cache';
+  return {
+    ...options,
+    nodeComposeResources: { ...options.nodeComposeResources, tmpfs: [cacheDirectory + ':size=64m,mode=1777'] },
+    configureNode(node) {
+      const config = options.configureNode(node);
+      return { ...config, storage: { ...config.storage, cacheDirectory } };
+    },
+  };
+}
+
+export const firstSmokeOptions = withColdRestart(smokeRelayOptions);
 
 const tenant = '/v1/tenants/smoke';
 const expected = 'smoke/hello@v1';
@@ -218,7 +234,10 @@ export function checkPublication(events, keyId, { writer, sequence, revision }) 
   checkScope(events, keyId);
   const { request, inside } = within(events, 'upload', 'PUT', upload);
   const setup = created(events, 'init', keys.marker);
-  const systemId = created(events, 'init', keys.system, setup.end);
+  const feature = created(events, 'init', keys.feature, setup.end);
+  assert.equal(feature.digest, hash('{"format":2,"name":"change-recovery","kind":"may-ignore"}'),
+    'unexpected change recovery feature');
+  const systemId = created(events, 'init', keys.system, feature.end);
   const system = created(events, 'init', keys.manifest('1', 'default'), systemId.end);
   const registered = created(events, 'api', keys.registration, system.end);
   const initial = created(events, 'api', keys.manifest('1'), registered.end);
@@ -256,11 +275,7 @@ export function checkCold(events, code, revision, keyId) {
   const { request, inside } = within(events, 'ingress', 'GET', route);
   const reads = inside.filter(e => e.client === 'node');
   active(reads, 'node', revision);
-  // The trial has put the module on the disk, which the restart keeps.
-  const loaded = events.filter(e => e.end < request.end);
-  for (const key of code) {
-    completeCode(requireEvent(key.startsWith(keys.modules) ? loaded : reads, 'node', 'GET', key, [200, 206]));
-  }
+  for (const key of code) completeCode(requireEvent(reads, 'node', 'GET', key, [200, 206]));
   return { request, reads };
 }
 
@@ -289,7 +304,7 @@ export async function firstSmoke(cluster, { now = () => performance.now(), sleep
   const { request, ...published } = checkPublication((await relay(cluster, 'read')).events, keyId, receipt);
   const applied = await waitForChange(cluster, credential, receipt, now, sleep);
 
-  // A trial may have loaded the base. Keep the setup, bucket and node disk.
+  // The restart drops the trial cache and keeps the bucket and node identity.
   const previous = (await cluster.state(node)).server.startedAtUnixMs;
   assert.ok(previous > 0);
   await cluster.compose(['restart', node], { timeout: 90_000 });

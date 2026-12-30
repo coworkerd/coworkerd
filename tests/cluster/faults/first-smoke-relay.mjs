@@ -7,11 +7,13 @@ import { fileURLToPath } from 'node:url';
 // together here, corresponding to common/state/keys.c++.
 const number = value => value.padStart(10, '0');
 export const keys = {
+  feature: 'cluster/features/change-recovery',
   marker: 'cluster/bucket', system: 'tenant-ids/default', registration: 'tenant-ids/smoke',
   deleted: 'tenant-ids/smoke.deleted', changes: 'cluster/changes/',
   credential: id => 'credentials/smoke/' + id,
   manifests: 'tenants/smoke/manifest/',
   manifest: (revision, tenant = 'smoke') => 'tenants/' + tenant + '/manifest/' + number(revision),
+  pending: fact => keys.changes + 'pending/' + fact,
   position: (writer, sequence) => keys.changes + writer + '/' + number(sequence),
   definitions: 'tenants/smoke/definitions/', packages: 'tenants/smoke/packages/', modules: 'tenants/smoke/modules/',
 };
@@ -84,7 +86,7 @@ function observeWrite(stream, event) {
     });
     return;
   }
-  if (!event.key.startsWith(keys.changes)) return;
+  if (!event.key.startsWith(keys.changes) || event.key.startsWith(keys.changes + 'pending/')) return;
   inspect(stream, bytes => {
     const value = decoded(bytes);
     if (value?.format !== 2) return;

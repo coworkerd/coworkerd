@@ -20,7 +20,7 @@ For a clean Ubuntu 24.04 system with Node.js and Docker already installed:
 ```sh
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
-  clang-19 libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
+  clang-19 libstdc++-14-dev cmake ninja-build libssl-dev libsqlite3-dev git curl ca-certificates python3
 export CC=clang-19 CXX=clang++-19 CMAKE_BUILD_PARALLEL_LEVEL=4
 npm ci --prefix cli --registry=https://registry.npmjs.org
 kernel="${KERNEL_DIR:-$(python3 scripts/fetch-kernel.py)}"
@@ -48,12 +48,16 @@ Run it by name with `node tests/cluster/run.mjs "$kernel" first-smoke`. It creat
 `smoke`, issues a credential, then sends one authenticated upload of a plain Worker with path routing.
 Both clients run inside the private relay. Compose passes the archive and credential through
 the upload process environment. Upload, trial, ingress and storage share one event clock.
-The first staging attempt must follow authentication and active tenant verification. A lost
+Initialization must create the bucket marker, then register the exact `change-recovery`
+feature before registering the system tenant. The first staging attempt must follow
+authentication and active tenant verification. A lost
 create reply needs matching read-back or a verified absence before retrying identical bytes.
 After confirming the revision the writer must recheck each new code object
 and confirm the change for revision two before answering the upload.
 
-Once one node confirms the position, the case restarts only that node, keeping its directory.
+Once one node confirms the position, the case restarts only that node. Its data volume
+and identity persist. A separate tmpfs for `storage.cacheDirectory` discards all trial
+reads on restart so the first request must fetch the manifest and code from storage.
 The full resident list must gain `smoke` on the first GET. Only reads completed between
 that GET and its response headers count. Definitions, packages and modules must match
 their complete content hashes. The `First smoke` JSON line records the upload digest,
@@ -67,6 +71,17 @@ A stalled upload or GET fails after 30 seconds. A lagging change gets 15 seconds
 the trial client's 1 MiB inspection budget. Larger records cannot establish evidence.
 Excess polling or retries that exceed 2,048 events, or an encoded event target over 1 KiB,
 fail the trace before the runner's 4 MiB output limit.
+
+### Tenant availability during a storage outage
+
+`tenant-availability` checks the exact manifest intent and its contents before each
+commit. The API server must publish the change after the commit and remove the intent
+only after the change succeeds. The case checks other deletions against the manifest
+retention rules. As in `first-smoke`, restarting the node clears only its cache.
+The first request loads the warm caller and its shared policy. While storage is paused,
+the warm caller must still work and the cold caller must receive a retryable 503
+without dispatch. The first cold request after recovery must succeed without retries.
+The relay checks the manifest and all code reads in their respective windows.
 
 ### Running shards
 
@@ -104,6 +119,9 @@ found. The relay uses the signing access key to identify a node or the API serve
 native storage check and initialization use those same identities. JS fixtures that borrow
 either identity set an unsigned marker in `storage/s3-request.mjs` which the relay strips.
 Marked and unknown writers count as fixtures. Their writes still undergo layout checks.
+Initialization covers `cluster/features/change-recovery`. Manifest publication, hostname
+handoff and namespace purge cover all three `cluster/changes/pending/` patterns. Their
+successful writes count even when cleanup removes the intents before teardown.
 
 A named run or shard reports coverage by pattern, writer and case. Set
 `COWORKERD_CLUSTER_CENSUS_FILE` to save that report as JSON. Only the required Linux job
@@ -140,6 +158,17 @@ dispatch for its own tenant and namespace. `durable-takeover` runs last because 
 Selecting the release case by name still starts a fresh project for that case alone.
 
 Custom runners can request at most one shard per project. CI runs nine shards.
+
+### Database tenant takeover
+
+`database-tenant-takeover` starts a fresh two-node project. It creates one database for each of 300
+tenants, writes a distinct value into each and verifies every value and shard owner. After killing
+the second node and waiting for membership to converge, it reads all 300 values again without
+retrying any query. The surviving node must own every database and retain the corresponding tenants.
+
+```sh
+node tests/cluster/run.mjs "$kernel" database-tenant-takeover
+```
 
 ### Node.js module guide
 

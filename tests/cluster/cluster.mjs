@@ -111,7 +111,7 @@ export class Cluster {
     controlDurableLifecycle = false, writableDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
     databaseAlarmFixture = false, alarmWallMs, alarmRetryStartMs, launcherSandbox = false, ordinaryJoinGateNode, ordinaryTestBinary,
-    composeOverlay, useComposeNodeConfig = false, daemonSampleFixture = false, fourNodes = false,
+    composeOverlay, useComposeNodeConfig = false, daemonSampleFixture = false, twoNodes = false, fourNodes = false,
     trialOnlyProxy = false, apiserverMembership,
   } = {}) {
     this.directory = directory;
@@ -119,7 +119,7 @@ export class Cluster {
     this.signal = signal;
     this.project = `coworkerd-test-${randomBytes(6).toString('hex')}`;
     this.urls = {};
-    this.nodes = singleNode ? nodes.slice(0, 1) : fourNodes ? [...nodes, 'node-4'] : nodes;
+    this.nodes = fourNodes ? [...nodes, 'node-4'] : nodes.slice(0, singleNode ? 1 : twoNodes ? 2 : nodes.length);
     this.env = {
       ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(COMPOSE_|COWORKERD_|COWCTL_)/.test(name))),
       COWORKERD_VERSION: this.project,
@@ -472,7 +472,10 @@ export class Cluster {
     await this.command('docker', ['image', 'inspect', '--format', '{{.Id}}', 'node:22-trixie'])
       .catch(() => this.command('docker', ['pull', '--quiet', 'node:22-trixie'], { timeout: 600000 }));
     this.startedAt = Date.now();
-    await this.compose(['up', '-d', '--wait', '--wait-timeout', '120'], { timeout: 180000 });
+    // Both extra nodes belong to the same Compose profile. For a two-node
+    // project select the services explicitly, along with their dependencies.
+    const services = this.nodes.length === 2 ? ['apiserver', ...this.nodes] : [];
+    await this.compose(['up', '-d', '--wait', '--wait-timeout', '120', ...services], { timeout: 180000 });
     await Promise.all([...this.nodes, 'apiserver'].map(service => this.refreshUrl(service)));
     this.admin = await this.compose(['exec', '-T', 'apiserver', 'coworkerd-entrypoint', 'tool', 'admin-credential']);
     this.management = await this.compose(['exec', '-T', 'apiserver', 'coworkerd-entrypoint', 'tool', 'token']);
