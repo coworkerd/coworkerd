@@ -1347,9 +1347,12 @@ a tenant's routes may use only the hostnames registered to it, or paths starting
 **Deleting a tenant** (`cowctl tenant delete T`, which asks for confirmation, or without a terminal needs `--yes`): the tenant stops serving, its namespaces and credentials are removed, and the permanent deletion mark keeps its id from being used again. Export its usage first ([usage retention and export](#usage-retention-and-export-in-07)). An interrupted deletion is finished by running `cowctl tenant delete T` again;
 [control plane API](https://github.com/coworkerd/coworkerd/blob/main/docs/control-plane-api.md), section 6, describes each step and what a failure answers.
 
-**What is still running of a deleted tenant can go on calling out with `fetch()`:** requests, open WebSockets and Durable
-Objects at work, until they end. If you do not trust the tenant, [restart all nodes one after the
-other](outbound-tcp.md#take-the-grant-back) after you delete it.
+**What is still running of a deleted tenant is ended (from 0.7.18).** When a node learns of the deletion, a few seconds
+after it, the tenant's requests in progress and open WebSockets are closed, its Durable Objects are reset, and its code
+leaves the node's processes. A client of such a request sees its connection close. Other tenants in the same processes
+are not touched, and nothing has to be restarted. Up to 0.7.17 that work went on until it ended by itself, and could go
+on calling out with `fetch()`; there, [restart all nodes one after the other](outbound-tcp.md#take-the-grant-back) after
+deleting a tenant you do not trust.
 
 **Deploying with `cowctl`**: in the directory of a wrangler project, `cowctl init --tenant T` and `cowctl deploy`, then `logs`, `versions`, `rollback`, `secret put` and `usage` --
 see the [quickstart](quickstart.md). It talks only to the control plane and needs neither the address nor the credentials of object storage, only the tenant credential; which wrangler features work is in the [compatibility scope](compat.md).

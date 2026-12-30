@@ -157,7 +157,10 @@ connection ended.
 deleting a tenant may leave an existing connection open until it closes
 or is idle for 15 minutes by default. If access must end immediately,
 revoke access at the destination and terminate the tenant's active sessions
-there. Verify that the sessions have ended.
+there. Verify that the sessions have ended. From 0.7.18 a node looks at a
+deleted tenant again when it still has work of it running, also when it
+serves more tenants than it keeps listed, and ends that work with its
+connections.
 
 ## Set up the nodes
 
@@ -214,11 +217,13 @@ keeps the grant for `fetch()` until it ends. So do open WebSockets and Durable
 Objects at work, for 90 seconds and longer in our test. Restarting one node ends
 only what runs there, and up to about 30 seconds after the restart begins.
 
-**The same holds when you delete a tenant.** New requests are refused within
-seconds, but requests, open WebSockets and Durable Objects that are still running can
-go on calling out with `fetch()`, to public addresses and, with the grant, to
-private ones. Restart all nodes one after the other if you do not trust the
-tenant.
+**Deleting a tenant ends what it runs (from 0.7.18).** New requests are refused
+within seconds, and at the same time the tenant's requests in progress and open
+WebSockets are closed and its Durable Objects are reset, so nothing of it goes
+on calling out and nothing has to be restarted. Up to 0.7.17 that work could go
+on calling out with `fetch()`, to public addresses and, with the grant, to
+private ones, until it ended by itself; there, restart all nodes one after the
+other if you do not trust the tenant.
 
 **And when you attach an outbound Worker.** `fetch()` of what is already running
 goes past it until it ends.

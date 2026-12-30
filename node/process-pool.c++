@@ -57,10 +57,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
 #ifdef __linux__
 #include <elf.h>
 #include <linux/seccomp.h>
-#include <poll.h>
 #include <sys/ioctl.h>
 // Kernel 5.5's "notify a user-space supervisor, then let the call proceed", which the observe mode of the
 // system call allowlist is built on; a build whose headers predate it still compiles.
@@ -2604,6 +2604,49 @@ public:
     return true;
   }
 
+  // One frame, whole or not at all: the prefix that names the kind, the message's length and the message.
+  bool tellTenantGone(ProcessGeneration& process, kj::ArrayPtr<const kj::byte> frame) {
+    // Ordinary generations have no other writer on this control socket.
+    if (process.durableBudgets || process.parentWrite < 0) return false;
+    size_t offset = 0;
+    for (unsigned waits = 0; offset < frame.size();) {
+      const auto sent = send(process.parentWrite, frame.begin() + offset, frame.size() - offset,
+          MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (sent < 0 && errno == EINTR) continue;
+      if (sent > 0) { offset += sent; continue; }
+      // Nothing of the frame is out yet: leave this process alone. A frame that is partly out has to be finished,
+      // or the next command would be read as its rest; the child reads this socket in every turn.
+      if (sent == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) || offset == 0 || ++waits > 50) return false;
+      pollfd ready{process.parentWrite, POLLOUT, 0};
+      (void)poll(&ready, 1, 20);
+    }
+    return true;
+  }
+  uint32_t tenantGone(const std::string& tenant) {
+    const auto frame = tenantGoneFrame(tenant);
+    if (frame.size() == 0) return 0;
+    uint32_t told = 0;
+    for (const auto& s : slots) withCurrent(s, [&](const auto& p) {
+      if (p->durableBudgets) return;
+      if (tellTenantGone(*p, frame)) ++told;
+      else event(*p, "tenant-gone-not-told", tenant);
+    });
+    return told;
+  }
+
+  std::set<std::string> tenantsAtWork() const {
+    std::set<std::string> tenants;
+    auto add = [&](const std::string& workerId) {
+      const auto slash = workerId.find('/');
+      if (slash != std::string::npos) tenants.emplace(workerId, 0, slash);
+    };
+    for (const auto& s : slots) withCurrent(s, [&](const auto& p) {
+      for (const auto& [_, call] : p->calls) add(call->workerId);
+      for (const auto& [_, context] : p->openContexts) add(context.workerId);
+    });
+    return tenants;
+  }
+
   kj::Promise<void> writeDurableParentControl(ProcessGeneration& p, kj::UnixEventPort::FdObserver& observer) {
     auto control = p.durableBudgets->control;
     kj::UnixEventPort::FdObserver wake(eventPort, control->wakeDescriptor(),
@@ -4240,6 +4283,9 @@ kj::Promise<std::string> ProcessPool::closeAll() {
   impl->shuttingDown = impl->closingAll = true;
   return impl->closeGenerations([](const Impl::Slot&) { return true; });
 }
+
+uint32_t ProcessPool::tenantGone(const std::string& tenant) { return impl->tenantGone(tenant); }
+std::set<std::string> ProcessPool::tenantsAtWork() const { return impl->tenantsAtWork(); }
 
 kj::Promise<std::string> ProcessPool::closeDurable(double deadline) {
   impl->refresh();

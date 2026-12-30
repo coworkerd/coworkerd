@@ -1724,6 +1724,90 @@ void superseded(kj::WaitScope& wait) {
       retained.worker() == "site", "late recheck left progress or revived an evicted slot");
 }
 
+// A deleted tenant is reported once: when this node had it installed, and
+// also when it had left the list while its work ran on. Never for an id the
+// node did not serve, and a change of an idle unlisted tenant costs no read.
+void deletedTenantReported(kj::WaitScope& wait) {
+  auto deleted = [](const Manifest& tenant) {
+    auto gone = tenant;
+    gone.status = "deleting";
+    gone.revision = 2;
+    return gone;
+  };
+  {
+    Node n(wait);
+    std::vector<std::string> told;
+    n.live.onTenantDeleted([&](const std::string& id) { told.push_back(id); });
+    check(std::holds_alternative<RuntimeRequest>(n.route(wait)), "fixture route did not load");
+    check(std::holds_alternative<LookupError>(n.live.tenants().byId("nobody").wait(wait)) && told.empty(),
+        "reported an id this node never served");
+    n.store.publish(deleted(n.tenant));
+    n.feed.records[key(ChangeKey{n.feed.b, 2})].revisions = {{"a", 2}};
+    n.live.poll(8, false, false).wait(wait);
+    n.live.drain().wait(wait);
+    check(told == std::vector<std::string>{"a"}, "deletion of an installed tenant was not reported once");
+  }
+  Node n(wait, {2, 8, 100, 100, 2500, 10});
+  std::vector<std::string> told;
+  std::set<std::string> working;
+  unsigned asked = 0;
+  n.live.onTenantDeleted([&](const std::string& id) { told.push_back(id); });
+  n.live.onUnlistedChange([&] { ++asked; return working; });
+  check(std::holds_alternative<RuntimeRequest>(n.route(wait)), "fixture route did not load");
+  n.store.publish(active("b"));
+  check(std::holds_alternative<Tenant>(n.live.tenants().byId("b").wait(wait)) &&
+      !n.live.deployment().resident("a"), "the tenant did not leave the list");
+  n.store.publish(deleted(n.tenant));
+  auto reads = n.store.reads;
+  n.feed.records[key(ChangeKey{n.feed.b, 2})].revisions = {{"a", 2}};
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  check(asked == 1 && told.empty() && reads == n.store.reads, "an idle unlisted tenant was read or reported");
+  working = {"a"};
+  n.feed.records[key(ChangeKey{n.feed.b, 3})].revisions = {{"a", 2}};
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  check(asked == 2 && told == std::vector<std::string>{"a"},
+      "deletion of an unlisted tenant at work was not reported once");
+  // One that is alive is read, not reported, and stays unlisted.
+  n.store.publish(active("c"));
+  check(std::holds_alternative<Tenant>(n.live.tenants().byId("c").wait(wait)) &&
+      !n.live.deployment().resident("b"), "the second tenant did not leave the list");
+  auto next = active("b");
+  next.revision = 2;
+  n.store.publish(next);
+  working = {"b"};
+  reads = n.store.reads;
+  n.feed.records[key(ChangeKey{n.feed.b, 4})].revisions = {{"b", 2}};
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  check(reads != n.store.reads && !n.live.deployment().resident("b") && told.size() == 1,
+      "a living tenant at work was not read, or was listed or reported");
+  // The store does not answer: the next poll asks again, as long as the work is there.
+  n.store.publish(deleted(next));
+  n.store.errors[key(TenantIdKey{"b", false})] = ObjectResponse{503, ""};
+  n.feed.records[key(ChangeKey{n.feed.b, 5})].revisions = {{"b", 2}};
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  check(told.size() == 1, "an unanswered read was taken for a deletion");
+  n.store.errors.clear();
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  check(told == std::vector<std::string>{"a", "b"}, "the read was not repeated after the store came back");
+
+  // A list that is full and can let nobody go does not hide a deletion.
+  Node full(wait, {1, 4, 100, 2, 2500, 10});
+  std::vector<std::string> seen;
+  full.live.onTenantDeleted([&](const std::string& id) { seen.push_back(id); });
+  full.live.onUnlistedChange([] { return std::set<std::string>{"a"}; });
+  check(std::holds_alternative<LookupError>(full.live.tenants().byId("a").wait(wait)), "the full list took a tenant");
+  full.store.publish(deleted(full.tenant));
+  full.feed.records[key(ChangeKey{full.feed.b, 2})].revisions = {{"a", 2}};
+  full.live.poll(8, false, false).wait(wait);
+  full.live.drain().wait(wait);
+  check(seen == std::vector<std::string>{"a"}, "a full list hid the deletion of a tenant at work");
+}
+
 
 struct Gateway final: SelectedIngressOwner {
   kj::HttpHeaderTable table;
@@ -4995,4 +5079,5 @@ int main(int argc, char** argv) {
   dispatchPlans();
   outageStatus(wait);
   residentContent(wait);
+  deletedTenantReported(wait);
 }

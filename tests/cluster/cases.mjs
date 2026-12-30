@@ -21,6 +21,7 @@ import { uploadArchive } from './upload-archive.mjs';
 import { pinnedIngress } from './pinned-ingress.mjs';
 import { shortLeaseMembership, storePauseLeaseReturn } from './lease-return.mjs';
 import { runningCalls, runningCallsBudget } from './running-calls.mjs';
+import { deletedTenantRunningWork } from './deleted-tenant.mjs';
 
 export { waitForDurableMembership };
 
@@ -6660,6 +6661,7 @@ export const cases = { 'version-provenance': versionProvenance, deployment, 'tri
   'invocation-budgets': invocationBudgets, 'd1-invocation-budgets': d1InvocationBudgets, 'cpu-isolation': cpuIsolation,
   'process-replacement': processReplacement, 'log-quota': logQuota, 'running-calls': runningCalls,
   'running-calls-budget': runningCallsBudget,
+  'deleted-tenant-running-work': deletedTenantRunningWork,
   'durable-takeover': durableTakeover };
 
 export const webSocketCases = { 'websocket-admission': webSocketAdmission };
