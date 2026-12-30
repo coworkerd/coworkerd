@@ -63,6 +63,9 @@ public:
   struct State {
     bool closing = false, outerClosed = false, innerClosed = false, outerBroken = false,
         innerBroken = false, innerFailed = false, closeGraceExpired = false;
+    // A received Worker Close is not a completed public write. In particular
+    // a repeated Writer::close() after a drain has not sent a new frame.
+    bool publicCloseWritten = false;
     uint64_t toWorker = 0, toClient = 0;
     std::string direction, cause, failure, firstReason;
     uint16_t firstCode = 0;
@@ -465,8 +468,28 @@ private:
     beginClosing();
     try {
       auto& destination = towardWorker ? *inner : *outer;
-      co_await (towardWorker ? innerWriter : outerWriter).close(destination, code, reason);
+      auto& writer = towardWorker ? innerWriter : outerWriter;
+      const bool publicWrite = completion && !towardWorker && !writer.hasClosed();
+      if (towardWorker) finishPublicWrite();
+      co_await writer.close(destination, code, reason);
+      if (publicWrite) {
+        progress.publicCloseWritten = true;
+        finishPublicWrite();
+      }
     } catch (const kj::Exception&) {}
+  }
+
+  // Only for an owned, detached public stream. One side of this join is the
+  // client's Close, the other is the completed write of the Worker's Close.
+  // Whichever happens last can send FIN. The private RPC receipt and handler
+  // result still have their own lifetimes. No data or close write is pending
+  // on the public stream, and the read pump cannot request another message.
+  void finishPublicWrite() {
+    if (progress.outerClosed && progress.publicCloseWritten && progress.cause.empty() &&
+        !progress.outerBroken && !progress.innerBroken) {
+      // A failed shutdown must not suppress delivery of the client's Close.
+      try { outer->disconnect(); } catch (const kj::Exception&) {}
+    }
   }
 
   // A side ended without a close frame (its socket failed). The other ends abruptly, except at the executing node, where a

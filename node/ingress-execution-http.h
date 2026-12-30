@@ -16,8 +16,12 @@ public:
   virtual kj::Promise<void> watchExit() = 0;
   virtual void complete(int64_t at, uint64_t wall) = 0;
   virtual void late(IngressExecutionFailure failure, uint64_t wall) = 0;
+  struct Socket {
+    virtual void goAway(std::string cause) = 0;
+  };
   virtual kj::Promise<std::optional<OpenedAcceptingWebSocket>> tryOpen(
-      std::string protocol, std::function<void(std::string)> close) = 0;
+      std::string protocol, std::weak_ptr<Socket> socket) = 0;
+  virtual void terminal(WebSocketPolicyReports::Progress) = 0;
   virtual void decline() = 0;
   virtual kj::Promise<void> progress(WebSocketPolicyReports::Progress) = 0;
   virtual kj::Promise<std::string> limit() = 0;

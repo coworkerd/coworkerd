@@ -1138,6 +1138,7 @@ struct LocalReceipt {
     kj::Maybe<SocketOwner> owner;
     std::shared_ptr<coworkerd::WebSocketPolicyReports> reports;
     bool closed = false;
+    bool holdResult = false;
   };
   std::optional<Upgrade> upgrade;
   std::shared_ptr<coworkerd::native::BulkTransport> bulk;
@@ -1188,6 +1189,16 @@ struct LocalReceipt {
         auto stop = co_await socket->receive();
         KJ_REQUIRE(stop.is<kj::WebSocket::Close>());
         auto& close = stop.get<kj::WebSocket::Close>();
+        if (state.upgrade->holdResult) {
+          KJ_REQUIRE(close.code == 1000 && close.reason == "client finished");
+          // A half-open Worker can still send. Its reply and the final RPC result
+          // are independently gated so an ingress-generated echo cannot pass.
+          co_await socket->send(kj::StringPtr("last reply").asArray());
+          co_await state.placement.promise;
+          co_await socket->close(3001, "Worker accepted the final message");
+          co_await state.backend.promise;
+          co_return;
+        }
         co_await socket->close(close.code, close.reason);
         co_return;
       }
@@ -1644,9 +1655,12 @@ void test(unsigned count) {
     }
     // The accepting loop either keeps the local route or imports the
     // compatibility capability. Both must still honor an owner-initiated drain.
-    for (bool useRpc: {false, true}) {
+    enum class SocketCase { LOCAL_DRAIN, RPC_DRAIN, HELD_RESULT };
+    for (auto scenario: {SocketCase::LOCAL_DRAIN, SocketCase::RPC_DRAIN, SocketCase::HELD_RESULT}) {
+      const bool useRpc = scenario == SocketCase::RPC_DRAIN;
       LocalReceipt state{factory, *table};
       auto& upgrade = state.upgrade.emplace(LocalReceipt::Upgrade{useRpc});
+      upgrade.holdResult = scenario == SocketCase::HELD_RESULT;
       auto listener = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
       auto serving = state.serve(*listener).eagerlyEvaluate(nullptr);
       owner.prepareAttempts = [&](auto request, coworkerd::IngressAttemptOpener& opener)
@@ -1665,22 +1679,52 @@ void test(unsigned count) {
       wait(ws.send(kj::StringPtr("echo").asArray()));
       auto echo = wait(ws.receive());
       KJ_REQUIRE(echo.is<kj::String>() && echo.get<kj::String>() == "echo");
-      if (useRpc) {
-        auto stop = KJ_ASSERT_NONNULL(upgrade.owner).goAwayRequest();
-        stop.setCause("drain");
-        wait(stop.send());
+      if (upgrade.holdResult) {
+        using End = coworkerd::WebSocketPolicyReports::WorkerEnd;
+        wait(ws.close(1000, "client finished"));
+        auto last = wait(ws.receive());
+        KJ_REQUIRE(last.is<kj::String>() && last.get<kj::String>() == "last reply");
+        auto terminal = ws.receive();
+        KJ_REQUIRE(!terminal.poll(io.waitScope) && !upgrade.reports->publishedEnd());
+        state.placement.fulfiller->fulfill();
+        auto reply = wait(kj::mv(terminal));
+        KJ_REQUIRE(reply.is<kj::WebSocket::Close>());
+        auto& close = reply.get<kj::WebSocket::Close>();
+        KJ_REQUIRE(close.code == 3001 && close.reason == "Worker accepted the final message");
+        // Read the actual socket after the complete reply. The HTTP result is
+        // held until EOF, so waiting for settlement here would deadlock.
+        char byte;
+        KJ_REQUIRE(wait(socket->tryRead(&byte, 1, 1)) == 0);
+        // Public FIN can precede receipt of the private close write.
+        const auto deadline = timer.now() + 1 * kj::SECONDS;
+        while (!upgrade.reports->publishedEnd() && timer.now() < deadline)
+          timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
+        KJ_REQUIRE(upgrade.reports->workerEnd() == End::PENDING && state.backend.fulfiller->isWaiting());
+        auto end = upgrade.reports->publishedEnd();
+        KJ_REQUIRE(end && !end->abandoned && end->code == 1000 && end->toWorker == 1 && end->toClient == 2);
+        state.backend.fulfiller->fulfill();
       } else {
-        upgrade.close("drain");
+        if (useRpc) {
+          auto stop = KJ_ASSERT_NONNULL(upgrade.owner).goAwayRequest();
+          stop.setCause("drain");
+          wait(stop.send());
+        } else {
+          upgrade.close("drain");
+        }
+        auto terminal = wait(ws.receive());
+        KJ_REQUIRE(terminal.is<kj::WebSocket::Close>());
+        auto& close = terminal.get<kj::WebSocket::Close>();
+        KJ_REQUIRE(close.code == 1001 && close.reason == "the node is draining");
+        wait(ws.close(close.code, close.reason));
       }
-      auto terminal = wait(ws.receive());
-      KJ_REQUIRE(terminal.is<kj::WebSocket::Close>());
-      auto& close = terminal.get<kj::WebSocket::Close>();
-      KJ_REQUIRE(close.code == 1001 && close.reason == "the node is draining");
-      wait(ws.close(close.code, close.reason));
       waitForSettlement(state.retired);
       auto end = upgrade.reports->publishedEnd();
       KJ_REQUIRE(state.calls == 1 && !state.completions && state.retired == 1 && upgrade.closed);
-      KJ_REQUIRE(end && end->code == 1001 && end->toWorker == 1 && end->toClient == 1);
+      if (upgrade.holdResult) {
+        KJ_REQUIRE(upgrade.reports->workerEnd() == coworkerd::WebSocketPolicyReports::WorkerEnd::COMPLETED);
+      } else {
+        KJ_REQUIRE(end && end->code == 1001 && end->toWorker == 1 && end->toClient == 1);
+      }
       owner.prepareAttempts = {};
       while (starts.take()) {}
       while (budgets.take()) {}

@@ -62,6 +62,19 @@ private:
 
 template <> inline constexpr bool crossesLoops<PublicGrant> = true;
 template <> inline constexpr bool crossesLoops<std::shared_ptr<const SelectedIngressRequest>> = true;
+// A return address, never a strong reference. CONTROL can copy or drop the
+// address but cannot acquire a socket. Resolving it belongs to the accepting
+// loop, including during a pending 101. Each offer has its own control block.
+class PublicSocketAddress {
+public:
+  explicit PublicSocketAddress(std::weak_ptr<PublicExecution::Socket> socket): socket(std::move(socket)) {}
+  void deliverOnIngress(std::string cause) const {
+    if (auto owner = socket.lock()) owner->goAway(std::move(cause));
+  }
+private:
+  std::weak_ptr<PublicExecution::Socket> socket;
+};
+template <> inline constexpr bool crossesLoops<PublicSocketAddress> = true;
 template <> inline constexpr bool crossesLoops<OpenedAcceptingWebSocket> = plainStruct<OpenedAcceptingWebSocket>;
 template <> inline constexpr bool crossesLoops<IngressExecutionFailure> = plainStruct<IngressExecutionFailure>;
 
@@ -2906,7 +2919,6 @@ private:
   uint64_t last = 0;
   std::unordered_map<uint64_t, Pending> attempts;
   std::unordered_map<uint64_t, kj::Own<kj::PromiseFulfiller<void>>> watches;
-  std::unordered_map<uint64_t, std::function<void(std::string)>> closeSocket;
   LoopEnd<PublicIngress> end;
 };
 
@@ -2931,9 +2943,6 @@ class PublicIngress::Execution final: public PublicExecution,
 public:
   Execution(PublicIngress& ingress, PublicHandle handle, bool watching)
       : ingress(ingress), handle(kj::mv(handle)), watching(watching) {}
-  ~Execution() noexcept(false) override {
-    if (socket) ingress.closeSocket.erase(handle.number());
-  }
   kj::Promise<void> watchExit() override {
     // A non-placement delivery returns as the preparation result itself.
     // Register its observer only after that result reached the receiver.
@@ -2967,24 +2976,28 @@ public:
     }, handle.number(), std::move(failure), wall);
   }
   kj::Promise<std::optional<OpenedAcceptingWebSocket>> tryOpen(
-      std::string protocol, std::function<void(std::string)> close) override {
-    const auto id = handle.number();
-    KJ_REQUIRE(ingress.closeSocket.emplace(id, std::move(close)).second);
+      std::string protocol, std::weak_ptr<Socket> target) override {
+    KJ_REQUIRE(!socket);
     socket = true;
     auto opened = co_await ingress.end.ask<std::optional<OpenedAcceptingWebSocket>>(ingress.queues.control,
-        [](PublicControl& control, uint64_t id, std::string protocol) {
-      return control.get(id).tryOpen(std::move(protocol), [back = control.queues.ingress, id](std::string cause) {
-        back->send([](PublicIngress& ingress, uint64_t id, std::string reason) {
-          auto it = ingress.closeSocket.find(id);
-          if (it != ingress.closeSocket.end()) it->second(std::move(reason));
-        }, id, std::move(cause));
+        [](PublicControl& control, uint64_t id, std::string protocol, PublicSocketAddress address) {
+      return control.get(id).tryOpen(std::move(protocol), [back = control.queues.ingress, address](std::string cause) {
+        back->send([](PublicIngress&, PublicSocketAddress address, std::string reason) {
+          address.deliverOnIngress(std::move(reason));
+        }, address, std::move(cause));
       });
-    }, id, std::move(protocol));
-    if (!opened) {
-      socket = false;
-      ingress.closeSocket.erase(id);
-    }
+    }, handle.number(), std::move(protocol), PublicSocketAddress(std::move(target)));
+    if (!opened) socket = false;
     co_return opened;
+  }
+  // Terminal observations are immutable and bounded (one transport end and
+  // one worker result). They need no acknowledgement. Both arrive before
+  // the handle's destruction on the same FIFO, even for an early worker end.
+  void terminal(WebSocketPolicyReports::Progress value) override {
+    ingress.queues.control->send([](PublicControl& control, uint64_t id, uint64_t through,
+        int64_t at, bool closed) { control.progress(id, through, at, closed); },
+        handle.number(), value.latest.sequence,
+        (value.latest.observedAt - kj::origin<kj::TimePoint>()) / kj::NANOSECONDS, value.closed);
   }
   void decline() override {
     ingress.queues.control->send([](PublicControl& control, uint64_t id) {
@@ -3275,7 +3288,7 @@ private:
 };
 
 class AcceptingIngressWebSocket final: public std::enable_shared_from_this<AcceptingIngressWebSocket>,
-    public NativeSocketEndpoint, private OrdinaryWebSocketTransport::Completion {
+    public NativeSocketEndpoint, public PublicExecution::Socket, private OrdinaryWebSocketTransport::Completion {
   using Control = v1::rpc::IngressExecutionControl;
   using Local = std::shared_ptr<PublicExecution>;
   using Reports = WebSocketPolicyReports;
@@ -3354,9 +3367,7 @@ public:
     });
     std::optional<OpenedAcceptingWebSocket> opened;
     if (route.is<Local>() && !handoffNonce) {
-      opened = co_await route.get<Local>()->tryOpen(protocol, [weak = weak_from_this()](std::string cause) {
-        if (auto self = weak.lock()) self->goAway(std::move(cause));
-      });
+      opened = co_await route.get<Local>()->tryOpen(protocol, weak_from_this());
     }
     if (!opened) {
       // Import only for a transferable socket or a non-local registration.
@@ -3506,11 +3517,13 @@ private:
         : socket(std::move(socket)), client(kj::mv(client)), worker(kj::mv(worker)) {}
     ~Direct() noexcept(false) {
       socket->ownedKey = nullptr;
+      socket->direct = nullptr;
       setup.cancel("local WebSocket ended");
       if (socket->transport) socket->transport->stopOwned();
       if (!socket->settledOrdinary) socket->settle();
     }
   };
+  Direct* direct = nullptr;  // Borrowed only while the accepting registration owns the streams.
   const std::string* ownedKey = nullptr;
   kj::TaskSet* ownerTasks = nullptr;
   void prepareDirect(HttpRelayUpgrade& upgrade, kj::TaskSet& tasks,
@@ -3528,6 +3541,7 @@ private:
       }
       ownerTasks = &tasks;
       transport->startOwned(endpoint, *this);
+      direct = streams.get();
       ownedKey = &socketReports->adopt(invocation, kj::mv(streams));
       rollback.cancel();
     };
@@ -3538,7 +3552,11 @@ private:
     auto close = kj::defer([self = shared_from_this()] {
       if (self->ownedKey) self->socketReports->close(*self->ownedKey);
     });
-    ownerTasks->add(kj::evalLater([this] { return transport->drainOwned(); }).then([this] {
+    ownerTasks->add(kj::evalLater([this]() -> kj::Promise<void> {
+      if (!direct) return kj::READY_NOW;  // Shutdown already stopped the transport.
+      return transport->drainOwned();
+    }).then([this]() -> kj::Promise<void> {
+      if (!direct) return kj::READY_NOW;
       transport->stopOwned();
       return finishTransport();
     }).attach(kj::mv(close)));
@@ -3589,22 +3607,28 @@ private:
     if (retiring) co_return;
     const auto& state = transport->state();
     if (state.innerClosed && state.outerClosed && !state.closeGraceExpired && workerEnd == Reports::WorkerEnd::PENDING) {
+      const bool publicDone = state.publicCloseWritten && !state.outerBroken &&
+          !state.innerBroken && state.cause.empty();
       // Publish the actual close before waiting. Completing socketWork
       // cancels the backend HTTP request. On ingress that also cancels
       // the peer relay while it is settling the native close handler.
       // Bound the wait on both legs, even if the peer never returns.
       settle();
+      // The public handshake finished. settle() destroyed the transport
+      // borrowing the client, so the fd can be released as well.
+      // The registration still owns the Worker stream and its pending result.
+      if (publicDone && direct) direct->client = nullptr;
       auto done = kj::newPromiseAndFulfiller<void>();
       settlement = kj::mv(done.fulfiller);
       co_await kj::mv(done.promise).exclusiveJoin(
           timer.afterDelay(OrdinaryWebSocketTransport::CLOSE_GRACE_MS * kj::MILLISECONDS));
       if (workerEnd == Reports::WorkerEnd::PENDING) {
-        reports->workerEnded(Reports::WorkerEnd::TIMED_OUT);
-        notify();
+        workerEnd = Reports::WorkerEnd::TIMED_OUT;
+        publishWorkerEnd();
       }
     }
   }
-  void goAway(std::string cause) {
+  void goAway(std::string cause) override {
     if (closeCause) return;
     closeCause = std::move(cause);
     if (transport) {
@@ -3659,6 +3683,18 @@ private:
     // The worker may finish while openWebSocket or the 101 write is pending.
     if (workerEnd == Reports::WorkerEnd::PENDING || reports->workerEnd() == workerEnd) return;
     reports->workerEnded(workerEnd);
+    notifyTerminal();
+  }
+  void notifyTerminal() {
+    // Other paths can still have a coalesced progress call in flight or a
+    // remote policy. Keep their single-flight protocol and failure handling.
+    // The registry erases ownedKey before the final notification during
+    // teardown. The execution handle still owns the ordinary registration.
+    if (!sending && !reportFailed && decision == Decision::COMMITTED && endpointOwner != kj::none) {
+      KJ_IF_SOME(local, route.tryGet<Local>()) {
+        return local->terminal(reports->acceptingSnapshot());
+      }
+    }
     notify();
   }
   void settle() {
@@ -3682,7 +3718,7 @@ private:
       terminal.code = 1000;
       copyField(terminal.cause, "handoff");
     }
-    if (reports->close(terminal)) notify();
+    if (reports->close(terminal)) notifyTerminal();
   }
 
   kj::OneOf<Local, Control::Client> route;
