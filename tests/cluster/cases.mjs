@@ -20,6 +20,7 @@ import { nodeModuleGuide } from './node-module-guide.mjs';
 import { uploadArchive } from './upload-archive.mjs';
 import { pinnedIngress } from './pinned-ingress.mjs';
 import { shortLeaseMembership, storePauseLeaseReturn } from './lease-return.mjs';
+import { runningCalls, runningCallsBudget } from './running-calls.mjs';
 
 export { waitForDurableMembership };
 
@@ -6658,7 +6659,8 @@ export const cases = { 'version-provenance': versionProvenance, deployment, 'tri
   'node-module-guide': nodeModuleGuide,
   'module-registry-selection': moduleRegistrySelection, 'bundle-fs': bundleFs, 'sql-atomicity': sqlAtomicity,
   'invocation-budgets': invocationBudgets, 'd1-invocation-budgets': d1InvocationBudgets, 'cpu-isolation': cpuIsolation,
-  'process-replacement': processReplacement, 'log-quota': logQuota,
+  'process-replacement': processReplacement, 'log-quota': logQuota, 'running-calls': runningCalls,
+  'running-calls-budget': runningCallsBudget,
   'durable-takeover': durableTakeover };
 
 export const webSocketCases = { 'websocket-admission': webSocketAdmission };
