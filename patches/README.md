@@ -14,6 +14,7 @@ The product build applies these changes when it fetches and builds Cap'n Proto.
 | `kj-websocket-control-read.diff` | Keep Ping and Pong moving up to the next data or Close header while an ingress delivery awaits acknowledgement |
 | `capnp-http-native-websocket.diff` | Lets the native adapter skip path shortening and duplicate abort waits when the transport owns cancellation and there is no shorter path |
 | `capnp-http-ingress-events.diff` | Lets the accepting loop bind a native RPC receiver to its existing public writer. Transferable reads retain their original pipe |
+| `capnp-http-inline-response.diff` | The accepting loop passes a complete fixed reply through its local HTTP adapter in one call. The adapter acknowledges downstream completion. Older receivers still return a body stream. |
 | `kj-tsan-refcount.diff` | Uses an acquire-release reference count decrement in sanitizer builds so ThreadSanitizer can observe the ownership transfer |
 | `capnp-rpc-result-lifetime.diff` | Lets a server result keep a reservation until the outgoing RPC message is sent or discarded, including while it is queued or being written |
 | `kj-unix-listen-addresses.diff` | Exposes the addresses KJ already resolved so node forwarding owners can bind every address without a separate parser |

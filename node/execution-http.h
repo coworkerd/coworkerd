@@ -193,7 +193,11 @@ private:
 };
 
 inline kj::Own<kj::HttpService> takeExecutionHttp(capnp::HttpOverCapnpFactory& factory, OpenEvent& opened) {
-  KJ_IF_SOME(http, opened.http) { return factory.capnpToKj(kj::cp(http)); }
+  KJ_IF_SOME(http, opened.http) {
+    // This single-use service terminates on the accepting loop. Peer and
+    // binding services continue to use the normal streaming interface.
+    return factory.capnpToKj(kj::cp(http), {}, kj::none, true);
+  }
   auto service = opened.dispatcher.getHttpServiceRequest().send();
   return factory.capnpToKj(service.getHttp()).attach(kj::mv(service));
 }

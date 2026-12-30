@@ -934,6 +934,124 @@ private:
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>>& acknowledge;
 };
 
+// The local HTTP adapter owns the only downstream writer. Test it through
+// the native callback, including cancellation while that writer is blocked.
+void exerciseInlineResponse() {
+  namespace native = coworkerd::native;
+  auto io = kj::setupAsyncIo();
+  auto& wait = io.waitScope;
+  kj::HttpHeaderTable::Builder builder;
+  capnp::HttpOverCapnpFactory::HeaderIdBundle ids(builder);
+  auto table = builder.build();
+  capnp::ByteStreamFactory streams;
+  capnp::HttpOverCapnpFactory factory(streams, kj::mv(ids), capnp::HttpOverCapnpFactory::LEVEL_2);
+  enum Mode { SUCCESS, FAIL, CANCEL, DROP, BAD_LENGTH, DEFAULT_STREAM };
+  struct Writer final: kj::AsyncOutputStream {
+    explicit Writer(kj::PromiseFulfillerPair<void>& pending): pending(pending) {}
+    kj::PromiseFulfillerPair<void>& pending;
+    kj::Promise<void> write(kj::ArrayPtr<const kj::byte> data) override {
+      KJ_REQUIRE(data.size() == 3 && memcmp(data.begin(), "abc", 3) == 0);
+      return kj::mv(pending.promise);
+    }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>>) override {
+      KJ_FAIL_REQUIRE("expected one bounded write");
+    }
+    kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
+  };
+  struct Receiver final: kj::HttpService::Response {
+    kj::PromiseFulfillerPair<void> pending = kj::newPromiseAndFulfiller<void>();
+    uint writes = 0, completed = 0;
+    size_t charged = 0;
+    kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr, const kj::HttpHeaders&,
+        kj::Maybe<uint64_t> size) override {
+      ++writes;
+      KJ_REQUIRE(status == 201 && size.orDefault(0) == 3 && writes == 1);
+      return kj::heap<Writer>(pending);
+    }
+    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
+      KJ_FAIL_REQUIRE("unexpected upgrade");
+    }
+  };
+  struct Source final: capnp::HttpService::Server {
+    explicit Source(Mode mode): mode(mode) {}
+    Mode mode;
+    rpc::NativeHttpReply::Client reply = nullptr;
+    kj::Promise<void> request(RequestContext context) override {
+      if (mode == BAD_LENGTH || mode == DEFAULT_STREAM) {
+        auto start = context.getParams().getContext().startResponseRequest();
+        auto metadata = start.initResponse();
+        metadata.setStatusCode(201);
+        metadata.setStatusText("Created");
+        metadata.getBodySize().setFixed(3);
+        start.setInlineBody(kj::StringPtr("ab").asBytes());
+        return start.send().then([this](auto result) -> kj::Promise<void> {
+          // Without explicit opt-in even an invalid inline offer is ignored.
+          KJ_REQUIRE(mode == DEFAULT_STREAM && !result.getInlineAccepted() && result.hasBody());
+          auto body = result.getBody();
+          auto request = body.writeRequest();
+          request.setBytes(kj::StringPtr("abc").asBytes());
+          return request.send().then([body = kj::mv(body)]() mutable {
+            return body.endRequest().send().ignoreResult();
+          });
+        });
+      }
+      reply = context.getParams().getContext().castAs<rpc::NativeHttpReply>();
+      auto send = reply.deliverFixedRequest();
+      auto response = send.initResponse();
+      response.setStatusCode(201);
+      response.setStatusText("Created");
+      response.getBodySize().setFixed(3);
+      send.setBytes(kj::StringPtr("abc").asBytes());
+      return send.send().ignoreResult();
+    }
+  };
+  for (auto mode: {SUCCESS, FAIL, CANCEL, DROP, BAD_LENGTH, DEFAULT_STREAM}) {
+    const bool successful = mode == SUCCESS || mode == DEFAULT_STREAM;
+    Receiver response;
+    auto source = kj::heap<Source>(mode);
+    auto& ref = *source;
+    auto bulk = std::make_shared<native::BulkTransport>(kj::none,
+        [&](size_t amount, bool outgoing) -> kj::Own<void> {
+      KJ_REQUIRE(!outgoing && response.charged == 0);
+      response.charged += amount;
+      return kj::heap<size_t>(amount).attach(kj::defer([&, amount] { response.charged -= amount; }));
+    });
+    capnp::HttpService::Client upstream = kj::mv(source);
+    if (mode != BAD_LENGTH && mode != DEFAULT_STREAM) upstream = kj::heap<native::HttpBridge>(
+        kj::mv(upstream), bulk, native::HttpSide::DIALER);
+    auto service = factory.capnpToKj(kj::mv(upstream), {},
+        kj::Function<void()>([&] { ++response.completed; }), mode != DEFAULT_STREAM);
+    kj::NullStream body;
+    kj::HttpHeaders headers(*table);
+    auto request = service->request(kj::HttpMethod::GET, "http://local/", headers, body, response);
+    if (mode != BAD_LENGTH) {
+      KJ_REQUIRE(!request.poll(wait) && response.writes == 1 && response.completed == 0);
+      KJ_REQUIRE(response.charged == (mode == DEFAULT_STREAM ? 0u : 4102u));
+      KJ_REQUIRE(response.pending.fulfiller->isWaiting());
+      if (successful) response.pending.fulfiller->fulfill();
+      if (mode == FAIL) response.pending.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "client left"));
+      if (mode == CANCEL) ref.reply.cancelFixedRequest().send().wait(wait);
+      if (mode == DROP) request = nullptr;
+    }
+    if (mode != DROP) {
+      auto failure = kj::runCatchingExceptions([&] {
+        io.provider->getTimer().timeoutAfter(2 * kj::SECONDS, kj::mv(request)).wait(wait);
+      });
+      if (successful) {
+        KJ_REQUIRE(failure == kj::none);
+      } else {
+        auto& error = KJ_REQUIRE_NONNULL(failure);
+        KJ_REQUIRE(error.getType() != kj::Exception::Type::OVERLOADED);
+      }
+    }
+    wait.poll();
+    KJ_REQUIRE(response.charged == 0 && response.completed == (successful ? 1u : 0u));
+    KJ_REQUIRE(response.writes == (mode == BAD_LENGTH ? 0u : 1u));
+    if (mode != BAD_LENGTH) { KJ_REQUIRE(!response.pending.fulfiller->isWaiting()); }
+  }
+}
+
+
 void exerciseNativeFixedReply() {
   namespace native = coworkerd::native;
   auto io = kj::setupAsyncIo();
@@ -1318,6 +1436,7 @@ int main() {
   run("maximum native WebSocket", [] {
     exerciseNativeWebSocket(32u << 20, 32u << 20, 30 * kj::SECONDS);
   });
+  run("native inline response", exerciseInlineResponse);
   run("native fixed reply", exerciseNativeFixedReply);
   run("native body window", exerciseNativeBodyWindow);
   run("large native JS value", exerciseLargeNativeJsValue);

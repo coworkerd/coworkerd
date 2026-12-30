@@ -91,7 +91,7 @@ else()
 endif()
 foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-epoll-stream-disconnect.diff kj-tsan-refcount.diff kj-unix-listen-addresses.diff
     capnp-rpc-result-lifetime.diff ${kj_receive_patch} ${kj_upgrade_patches}
-    ${capnp_http_patches} capnp-http-ingress-events.diff)
+    ${capnp_http_patches} capnp-http-ingress-events.diff capnp-http-inline-response.diff)
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
     WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE patch_check

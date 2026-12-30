@@ -735,8 +735,15 @@ public:
     KJ_DEFER(direct = nullptr);
     auto start = target.startResponseRequest();
     start.setResponse(metadata);
-    auto started = start.send();
-    auto body = started.getBody();
+    // The executor already delivered a complete, bounded reply. Avoid
+    // reconstructing a local stream and pumping it back into a single write.
+    start.setInlineBody(data);
+    auto result = co_await stop.wrap(start.send());
+    if (result.getInlineAccepted()) co_return;
+
+    // A receiver that ignored inlineBody has already accepted the headers.
+    // Continue only on that stream. Never retry a failed or canceled call.
+    auto body = result.getBody();
     auto request = body.writeRequest();
     request.setBytes(data);
     context.releaseParams();
