@@ -2732,11 +2732,16 @@ void restartBurst(int argc, char** argv) {
     store.publish(f.tenant);
   }
   check(ids.size() == 4 && ports.size() == ids.size() && ids.front() == "default", "wrong restart fixture");
-  auto limits = defaultCatalogLimits(100, ids.size());
   const auto config = deploymentConfig(stack);
   // Each boot starts with the same bucket, proposal and identity file
-  // but no catalog. A fixed clock keeps slow replies in the same window.
+  // but no catalog. Exercise the default and an explicit window across restarts.
   for (unsigned boot = 0; boot < 4; ++boot) {
+    auto limits = defaultCatalogLimits(100, ids.size());
+    const bool rateLimited = boot % 2 == 1;
+    if (rateLimited) {
+      limits.missesPerWindow = ids.size();
+      limits.windowMs = 1000;
+    }
     if (boot) check(stack.savedId() == stack.proposal.clusterId, "lost the previous boot's cluster id");
     kj::TimerImpl clock{kj::origin<kj::TimePoint>()};
     Feed cache;
@@ -2771,14 +2776,17 @@ void restartBurst(int argc, char** argv) {
       check(live.deployment().resident(id) && store.reads[key(TenantIdKey{id, false})] == 1,
           "missing resident, reused local state or duplicated a read");
     }
-    check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).code == "MISS_LIMIT",
-        "burst did not spend the exact budget");
-    clock.advanceTo(kj::origin<kj::TimePoint>() + 999 * kj::MILLISECONDS);
-    check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).code == "MISS_LIMIT",
-        "window ended early");
-    clock.advanceTo(kj::origin<kj::TimePoint>() + 1000 * kj::MILLISECONDS);
-    check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).status == 404,
-        "window failed to reset");
+    if (rateLimited) {
+      check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).code == "MISS_LIMIT",
+          "burst did not spend the exact budget");
+      clock.advanceTo(kj::origin<kj::TimePoint>() + 999 * kj::MILLISECONDS);
+      check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).code == "MISS_LIMIT",
+          "window ended early");
+      clock.advanceTo(kj::origin<kj::TimePoint>() + 1000 * kj::MILLISECONDS);
+    }
+    check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).status == 404 &&
+        store.reads[key(TenantIdKey{"overflow", false})] == 1,
+        "a free read slot must admit the next lookup immediately or at the configured window boundary");
     live.drain().wait(wait);
   }
 }
