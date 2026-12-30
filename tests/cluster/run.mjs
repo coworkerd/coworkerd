@@ -320,7 +320,8 @@ function defaultSuites() {
     })),
     // Candidate selection counts peer grants from zero on a home with two forwarding loops.
     { selected: [['accepting-placement-candidates', cluster => ingressPlacementEnabled(cluster, { acceptingLoops: 2 })]], options: {
-      configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      configureNode: () => ({ ingressPlacement: true, placement: { homeProbability: 0 },
+        processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
     // Only the Object variant needs the drain gate mounted on the nodes.

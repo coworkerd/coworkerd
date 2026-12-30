@@ -63,6 +63,26 @@ async function checkIngressPlacement(cluster, enabled, { acceptingLoops = 0 } = 
         `${ingress} must hold an outbound loop peer session: ${JSON.stringify(ingressState.processes.invocationDescriptors)}`);
     }
   }
+  if (!enabled) return;
+
+  // Warm this same catalog version away from its home via a local Service
+  // Binding. Both placements are eligible when the next ingress arrives.
+  const callers = Array.from({ length: 32 }, (_, i) => `${tenant.name}/caller-${i}`);
+  const placements = json(await request(cluster.urls[home], '/__coworkerd/placement?workers=' + callers.join(','),
+    { token: cluster.management }), 200, 'caller homes');
+  const caller = placements.find(row => row.home !== home);
+  assert.ok(caller, 'a caller has a different home from the target');
+  await cluster.deploy(tenant, caller.workerId.split('/')[1], `export default { fetch(request, env) {
+    return env.WHERE.fetch('https://where.test/');
+  } };`, { wrangler: { services: [{ binding: 'WHERE', service: worker }] } });
+  const url = cluster.urls[caller.home];
+  const warm = json(await request(url, '/' + caller.workerId), 200, 'local Binding primes the target');
+  assert.equal(warm.nodeId, caller.home);
+  const answer = json(await request(url, '/' + workerId), 200, 'ingress after local execution');
+  const { p, decisions } = (await cluster.state(caller.home)).placement;
+  assert.ok(p === 0 || p === 1, 'the fixture fixes the home choice');
+  assert.equal(answer.nodeId, p === 0 ? caller.home : home);
+  assert.ok(decisions[p === 0 ? 'localHot' : 'probabilityHome'] > 0, 'placement saw the selected hot version');
 }
 
 export const ingressPlacementDefault = cluster => checkIngressPlacement(cluster, false);

@@ -408,9 +408,16 @@ public:
     return !alreadyPlaced && targetServer(workerId) != serverConfig.serverId;
   }
 
+  // Placement already holds the selected definition. Catalog definitions
+  // belong to that immutable tenant revision and have no global hash index.
+  bool hot(const VersionDefinition& version) const {
+    return runtime.hot(version.workerId, version.definitionHash, serverConfig.idleMs);
+  }
+
+  // The placement report has only the hashes of previous executions.
   bool hot(const std::string& hash) const {
     auto found = desiredState.byHash(hash);
-    return found && runtime.hot(found->workerId, hash, serverConfig.idleMs);
+    return found && hot(*found);
   }
 
   std::vector<std::string> candidates(const std::string& workerId) const {

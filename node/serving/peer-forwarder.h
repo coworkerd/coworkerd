@@ -877,7 +877,7 @@ public:
     if (forwarded) *forwarded = false;
     bool homeFailed = avoidance.avoided(home, monotonicTimeMs());
     bool localFirst = coworkerd::chooseHotLocalPlacement(lastResort, selfRanked,
-        [&] { return server.hot(version->definitionHash); }, [&] {
+        [&] { return server.hot(*version); }, [&] {
           return !server.admission(version->workerId, allocation.ingressRoot,
               allocation.expiresAtMonotonicMs, false, false, nullptr, true, false);
         });
