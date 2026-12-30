@@ -143,7 +143,7 @@ private:
   }
   bool isRetiring() const { return destination->isRetired(); }
   using ExecutionSession = NativeRpcSession::Use;
-  kj::Promise<ExecutionSession> findSharedSession(std::string key, kj::String route,
+  kj::Promise<ExecutionSession> awaitSharedRegistration(std::string key, kj::String route, std::string incarnation,
       uint64_t generation, uint64_t fencedSession, kj::Maybe<kj::TimePoint> durableDeadline);
   kj::Promise<ExecutionSession> registerSharedSession(std::string key, kj::String route,
       std::string incarnation, uint64_t generation, uint64_t fencedSession, bool reuseRegistered = true);

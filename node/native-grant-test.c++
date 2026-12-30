@@ -972,6 +972,16 @@ void bindingDrainDuringOpen() {
 void controlProbeReuse() {
   auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
+  class TransportTimer final: public kj::Timer {
+  public:
+    explicit TransportTimer(kj::Timer& timer): timer(timer) {}
+    kj::TimePoint now() const override { return timer.now(); }
+    kj::Promise<void> atTime(kj::TimePoint at) override { ++deadlines; return timer.atTime(at); }
+    kj::Promise<void> afterDelay(kj::Duration delay) override { return timer.afterDelay(delay); }
+    unsigned deadlines = 0;
+  private:
+    kj::Timer& timer;
+  } clock(timer);
   Errors errors; kj::TaskSet deletes(errors), children(errors);
   auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("epoch");
   auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
@@ -982,7 +992,7 @@ void controlProbeReuse() {
   transport->destination = destination; transport->executionIncarnation = epoch;
   transport->nativeSockets = std::make_shared<InvocationSocketBudget>(64);
   transport->sharedMemory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
-  transport->timer = &timer; transport->deferredDeletes = &deletes;
+  transport->timer = &clock; transport->deferredDeletes = &deletes;
   transport->address = io.provider->getNetwork().parseAddress(destination->address.c_str()).wait(io.waitScope);
   transport->idleSessions = std::make_shared<NativeSessionIdleBudget>(1);
   children.add(serve(*listener, child, 0));
@@ -993,6 +1003,22 @@ void controlProbeReuse() {
         "\"invocationId\":\"grant-test\",\"rootSelection\":{},\"rootPlan\":{\"versionFingerprint\":\"revision\"},"
         "\"entrypoint\":\"" + (i == 1 ? "named" : "default") + "\","
         "\"lease\":{\"expiresAtMonotonicMs\":" + std::to_string(ms + 30000) + "}}";
+    if (i == 2) {
+      // A cached route never authorizes a withdrawn caller to submit.
+      auto closed = std::make_shared<RequestLease>(timer);
+      closed->close();
+      auto op = std::make_shared<NativeExecutionState>("grant-test", 9,
+          std::make_shared<NativeInvocationOutcomes>(), false, std::make_shared<NativeExecutionLifetime>(),
+          [] { KJ_FAIL_REQUIRE("closed call was admitted"); });
+      auto refused = PreExecutionRefusal::NONE;
+      auto rejected = transport->open(descriptor, {}, kj::none, [] { KJ_FAIL_REQUIRE("closed call submitted"); },
+          [&](PreExecutionRefusal reason, kj::StringPtr) { refused = reason; }, false, closed, std::move(op), {});
+      const auto error = kj::runCatchingExceptions([&] {
+        timer.timeoutAfter(3 * kj::SECONDS, kj::mv(rejected.ready)).wait(io.waitScope);
+      });
+      KJ_REQUIRE(error != kj::none && refused == PreExecutionRefusal::LEASE_EXPIRED && child.opens == i);
+    }
+    const auto before = clock.deadlines;
     bool submitted = false, admitted = false;
     {
       auto op = std::make_shared<NativeExecutionState>("grant-test", 9,
@@ -1005,6 +1031,9 @@ void controlProbeReuse() {
       timer.timeoutAfter(3 * kj::SECONDS, opened.dispatcher.getHttpServiceRequest().send().ignoreResult())
           .wait(io.waitScope);
       KJ_REQUIRE(admitted && submitted && !transport->idleSessions->used());
+      // Registration has no wait on a hit. The actual Open receipt still has its deadline.
+      if (i == 0) { KJ_REQUIRE(clock.deadlines > before + 1); }
+      else { KJ_REQUIRE(clock.deadlines == before + 1); }
     }
     auto end = timer.now() + 3 * kj::SECONDS;
     while (i < 2 && !transport->idleSessions->used() && timer.now() < end)

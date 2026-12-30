@@ -201,21 +201,9 @@ void NativeExecutionTransport::rememberSharedRoute(std::string key, uint64_t ses
   rollback.cancel();
 }
 
-kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::findSharedSession(
-    std::string key, kj::String route, uint64_t generation, uint64_t fencedSession,
+kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::awaitSharedRegistration(
+    std::string key, kj::String route, std::string incarnation, uint64_t generation, uint64_t fencedSession,
     kj::Maybe<kj::TimePoint> durableDeadline) {
-  auto incarnation = executionIncarnation->read();
-  if (incarnation.empty() || isRetiring()) co_return ExecutionSession{};
-  key = incarnation + "\n" + key;
-  if (auto found = sharedSessionRoutes.find(key); found != sharedSessionRoutes.end() && found->second.session != fencedSession) {
-    auto& execution = sharedExecutions.at(found->second.session);
-    if (!execution.socket->isDraining()) {
-      auto& routes = execution.routes;
-      routes.splice(routes.begin(), routes, found->second.recent);
-      co_return execution.socket->use();
-    }
-    if (threadedDurable) co_return ExecutionSession{};
-  }
   auto registration = std::pair(key, fencedSession);
   std::shared_ptr<PendingRegistration> pending;
   if (auto opening = pendingSharedSessions.find(registration); opening != pendingSharedSessions.end()) {
@@ -561,8 +549,24 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
       for (;;) {
         if (!maySubmit()) throw refuseEndedLease();
         if (timer->now() >= registrationDeadline) throw refuseRegistrationDeadline();
-        auto registration = findSharedSession(
-            sharedKey, kj::str(sharedRoute), operation->generation, fencedSession, durableDeadline);
+        // Pin a live route on its owning loop before creating any registration
+        // wait, deadline or interruption branch. The Open still has its own
+        // submission checks, receipt deadline and cancellation watch below.
+        auto incarnation = executionIncarnation->read();
+        if (incarnation.empty() || isRetiring()) co_return ExecutionSession{};
+        auto key = incarnation + "\n" + sharedKey;
+        auto found = sharedSessionRoutes.find(key);
+        if (found != sharedSessionRoutes.end() && found->second.session != fencedSession) {
+          auto& execution = sharedExecutions.at(found->second.session);
+          if (!execution.socket->isDraining()) {
+            auto& routes = execution.routes;
+            routes.splice(routes.begin(), routes, found->second.recent);
+            co_return execution.socket->use();
+          }
+          if (threadedDurable) co_return ExecutionSession{};
+        }
+        auto registration = awaitSharedRegistration(std::move(key), kj::str(sharedRoute), std::move(incarnation),
+            operation->generation, fencedSession, durableDeadline);
         registration = kj::mv(registration).exclusiveJoin(timer->atTime(registrationDeadline).then([]() -> ExecutionSession {
           throw tagRpcError(KJ_EXCEPTION(DISCONNECTED, "native registration deadline expired"),
               "NATIVE_REGISTRATION_DEADLINE");
