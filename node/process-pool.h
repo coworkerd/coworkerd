@@ -117,7 +117,7 @@ public:
   // The pool keeps the admission of a durable request until its open has a receipt. An admission ends with calls into
   // the node's server and its log, so whoever destroys those before the pool drops what is left first.
   void dropPendingAdmissions();
-  bool available(const std::string& worker, uint32_t memoryMiB = 0);
+  bool available(const std::string& worker);
   bool quarantined(const std::string& worker) const;
   // Ready to take work: every ordinary process (a quarantine shard's state does not decide it).
   bool ready() const;
@@ -128,11 +128,9 @@ public:
   // The limits each Worker names: its own, else its tenant's default, 0 where this node's own values
   // apply. The node sets this once its tenant view exists. The processes apply them per isolate (the runtime
   // bridge puts them in the loader key and workerd's limits take them from there), so the pool uses them to
-  // read the limit rows a process writes -- a row names the limit that was in force -- and the largest memory
-  // limit to size the process-wide WebAssembly memory cap of a new generation.
+  // read the limit rows a process writes. Each row names the limit in force.
   struct WorkerLimitsView {
     std::function<WorkerLimits(const std::string&)> of;
-    std::function<uint32_t()> maxMemoryMiB;
   };
   void setWorkerLimits(WorkerLimitsView view);
   // Poll namespace removals from the node's catalog on the supervisor cadence.
@@ -146,32 +144,22 @@ public:
   // The limits in force for one Worker here: what it names, else this node's own.
   WorkerLimits effectiveLimits(const std::string& workerId, bool durable = false) const;
   bool hot(const std::string& worker, const std::string& hash, uint32_t idleMs) const;
-  // Pass the selected Worker's effective memory requirement. Zero adds
-  // no minimum. Only consider a generation with a covering fixed Wasm
-  // cap, applying the same sandbox ceiling as at spawn.
-  bool covers(const ProcessCall& call, uint32_t memoryMiB) const;
-  // Only after normal admission. A trial keeps its private proposal alive
-  // and supplies a fresh next cap (or nullopt on invalidation) until return
-  // or cancellation. Always select again after waiting.
-  using TrialCap = std::function<std::optional<uint32_t>(uint32_t nodeMiB, uint32_t sandboxMiB)>;
-  kj::Promise<bool> waitForMemory(std::string worker, uint32_t memoryMiB, double deadline,
-      std::string durableKey = {}, TrialCap trial = {});
-  std::shared_ptr<ProcessCall> select(const std::string& worker, uint32_t memoryMiB = 0);
+  std::shared_ptr<ProcessCall> select(const std::string& worker);
   std::shared_ptr<InvocationSocketBudget> invocationSocketBudget() const;
   std::shared_ptr<NativeExecutionByteBudget> invocationMemoryBudget() const;
   // Scheduling hint only: no refresh, process admission, or dispatch commitment.
   std::optional<std::pair<std::string, uint64_t>> threadedGenerationHint(
-      const std::string& worker, uint32_t memoryMiB = 0) const;
+      const std::string& worker) const;
   // A trial load's process: a quarantine process, the tenant's shard.
-  std::shared_ptr<ProcessCall> selectTrial(const std::string& worker, uint32_t memoryMiB = 0);
+  std::shared_ptr<ProcessCall> selectTrial(const std::string& worker);
   // Durable Objects: the durable process of an object (by its key, <namespace id>/<object id>: the same one while the
   // durable slots are), whether it takes a call now, and a call on it.
   uint32_t durableProcesses() const;
   std::string durableProcessFor(const std::string& objectKey) const;
   bool durableCloseRecoveryPending(const std::string& objectKey) const;
-  bool durableAvailable(const std::string& objectKey, uint32_t memoryMiB = 0);
-  std::shared_ptr<ProcessCall> selectDurable(const std::string& objectKey, uint32_t memoryMiB = 0);
-  std::shared_ptr<ProcessCall> selectReplacement(const ProcessCall& retired, uint32_t memoryMiB = 0);
+  bool durableAvailable(const std::string& objectKey);
+  std::shared_ptr<ProcessCall> selectDurable(const std::string& objectKey);
+  std::shared_ptr<ProcessCall> selectReplacement(const ProcessCall& retired);
   // Whether the generation that was selected for this call is still the one that takes calls.
   bool takesCalls(const ProcessCall& call);
   // The calls in flight on the durable processes (every live generation).
@@ -195,8 +183,10 @@ public:
     // The registered writer receiver checks the pid from posix_spawn
     // against HELLO. Only one receiver owns the inherited descriptor.
     std::function<void(const std::string&, uint64_t, uint32_t, kj::OwnFd)> spawned = {};
-    // CONTROL has observed a loss before the next admission requests rotation.
+    // A channel stops accepting opens on drain or loss. Only loss means
+    // the online close acknowledgement is impossible. Both require ended().
     std::function<bool(const std::string&, uint64_t)> current;
+    std::function<bool(const std::string&, uint64_t)> lost;
 
     struct WalProbe {
       kj::StringPtr expected;
@@ -268,28 +258,24 @@ public:
       std::shared_ptr<RequestLease> requestLease = {}, std::shared_ptr<void> pendingDurableAdmission = {});
   kj::Promise<std::string> stateJson(uint32_t idleMs, kj::Timer& timer) const;
   // Lightweight bounded summary for members/<nodeId>/<epoch>.summary: structural fingerprint (synchronous, excluding
-  // moving residentBytes / inFlight) and off-loop RSS snapshot of slot processes plus configuration, sandbox, rotation.
+  // moving residentBytes / inFlight) and off-loop RSS snapshot of slot processes plus configuration and sandbox.
   struct SummarySnapshot {
     std::string processesJson;
     std::string configurationJson;
     std::string sandboxJson;
-    std::string rotationJson;
   };
   std::string summaryFingerprint() const;
   kj::Promise<SummarySnapshot> summarySnapshot() const;
   void onSummaryChange(std::function<void()> callback);
   std::string culpritRecordsJson() const;
   std::string placementJson(const std::vector<std::string>& workers);
-  // A rotation's switch from a generation: `callback(processId, generation)` tells that generation's WebSocket
-  // connections to go away (1001) and returns how many it told; the rotation's record keeps the number.
-  void setRetiring(std::function<uint32_t(const std::string&, uint64_t)> callback);
-  // Queues a rotation of each named slot (all slots when empty); returns the request ids as JSON.
-  // Throws for an unknown slot. Slots rotate one at a time on this machine.
-  std::string requestRotation(const std::vector<std::string>& processIds, const std::string& reason);
-  // Queue an automatic rotation, deduplicating the slot's queued or active rotation without starting it inline.
-  void requestAutomaticRotation(const std::string& processId, const std::string& reason);
-  // The rotation state, or with request ids, how far those requests are.
-  std::string rotationJson(const std::vector<uint64_t>& requestIds = {}) const;
+  // Attached managed sockets also need a terminal event when a durable child
+  // dies without first entering recovery.
+  enum class Retirement { RECOVERY, WRITER_LOST, CRASH };
+  using RetirementCallback = std::function<void(const std::string&, uint64_t, Retirement)>;
+  void setRetiring(RetirementCallback callback);
+  // A delayed report for an earlier generation must never affect its successor.
+  bool recover(const std::string& processId, uint64_t generation, const std::string& reason);
 
   // Tenant Workers' outbound requests (egress.h): before run(), the node's egress service at `address`
   // (unix:<stack>/run/egress.sock). Every workerd process then gets the external service "egress" (the proxy form)
@@ -300,13 +286,9 @@ public:
   // The live generation (slot id, generation) a token belongs to, if any.
   std::optional<EgressSource> egressSource(const std::string& token) const;
 
-  // Server exit. beginShutdown(): no further rotation starts (one in progress
-  // finishes). drainState(): the rotation's drain criterion over every live generation, with
-  // `sinceMonotonicMs` and `periodMs` standing in for the switch time and drain period
-  // where workerd reports no request contexts. killBusy(): at the drain deadline, kills each
-  // generation that still has calls or contexts (what is in flight is lost with it). closeAll(): the rotation's
-  // close of every generation (connections, SIGTERM, SIGKILL after the grace), with no
-  // new generation started from then on; resolves with the record once all exited.
+  // beginShutdown() stops restarts while accepted trees drain. killBusy() ends
+  // work still running at the deadline. closeAll() closes connections, signals
+  // the children, escalates after the grace and waits for waitpid.
   // killAll(): the emergency exit, a kill of every live generation.
   struct DrainState {
     bool idle = false, contextsVisible = true;
@@ -330,7 +312,7 @@ private:
       std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission);
 
   std::shared_ptr<ProcessGeneration> ordinaryProcess(
-      const std::string& worker, bool quarantine, uint32_t memoryMiB) const;
+      const std::string& worker, bool quarantine) const;
   std::shared_ptr<ProcessCall> admitDurableAttempt(std::shared_ptr<ProcessGeneration> process);
   class Impl;
   std::unique_ptr<Impl> impl;

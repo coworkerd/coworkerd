@@ -46,7 +46,7 @@ than being fixed. Every path keeps its absolute name inside, so workerd's comman
 line, its configuration (`embed`, the `unix:` callback addresses) and its descriptors are unchanged.
 
 Ordinary native processes receive `--threaded` and inherit the node's descriptor limit. The node
-reserves process-control descriptors, including a replacement generation, and budgets ordinary
+reserves process-control descriptors for each configured slot and budgets ordinary
 Unix connections against its available descriptors.
 Each durable process budgets four descriptors per raw call and keeps its 128-descriptor
 fixed allowance. Its raw limit is the configured durable call limit plus one sixteenth
@@ -112,7 +112,7 @@ then complete) and when the process exits. A process that exits before it is rea
 no `exec` record at all, is a **launch failure** of that slot (state endpoint: the slot's `lastExitCategory`
 `launch-failed`, `launchFailures`, `lastLaunchFailure`, and `processes.recentLaunchFailures`), not a workerd crash;
 the slot is restarted with the restart backoff it always had (`processPool.restartBackoffMs` doubling up to
-`restartMaxMs`), and no generation, rotation or limit state is attributed to it.
+`restartMaxMs`), and no generation or limit state is attributed to it.
 
 ## Parent death
 

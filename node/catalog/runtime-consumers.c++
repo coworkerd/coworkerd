@@ -95,7 +95,6 @@ RuntimeRevision::RuntimeRevision(Tenant snapshot): tenant(std::move(snapshot)) {
     const auto& active = *worker.active;
     auto v = version(name, active.versionId);
     KJ_REQUIRE(v != nullptr && v->definitionHash == active.definitionHash, "active definition unavailable");
-    maximum = std::max(maximum, active.limits.memoryMiB ? active.limits.memoryMiB : m.defaultLimits.memoryMiB);
   }
 }
 
@@ -116,9 +115,17 @@ const state::CodeObject* RuntimeClosure::content(const state::CodeKey& key) cons
   return it == fetched.end() ? revision->content(key) : &it->second;
 }
 
+const std::string* RuntimeRevision::loaderHash(const state::CodeKey& key) const {
+  if (key.kind != state::CodeKey::PACKAGE || key.tenantId != tenant->manifest.tenantId || !tenant->packages)
+    return nullptr;
+  auto it = tenant->packages->find(key.hash);
+  return it == tenant->packages->end() ? nullptr : &it->second;
+}
+
 SharedDirectory RuntimeRevision::directory(const state::CodeKey& key) const {
   auto object = key.kind == state::CodeKey::PACKAGE ? content(key) : nullptr;
   if (!object) return nullptr;
+  std::lock_guard lock(directoryMutex);
   auto& known = directories[key.hash];
   if (!known) known = decodeDirectory(*object);
   return known;
@@ -199,8 +206,8 @@ RuntimeClosure bindRuntime(Revision revision, std::string worker, WorkerLimits n
     }
     VersionPin selected{id, label, v->contentHash, v->definitionHash};
     KJ_REQUIRE(pin == pins.end() || pin->second == selected, "version pin mismatch");
-    KJ_REQUIRE(result.content({m.tenantId, state::CodeKey::PACKAGE, v->contentHash}) != nullptr,
-        "missing package");
+    state::CodeKey package{m.tenantId, state::CodeKey::PACKAGE, v->contentHash};
+    KJ_REQUIRE(revision->loaderHash(package) || result.content(package), "missing package");
 
     validateStoredWorkerSettings(*v);
     auto limits = m.defaultLimits;
@@ -210,8 +217,7 @@ RuntimeClosure bindRuntime(Revision revision, std::string worker, WorkerLimits n
     }
     if (!limits.cpuMs) limits.cpuMs = node.cpuMs;
     if (!limits.memoryMiB) limits.memoryMiB = node.memoryMiB;
-    limits.subrequests = v->subrequestLimit.value_or(limits.subrequests ? limits.subrequests : node.subrequests);
-    if (!limits.d1Queries) limits.d1Queries = DEFAULT_D1_QUERY_LIMIT;
+    eventAllowance(limits, m.defaultLimits, *v, node.subrequests);
     BoundWorker bound{std::move(selected), limits, {}};
     for (const auto& key : v->secrets) {
       auto sealed = w.secrets.find(key);
@@ -298,7 +304,6 @@ std::vector<RuntimeTicket> RuntimeConsumers::publish(Tenant view, std::span<cons
   if (old) evict(m.tenantId);
   gone.erase(m.tenantId);
   loaded.emplace(m.tenantId, next);
-  maxima.insert(next->revision->maxMemoryMiB());
   std::vector<RuntimeTicket> work{next};
   refresh(work, m.tenantId, callers);
   return work;
@@ -307,7 +312,6 @@ std::vector<RuntimeTicket> RuntimeConsumers::publish(Tenant view, std::span<cons
 void RuntimeConsumers::evict(const std::string& id) {
   auto it = loaded.find(id);
   if (it == loaded.end()) return;
-  maxima.erase(maxima.find(it->second->revision->maxMemoryMiB()));
   loaded.erase(it);
 }
 
@@ -327,39 +331,6 @@ bool RuntimeConsumers::finish(const RuntimeTicket& ticket, std::optional<std::st
   return true;
 }
 
-uint32_t RuntimeConsumers::maxNamedMemoryMiB() const {
-  return maxima.empty() ? 0 : *maxima.rbegin();
-}
-
-namespace {
-uint32_t clampMemory(uint32_t value, uint32_t sandbox) {
-  return sandbox && (!value || value > sandbox) ? sandbox : value;
-}
-
-bool covers(uint32_t cap, uint32_t required) {
-  return cap == 0 || cap >= required;
-}
-}  // namespace
-
-uint32_t generationCap(uint32_t nodeMiB, uint32_t maximumMiB, uint32_t sandboxMiB) {
-  return clampMemory(std::max(nodeMiB, maximumMiB), sandboxMiB);
-}
-
-GenerationGate::GenerationGate(uint32_t retryMs): interval(std::max(1u, retryMs)) {}
-
-Placement GenerationGate::check(uint64_t nowMs, uint64_t deadlineMs, uint32_t requiredMiB,
-    std::span<const uint32_t> eligibleCaps, uint32_t nextCap, bool rotating) {
-  // Run this after ordinary capacity checks and again immediately before
-  // dispatch with only the selected generation. Never delay an eligible fit.
-  if (nowMs >= deadlineMs) return Placement::REFUSE;
-  for (auto cap : eligibleCaps)
-    if (covers(cap, requiredMiB)) return Placement::COVERED;
-  if (rotating || !covers(nextCap, requiredMiB)) return Placement::WAIT;
-  if (last && (nowMs < *last || nowMs - *last < interval)) return Placement::WAIT;
-  last = nowMs;
-  return Placement::REQUEST_ROTATION;
-}
-
 Residency::Residency(TenantAccess& catalog, const Tenant& view)
     : catalog(catalog), tenantId(view->manifest.tenantId) {
   catalog.pin(view);
@@ -374,7 +345,7 @@ std::unique_ptr<PendingPlacement> PendingPlacement::admit(TenantAccess& catalog,
     return std::unique_ptr<PendingPlacement>(new PendingPlacement(catalog, std::move(request)));
   } catch (const kj::Exception&) {
     // A failed second pin also unwinds the first. Do not reload a new
-    // revision or dispatch an unpinned pair, even on a covering slot.
+    // revision or dispatch an unpinned pair.
     return nullptr;
   }
 }
@@ -383,24 +354,6 @@ PendingPlacement::PendingPlacement(TenantAccess& catalog, RuntimeRequest request
     : prepared(std::move(request)), source(catalog, prepared.views().source) {
   const auto& pair = prepared.views();
   if (pair.outbound && *pair.outbound != pair.source) outbound.emplace(catalog, *pair.outbound);
-}
-
-uint32_t PendingPlacement::requiredMiB(uint32_t nodeMiB, uint32_t sandboxMiB) const {
-  auto worker = prepared.definition();
-  const auto* active = worker && worker->active ? &*worker->active : nullptr;
-  KJ_REQUIRE(active || prepared.forwarded(), "placement requires an active Worker or pin");
-  uint32_t limit = active ? active->limits.memoryMiB : 0;
-  if (!limit) limit = prepared.views().source->manifest.defaultLimits.memoryMiB;
-  if (!limit) limit = nodeMiB;
-  // A sandbox ceiling bounds a named minimum. It never creates one.
-  return limit ? clampMemory(limit, sandboxMiB) : 0;
-}
-
-uint32_t PendingPlacement::nextCap(const RuntimeConsumers& runtime, uint32_t nodeMiB,
-    uint32_t sandboxMiB) const {
-  auto maximum = runtime.maxNamedMemoryMiB();
-  if (prepared.prospective) maximum = std::max(maximum, requiredMiB(nodeMiB, sandboxMiB));
-  return generationCap(nodeMiB, maximum, sandboxMiB);
 }
 
 namespace {

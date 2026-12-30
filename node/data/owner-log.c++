@@ -98,6 +98,12 @@ ltx::Sidecar recover(const RecoveredDatabase& db, Term term, ltx::Sidecar cache,
     return {db.pageSize, {}};
   }
   if (db.through == 0) throw std::invalid_argument("non-empty database without a commit");
+  if (db.sidecarKept) {
+    if (cache.pageSize != db.pageSize || cache.checksums.size() != db.pageCount ||
+        sums.databaseChecksum(db.pageSize, cache.checksums) != db.checksum)
+      throw std::runtime_error("wrong checksum of a kept database");
+    return cache;
+  }
 
   // The aggregate is an XOR. Swapping two cached entries preserves it
   // but corrupts a subsequent overwrite. The sidecar has no authenticated
@@ -239,11 +245,16 @@ class UploadBudget final : public NodeUploadBudget {
 
   const uint64_t limit;
   uint64_t used = 0;
-  std::mutex mutex;
+  mutable std::mutex mutex;
   std::map<Stream, Account> accounts;
 
 public:
   explicit UploadBudget(uint64_t limit): limit(limit) {}
+
+  uint64_t outstanding() const override {
+    std::lock_guard lock(mutex);
+    return used;
+  }
 
   std::unique_ptr<NodeUploadHold> reserve(Database db, Term term, uint64_t bytes) override {
     std::lock_guard lock(mutex);
@@ -918,7 +929,10 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     while (confirmed < through) {
       auto& entry = at(++confirmed);
       entry.protect();
-      if (entry.reply) entry.reply->fulfill(Confirmation::NOT_CONFIRMED);
+      // The shard no longer takes votes for this term. A record in the
+      // bucket stays with it all the same, so it still answers (§6.1).
+      if (entry.reply) entry.reply->fulfill(io.monotonicMs() < entry.deadline && io.leaseHeld(record) ?
+          Confirmation::CONFIRMED : Confirmation::NOT_CONFIRMED);
       ledger->release(entry.charge);
     }
     if (confirmed > prior) updateHistory();
@@ -1120,6 +1134,16 @@ void OwnerLog::stopConfirming() {
     }
   }
 }
+
+bool OwnerLog::confirming() const { return !state->draining; }
+
+bool OwnerLog::answering() const {
+  return std::ranges::any_of(state->tail, [](auto& entry) {
+    return entry.reply.get() != nullptr && entry.reply->isWaiting();
+  });
+}
+
+bool OwnerLog::granted() const { return state->ledger->reserved; }
 
 bool OwnerLog::drained() const {
   auto& s = *state;

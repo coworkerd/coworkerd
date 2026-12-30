@@ -10,12 +10,13 @@ let reads, heads, child, lines, scenario, left;
 const seen = new Set();
 let stall, release;
 const passes = new Map();
-let selected, candidate, sweeps, previous, asked, requests;
+let selected, candidate, sweeps, previous, asked, requests, trace, lost;
 
 const store = createServer(async (req, res) => {
   const { pathname, searchParams } = new URL(req.url, 'http://localhost');
   const key = decodeURIComponent(pathname.slice('/ox-lifetime/'.length));
   ++requests;
+  trace.push(req.method + ' ' + (searchParams.get('prefix') ?? key));
   const reply = (status, body = '') => {
     res.writeHead(status, { 'content-length': Buffer.byteLength(body) });
     res.end(body);
@@ -36,6 +37,7 @@ const store = createServer(async (req, res) => {
     for await (const chunk of req) chunks.push(chunk);
     if (req.headers['if-none-match'] === '*' && objects.has(key)) return reply(412);
     const bytes = Buffer.concat(chunks);
+    if (lost && key.endsWith('.end')) return res.destroy();
     if (scenario.startsWith('selection-') && key.endsWith('/shards/3/terms/0000000' + scenario.at(-1))) {
       assert.equal(req.headers['if-none-match'], '*');
       if (!candidate) {
@@ -68,7 +70,7 @@ const store = createServer(async (req, res) => {
     return reply(200);
   }
   if (req.method === 'DELETE') {
-    assert.equal(scenario, 'unused-shards');
+    assert.match(key, /^alarm-wake\//, 'removed something else than an old locator');
     objects.delete(key);
     return reply(204);
   }
@@ -126,9 +128,10 @@ try {
   selections.push('selection-idle-1', 'selection-continued-2', 'selection-registration-1', 'selection-progress-2');
   const scenarios = [...selections, 'unused-shards',
     'cold-known', 'cold-aged', 'cold-old', 'cold-missed',
+    'stop-known', 'stop-old', 'stop-ended', 'stop-waiting',
     'reload-written', 'reload-one', 'reload-siblings',
     'reload-nested', 'reload-client', 'reload-reset', 'reload-retired',
-    'retained-facet', 'pruned-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
+    'retained-facet', 'pruned-facet', 'merged-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
     'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
     'burst', 'failure',
     'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain',
@@ -141,6 +144,7 @@ try {
     selected = candidate = previous = undefined;
     seen.clear();
     reads = heads = sweeps = asked = requests = 0;
+    trace = [];
     const late = scenario.startsWith('late');
     child = spawn(process.argv[2], ['data-port-lifetime'], {
       stdio: ['pipe', 'pipe', scenario === 'failure' || late ? 'pipe' : 'inherit'], timeout: 20000,
@@ -169,6 +173,40 @@ try {
       assert.deepEqual([phases.object, phases.attached, phases.facet], [1, 0, 2]);
       // Taking over a shard reads its terms at every step.
       assert.ok(all.taken < 45, all.taken);
+      continue;
+    }
+    if (scenario.startsWith('stop-')) {
+      const phases = {};
+      for await (const line of lines) {
+        if (!line.startsWith('phase ')) continue;
+        phases[line.slice(6)] = trace;
+        trace = [];
+        lost = line === 'phase ending';
+        child.stdin.write('!');
+      }
+      assert.deepEqual(await closed, [0, null]);
+      // Two uploads that confirm no write any more, then the mark. The node knows by itself that it is still the
+      // owner. If its own rounds are old, one look serves both. If it may have ended the term, it asks before each.
+      const uploads = phases.stopped.flatMap((request, i) => request.startsWith('PUT') && request.includes('/log0-') ? [i] : []);
+      const terms = phases.stopped.filter(request => request.startsWith('GET') && request.includes('/terms/'));
+      const names = phases.stopped.filter(request => request.startsWith('GET namespaces/'));
+      assert.equal(uploads.length, 2, phases.stopped.join('\n'));
+      const asks = (from, to) => phases.stopped.slice(from, to).some(r => r.startsWith('GET') && r.endsWith('/terms/'));
+      if (scenario === 'stop-waiting') {
+        // The store's answer can confirm the write that is still open in the object, so that upload asks first. The
+        // facet has none.
+        assert.ok(phases.stopped[uploads[0]].includes('/00000000/') && asks(0, uploads[0]), phases.stopped.join('\n'));
+        assert.ok(!asks(uploads[0], uploads[1]), phases.stopped.join('\n'));
+        continue;
+      }
+      assert.ok(phases.stopped.findIndex(r => r.startsWith('PUT') && r.endsWith('.end')) > uploads[1]);
+      if (scenario === 'stop-known') assert.equal(phases.stopped.length, 3, phases.stopped.join('\n'));
+      if (scenario === 'stop-old') {
+        assert.deepEqual([uploads[1] - uploads[0], terms, names], [1, [], []], phases.stopped.join('\n'));
+      }
+      if (scenario === 'stop-ended') {
+        assert.ok(asks(0, uploads[0]) && asks(uploads[0], uploads[1]), phases.stopped.join('\n'));
+      }
       continue;
     }
     if (scenario.startsWith('reload-')) {
@@ -204,7 +242,7 @@ try {
       if (scenario !== 'death-first') assert.ok([...objects.keys()].some(k => k.includes('/log0-0000000000000001-')));
       continue;
     }
-    if (scenario === 'pruned-facet') {
+    if (scenario === 'pruned-facet' || scenario === 'merged-facet') {
       const events = [];
       for await (const line of lines) {
         if (line.startsWith('[do-log] ')) events.push(JSON.parse(line.slice(9)));
@@ -214,7 +252,8 @@ try {
       assert.equal(settled.length, 1);
       const [event] = settled;
       assert.deepEqual([event.term, event.first, event.last, event.proof], [1, 1, 1, 'line-without-original']);
-      assert.ok(objects.has(event.database + 'snapshot-0000000000000001-00000002.ltx'));
+      assert.ok(objects.has(event.database + (scenario === 'merged-facet'
+        ? 'log1-0000000000000001-0000000000000002-00000002.ltx' : 'snapshot-0000000000000001-00000002.ltx')));
       assert.match(event.directory, /^owner-superseded\/\d{4}-\d\d-\d\d$/);
       assert.equal(reads, 0);
       assert.equal(heads, 0);
@@ -246,7 +285,7 @@ try {
       }
       const chain = [...objects.keys()].filter(k => k.includes('/terms/'));
       const expected = scenario.endsWith('-2') ? ['00000001', '00000001.end', '00000002'] : ['00000001'];
-      const shards = scenario === 'selection-progress-2' ? [3, 4] : [3];
+      const shards = ['selection-progress-2', 'selection-registration-1'].includes(scenario) ? [3, 4] : [3];
       assert.equal(chain.length, expected.length * shards.length);
       for (const n of shards) {
         assert.deepEqual(chain.filter(k => k.includes('/shards/' + n + '/')).map(k => k.split('/').at(-1)), expected);

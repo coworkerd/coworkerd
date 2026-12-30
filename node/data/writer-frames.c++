@@ -15,7 +15,7 @@ kj::Own<WriterFrames> WriterFrames::bind(NodeImage& image, ShipperOpen open, Own
       image.ownsWriter && image.ownsWriter(history, owner) && writes.empty() && !writes.fenced(),
       "foreign or reused writer binding");
   auto receiver = kj::heap<WriterFrames>(std::move(open), writes, history, owner,
-      image.writerCurrent, image.ownerCurrent, *image.delivered);
+      image.writerCurrent, image.ownerCurrent, *image.delivered, image.mayAnswer);
   // A timeout can destroy this receiver before a cumulative partner
   // answer arrives. Follow the original log for the ledger's lifetime.
   writes.confirmations = owner.observeConfirmed(db, base.term, [&history, &sizes](uint64_t through) {
@@ -79,7 +79,7 @@ kj::Promise<bool> WriterFrames::receive(kj::AsyncIoStream& stream, std::function
   auto got = co_await stream.tryRead(body.data(), size, size);
   KJ_REQUIRE(got == size, "truncated WAL delivery");
   auto [request, result] = co_await deliver(std::move(body), deadline());
-  KJ_REQUIRE(result == Confirmation::CONFIRMED && current(), "unconfirmed WAL delivery");
+  KJ_REQUIRE(result == Confirmation::CONFIRMED && answers(), "unconfirmed WAL delivery");
   // Threaded WAL revision 1, length 10, MSG_ACK, request, ACK_OK.
   kj::byte ack[14] = {10, 0, 0, 0, 1};
   for (size_t i = 0; i < 8; ++i) ack[5 + i] = kj::byte(request >> (8 * i));
@@ -120,14 +120,14 @@ kj::Promise<WriterFrames::Reply> WriterFrames::deliver(std::string body, uint64_
   }
   lastRequest = request;
   generation = record.generation;
-  auto answers = replies.finish();
+  auto outcomes = replies.finish();
   auto result = Confirmation::CONFIRMED;
-  for (auto& answer: answers) {
+  for (auto& answer: outcomes) {
     auto status = co_await kj::mv(answer);
     // The owner has already assigned the number and owns the flush.
     // A lost reply cannot release its charge or rewind a following batch.
     ++through;
-    if (status == Confirmation::NOT_CONFIRMED || !current()) result = Confirmation::NOT_CONFIRMED;
+    if (status == Confirmation::NOT_CONFIRMED || !answers()) result = Confirmation::NOT_CONFIRMED;
   }
   ready = true;
   // Bind the checkpoint to the exact last frame in the log, including

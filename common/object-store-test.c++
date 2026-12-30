@@ -2249,6 +2249,57 @@ void controlPlaneAddresses() {
       const auto id = std::string("cp") + (i < 10 ? "0" : "") + std::to_string(i);
       KJ_REQUIRE(bounded.entries().contains(id), id.c_str());
     }
+    KJ_REQUIRE(!bounded.changes(), "counted notices although some control planes were left out");
+  }
+
+  // What the control planes say of their change notices.
+  {
+    ControlPlaneDirectory planes;
+    std::map<std::string, std::pair<std::string, uint64_t>> stored;  // body and age
+    bool failing = false;
+    unsigned fetched = 0;
+    auto counts = [&] {
+      ObjectListing listing;
+      for (auto& [id, item] : stored)
+        listing.objects.push_back({controlPlaneRegistrationKey(id), 9'000'000 - item.second,
+            "\"" + std::to_string(std::hash<std::string>{}(item.first)) + "\"", 40, 9'000'000});
+      run(planes.apply(listing, 0.0, [&](const std::string& key) -> kj::Promise<ControlPlaneFetchResult> {
+        ++fetched;
+        if (failing) return ControlPlaneFetchResult{false, false, {}, "HTTP 503"};
+        return ControlPlaneFetchResult{true, false, stored.at(parseControlPlaneKey(key).value()).first, {}};
+      }));
+      return planes.changes();
+    };
+    auto body = [](std::optional<ChangeCount> count) { return controlPlaneRecordJson({"host:1", {"10.0.0.1"}, count}); };
+    using Counts = std::optional<ChangeCounts>;
+    KJ_REQUIRE(counts() == Counts(ChangeCounts{}));
+    stored["a"] = {body(ChangeCount{7, 2}), 1000};
+    stored["b"] = {body(ChangeCount{}), 0};
+    KJ_REQUIRE(counts() == Counts(ChangeCounts{{"a", {7, 2}}, {"b", {}}}) && fetched == 2);
+    KJ_REQUIRE(counts() == Counts(ChangeCounts{{"a", {7, 2}}, {"b", {}}}) && fetched == 2, "read an unchanged registration");
+    // One that no longer renews has ended, whether it counted or not.
+    stored["a"].second = CONTROL_PLANE_SILENT_MS;
+    KJ_REQUIRE(counts()->size() == 2);
+    stored["a"].second = CONTROL_PLANE_SILENT_MS + 1;
+    KJ_REQUIRE(counts() == Counts(ChangeCounts{{"b", {}}}), "a control plane that ended still counted");
+    stored["old"] = {body(std::nullopt), CONTROL_PLANE_SILENT_MS + 1};
+    KJ_REQUIRE(counts() == Counts(ChangeCounts{{"b", {}}}), "one of an earlier version that ended kept the nodes polling");
+    stored["old"].second = 0;
+    KJ_REQUIRE(!counts(), "left out one that does not count");
+    stored.erase("old");
+    KJ_REQUIRE(counts().has_value());
+    // Unknown for as long as the newest registration cannot be read or understood.
+    stored["b"].first = body(ChangeCount{1});
+    failing = true;
+    KJ_REQUIRE(!counts(), "went by an earlier count");
+    failing = false;
+    KJ_REQUIRE(counts() == Counts(ChangeCounts{{"b", {1}}}));
+    stored["b"].first = "{malformed";
+    KJ_REQUIRE(!counts(), "went by an earlier count");
+    for (std::string wrong : {R"("changes":7)", R"("changes":"x")", R"("changes":"-1")", R"("changes":"")", R"("changes":"1","abandoned":2)"})
+      KJ_REQUIRE(!parseControlPlaneRecord(R"({"instance":"h:1","addresses":[],)" + wrong + "}"), wrong.c_str());
+    auto lone = parseControlPlaneRecord(R"({"instance":"h:1","addresses":[],"changes":"18446744073709551615"})");
+    KJ_REQUIRE(lone.has_value() && lone->changes == ChangeCount{UINT64_MAX});
   }
 }
 
@@ -2904,6 +2955,18 @@ void summaryPublisher() {
   KJ_REQUIRE(publisher.pollOnce().wait(io.waitScope));
   KJ_REQUIRE(publisher.writesCount() == 3);
   KJ_REQUIRE(storedBody.find("\"rss\":2000") != std::string::npos);
+  // Nothing moved: nothing is written, for however long. The next change is seen within 30 s again.
+  for (int i = 0; i < 100; ++i) {
+    monoNow += 10'000.0;
+    KJ_REQUIRE(!publisher.pollOnce().wait(io.waitScope));
+  }
+  KJ_REQUIRE(publisher.writesCount() == 3 && publisher.writeFailuresCount() == 1);
+  rssBytes = 3000;
+  for (int i = 0; i < 3 && publisher.writesCount() == 3; ++i) {
+    monoNow += 10'000.0;
+    publisher.pollOnce().wait(io.waitScope);
+  }
+  KJ_REQUIRE(publisher.writesCount() == 4 && storedBody.find("\"rss\":3000") != std::string::npos);
 
   // 3. Structural change (applied revision) writes immediately, and rapid changes during an in-flight write
   //    coalesce into one subsequent write with strictly one write in flight at a time.
@@ -2926,9 +2989,9 @@ void summaryPublisher() {
   // Release held rev 5 write -> coalesced single follow-up write sends rev 7 + "ready" (never writes rev 6!).
   releaseWrite->fulfill();
   releaseWrite = nullptr;
-  while (publisher.writesCount() < 5) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+  while (publisher.writesCount() < 6) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
   KJ_REQUIRE(maxConcurrent == 1, maxConcurrent);
-  KJ_REQUIRE(publisher.writesCount() == 5, publisher.writesCount());
+  KJ_REQUIRE(publisher.writesCount() == 6, publisher.writesCount());
   KJ_REQUIRE(storedBody.find("\"rev\":7") != std::string::npos && storedBody.find("\"state\":\"ready\"") != std::string::npos);
   for (const auto& entry : writeLog) KJ_REQUIRE(entry.find("\"rev\":6") == std::string::npos, entry.c_str());
 
@@ -2943,7 +3006,7 @@ void summaryPublisher() {
   // New revision 9 arrives right away (within backoff): writes immediately without waiting for backoff!
   appliedRev = 9;
   publisher.notify();
-  while (publisher.writesCount() < 6) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+  while (publisher.writesCount() < 7) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
   KJ_REQUIRE(storedBody.find("\"rev\":9") != std::string::npos);
   KJ_REQUIRE(publisher.hasUnknownOutcomePending());
   // Late arrival of timed-out rev 8 overwrites store -> first confirmation write fails, must retry after backoff
@@ -2956,12 +3019,12 @@ void summaryPublisher() {
   KJ_REQUIRE(publisher.hasUnknownOutcomePending());
   monoNow += 300.0;  // past 250 ms retry backoff (far below 30 s refresh)
   publisher.notify();
-  while (publisher.writesCount() < 7) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+  while (publisher.writesCount() < 8) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
   KJ_REQUIRE(storedBody.find("\"rev\":9") != std::string::npos);
   KJ_REQUIRE(publisher.hasUnknownOutcomePending());
   monoNow += 1600.0;  // confirmation rewrite after the recovered write
   publisher.notify();
-  while (publisher.writesCount() < 8) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+  while (publisher.writesCount() < 9) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
   KJ_REQUIRE(!publisher.hasUnknownOutcomePending());
   KJ_REQUIRE(publisher.unknownOutcomeConfirmationsCount() == 2);
   KJ_REQUIRE(storedBody.find("\"rev\":9") != std::string::npos);
@@ -2971,11 +3034,11 @@ void summaryPublisher() {
   appliedRev = 10;
   publisher.notify();
   timer.afterDelay(80 * kj::MILLISECONDS).wait(io.waitScope);
-  KJ_REQUIRE(publisher.writesCount() == 8);
+  KJ_REQUIRE(publisher.writesCount() == 9);
   live = true;
   epoch = "2";
   publisher.notify();
-  while (publisher.writesCount() < 9) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
+  while (publisher.writesCount() < 10) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
   KJ_REQUIRE(publisher.lastWrittenEpoch() == "2");
   KJ_REQUIRE(storedBody.find("\"epoch\":2") != std::string::npos && storedBody.find("\"rev\":10") != std::string::npos);
 

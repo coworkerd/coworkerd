@@ -387,8 +387,7 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
         if (!source.cutAnswered(object, term)) co_return true;
         // An exact name on a later page still needs the same idempotent
         // create attempt before removing anything on this page.
-        if (cleanup.record) cleanup.record(HintCleanup::Action::ENSURE, key(*exactHint));
-        else co_await store.createOnce(*exactHint);
+        co_await store.createOnce(*exactHint);
         exactEnsured = true;
         if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
           co_return false;
@@ -423,8 +422,7 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
           co_return false;
         }
         if (!source.cutAnswered(object, term)) co_return true;
-        if (cleanup.record) cleanup.record(HintCleanup::Action::REMOVE, key(candidate));
-        else co_await store.remove(candidate);
+        co_await store.remove(candidate);
       }
     }
 
@@ -438,8 +436,7 @@ kj::Promise<bool> reconcileHintsImpl(HintStore& store, AlarmSource& source, Shar
       co_return false;
     }
     if (!source.cutAnswered(object, term)) co_return true;
-    if (cleanup.record) cleanup.record(HintCleanup::Action::ENSURE, key(*exactHint));
-    else co_await store.createOnce(*exactHint);
+    co_await store.createOnce(*exactHint);
   }
 
   co_return true;
@@ -1088,69 +1085,6 @@ kj::Promise<void> discoverLostOwnerLocatorsImpl(LocatorStore& store,
 
   KJ_IF_SOME(error, firstError) {
     kj::throwFatalException(kj::mv(error));
-  }
-}
-
-kj::Promise<void> retireObsoleteLocators(LocatorStore& locStore, HintStore& hintStore,
-    AlarmSource& source, Shard shard, Term currentTerm,
-    std::optional<AlarmLocator> confirmedReplacement,
-    std::function<kj::Promise<bool>(Shard, Term)> confirmTermOpen,
-    std::function<kj::Promise<std::optional<TermOwner>>(Shard, Term)> readTermOwner,
-    std::vector<AlarmLocator> previous, RecordRemoval record) {
-  validateShard(shard);
-  validateReadTerm(currentTerm);
-  requireSharedRevocations(hintStore, source);
-  if (hintStore.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, currentTerm)) {
-    co_return;
-  }
-
-  // For a live namespace, retiring an obsolete locator requires ALL of:
-  // (a) `currentTerm` confirmed OPEN in the bucket,
-  // (b) `confirmedReplacement` matching `shard`, `currentTerm`, AND the winning
-  //     owner identity `(nodeId, memberEpoch)` recorded for `currentTerm`,
-  // (c) `confirmedReplacement` confirmed present in `locStore`, and
-  // (d) live namespace and latest term confirmed via `hintStore.latest`.
-  if (!confirmedReplacement || !confirmTermOpen || !readTermOwner) co_return;
-  if (confirmedReplacement->shard != shard ||
-      confirmedReplacement->shardEpoch != currentTerm) {
-    co_return;
-  }
-  (void)key(*confirmedReplacement);
-
-  const auto winningOwner = co_await readTermOwner(shard, currentTerm);
-  if (!winningOwner ||
-      winningOwner->nodeId != confirmedReplacement->nodeId ||
-      winningOwner->memberEpoch != confirmedReplacement->memberEpoch) {
-    co_return;
-  }
-  if (hintStore.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, currentTerm)) {
-    co_return;
-  }
-
-  if (!co_await confirmTermOpen(shard, currentTerm)) co_return;
-  if (hintStore.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, currentTerm)) {
-    co_return;
-  }
-  if (!co_await locStore.locatorPresent(*confirmedReplacement)) co_return;
-  if (hintStore.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, currentTerm)) {
-    co_return;
-  }
-  if (!co_await hintStore.latest(shard, currentTerm)) {
-    if (const auto rev = hintStore.sharedRevocations()) {
-      rev->revokeTerm(shard, currentTerm);
-    }
-    source.noteAuthorityLost(shard, currentTerm, hintStore.namespaceDeleted(shard.namespaceId));
-    co_return;
-  }
-
-  for (const auto& locator : previous) {
-    if (locator.shard != shard) continue;
-    if (locator.shardEpoch >= currentTerm) continue;  // Never remove equal or higher term.
-    if (hintStore.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, currentTerm)) {
-      co_return;
-    }
-    if (record) record(key(locator));
-    else co_await locStore.removeLocator(locator);
   }
 }
 

@@ -605,6 +605,8 @@ struct TenantStore::State {
       position = state::takeChangePosition(next);
     }
     co_await state::appendChange(changes, position, change);
+    for (const auto& [id, revision]: change.revisions)
+      co_await storage.settled(state::key(state::ManifestKey{id, revision}));
   }
 };
 

@@ -216,9 +216,10 @@ std::vector<const ListedOwnerFile*> missingInputs(
     }
     auto input = small && small->first.end > through ? small : large;
     if (!input || input->first.end <= through) {
-      // A higher snapshot can settle a missing range, but not a
+      // Files of later terms can settle a missing range, but not a
       // disagreement. Compare every eligible original beyond the hole.
-      if (plan.snapshot && plan.snapshot->term > startup.evidence.term) {
+      auto later = [&](const File& file) { return file.term > startup.evidence.term; };
+      if ((plan.snapshot && later(*plan.snapshot)) || std::ranges::any_of(plan.logs, later)) {
         needed.insert(needed.end(), next, candidates.end());
       }
       return needed;
@@ -322,6 +323,13 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
   // left here, from the partners. There is no image to compare with then.
   auto covers = [&](const File& file) { return std::min(file.end, last); };
   auto verified = through;
+  if (startup.pendingTrim) {
+    // Compared before it was sent. A later owner may have removed it since.
+    const auto& pending = startup.pendingTrim->accepted.file;
+    KJ_REQUIRE(startup.pendingTrim->previous == through && pending.end > through,
+        "different interrupted owner trim");
+    verified = covers(pending);
+  }
   for (auto& [file, image]: originals) {
     KJ_REQUIRE(file.start && (file.end > last ||
         image == startup.images.at(file.end - saved.published - 1)), "different earlier owner image");
@@ -338,12 +346,6 @@ kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, T
     KJ_REQUIRE(verified == saved.exposed && plan.through >= saved.exposed, "missing earlier owner coverage");
   }
   KJ_REQUIRE(live(), "expired earlier owner replay");
-  if (startup.pendingTrim) {
-    const auto& pending = startup.pendingTrim->accepted.file;
-    KJ_REQUIRE(pending.end > through && covers(pending) <= verified &&
-        std::ranges::any_of(originals, [&](auto& item) { return item.first == pending; }),
-        "different interrupted owner trim");
-  }
   auto trim = [&](OwnerCoverage proof) -> kj::Promise<void> {
     auto& file = proof.accepted.file;
     KJ_REQUIRE(live() && proof.accepted.database == db && file.term == saved.term &&

@@ -121,11 +121,18 @@ void memoryConfiguration(Fixture& fixture) {
 }
 
 void rotationConfiguration(Fixture& fixture) {
-  const auto config = fixture.load(R"({"rotation":{"binaryCheckMs":0,"drainTimeoutMs":123,"termGraceMs":456,"retryMs":789}})");
-  const auto& pool = config.processPool;
-  KJ_REQUIRE(pool.rotationBinaryCheckMs == 0 && pool.rotationDrainTimeoutMs == 123 &&
-      pool.rotationTermGraceMs == 456 && pool.rotationRetryMs == 789);
+  for (const auto* text : {R"({"rotation":{}})", R"({"rotation":null})"}) {
+    std::string refusal;
+    try { fixture.load(text); }
+    catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
+    KJ_REQUIRE(refusal.find("rotation was removed") != std::string::npos, refusal.c_str());
+  }
   for (const auto& [field, environment] : std::array{
+      std::pair{"binaryCheckMs", "COWORKERD_ROTATION_BINARY_CHECK_MS"},
+      std::pair{"drainTimeoutMs", "COWORKERD_ROTATION_DRAIN_TIMEOUT_MS"},
+      std::pair{"termGraceMs", "COWORKERD_ROTATION_TERM_GRACE_MS"},
+      std::pair{"retryMs", "COWORKERD_ROTATION_RETRY_MS"},
+      std::pair{"unknown", "COWORKERD_ROTATION_UNKNOWN"},
       std::pair{"residentBytes", "COWORKERD_ROTATION_RESIDENT_BYTES"},
       std::pair{"maxAgeMs", "COWORKERD_ROTATION_MAX_AGE_MS"},
       std::pair{"maxRequests", "COWORKERD_ROTATION_MAX_REQUESTS"},
@@ -134,8 +141,8 @@ void rotationConfiguration(Fixture& fixture) {
       std::string refusal;
       try { fixture.load(std::string("{\"rotation\":{\"") + field + "\":" + value + "}}"); }
       catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
-      KJ_REQUIRE(refusal.find(std::string("rotation.") + field + " was removed") != std::string::npos &&
-          refusal.find("no longer trigger rotation") != std::string::npos, value, refusal.c_str());
+      KJ_REQUIRE(refusal.find("rotation was removed") != std::string::npos &&
+          refusal.find("one node at a time") != std::string::npos, value, refusal.c_str());
     }
     for (const auto* value : {"", "0"}) {
       KJ_SYSCALL(setenv(environment, value, 1));
@@ -144,7 +151,7 @@ void rotationConfiguration(Fixture& fixture) {
       catch (const kj::Exception& error) { refusal = error.getDescription().cStr(); }
       KJ_SYSCALL(unsetenv(environment));
       KJ_REQUIRE(refusal.find(environment) != std::string::npos && refusal.find("was removed") != std::string::npos &&
-          refusal.find("no longer trigger rotation") != std::string::npos, value, refusal.c_str());
+          refusal.find("one node at a time") != std::string::npos, value, refusal.c_str());
     }
   }
 }
@@ -174,10 +181,10 @@ void durableConfiguration(Fixture& fixture) {
   const auto configured = fixture.load(R"({"durableObjects":{
     "uploadRetryMaxMs":30000,"recoverTimeoutMs":30000,"snapshotPartBytes":16777216,
     "segmentBytes":16777216,"snapshotBytes":67108864,"snapshotIntervalMs":86400000,
-    "idleCheckpointMs":0,"uploadRetryMs":500,"segmentIntervalMs":100}})");
+    "idleCheckpointMs":0,"uploadRetryMs":500,"segmentIntervalMs":100,"diskBytes":8192}})");
   KJ_REQUIRE(configured.ineffectiveDurableSettings ==
       "recoverTimeoutMs, segmentBytes, snapshotBytes, snapshotIntervalMs, snapshotPartBytes, "
-      "idleCheckpointMs, uploadRetryMs, uploadRetryMaxMs");
+      "diskBytes, idleCheckpointMs, uploadRetryMs, uploadRetryMaxMs");
 
   KJ_REQUIRE(fixture.load("{}").processPool.durableProcesses == 1);
   KJ_REQUIRE(fixture.load(R"({"durableObjects":{"processes":0}})").processPool.durableProcesses == 0);
@@ -332,7 +339,17 @@ void livenessGraceConfiguration(Fixture& fixture) {
 }
 
 void storageRetriesConfiguration(Fixture& fixture) {
-  const auto defaults = fixture.load("{}").desiredState.objectStore;
+  const auto settings = fixture.load("{}").desiredState;
+  KJ_REQUIRE(settings.tenantCacheMaxBytes == 134217728 && settings.packageCacheMaxBytes == 33554432 &&
+      settings.manifestCacheMaxBytes == 536870912);
+  const auto sizes = fixture.load(
+      R"({"desiredState":{"tenantCacheMaxBytes":65536,"packageCacheMaxBytes":0,"manifestCacheMaxBytes":0}})").desiredState;
+  KJ_REQUIRE(sizes.tenantCacheMaxBytes == 65536 && sizes.packageCacheMaxBytes == 0 && sizes.manifestCacheMaxBytes == 0);
+  bool tooSmall = false;
+  try { fixture.load(R"({"desiredState":{"tenantCacheMaxBytes":4095}})"); }
+  catch (const kj::Exception&) { tooSmall = true; }
+  KJ_REQUIRE(tooSmall);
+  const auto& defaults = settings.objectStore;
   KJ_REQUIRE(defaults.operationTimeoutMs == 0 && defaults.max503Retries == 3 &&
       defaults.retryInitialBackoffMs == 100 && defaults.retryMaxBackoffMs == 400);
   const std::string options = R"({"endpoint":"http://127.0.0.1:9","operationTimeoutMs":32000,"max503Retries":0,)"

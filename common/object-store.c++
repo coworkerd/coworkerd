@@ -409,7 +409,7 @@ void failStorage(const std::string& description) {
 }
 void failStorage(const std::string& description, unsigned httpStatus) {
   auto error = storageFailure(kj::Exception::Type::FAILED, kj::str(description.c_str()));
-  setHttpFailure(error, httpStatus);
+  if (httpStatus) setHttpFailure(error, httpStatus);
   kj::throwFatalException(kj::mv(error));
 }
 bool isStorageFailure(const kj::Exception& error) { return error.getDetail(STORAGE_FAILURE_DETAIL) != kj::none; }

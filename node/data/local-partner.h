@@ -97,6 +97,7 @@ private:
   std::map<std::string, Active, std::less<>> active;
   std::shared_ptr<NamespaceRevocations> revocations;
   static constexpr size_t INVENTORY_PAGE = 32;
+  bool full = false;  // the last append found no room on the disk
   bool scanning = false;
   bool draining = false;
   // Namespaces that CONTROL has called live in this registration of the node.
@@ -121,7 +122,8 @@ private:
       std::vector<PartnerListedFile>) override;
   void reportSettlement(const PartnerPosition&, uint64_t, const char*, bool, const std::string&) override;
   kj::Promise<void> fenceAndFlush(Shard, Term) override;
-  bool diskFull() const override;
+  kj::Promise<void> appendAndFlush(const Commit&, bool prefix, uint64_t now) override;
+  bool diskFull() const override { return full; }
   bool membershipValid() const override;
   kj::Promise<void> ensureHint(AlarmHint) override;
   kj::Promise<void> createSmallLog(FileKey, std::string) override;

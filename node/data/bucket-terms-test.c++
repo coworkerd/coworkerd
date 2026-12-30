@@ -617,16 +617,12 @@ void controlEvents(kj::WaitScope& wait) {
   control.written(first);
   expect(control.ready(self) && !control.rotate(self.nodeEpoch) && !control.rotate(1),
       "duplicate registration reset the service");
+  // The marker is read once for each registration. After that the lease decides.
+  expect(reads == 1, "a registration without its marker read, or with two");
   control.check(self).wait(wait);
   control.check(self).wait(wait);
-  expect(reads == 3, "reused a marker read");
-  auto marker = kj::newPromiseAndFulfiller<void>();
-  check = [&] { return kj::mv(marker.promise); };
-  auto checking = control.check(self);
-  expect(!checking.poll(wait), "skipped marker check");
+  expect(reads == 1, "read the marker again");
   held = false;
-  marker.fulfiller->fulfill();
-  rejected(kj::mv(checking), wait);
   rejected(control.check(self), wait);
   held = true;
 

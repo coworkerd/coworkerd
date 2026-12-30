@@ -6,6 +6,7 @@
 #include "object-size.h"
 #include "open-boundary.h"
 #include "recovered-position.h"
+#include "replay-job.h"
 #include "upload-test-policy.h"
 
 namespace coworkerd::data {
@@ -59,6 +60,7 @@ public:
     } else {
       source.firstOpen(writer, logs, image.plan(), image.fileEnds());
     }
+    if (!recovered.sweep) writer.swept();
     registered.requireAuthority(std::move(authority));
     registered.persistWith(files);
     if (outbound) registered.routeTo({
@@ -82,6 +84,33 @@ public:
     return !stopped && !publishing && !maintenance.busy() && !history.writesPending() &&
         !log.pending().count && log.publication().released == last.through && source.settledAt(last.through);
   }
+  // The state for the next term of this owner, or why that one has to read
+  // the bucket.
+  std::variant<CarriedDatabase, const char*> carry(const File& cut) const {
+    auto& end = history.current();
+    if (publishing || maintenance.busy() || history.writesPending() || log.answering() || log.granted() ||
+        log.pending().count || log.publication().released != end.through || !source.atRest(end.through))
+      return "records without an answer from the store";
+    auto chosen = writer.selected();
+    if (auto reason = std::get_if<const char*>(&chosen)) return *reason;
+    auto& files = std::get<Uploader::Selected>(chosen);
+    if (files.plan.through != end.through) return "an upload outside the plan";
+    LocalPosition position{};
+    std::optional<PageBoundary> last;
+    if (end.through) {
+      auto& known = source.fileEnds();
+      if (known.empty() || known.rbegin()->first != end.through) return "an unknown endpoint";
+      position = {files.plan.logs.empty() ? files.plan.snapshot->term : files.plan.logs.back().term,
+          end.through, known.rbegin()->second.checksum};
+      last = PageBoundary{end.database, position.term, end.through, end.pageSize, end.pageCount};
+    }
+    RecoveredImage image{recoverPosition(position, end.pageSize, end.pageCount, ltx::checksums()),
+        {end.pageSize, log.pageChecksums()}, files.sweep};
+    image.database.sidecarKept = true;
+    auto result = std::make_shared<const ReplayResult>(VerifiedHistory::continued(end.database,
+        std::move(files.plan), position.checksum, std::move(last), source.fileEnds()), std::move(image), ReplayFd{});
+    return CarriedDatabase{cut, std::move(result), std::move(files.logs)};
+  }
   bool accepting() const { return !stopped; }
   uint64_t checksumAt(uint64_t through) const { return registered.checksumAt(through); }
 
@@ -90,9 +119,23 @@ public:
   }
 
   void stop() {
+    close();
+    log.stopConfirming();
+  }
+  // No more commits and no more maintenance. Writes that wait for their
+  // answer still get it, from publish().
+  void close() {
     stopped = true;
     maintenance.stop();
-    log.stopConfirming();
+  }
+  // Uploads what has landed. Every write in it is confirmed by that.
+  kj::Promise<void> publish() {
+    KJ_REQUIRE(stopped && !publishing, "owner upload still active");
+    publishing = true;
+    KJ_DEFER(publishing = false);
+    co_await maintenance.join();
+    co_await source.saveCoverage();
+    co_await source.publish(writer);
   }
 
   // An expired owner cannot run a final upload. Wait for the existing

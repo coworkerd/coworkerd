@@ -272,6 +272,25 @@ std::vector<std::string> choosePartners(std::span<const Member> members, std::st
   return result;
 }
 
+FreshPartners freshPartners(std::span<const Member> members, std::span<const Member> leaving,
+    std::string_view owner, std::optional<uint32_t> partners, std::optional<uint32_t> confirmations) {
+  std::vector<Member> staying;
+  for (auto& member : members) {
+    if (member.nodeId == owner || !present(leaving, member.nodeId)) staying.push_back(member);
+  }
+  auto all = quorum(members.size(), partners, confirmations);
+  if (staying.size() <= all.confirmations) {
+    auto rest = quorum(staying.size(), partners, confirmations);
+    return {choosePartners(staying, owner, {}, rest.partners), rest.confirmations};
+  }
+  auto first = choosePartners(staying, owner, {}, all.partners);
+  Ids chosen(first.begin(), first.end());
+  auto order = choosePartners(members, owner, {}, UINT32_MAX);
+  for (auto& id : order) if (chosen.size() < all.partners) chosen.insert(id);
+  std::erase_if(order, [&](auto& id) { return !chosen.contains(id); });
+  return {std::move(order), all.confirmations};
+}
+
 std::optional<Member> successor(std::span<const std::string> order, std::string_view lost,
     std::span<const Member> members) {
   auto at = std::ranges::find(order, lost);
@@ -606,7 +625,7 @@ kj::Promise<Takeover> claim(TermStore& store, const TermRecord& next, Takeover r
 
 kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRecord next,
     std::vector<Member> members, DatabaseSink markDue, std::optional<uint64_t> uploadedSoleTerm,
-    PartnerPolicy policy) {
+    PartnerPolicy policy, std::vector<Member> leaving) {
   Takeover result{Takeover::INELIGIBLE, next.number, 0, 0, 0, {}, next.owner.nodeEpoch};
   if (next.number > UINT32_MAX) co_return result;
   validate(next);
@@ -629,9 +648,8 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
     result.status = Takeover::SUPERSEDED;
     co_return result;
   }
-  auto q = quorum(members.size(), policy.partners, policy.confirmations);
-  if (next.confirmations != q.confirmations ||
-      next.partners != choosePartners(members, next.owner.nodeId, {}, q.partners)) co_return result;
+  auto fresh = freshPartners(members, leaving, next.owner.nodeId, policy.partners, policy.confirmations);
+  if (next.confirmations != fresh.confirmations || next.partners != fresh.ids) co_return result;
 
   auto old = tip.term;
   if (!old) co_return co_await claim(store, next, std::move(result), members, nullptr, false);

@@ -25,6 +25,9 @@ inline void selectPartnerWork(const PartnerIO& io, const std::optional<PartnerSc
   }
 }
 
+// By namespace and number of a shard, the latest term that is refused.
+using PartnerFences = std::map<std::pair<std::string, uint32_t>, Term>;
+
 // Private to one serialized file worker. No bucket requests or clocks
 // run here. Pass the first receipt time from the partner's own loop.
 // After an interrupted mutation reload on the same worker before using
@@ -37,14 +40,24 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(PartnerFiles);
 
   void reload();
-  void append(const Commit&, bool prefixInBucket, uint64_t nowMs);
-  PartnerRecovery trim(PartnerPosition, bool ownerNotice, uint64_t nowMs);
+  // The sender has shown that the bucket has the record of its term. So the
+  // first record or notice of a database in a term says that the earlier terms
+  // of the shard are over. Both tell which of their streams are gone with it.
+  std::vector<std::string> append(const Commit&, bool prefixInBucket, uint64_t nowMs);
+  // Whether this stream has no files because a later term of its shard began.
+  bool gone(const PartnerPosition&) const;
+  // An owner that opens a database with a history sends a notice first.
+  PartnerRecovery trim(PartnerPosition, bool ownerNotice, uint64_t nowMs,
+      std::vector<std::string>* finished = nullptr);
   Commit read(const PartnerPosition&) const;
   std::optional<PartnerRecovery> lookup(const PartnerPosition&) const;
   RecoveryPage recover(const std::optional<PartnerScope>&, std::string cursor, uint32_t limit) const;
   PartnerPage uploadedFor(Shard, Term, std::string cursor, uint32_t limit) const;
 
-  void fence(const Shard&, Term);
+  // Refuses this term and every earlier one of the shard. A term is fenced
+  // only once a later one is to follow, and the earlier ones ended before it.
+  // Returns the streams of earlier terms that are gone with it.
+  std::vector<std::string> fence(const Shard&, Term);
   bool fenced(const Shard&, Term) const;
   void closeAdmission();
   bool admissionClosed() const;
@@ -67,10 +80,12 @@ private:
   const kj::Directory& directory;
   LateDisk late;
   std::map<std::string, Stream> streams;
-  std::set<std::string> roster, pending, deleted, fences, superseded;
+  std::set<std::string> roster, pending, deleted, superseded;
+  PartnerFences fences;
   bool closed = false, ready = false;
 
   Stream previous(const PartnerPosition&) const;
+  std::vector<std::string> dropFinished(const Shard&, Term latest);
   void advanceBucket(const std::string& id, const PartnerRecovery& row, const PartnerRecovery& prior);
   void replaceHead(const std::string& id, const PartnerRecovery& row, bool discarded = false);
   void removeLater(const std::string& id, const PartnerRecovery& prior, uint64_t covered);

@@ -72,11 +72,17 @@ class WriterHost {
 public:
   using Opening = std::shared_ptr<const WriterOpening>;
   using Latest = std::function<kj::Promise<bool>(Opening, OwnerCheck)>;
+  // Whether this node is stopping and knows by itself that it still owns the
+  // shard. It reads nothing. Only for an upload that confirms no write.
+  using Settles = std::function<kj::Promise<bool>(Opening)>;
   using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
   using SelectFacet = std::function<kj::Promise<void>(Opening, uint32_t, std::string)>;
   using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
   using StopFacet = std::function<kj::Promise<void>(Opening)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, SelectFacet, OpenFacet, StopFacet,
+  // Whether the scan at the start of the term saw a hint of this object.
+  // Empty while it still runs.
+  using Hinted = std::function<kj::Promise<std::optional<bool>>(Opening)>;
+  WriterHost(DurableLog&, kj::Timer&, Latest, Settles, Measure, SelectFacet, OpenFacet, StopFacet, Hinted,
       OwnerDelivery::Lookup, OwnerDelivery::Submit, std::function<void(Opening)> reconsider,
       std::function<void(Opening)> resetHome);
   ~WriterHost() noexcept;
@@ -90,13 +96,12 @@ public:
       std::function<void()> channelLost);
   kj::Promise<void> reaped(std::string channel);
   kj::Promise<void> watchWriterCutForTest(std::filesystem::path path);
-  kj::Promise<void> rotate(const std::string& channel);
+  kj::Promise<void> drainChannel(const std::string& channel);
   kj::Maybe<kj::Promise<void>> pendingOpen(const DurableLog::ObjectIdentity&,
       const std::string& processId, uint64_t generation);
   DurableLog::ObjectReady reserve(uint64_t hold, const DurableLog::ObjectIdentity&, const std::string& processId,
       uint64_t generation, std::string definition, bool& needsRoot);
   void release(uint64_t hold, bool sent);
-  CacheInventory idleImages() const;
   Pending unconfirmed(DataAccounting&) const;
   kj::Own<void> holdConnection(const DurableLog::ObjectIdentity&, const std::string& processId, uint64_t generation);
   std::optional<DurableLog::SocketOpenAuthority> authorizeSocketOpen(
@@ -104,7 +109,13 @@ public:
   std::vector<std::string> closeNamespaces(const std::vector<std::string>&);
   kj::Promise<void> attached(Opening);
   kj::Promise<void> quiesce(std::shared_ptr<const TermRecord>, std::string partner);
+  kj::Promise<void> answerWaiting(std::shared_ptr<const TermRecord>);
   kj::Promise<uint64_t> drain(Opening, bool continuing, std::function<void(Opening)> retireSockets);
+  // What a former term of this owner leaves of a database whose process still
+  // has it open, or closed with a file that it can open again. `home`: the term under which the shard was opened.
+  // `channel`: only from this process.
+  std::shared_ptr<const CarriedDatabase> carried(const Database&, Term home,
+      const std::optional<std::string>& channel) const;
   void closePreserved(const TermRecord&);
   bool charged(const std::string& id) const { return registrations.contains(id); }
   kj::Promise<void> releaseDeleted(SessionStart start, std::string id, std::shared_ptr<NodeUploadBudget> uploads);
@@ -118,6 +129,8 @@ public:
   std::string endingJson() const;
 
 private:
+  // Nobody lists more while a batch waits, and the queue ends at the limit.
+  static constexpr size_t OBSOLETE_BATCH = 1000, OBSOLETE_LIMIT = 20000;
   struct Writer;
   std::optional<uint32_t> cutForTest(const std::string& channel);
   struct Process;
@@ -144,23 +157,37 @@ private:
   kj::Timer& timer;
   std::shared_ptr<NodeUploadBudget> budget;
   Latest latest;
+  Settles settles;
   Measure measure;
   SelectFacet selectFacet;
   OpenFacet openFacet;
   StopFacet stopFacet;
+  Hinted hinted;
   OwnerDelivery::Lookup lookup;
   OwnerDelivery::Submit submit;
   std::function<void(Opening)> reconsider, resetHome;
   GrowthAccount& growth;
   // Keep the verified identity after the last writer has been evicted.
   std::map<std::string, state::NamespaceRegistration> registrations;
-  CacheInventory retiredImages;
   std::map<std::string, std::shared_ptr<Writer>> streams;
   // One high-water mark per process pool slot. An exit or drain from
   // any older generation must never reach a replacement.
   std::map<std::string, uint64_t> generations;
   std::map<std::string, std::shared_ptr<Process>> children;
   std::map<uint64_t, Request> requests;
+  // Alarm hints and covered files of all databases on this node that are of no
+  // use any more. They go beside the work, eight at a time. Their names are
+  // never needed again, so they may go at any time later (§5, §11).
+  struct Obsolete {
+    uint64_t nodeEpoch;
+    std::string directory;  // of a data file
+    std::string key;
+  };
+  std::deque<Obsolete> obsolete;
+  unsigned removers = 0;
+  bool remove(Obsolete);
+  kj::Promise<void> removeObsolete();
+  kj::TaskSet removals;
 };
 
 }  // namespace coworkerd::data

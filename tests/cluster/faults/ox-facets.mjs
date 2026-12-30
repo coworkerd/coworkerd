@@ -78,7 +78,7 @@ export const coldFacetWorker = `
 
 // Run on an isolated single storage node. The driver owns the restart
 // and the bucket reader so the Worker has no access to either.
-export async function checkColdFacets({ url, namespaceId, admin, restart, getObject }) {
+export async function checkColdFacets({ url, namespaceId, admin, crash, restart, getObject }) {
   assert.match(namespaceId, /^[0-9a-f]{64}$/);
   const opened = new Map();
   async function call(name, action, expected) {
@@ -124,10 +124,8 @@ export async function checkColdFacets({ url, namespaceId, admin, restart, getObj
     await facet(name, 2, 'right', false);
   }
 
-  const { requests: [rotation] } = await admin('rotate?process=' + initial.processId, 'POST');
+  await crash(initial);
   await eventually('a new durable process serves both cold roots', async () => {
-    const { requests: [result] } = await admin('rotation?requests=' + rotation.requestId);
-    assert.equal(result.status, 'completed');
     const next = await ready();
     assert.ok(next.generation > initial.generation && next.pid !== initial.pid);
     assert.equal(next.epoch, initial.epoch);

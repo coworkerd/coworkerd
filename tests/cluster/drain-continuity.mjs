@@ -137,6 +137,9 @@ export async function drainTraffic(cluster, intervalMs = 500) {
       await eventually('partner starts', async () => assert.ok(await running()));
       await cluster.refreshUrl(partner);
       await waitForDurableMembership(cluster);
+      // The next cycle calls the partner itself. A node is a member before its processes can run a Worker.
+      await eventually('partner accepts requests', async () =>
+        assert.equal((await request(cluster.urls[partner], '/__coworkerd/ready')).status, 200));
       if (failure) throw failure;
       console.log('partner returned', partner, cycle, 'through', ingress, 'pairs sent', sent);
     }

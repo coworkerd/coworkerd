@@ -1,0 +1,21 @@
+# Keep the existing Linux release runtime requirements. The packaged node
+# links the SQLite archive from the build system's development package.
+function(link_manifest_sqlite)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(CMAKE_FIND_LIBRARY_SUFFIXES .a)
+  endif()
+  find_package(SQLite3 3.31 REQUIRED)
+  if(TARGET SQLite3::SQLite3)
+    target_link_libraries(common PUBLIC SQLite3::SQLite3 ${CMAKE_DL_LIBS})
+  else()
+    target_link_libraries(common PUBLIC SQLite::SQLite3 ${CMAKE_DL_LIBS})
+  endif()
+endfunction()
+link_manifest_sqlite()
+target_sources(common PRIVATE node/catalog/manifest-cache.c++)
+
+add_executable(coworkerd-manifest-cache-test EXCLUDE_FROM_ALL node/catalog/manifest-cache-test.c++)
+target_link_libraries(coworkerd-manifest-cache-test PRIVATE common)
+add_test(NAME catalog-manifest-cache COMMAND coworkerd-manifest-cache-test)
+set_tests_properties(catalog-manifest-cache PROPERTIES TIMEOUT 30)
+add_dependencies(check coworkerd-manifest-cache-test)

@@ -78,12 +78,16 @@ public:
   // This node has taken the shard: the alarm hints of its objects are read, so the alarms the node before it had
   // scheduled go on being fired here. Each one is checked against the object's own database when it fires.
   void shardTaken(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch);
-  using Discover = std::function<kj::Promise<void>(uint32_t concurrency)>;
+  // Whether something was left that a later search has to finish.
+  using Discover = std::function<kj::Promise<bool>(uint32_t concurrency)>;
   using Scan = std::function<kj::Promise<void>(std::string, uint32_t, uint64_t)>;
   void useRegisteredAlarms(Discover discover, Scan scan);
   void requestDiscovery() { discoveryRequested = true; }
   void adoptHint(const std::string& ns, const std::string& object, uint32_t shard, uint64_t epoch,
       const std::string& tenant, uint64_t at);
+  // Whether the scan at the start of this term saw a hint of the object.
+  // Empty as long as it has not read all of them.
+  std::optional<bool> hinted(const std::string& ns, uint32_t shard, uint64_t epoch, const std::string& object) const;
   // An object's durable process has reported the alarm its database holds (0: none). The word may come when the shard
   // has left this node already; its alarms are then the next owner's.
   void alarmReported(const ObjectIdentity& object, uint32_t facetId, uint64_t atUnixMs);
@@ -172,6 +176,9 @@ private:
   uint64_t nodeEpoch = 0;
   bool running = false, stopped = false;
 
+  // Of each shard held: the objects of which the scan at the start of the term saw a hint.
+  struct SeenHints { uint64_t epoch = 0;bool complete = false;std::set<std::string> objects; };
+  std::map<std::pair<std::string, uint32_t>, SeenHints> scans;
   std::map<std::string, AlarmState> alarms;      // "<objectName>/<facetId>" -> the alarm to fire
   // objectName -> the alarm the object's database holds, as its durable process last reported it; none: no entry.
   std::map<std::string, uint64_t> reportedAlarms;

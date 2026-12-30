@@ -16,13 +16,12 @@ add_test(NAME data-owner-pressure COMMAND coworkerd-data-owner-publication-test 
 foreach(kind root facet d1)
   add_test(NAME data-owner-renewed-${kind} COMMAND coworkerd-data-owner-publication-test ${kind})
 endforeach()
-foreach(case mixed-version cleanup-snapshot cleanup-stop cleanup-record opening-snapshot opening-tiny opening-reader
+foreach(case mixed-version cleanup-snapshot cleanup-stop covered-files opening-snapshot opening-tiny opening-reader
     opening-deadline opening-slots opening-slow opening-decoded opening-encoded opening-count opening-run
     opening-stream merge-limit merge-stop merge-crossing-live merge-crossing-successor
     merge-crossing-open merge-crossing-partner merge-changed-inputs
     merge-stop-output merge-stop-started replay-stop)
   add_test(NAME data-owner-${case} COMMAND coworkerd-data-owner-publication-test ${case})
 endforeach()
-set_tests_properties(data-owner-cleanup-record PROPERTIES ENVIRONMENT "COWORKERD_RECORD_CLEANUP_FOR_TEST=1")
 add_dependencies(check coworkerd-data-owner-publication-test)
 add_test(NAME data-owner-periodic-peak COMMAND coworkerd-data-owner-publication-test peak)

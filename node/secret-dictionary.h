@@ -38,12 +38,12 @@ namespace coworkerd {
 // until the isolates that hold them are gone.
 //
 // A process that names no isolates keeps what it got until its generation is
-// gone; when one tenant's earlier values pinned there pass rotateEarlierBytes,
-// that generation (if it is its slot's current one) is rotated by the node's
-// ordinary rotation, at most once every rotationIntervalMs per slot, so a
+// gone; when one tenant's earlier values pinned there pass recoveryThresholdBytes,
+// that generation (if it is its slot's current one) is drained and stopped by the
+// supervisor, at most once every recoveryIntervalMs per slot, so a
 // tenant that changes its secrets is never refused on that node for good. A
-// tenant that triggers it again within tenantRotationCooldownMs rotates
-// nothing: its Durable Object calls with secrets are refused here instead
+// tenant that triggers it again within tenantRecoveryCooldownMs causes
+// no restart: its Durable Object calls with secrets are refused here instead
 // until the cooldown has passed (its earlier values grow too fast).
 //
 // Used on the node's event loop only.
@@ -53,20 +53,20 @@ public:
     size_t nodeBytes = size_t(16) << 20;
     size_t nodePatterns = 65536;
     size_t tenantEarlierBytes = size_t(1) << 20;
-    size_t rotateEarlierBytes = size_t(512) << 10;
-    double rotationIntervalMs = 600000;
-    double tenantRotationCooldownMs = 3600000;
+    size_t recoveryThresholdBytes = size_t(512) << 10;
+    double recoveryIntervalMs = 600000;
+    double tenantRecoveryCooldownMs = 3600000;
     double graceMs = SECRET_RELEASE_GRACE_MS;
     // The native processes evict an isolate after this long without a call (0: never).
     double idleEvictMs = 300000;
     double compactEveryMs = 1000;
   };
   // The shared dictionary: append adds needles, replace rebuilds it as exactly
-  // the given ones; both false when the region cannot take them. rotate asks
-  // the node to rotate a process generation.
+  // the given ones; both false when the region cannot take them. recover asks
+  // the node to retire that process generation.
   struct Sink {
     std::function<bool(const std::vector<std::string>&)> append, replace;
-    std::function<void(const std::string& processId, uint64_t generation, const std::string& reason)> rotate;
+    std::function<void(const std::string& processId, uint64_t generation, const std::string& reason)> recover;
   };
   // One live process generation: whether its resident isolates are known (a
   // native snapshot was read), and their plan revisions.
@@ -136,7 +136,7 @@ private:
   enum class Refusal { FULL, SHARE, EARLIER, COOLED };
   std::optional<std::string> capacityRefusal(const std::string& tenant, const std::set<std::string>& values);
   void countRefusal(const std::string& tenant, Refusal kind);
-  void rotatePinned(double nowMs, const std::vector<Residents>& residents);
+  void recoverPinned(double nowMs, const std::vector<Residents>& residents);
 
   Limits limits;
   Sink sink;
@@ -155,12 +155,12 @@ private:
   size_t liveBytes = 0, livePatterns = 0, publishedBytes = 0;
   double lastCompactMs = -1e300;
   uint64_t revision = 0, compactions = 0, refusedFull = 0, refusedShare = 0, refusedEarlier = 0, refusedCooled = 0;
-  uint64_t sinkFailures = 0, rotationsRequested = 0, rotationsSuppressed = 0;
+  uint64_t sinkFailures = 0, recoveriesRequested = 0, recoveriesSuppressed = 0;
   struct Refused { uint64_t full = 0, share = 0, earlier = 0, cooled = 0; };
   std::map<std::string, Refused> refusedByTenant;  // at most 256 tenants
-  std::map<std::pair<std::string, uint64_t>, double> rotated;  // generation -> when its rotation was asked
-  std::map<std::string, double> lastRotationMs;                // slot -> the last time one of its was asked
-  std::map<std::string, double> tenantRotationMs;              // tenant -> the last rotation it caused
+  std::map<std::pair<std::string, uint64_t>, double> recovering;  // generation -> when its recovery was asked
+  std::map<std::string, double> lastRecoveryMs;                // slot -> the last time one of its was asked
+  std::map<std::string, double> tenantRecoveryMs;              // tenant -> the last recovery it caused
   std::map<std::string, double> cooledUntilMs;                 // tenant -> its Durable Object calls refused until
   std::map<std::string, size_t> pinnedUnknown;                 // tenant -> earlier bytes in current unknown generations
 };

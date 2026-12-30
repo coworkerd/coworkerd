@@ -29,14 +29,20 @@ PartnerResult PartnerWorker::run(PartnerMutation mutation) {
     (void)files.lookup(barrier->position);
     return {};
   }
+  if (auto* write = std::get_if<PartnerWrite>(&mutation)) {
+    // It was admitted before the later term came, and is late.
+    const auto& c = write->entry;
+    KJ_REQUIRE(!files.gone({c.database, c.shard, c.term, c.number}), "a later term of the shard has begun");
+  }
   try {
     if (auto* write = std::get_if<PartnerWrite>(&mutation)) {
       const auto& c = write->entry;
-      files.append(c, write->prefix, write->now);
-      view->publish(files, {c.database, c.shard, c.term, c.number});
+      auto gone = files.append(c, write->prefix, write->now);
+      view->publish(files, {c.database, c.shard, c.term, c.number}, gone);
     } else if (auto* trim = std::get_if<PartnerTrim>(&mutation)) {
-      auto row = files.trim(trim->position, trim->notice, trim->now);
-      view->publish(files, trim->position);
+      std::vector<std::string> gone;
+      auto row = files.trim(trim->position, trim->notice, trim->now, &gone);
+      view->publish(files, trim->position, gone);
       return row;
     } else if (auto* closure = std::get_if<PartnerClosure>(&mutation)) {
       files.closeDeleted(closure->position);
@@ -52,8 +58,7 @@ PartnerResult PartnerWorker::run(PartnerMutation mutation) {
       files.discard(discard->position, discard->status);
       view->publish(files, discard->position);
     } else if (auto* refusal = std::get_if<PartnerScope>(&mutation)) {
-      files.fence(refusal->first, refusal->second);
-      view->publish(*refusal);
+      view->publish(*refusal, files.fence(refusal->first, refusal->second));
     } else {
       KJ_REQUIRE(std::holds_alternative<PartnerClose>(mutation));
       files.closeAdmission();

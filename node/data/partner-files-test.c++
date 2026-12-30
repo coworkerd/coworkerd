@@ -1,5 +1,6 @@
 #include "ox-file-peer.h"
 #include "facet-marker.h"
+#include "partner-disk.h"
 
 #include <filesystem>
 #include <sys/wait.h>
@@ -510,7 +511,6 @@ void finish(const kj::Directory& dir) {
   files.append(record(1), true, 10);
   files.append(record(1, b), true, 11);
   files.append(record(1, c), true, 12);
-  files.append(record(1, db, epoch), true, 13);
   files.trim(at(1), false, 14);
   files.trim(at(1, b), false, 15);
   files.trim(at(1, c), false, 15);
@@ -534,15 +534,17 @@ void finish(const kj::Directory& dir) {
   files.reload();
   KJ_REQUIRE(files.fenced(shard, term) && !files.fenced(shard, epoch));
   reject([&] { files.append(record(2), false, 20); });
-  files.append(record(2, db, epoch), false, 21);
   auto rest = files.uploadedFor(shard, term, first.next, 2);
   KJ_REQUIRE(rest.databases == std::vector<Database>({b, c}) && rest.next.empty());
   auto scan = files.recover(old, "", 8);
   KJ_REQUIRE(scan.positions.size() == 3 && scan.next.empty() && !scan.positions.front().firstRetained);
-  KJ_REQUIRE(files.recover({}, "", 8).positions.size() == 4);
   reject([&] { files.recover(PartnerScope{shard, epoch}, prefix.next, 1); });
   reject([&] { files.recover(old, "", 0); });
   reject([&] { files.uploadedFor(shard, term, "", 0); });
+  // The next term begins after that, and then nobody asks for this one again.
+  files.append(record(1, db, epoch), true, 21);
+  files.append(record(2, db, epoch), false, 21);
+  KJ_REQUIRE(files.recover(old, "", 8).positions.empty() && files.recover({}, "", 8).positions.size() == 1);
   auto marked = find(dir, ".fence");
   auto seal = get(dir, marked);
   put(dir, marked, seal.substr(1));
@@ -565,6 +567,183 @@ void finish(const kj::Directory& dir) {
   files.trim(at(2, db, epoch), false, 23);
   files.fence(shard, epoch);
   reject([&] { files.uploadedFor(shard, epoch, first.next, 1); });
+}
+
+void latestFence(const kj::Directory& dir) {
+  // Each change of partners fences the term before. One file for each shard
+  // says it for all earlier terms, also after a start with many of them.
+  const Term later{term + 1}, last{term + 5};
+  const Shard other{shard.namespaceId, shard.number + 1};
+  auto count = [&] {
+    unsigned n = 0;
+    for (auto& name: dir.listNames()) n += name.endsWith(".fence");
+    return n;
+  };
+  PartnerFiles files(dir);
+  files.append(record(1), true, 1);
+  files.append(record(1, db, later), true, 2);
+  files.trim(at(1, db, later), false, 3);
+  files.fence(shard, later);
+  // The earlier term takes nothing more. What it still owes stays.
+  KJ_REQUIRE(files.fenced(shard, term) && files.fenced(shard, later) && !files.fenced(shard, last));
+  reject([&] { files.append(record(2), false, 4); });
+  reject([&] { files.uploadedFor(shard, term, "", 8); });
+  KJ_REQUIRE(files.read(at(1)).number == 1 && files.recover(PartnerScope{shard, term}, "", 8).positions.front().lastRetained == 1);
+  files.fence(shard, term);
+  KJ_REQUIRE(count() == 1);
+  auto kept = get(dir, find(dir, ".fence"));
+  auto name = find(dir, ".fence");
+  files.fence(other, term);
+  files.fence(shard, last);
+  KJ_REQUIRE(count() == 2 && !dir.exists(name) && files.fenced(shard, last) && !files.fenced(other, later));
+  // An older version kept them all.
+  put(dir, name, kept);
+  KJ_REQUIRE(count() == 3);
+  files.reload();
+  KJ_REQUIRE(count() == 2 && !dir.exists(name));
+  KJ_REQUIRE(files.fenced(shard, term) && files.fenced(shard, last) && !files.fenced(shard, Term{last + 1}) &&
+      files.fenced(other, term) && !files.fenced(other, later));
+  KJ_REQUIRE(files.read(at(1)).number == 1);
+  files.trim(at(1), false, 5);
+  KJ_REQUIRE(files.uploadedFor(shard, term, "", 8).databases == std::vector{db});
+}
+
+void finishedTerms(const kj::Directory& stack) {
+  // The position of a database in an earlier term goes when a later term of its
+  // shard is refused, unless it still owes a record. It does not come back.
+  auto journal = stack.openSubdir(kj::Path({"partner-records"}), kj::WriteMode::CREATE);
+  auto& dir = *journal;
+  const Term next{term + 1}, last{term + 2};
+  const Database owing{db.object, 8}, closed{db.object, 9}, lost{db.object, 10};
+  const Shard other{shard.namespaceId, shard.number + 1};
+  auto head = [&](const Database& database, Term epoch) {
+    for (auto& name: dir.listNames()) {
+      auto text = std::string(name.cStr());
+      if (text.starts_with(shard.namespaceId + "-" + std::to_string(shard.number) + "-" + termDigits(epoch) + "-") &&
+          text.ends_with("-" + std::to_string(database.number) + ".head")) return true;
+    }
+    return false;
+  };
+  PartnerFiles files(dir);
+  for (auto epoch: {term, next}) {
+    files.append(record(1, db, epoch), true, 1);
+    files.trim(at(1, db, epoch), epoch == term, 2);
+  }
+  files.append(record(1), true, 2);
+  files.trim(at(1), true, 2);
+  files.append(record(1, owing), true, 3);
+  files.append(record(2, owing), false, 3);
+  files.trim(at(1, owing), true, 4);
+  files.append(record(1, closed), true, 5);
+  files.trim(at(1, closed), true, 5);
+  files.closeDeleted(at(1, closed));
+  files.append(record(1, lost), true, 6);
+  files.fence(shard, term);
+  files.supersede(at(1, lost), stack);
+  Commit beside{db, other.number, term, 1, 0, bit + 1, {123, 4096, std::string(4120, 'x')}};
+  files.append(beside, true, 7);
+  files.trim({db, other.number, term, 1}, true, 7);
+  // The term that is refused now can still be asked for its databases.
+  KJ_REQUIRE(head(db, term) && head(db, next) && find(dir, ".superseded").size());
+  auto gone = files.fence(shard, next);
+  KJ_REQUIRE(gone.size() == 1 && !head(db, term) && head(db, next) && head(owing, term) && head(closed, term));
+  KJ_REQUIRE(!files.lookup(at(1)) && files.lookup(at(1, db, next)) && files.lookup({db, other.number, term, 1}));
+  KJ_REQUIRE(files.uploadedFor(shard, next, "", 8).databases == std::vector{db});
+  reject([&] { files.append(record(2), true, 8); });
+  // What was owed reaches the bucket, the closed facet is settled.
+  files.trim(at(2, owing), false, 9);
+  files.settleDeleted(at(1, closed));
+  KJ_REQUIRE(head(owing, term) && head(closed, term));
+  put(dir, kj::Path("some.head~"), "cut short");
+  files.reload();
+  KJ_REQUIRE(!head(owing, term) && !head(closed, term) && head(db, next) && files.fenced(shard, term));
+  for (auto& name: dir.listNames())
+    KJ_REQUIRE(!name.endsWith(".superseded") && !name.endsWith("~"), name);
+  KJ_REQUIRE(files.lookup({db, other.number, term, 1}).has_value());
+  // A late notice of the owner leaves none again.
+  auto late = files.trim(at(1), true, 10);
+  KJ_REQUIRE(late.uploadedThrough == 1 && late.notifiedThrough == 1 && !head(db, term) && !files.lookup(at(1)));
+  KJ_REQUIRE(files.fence(shard, last).size() == 1 && !head(db, next));
+  files.reload();
+  KJ_REQUIRE(files.recover({}, "", 8).positions.size() == 1);
+}
+
+void orderlyTerms(const kj::Directory& stack) {
+  // An orderly change refuses no term. There the first record of a database in
+  // the later term takes the positions of the earlier ones.
+  auto journal = stack.openSubdir(kj::Path({"partner-records"}), kj::WriteMode::CREATE);
+  auto& dir = *journal;
+  const Term next{term + 1}, last{term + 2};
+  const Database sibling{db.object, 8}, owing{db.object, 9};
+  const uint32_t beside = shard.number + 1;
+  auto heads = [&] {
+    size_t n = 0;
+    for (auto& name: dir.listNames()) n += name.endsWith(".head");
+    return n;
+  };
+  auto view = std::make_shared<PartnerFileIndex>();
+  {
+    PartnerWorker worker(stack.clone(), dir.clone(), view);
+    auto write = [&](Commit entry, bool uploaded) {
+      PartnerPosition pos{entry.database, entry.shard, entry.term, entry.number};
+      worker.run(PartnerWrite{std::move(entry), true, 1});
+      if (uploaded) worker.run(PartnerTrim{pos, true, 1});
+    };
+    Commit other = record(1);
+    other.shard = beside;
+    write(other, true);
+    write(record(1), true);
+    write(record(1, sibling), true);
+    write(record(1, owing), true);
+    write(record(2, owing), false);
+    KJ_REQUIRE(heads() == 4);
+    write(record(1, db, next), false);
+    KJ_REQUIRE(!view->lookup(at(1)) && !view->lookup(at(1, sibling)) && view->lookup(at(1, db, next)).has_value());
+    KJ_REQUIRE(view->lookup(at(1, owing))->lastRetained == 2 && view->lookup({db, beside, term, 1}).has_value());
+    KJ_REQUIRE(heads() == 2 && !view->fenced(shard, term));
+    // Whatever comes late for them leaves no file again.
+    for (bool notice: {false, true}) worker.run(PartnerTrim{at(1), notice, 2});
+    reject([&] { write(record(1), false); });
+    reject([&] { write(record(2), false); });
+    KJ_REQUIRE(heads() == 2 && !view->lookup(at(1)) && view->lookup(at(1, db, next)).has_value());
+    // What was owed reaches the bucket. The next database takes it.
+    worker.run(PartnerTrim{at(2, owing), false, 3});
+    KJ_REQUIRE(view->lookup(at(2, owing)).has_value());
+    write(record(1, sibling, next), true);
+    KJ_REQUIRE(!view->lookup(at(2, owing)) && heads() == 2);
+  }
+  {
+    // An owner that opens a database with a history tells first what the bucket
+    // has, and sends its record then.
+    auto notices = stack.openSubdir(kj::Path({"notices"}), kj::WriteMode::CREATE);
+    auto known = std::make_shared<PartnerFileIndex>();
+    PartnerWorker worker(stack.clone(), notices->clone(), known);
+    worker.run(PartnerWrite{record(1), true, 1});
+    worker.run(PartnerTrim{at(1), true, 1});
+    worker.run(PartnerWrite{record(1, sibling), true, 1});
+    worker.run(PartnerTrim{at(1, sibling), true, 1});
+    worker.run(PartnerTrim{at(1, db, next), true, 2});
+    KJ_REQUIRE(!known->lookup(at(1)) && !known->lookup(at(1, sibling)) && notices->listNames().size() == 1);
+    worker.run(PartnerWrite{record(2, db, next), false, 2});
+    KJ_REQUIRE(known->lookup(at(2, db, next))->lastRetained == 2 && notices->listNames().size() == 2);
+  }
+  // An older version has left them. They go at the start, but for the latest
+  // term of each shard and for those that owe a record.
+  for (auto& [database, epoch, uploaded]: std::initializer_list<std::tuple<Database, Term, bool>>{
+      {db, term, true}, {sibling, term, true}, {owing, term, false}, {db, last, true}}) {
+    auto folder = kj::newInMemoryDirectory(kj::nullClock());
+    PartnerFiles older(*folder);
+    older.append(record(1, database, epoch), true, 1);
+    if (uploaded) older.trim(at(1, database, epoch), true, 1);
+    for (auto& name: folder->listNames()) put(dir, kj::Path({name}), get(*folder, kj::Path({name})));
+  }
+  KJ_REQUIRE(heads() == 5);
+  PartnerFiles files(dir);
+  KJ_REQUIRE(!files.lookup(at(1)) && !files.lookup(at(1, sibling)) && !files.lookup(at(1, sibling, next)));
+  KJ_REQUIRE(files.lookup(at(1, owing))->lastRetained == 1 && files.lookup(at(1, db, last)).has_value());
+  KJ_REQUIRE(files.lookup({db, beside, term, 1}).has_value() && !files.fenced(shard, term));
+  // The one of the later term that owes its record stays too.
+  KJ_REQUIRE(files.lookup(at(1, db, next))->lastRetained == 1 && heads() == 2);
 }
 
 void superseded(const kj::Directory& stack) {
@@ -652,6 +831,9 @@ int main() {
   deletedFacet(*dir->openSubdir(kj::Path({"facet"}), kj::WriteMode::CREATE));
   interrupted(*dir->openSubdir(kj::Path({"interrupted"}), kj::WriteMode::CREATE));
   finish(*dir->openSubdir(kj::Path({"finish"}), kj::WriteMode::CREATE));
+  latestFence(*dir->openSubdir(kj::Path({"fences"}), kj::WriteMode::CREATE));
+  finishedTerms(*dir->openSubdir(kj::Path({"finished"}), kj::WriteMode::CREATE));
+  orderlyTerms(*dir->openSubdir(kj::Path({"orderly"}), kj::WriteMode::CREATE));
   superseded(*dir->openSubdir(kj::Path({"superseded"}), kj::WriteMode::CREATE));
   discarded(*dir->openSubdir(kj::Path({"discarded"}), kj::WriteMode::CREATE));
   retries(*dir->openSubdir(kj::Path({"retries"}), kj::WriteMode::CREATE));

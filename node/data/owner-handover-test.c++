@@ -20,6 +20,12 @@ namespace {
 using namespace coworkerd;
 using namespace coworkerd::data;
 
+// As a file worker that has just started.
+OwnerIndexReply runIndex(const std::filesystem::path& stack, const OwnerIndexJob& job) {
+  OwnerReceiptNames names;
+  return OwnerIndexReply::run(stack, job, names);
+}
+
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 0};
 const Term term{7};
 const FileKey cut{db, {File::CUT, 1, 1, term}};
@@ -456,7 +462,7 @@ void recover(kj::AsyncIoContext& io, Case which, Facet facet = Facet::ROOT) {
   TermRecord old{{space.namespaceId, 0}, term, {"owner", 1}, "original",
       std::string(32, 'a'), {}, 0};
   OwnerIndexJob index{*f.epoch, f.epoch, space, old, {}};
-  auto roster = OwnerIndexReply::run(temp, index).index;
+  auto roster = runIndex(temp, index).index;
   auto stream = roster->page(old, 0).streams.at(0);
   Handover frozen{1,
     [&](TermRecord holder, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
@@ -465,7 +471,7 @@ void recover(kj::AsyncIoContext& io, Case which, Facet facet = Facet::ROOT) {
     [&](Database database, Term epoch) -> kj::Promise<OwnerEvidence> {
       auto job = index;
       job.read = OwnerIndexJob::Read{roster, database, epoch};
-      return OwnerIndexReply::run(temp, job).evidence.value();
+      return runIndex(temp, job).evidence.value();
     }, [&](std::string mark) -> kj::Promise<bool> {
       KJ_REQUIRE(db.number && mark == key(FacetKey{db, true}));
       return bucket.registry.contains(mark);
@@ -552,7 +558,7 @@ void recover(kj::AsyncIoContext& io, Case which, Facet facet = Facet::ROOT) {
     },
     [&](AlarmHint hint) -> kj::Promise<void> {
       KJ_REQUIRE(hint.dueUnixMs == (hint.commit == end ? 0 : hint.commit) &&
-          hint.commit == base + bucket.hints.size() + 1, "wrong alarm order");
+          hint.commit > (bucket.hints.empty() ? base : bucket.hints.back()), "wrong alarm order");
       if (bounded && bucket.hints.empty()) {
         KJ_REQUIRE(peakBytes() < ceiling, peakBytes(), ceiling, "unbounded retained page storage");
       }
@@ -669,7 +675,7 @@ void recover(kj::AsyncIoContext& io, Case which, Facet facet = Facet::ROOT) {
       budget->reserve(db, term, total) != nullptr, "did not settle exact startup debt");
   KJ_REQUIRE(borrowed.expired() && exposures == end - base, "repeated exposure during split");
   auto logs = random ? 32u : twoSlots || which == Case::SPLIT || which == Case::DISTINCT ? 2u : 1u;
-  KJ_REQUIRE(bucket.puts == logs && bucket.hints.size() == (db.number ? 0 : end - base), "lost upload batching");
+  KJ_REQUIRE(bucket.puts == logs && bucket.hints.size() == (db.number ? 0 : logs), "lost upload batching");
   for (auto& [name, bytes]: bucket.files) {
     if (name == key(cut) || name == key(first)) continue;
     auto log = std::get<FileKey>(*parseKey(name));
@@ -852,18 +858,21 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
       return item.key == key(FileKey{db, {File::MERGED_LOG, 1, 54, term}});
     });
     originals.add(db, {gap, {}, {}}, true);
-    // Only a higher snapshot can cover the hole. A different original
+    // The later term's file covers the hole. A different original
     // beyond it must still stop settlement before the first trim.
-    different = cover->kind == File::SNAPSHOT;
+    different = true;
     refuse();
-    if (different) {
-      KJ_REQUIRE(reads == 2);
-    }
+    KJ_REQUIRE(reads == 2);
     different = false;
     KJ_REQUIRE(!large);
-    // A lost trim reply must retry exactly this file. With a complete
-    // small-log chain the old merge is never read. With a gap it is.
+    // A lost trim reply must retry exactly this file. With a gap the old
+    // merge is read too.
+    // Under the merge, that file and the old merge have been removed since.
     auto& inputs = cover->kind == File::SNAPSHOT ? missing : listing;
+    if (cover->kind != File::SNAPSHOT) std::erase_if(inputs, [&](auto& item) {
+      return item.key == key(FileKey{db, {File::SMALL_LOG, 1, 18, term}}) ||
+          item.key == key(FileKey{db, {File::MERGED_LOG, 1, 54, term}});
+    });
     originals.add(db, {inputs, {}, {}}, true);
     stream.pendingTrim = OwnerCoverage{{db, {File::SMALL_LOG, 1, 18, term}}, 0};
     records.published(stream.pendingTrim->accepted, 0);
@@ -878,7 +887,7 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
   }
   settle();
   bool fallback = cover && cover->kind == File::SNAPSHOT;
-  KJ_REQUIRE(large == unsigned(fallback) && reads == (fallback ? 2 : cover ? 3 : 0));
+  KJ_REQUIRE(large == unsigned(fallback) && reads == (cover ? 2 : 0));
   for (int n = 1; n <= 54; ++n) KJ_REQUIRE(image.at(n) == n);
   auto saved = journal.read();
   KJ_REQUIRE(image.at(55) == (cover ? 'z' : 0) && saved.exposed == 55 && saved.published == 54 &&
@@ -903,7 +912,7 @@ void partnerPrefix(kj::WaitScope& wait, std::optional<File> cover = {}, bool ren
   KJ_REQUIRE(reads == 1 && later.trimmed == 55 && laterBudget->reserve(db, current, 100));
 }
 
-enum class Upgrade { MERGE, SNAPSHOT, NO_CUT, CONFLICT, NO_LINE, LATE_CUT };
+enum class Upgrade { MERGE, SNAPSHOT, NO_CUT, CONFLICT, NO_LINE, LATE_CUT, FRONT };
 
 void upgrade(kj::WaitScope& wait, Upgrade which) {
   auto temp = (std::filesystem::temp_directory_path() / "owner-upgrade-XXXXXX").string();
@@ -936,8 +945,9 @@ void upgrade(kj::WaitScope& wait, Upgrade which) {
   // Term 7 retained 2 and 3. A 0.7.2 owner pruned their original
   // publications under the new image. Only the replay is available.
   bool snapshot = which == Upgrade::SNAPSHOT || which == Upgrade::NO_CUT || which == Upgrade::CONFLICT;
+  // FRONT: the merge took only record 2. The original of 3 is still there.
   uint64_t end = which == Upgrade::LATE_CUT ? 2 : 3;
-  File cover{snapshot ? File::SNAPSHOT : File::MERGED_LOG, 1, end, serving};
+  File cover{snapshot ? File::SNAPSHOT : File::MERGED_LOG, 1, which == Upgrade::FRONT ? 2 : end, serving};
   File head{File::CUT, end + 1, end + 1, 9, term};
   std::vector<File> files{cover};
   if (which == Upgrade::MERGE) {
@@ -951,10 +961,10 @@ void upgrade(kj::WaitScope& wait, Upgrade which) {
     files.push_back(cut.file);
     if (which != Upgrade::NO_LINE) files.push_back(head);
   }
-  if (which == Upgrade::CONFLICT) files.push_back({File::SMALL_LOG, 3, 3, term});
+  if (which == Upgrade::CONFLICT || which == Upgrade::FRONT) files.push_back({File::SMALL_LOG, 3, 3, term});
   std::vector<ReplayedFile> replay;
   auto history = selected(files, replay);
-  KJ_REQUIRE(replay.size() == 1 && replay.front().first == cover);
+  KJ_REQUIRE(replay.size() == (which == Upgrade::FRONT ? 2 : 1) && replay.front().first == cover);
   ShardOpenings holder{{db.object.namespaceId, 0}, 1, head.term};
   holder.answered({db, head}, head.term);
   RetainedListing originals;
@@ -981,12 +991,18 @@ void upgrade(kj::WaitScope& wait, Upgrade which) {
     }, [] { return true; }, &originals).wait(wait);
   };
   auto archive = std::filesystem::path(temp) / OwnerFiles::SUPERSEDED;
-  if (which == Upgrade::NO_LINE || which == Upgrade::LATE_CUT || which == Upgrade::CONFLICT) {
+  if (which == Upgrade::NO_LINE || which == Upgrade::CONFLICT) {
     auto error = kj::runCatchingExceptions(settle);
     KJ_REQUIRE(error != kj::none && reads == unsigned(which == Upgrade::CONFLICT) &&
         journal.read() == stream.evidence && records.read(2) && records.read(3) &&
         !budget->reserve(db, head.term, 1) && !std::filesystem::exists(archive));
     return;
+  }
+  if (which == Upgrade::FRONT) {
+    replay.back().second.checksum ^= 1;
+    KJ_REQUIRE(kj::runCatchingExceptions(settle) != kj::none && journal.read() == stream.evidence &&
+        !std::filesystem::exists(archive));
+    replay.back().second.checksum ^= 1;
   }
   auto name = [](unsigned n) { return ownerStem(db, term) + "-" + std::to_string(n) + ".commit"; };
   auto day = SettlementLinks::today();
@@ -1054,6 +1070,42 @@ void firstHigherLine() {
   KJ_REQUIRE(kj::runCatchingExceptions([&] { verify(1); }) != kj::none);
   holder.answered({db, {File::CUT, 4, 4, current, serving}}, current);
   KJ_REQUIRE(kj::runCatchingExceptions([&] { verify(1); }) != kj::none);
+}
+
+void laterLogs() {
+  // Term 8 began at 4. Record 2 of term 7 was in the bucket, and record 3 as
+  // well, and the owner of term 8 has merged and removed both.
+  File line{File::CUT, 4, 4, serving, term};
+  auto verify = [&](std::vector<File> files, uint64_t published, uint64_t last) {
+    std::vector<ReplayedFile> replay;
+    files.insert(files.end(), {cut.file, line});
+    auto history = selected(std::move(files), replay);
+    ShardOpenings holder{{db.object.namespaceId, 0}, 1, serving};
+    holder.answered({db, line}, serving);
+    return SelectedOwnerCut::verify(history, serving, holder, {db, term, true, last, published}, last).receipt();
+  };
+  auto refused = [&](std::vector<File> files, uint64_t published, uint64_t last) {
+    auto error = kj::runCatchingExceptions([&] { verify(std::move(files), published, last); });
+    KJ_REQUIRE(error != kj::none &&
+        KJ_ASSERT_NONNULL(error).getDescription().contains("unproved owner exclusion"));
+  };
+  const File merged{File::MERGED_LOG, 2, 5, serving}, second{File::SMALL_LOG, 2, 2, term};
+  const File third{File::SMALL_LOG, 3, 3, term}, later{File::SMALL_LOG, 4, 4, serving};
+  for (uint64_t last: {2, 3, 4}) {
+    // 4 is past the line. It never counted.
+    auto receipt = verify({first.file, merged}, 1, last);
+    KJ_REQUIRE(receipt.settled == last && receipt.published == 1 && receipt.deletion == DeletionBasis::SUPERSEDED);
+  }
+  // Two later logs, one after the other.
+  KJ_REQUIRE(verify({first.file, {File::MERGED_LOG, 2, 2, serving}, {File::MERGED_LOG, 3, 4, serving}}, 1, 3).settled == 3);
+  // The first merge ended before the line. The rest is there as it was.
+  KJ_REQUIRE(verify({first.file, {File::MERGED_LOG, 2, 2, serving}, third, later}, 1, 3).settled == 3);
+  // The originals are there. They were not credited, so something is wrong.
+  refused({first.file, second, third, later}, 1, 3);
+  // The later log leaves a hole that only a file of this term fills.
+  refused({first.file, second, {File::MERGED_LOG, 3, 4, serving}}, 1, 3);
+  // A merge of this term is no better than its originals.
+  refused({first.file, {File::MERGED_LOG, 2, 3, term}, later}, 1, 3);
 }
 
 void snapshotLine() {
@@ -1250,7 +1302,7 @@ void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
   KJ_REQUIRE(kj::runCatchingExceptions([&] { handover.verify(old, next).wait(wait); }) != kj::none &&
       reads == 2, "selected cut supplied a sibling publication");
   cold.published({sibling, {File::SMALL_LOG, 1, 1, term}});
-  auto frozen = OwnerIndexReply::run(temp, job).index;
+  auto frozen = runIndex(temp, job).index;
   handover.page = [&](TermRecord holder, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
     return std::optional{frozen->page(holder, offset)};
   };
@@ -1405,9 +1457,10 @@ int main(int argc, char** argv) {
     partnerPrefix(io.waitScope, File{File::SNAPSHOT, 1, 55, Term{9}});
     partnerPrefix(io.waitScope, {}, true);
     for (auto which: {Upgrade::MERGE, Upgrade::SNAPSHOT, Upgrade::NO_CUT, Upgrade::CONFLICT,
-             Upgrade::NO_LINE, Upgrade::LATE_CUT}) upgrade(io.waitScope, which);
+             Upgrade::NO_LINE, Upgrade::LATE_CUT, Upgrade::FRONT}) upgrade(io.waitScope, which);
     firstHigherLine();
     snapshotLine();
+    laterLogs();
     selectedSuffix(io.waitScope, Cleanup::NORMAL);
     selectedSuffix(io.waitScope, Cleanup::PARTIAL);
     selectedSuffix(io.waitScope, Cleanup::INDEX_ONLY);

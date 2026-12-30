@@ -34,7 +34,7 @@ void joins(kj::WaitScope& wait) {
   auto record = parseControlPlaneRecord(body);
   check(record && record->instance == "host:1" && record->addresses == std::vector<std::string>{"entry.test", "[::1]"},
       "ordinary address reader");
-  check(body == R"({"instance":"host:1","addresses":["entry.test","::1"],"clusterId":")" + o.marker.clusterId +
+  check(body == R"({"instance":"host:1","addresses":["entry.test","::1"],"changes":"0","abandoned":"0","clusterId":")" + o.marker.clusterId +
       R"(","role":"control-plane","memberId":")" + id + R"(","knownFeatures":["known","other"]})", "wrong identity");
   auto extended = parseControlPlaneRecord(body.substr(0, body.size() - 1) + R"(,"future":{"enabled":true}})");
   check(extended && extended->instance == record->instance && extended->addresses == record->addresses,
@@ -53,13 +53,72 @@ void joins(kj::WaitScope& wait) {
   o.afterPut = [&](auto k) { check(k == name && o.data.at(k) == body, "renewal changed bytes"); ++renewals; };
   api.refresh().wait(wait);
   check(renewals == 1, "missing renewal");
+  // A renewal is one PUT. Every edit checks the bucket itself.
+  const auto gets = o.count("get " + marker), lists = o.count("list " + featuresPrefix());
+  api.refresh().wait(wait);
+  check(renewals == 2 && o.count("get " + marker) == gets && o.count("list " + featuresPrefix()) == lists,
+      "a renewal read the bucket");
   o.data[key(FeatureKey{"next"})] = encodeFeature(feature);
-  failed(wait, api.refresh());
-  o.data.erase(key(FeatureKey{"next"}));
-  failed(wait, api.refresh());
-  check(renewals == 1 && api.isStopped() && !api.active(), "required feature did not stop renewal");
   failed(wait, writer.create(create));
-  check(o.data.size() == 3 && o.data.contains(name), "write after control fence");
+  check(o.data.size() == 4 && writer.isStopped(), "an edit passed over a required feature");
+}
+
+// What the nodes read of the change notices: how many there are, and how many
+// edits ended without one. A renewal goes out when that has changed.
+void counts(kj::WaitScope& wait) {
+  Objects o(MemberFeatures::CONTROL_PLANE);
+  o.data[marker] = encodeBucket(o.marker);
+  Admission api(o, local, address);
+  auto told = [&] { return parseControlPlaneRecord(o.data.at(name))->changes.value(); };
+  api.refresh().wait(wait);
+  check(told() == ChangeCount{} && !api.behind().poll(wait), "a fresh registration");
+  auto news = api.behind();
+  check(!news.poll(wait), "news without a notice");
+  api.published();
+  check(news.poll(wait) && api.behind().poll(wait) && told() == ChangeCount{}, "a notice woke nobody");
+  // Published while the renewal is under way: that needs another one.
+  o.afterPut = [&](auto) { o.afterPut = {}; api.published(); };
+  api.refresh().wait(wait);
+  check(told() == ChangeCount{1} && api.behind().poll(wait), "a notice during a renewal was taken as told");
+  api.refresh().wait(wait);
+  check(told() == ChangeCount{2} && !api.behind().poll(wait), "a renewal told the wrong count");
+  api.abandoned();
+  check(api.behind().poll(wait), "an abandoned edit woke nobody");
+  api.refresh().wait(wait);
+  check(told() == ChangeCount{2, 1} && !api.behind().poll(wait), "an abandoned edit was not told");
+
+  // Only an edit that ends without its notice counts as abandoned.
+  BucketWriter<Objects> writer(o, api.bucket(), api.member(), {"entry.test", {}, 5000, ManifestLimits{}.encodedBytes,
+      [&] { return api.active(); }, [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; }, nullptr,
+      [&]() -> kj::Promise<void> { api.published(); return kj::READY_NOW; }, [&] { api.abandoned(); }});
+  writer.check().wait(wait);
+  TenantRegistrationRequest create;
+  create.identity = {"a", "East"};
+  writer.create(create).wait(wait);
+  api.refresh().wait(wait);
+  check(told() == ChangeCount{3, 1}, "an edit with its notice");
+  create.identity = {"b", "West"};
+  o.beforeCreate = [&](auto k) { if (k.starts_with(changesPrefix())) failStorage("no notice"); };
+  failed(wait, writer.create(create));
+  o.beforeCreate = {};
+  api.refresh().wait(wait);
+  check(told().abandoned == 2, "an edit without its notice was not told");
+}
+
+// The commands that write to the bucket themselves share one registration.
+void tools(kj::WaitScope& wait) {
+  Objects o(MemberFeatures::CONTROL_PLANE);
+  o.data[marker] = encodeBucket(o.marker);
+  const auto shared = controlPlaneRegistrationKey("tool");
+  uint64_t last = 0;
+  for (uint64_t now: {1000, 1000, 900, 2000}) {
+    countToolNotice(o, o.marker.clusterId, now).wait(wait);
+    auto record = parseControlPlaneRecord(o.data.at(shared));
+    check(record && record->addresses.empty() && record->changes && record->changes->published > last,
+        "a command left no new count");
+    last = record->changes->published;
+  }
+  check(o.data.size() == 2, "a registration for each command");
 }
 
 void startup(kj::WaitScope& wait) {
@@ -177,10 +236,10 @@ void shutdown(kj::WaitScope& wait) {
     api.refresh().wait(wait);
     check(o.data.at(name).ends_with(R"("knownFeatures":[]})"), "empty feature set");
     if (reason == "outage") {
-      o.beforeRead = [](auto) { failStorage("read outage"); };
+      o.afterPut = [](auto) { failStorage("outage"); };
       failed(wait, api.refresh());
       check(api.active(), "transient error stopped member");
-      o.beforeRead = {};
+      o.afterPut = {};
       api.refresh().wait(wait);
     }
     if (reason == "late") {
@@ -205,6 +264,8 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   joins(wait);
+  counts(wait);
+  tools(wait);
   startup(wait);
   replies(wait);
   cancellation(wait);

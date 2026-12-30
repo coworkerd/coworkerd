@@ -5,7 +5,7 @@ import { arch, cpus, freemem, loadavg, platform, release, tmpdir, totalmem } fro
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { Cluster, eventually, json, request } from './cluster.mjs';
+import { crashChild, Cluster, eventually, json, request } from './cluster.mjs';
 import { profileOperations, runProfile, traceInContainer } from './main-thread-profile/profile.mjs';
 import { matchesKernelPin, readKernelPin } from './kernel-provenance.mjs';
 
@@ -645,17 +645,8 @@ async function seed(names) {
   });
 }
 
-async function rotateChild(kernelHash) {
-  const previous = child;
-  const { requests: [rotation] } = json(await request(cluster.urls[owner],
-    '/__coworkerd/rotate?process=' + previous.processId, { method: 'POST', token: cluster.management }), 200, 'rotate child');
-  await eventually('durable child rotated', async () => {
-    const { requests: [status] } = json(await request(cluster.urls[owner],
-      '/__coworkerd/rotation?requests=' + rotation.requestId, { token: cluster.management }), 200, 'rotation state');
-    assert.equal(status.status, 'completed');
-    const { entry } = await durable();
-    assert.ok(entry.generation > previous.generation && entry.pid !== previous.pid);
-  }, { timeout: 45000 });
+async function restartChild(kernelHash) {
+  await crashChild(cluster, owner, child);
   await identify(kernelHash);
 }
 
@@ -673,7 +664,7 @@ async function memoryWindow(n, homes = n) {
 }
 
 async function runDensity(kernelHash) {
-  console.log('Seeding small tables before rotating the density child');
+  console.log('Seeding small tables before restarting the density child');
   const confirmationsBeforeSeed = idleWindow ? (await durable()).log.confirm.confirmations : 0;
   await seed(databases);
   if (idleWindow) {
@@ -685,7 +676,7 @@ async function runDensity(kernelHash) {
     assert.ok(confirmations >= databases.length, 'local WAL confirmed the seed writes');
     await record('idle-window-seed', { rows: databases.length, confirmations });
   }
-  await rotateChild(kernelHash);
+  await restartChild(kernelHash);
   const results = [];
   let lastReadCompleted;
   let previousCount = 0;
@@ -1061,12 +1052,12 @@ async function runMixedAdmission() {
 
 async function runDefaultAdmission(kernelHash) {
   // Prepare confirmed pages and shard ownership in groups below the observed default
-  // admission ceiling. Rotate between groups so seeding never needs all homes at once.
+  // admission ceiling. Restart the child between groups so seeding never needs all homes at once.
   // The measured reopen wave then fits within the kernel's ten-second idle window.
   const groupSize = Math.ceil(databases.length / 2);
   for (let offset = 0; offset < databases.length; offset += groupSize) {
     await seed(databases.slice(offset, offset + groupSize));
-    await rotateChild(kernelHash);
+    await restartChild(kernelHash);
   }
   await assertResident(0);
   const before = await hostSample();

@@ -213,6 +213,9 @@ struct ProcessPin {
 struct RootRoute {
   std::shared_ptr<const WriterDispatch> target;
   ServingOpens::Open opening;
+  // Whether any of it came from what a former term knew of a database, not from
+  // the bucket. The installation can outlive this route.
+  std::shared_ptr<bool> usedKept = std::make_shared<bool>(false);
 };
 
 struct OpenedShard {
@@ -231,13 +234,14 @@ struct OpenedShard {
   std::weak_ptr<NodePartners> partners;
   std::shared_ptr<RestoreGrant> restore;
   std::shared_ptr<RestoreDestination> destination;
-  std::set<std::string> locatorReports;  // in progress or reported in this term
   bool draining = false;
   std::map<OpeningKey, std::weak_ptr<JoinedOpen>> pending;
   std::map<OpeningKey, std::weak_ptr<OwnerStream>> owners;
 
   std::map<OpeningKey, std::shared_ptr<ProcessPin>> writers;
   bool mayHavePreserved = false;
+  // Objects whose kept state did not lead to an opening. They read the bucket.
+  std::set<std::string> readAgain;
   void release(DurableLogPort& port) {
     stopOwners();
     for (auto& [_, pin]: writers) pin->owner.reset();
@@ -264,8 +268,9 @@ struct OpenedShard {
     }
   }
 
-  kj::Promise<void> drainOwners(bool continuing = false) {
+  kj::Promise<void> drainOwners(DurableLogPort& port, bool continuing = false) {
     KJ_REQUIRE(draining, "owner drain before fence");
+    if (!writers.empty()) co_await port.answerWaiting(std::make_shared<const TermRecord>(winner));
     // No new owner or eviction can complete once the fence is set.
     // Keep each pin alive even if its installation is cancelled.
     while (!writers.empty()) {
@@ -646,9 +651,14 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
         : installRoot(node, held, db, held->term, spec, std::move(previous), *route);
     auto work = installing.then(
         [held, key, term = held->term] {
+      held->readAgain.erase(key.first);
       if (held->term == term) held->failures.succeeded(key.first);
     }).catch_(
-        [held, db, term = held->term, node, tenant = selected.tenant](kj::Exception&& error) {
+        [held, db, term = held->term, node, tenant = selected.tenant, kept = route->usedKept](kj::Exception&& error) {
+      if (*kept) {
+        held->readAgain.insert(db.object.objectId);
+        return kj::Promise<void>(kj::mv(error));
+      }
       KJ_LOG(ERROR, "database installation failed", held->winner.shard.number, term,
           db.object.objectId.c_str(), error);
       // An unchanged binding can be reselected immediately after a catalog refresh.
@@ -667,6 +677,10 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
       [] { return true; }, [](kj::Exception&&) { return false; });
   if (!installed) {
     if (!node->serving->current(processId, generation)) co_return unavailable();
+    if (*route->usedKept) {
+      failed.notReady = true;
+      co_return failed;
+    }
     failed.notReady = co_await refreshedOpening(node->tenants, node->dispatch, selected,
         held->winner.shard, held->term, {target.namespaceId, target.objectId});
     co_return failed;
@@ -683,12 +697,14 @@ kj::Promise<bool> NodeControl::inform(Member local) const {
   auto kept = rounds;
   auto usable = [&] { return bool(kept) && peers.ready(local) && !retirements.seen(local.nodeId); };
   KJ_REQUIRE(usable(), "inactive data registration");
-  auto marker = kept->begin(ControlRounds::MARKER), retirement = kept->begin(ControlRounds::RETIREMENT),
-       changes = kept->begin(ControlRounds::CHANGES);
+  if (kept->onlyChangesMissing(PartnerGrants::FRESH_MS)) co_return false;
+  auto members = kept->begin(ControlRounds::MEMBERS), changes = kept->begin(ControlRounds::CHANGES);
   co_await kept->renew();
   KJ_REQUIRE(usable(), "expired data registration");
-  if (!kept->since(marker) || !kept->since(retirement)) failStorage("the node could not read the bucket marker");
-  co_return kept->since(changes);
+  if (!kept->since(members)) failStorage("the node could not list the members");
+  const bool complete = kept->since(changes);
+  if (!complete) kept->changesFailed();
+  co_return complete;
 }
 
 uint64_t NodeControl::heldTerm(const Shard& shard) const {
@@ -702,11 +718,6 @@ uint64_t NodeControl::heldTerm(const Shard& shard) const {
 
 uint64_t NodeControl::homeTerm(const Shard& shard) const {
   return heldTerm(shard) ? openings.at({shard.namespaceId, shard.number})->home : 0;
-}
-
-bool NodeControl::reportingLocator(const Shard& shard, uint64_t term, const std::string& name) const {
-  auto it = openings.find({shard.namespaceId, shard.number});
-  return it != openings.end() && it->second->term == term && it->second->locatorReports.contains(name);
 }
 
 std::set<std::string> NodeControl::missingPeers(const Member& local, const MemberTable& view) const {
@@ -760,6 +771,23 @@ kj::Promise<void> NodeControl::authorizeDeparture(const std::shared_ptr<const Wr
   KJ_REQUIRE(current(), "expired departure writer");
 }
 
+kj::Promise<bool> NodeControl::settles(std::shared_ptr<const WriterOpening> opening) {
+  const auto& term = opening->winner;
+  const std::pair where{term.shard.namespaceId, term.shard.number};
+  auto session = departure.lock();
+  // Nobody opens a later term of the shard while the lease holds beyond doubt
+  // and this node has not ended the present one.
+  auto ours = [&] {
+    auto held = openings.find(where);
+    auto sent = ending.find(where);
+    return session && session == departure.lock() && held != openings.end() && held->second->draining &&
+        held->second->winner == term && (sent == ending.end() || !sent->second.pending) &&
+        opening->admission.expired() && opening->owns() && peers.owns(opening->start) &&
+        peers.ready(opening->start.local);
+  };
+  co_return ours() && co_await session->undisputed(term) && ours();
+}
+
 kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
   auto captured = openings;
   auto session = departure.lock();
@@ -768,7 +796,7 @@ kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
     KJ_REQUIRE(held->winner.owner == local && held->draining && held->pending.empty() &&
         openings.at(key) == held && peers.ready(local), "unsettled departure opening");
     if (!session->superseded(held->winner)) {
-      co_await held->drainOwners();
+      co_await held->drainOwners(port);
     } else if (!held->writers.empty()) {
       // The successor invalidated the live writer's grant. Join its I/O
       // without publishing, then recover from the serialized journal.
@@ -955,7 +983,7 @@ NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
         // confirmations. Keep the lease and answered cuts for publication.
         held->stopOwners();
       }, [this](PartnerBlocker reason) { coverage.progress(original.number, reason); },
-          [this] { return held->drainOwners(true); }),
+          [this] { return held->drainOwners(grant->node->port, true); }),
       coverage(original.shard, grant->record.shards, original.owner,
           [this](const TermRecord& old) { return !active() || store().fenced(old); },
           [this](const TermRecord&) {
@@ -1078,7 +1106,6 @@ kj::Promise<Takeover> NodePartners::change() {
     held->owners.clear();
     held->winner = std::move(next);
     held->term = term;
-    held->locatorReports.clear();
     held->proof = grant->node->revocations->hold(original.shard, term);
     held->draining = false;
     held->partners.reset();
@@ -1122,49 +1149,6 @@ kj::Promise<void> NodeGrant::scanAlarmHints(Term term) {
     node->alarms.adoptHint(ns, id, number, epoch, tenant, due);
   };
   while (current() && !(co_await scan.scan(authority, schedule))) {}
-}
-
-kj::Promise<void> NodeGrant::retireLocator(Term term, std::optional<AlarmLocator> old,
-    RecordRemoval recordOnly) {
-  if (term <= 1 || node->heldTerm(shard) != term) co_return;
-  auto held = node->openings.at({shard.namespaceId, shard.number});
-  auto current = [&] {
-    return live() && held->registration == record && held->term == term && held->winner.owner == local &&
-        node->heldTerm(shard) == term;
-  };
-  if (!current()) co_return;
-  auto store = terms({});
-  auto locators = makeLocatorStore(objects, current);
-  if (!old) {
-    old = termLocator(co_await store.record(shard, term - 1));
-    if (!current() || !co_await locators->locatorPresent(*old)) co_return;
-  }
-  if (!current() || old->shard != shard || old->shardEpoch >= term) co_return;
-
-  // OPEN and discovery can overlap. Reserve before the first proof
-  // read and allow a retry after cancellation, failure or inconclusive proof.
-  auto name = key(*old);
-  bool reported = !recordOnly;
-  if (recordOnly && !held->locatorReports.insert(name).second) co_return;
-  KJ_DEFER(if (!reported && held->term == term) held->locatorReports.erase(name));
-  if (recordOnly) {
-    recordOnly = [&, report = std::move(recordOnly)](const std::string& candidate) {
-      report(candidate);
-      reported = true;
-    };
-  }
-  HintAuthority authority(held->winner, node->revocations, current, {});
-  auto hints = node->revocations->makeHintStore(objects, shard.namespaceId,
-      state::formatOnlyBody(node->peers.bucket().format), current, record.shards);
-  auto winner = [&](Shard id, Term number) -> kj::Promise<std::optional<TermOwner>> {
-    auto tip = co_await store.tip(id);
-    if (tip.damaged || tip.end || tip.term != held->winner || number != term) co_return std::nullopt;
-    co_return TermOwner{local.nodeId, local.nodeEpoch};
-  };
-  auto open = [&](Shard, Term) { return currentOwner(held->winner); };
-  std::vector<AlarmLocator> previous{*old};
-  co_await retireObsoleteLocators(*locators, *hints, authority, shard, term, termLocator(held->winner),
-      open, winner, std::move(previous), std::move(recordOnly));
 }
 
 void NodeGrant::release(Term term) {
@@ -1235,6 +1219,15 @@ kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> pare
   KJ_REQUIRE(current(), "lost facet parent during first open");
 }
 
+kj::Promise<std::shared_ptr<const CarriedDatabase>> NodeGrant::carried(
+    std::shared_ptr<OpenedShard> held, Database db, std::optional<std::string> channel) const {
+  if (!held->mayHavePreserved || !held->cuts.answeredCut(db) || held->readAgain.contains(db.object.objectId))
+    co_return nullptr;
+  auto kept = co_await node->port.carriedDatabase(db, held->home, std::move(channel));
+  if (kept && held->cuts.answeredCut(db) != kept->cut) kept.reset();
+  co_return kept;
+}
+
 kj::Promise<DatabaseSize> NodeGrant::measureSibling(
     std::shared_ptr<const WriterOpening> root, Database db) {
   auto held = node->openings.at({shard.namespaceId, shard.number});
@@ -1253,9 +1246,16 @@ kj::Promise<DatabaseSize> NodeGrant::measureSibling(
     if (held->cuts.answeredCut(db) == cut && size.database == db && size.term == root->term())
       co_return size;
   }
-  auto size = co_await measureSize(db, root->term(), [held](const Database& other) {
-    return std::make_shared<FirstRoot>(held, other);
-  }, 4096, allowed);
+  DatabaseSize size;
+  if (auto kept = co_await carried(held, db)) {
+    auto& end = kept->image->recovered.database;
+    size = {db, root->term(), kept->cut.start, end.through, end.pageSize, end.pageCount,
+        uint64_t(end.pageSize) * end.pageCount};
+  } else {
+    size = co_await measureSize(db, root->term(), [held](const Database& other) {
+      return std::make_shared<FirstRoot>(held, other);
+    }, 4096, allowed);
+  }
   auto cut = held->cuts.answeredCut(db);
   KJ_REQUIRE(allowed() && cold() && cut && cut->start == size.answeredCut, "changed cold sibling");
   pin->cold.insert_or_assign(db.number, std::make_pair(*cut, size));
@@ -1482,10 +1482,27 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     KJ_REQUIRE(admitted() && held->cuts.answeredCut(db) == measured.cut, "lost cold measurement");
     co_return measured;
   }
-  auto position = co_await data::openDatabase(store, privateImage, db, term, Handoff::SAME_PROCESS,
-      bucketReadRules(), ltx::codec(), [&](auto logs, const ReadPlan& plan) {
-    privateImage.install(logs, plan);
-  });
+  // The process of this request may still have the database from an earlier
+  // term of this owner. Otherwise the bucket supplies everything.
+  std::shared_ptr<const CarriedDatabase> kept;
+  if (request.process && !recoverEarlier && !restore) {
+    auto& process = *request.process;
+    kept = co_await carried(held, db, process.processId + "-" + std::to_string(process.generation));
+    KJ_REQUIRE(admitted(), "lost database before opening it again");
+  }
+  LocalPosition position;
+  if (kept) {
+    if (auto active = route.lock()) *active->usedKept = true;
+    position = privateImage.adopt(*kept);
+#ifdef COWORKERD_DURABLE_CHANNEL_TEST
+    if (test::keptAdopted) co_await test::keptAdopted(db);
+#endif
+  } else {
+    position = co_await data::openDatabase(store, privateImage, db, term, Handoff::SAME_PROCESS,
+        bucketReadRules(), ltx::codec(), [&](auto logs, const ReadPlan& plan) {
+      privateImage.install(logs, plan);
+    });
+  }
   auto staged = privateImage.result(position);
   auto cut = held->cuts.answeredCut(db);
   KJ_REQUIRE(cut.has_value() && admitted(), "missing opening cut");

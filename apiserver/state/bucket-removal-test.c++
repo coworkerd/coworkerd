@@ -675,7 +675,7 @@ void prunedNotice(kj::EventLoop& loop, kj::WaitScope& wait) {
     }
     if (!r.remove.pendingNamespace() || o.count("stop " + other)) continue;
     std::string notice;
-    for (auto& [k, v]: o.data) if (k.starts_with(changesPrefix())) notice = k;
+    for (auto& [k, v]: o.data) if (k.starts_with(changesPrefix()) && !pendingChange(k)) notice = k;
     check(!notice.empty(), "no orphan notice");
     o.data.erase(notice);
     auto reads = o.count("get " + notice);

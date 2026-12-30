@@ -41,6 +41,7 @@ kj::Promise<void> OwnerDelivery::send(std::string partner, const Commit& commit,
   KJ_REQUIRE(hooks.current(true), "lost owner during partner lookup");
   auto reply = co_await hooks.submit(std::make_shared<const OwnerTransfer>(
       OwnerTransfer{owner, std::move(peer), OwnerTransfer::Append{entry.record, prefixInBucket}}));
+  if (reply.diskFull && hooks.diskFull) hooks.diskFull(partner);
   if (reply.kind == TransferReply::NONE) co_return;
   // Resume and cumulative confirmation can both cancel this very send.
   // Dispatch outside its promise, checking cancellation and the original

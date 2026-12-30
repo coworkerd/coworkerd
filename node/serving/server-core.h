@@ -245,13 +245,6 @@ public:
   // there. The invocation descriptor applies the ordinary CPU ceiling; durable
   // processes retain the declared limits and their own node default.
   coworkerd::WorkerLimits namedLimits(const std::string& workerId) const;
-  // The largest memory limit any Worker here names, for the process-wide WebAssembly memory cap.
-  uint32_t maxNamedMemoryMiB() const {
-    if (tenantCatalog) return tenantCatalog->installedRuntime().maxNamedMemoryMiB();
-    uint32_t largest = 0;
-    for (const auto& [id, worker] : desiredState.state().workers()) largest = std::max(largest, namedLimits(id).memoryMiB);
-    return largest;
-  }
   std::string tenantsJson() const;
   std::string usageJson() const { return usage ? usage->json() : "null"; }
   // The last minute's usage, written while this node is still allowed to (the drain's step `usage-flushed`).
@@ -430,10 +423,6 @@ public:
   // Ready to take work: the ordinary processes (a quarantine shard restarting after its tenant's crash takes nothing from
   // the others; its state is in the state endpoint's processes and readiness).
   bool processesReady() const { return runtime.ready(); }
-  // Process rotation: queue slots (all when empty) and report progress.
-  std::string requestRotation(const std::vector<std::string>& processes) { return runtime.requestRotation(processes, "manual"); }
-  std::string rotationJson(const std::vector<uint64_t>& requests) const { return runtime.rotationJson(requests); }
-
   // ---- Inbound WebSocket connections ----
   WebSocketRegistry& webSockets() { return webSocketRegistry; }
   kj::Own<kj::HttpService> openLocalRootHttp(rpc::EventDispatcher::Client& dispatcher,
@@ -635,11 +624,8 @@ public:
     return tenantCatalog ? tenantCatalog->deploymentStatus(false).generation : desiredState.state().generation();
   }
   std::string drainJson() const;
-  static uint32_t requiredMemory(const WorkerSource* source) {
-    return source ? source->bound().limits.memoryMiB : 0;
-  }
   std::shared_ptr<coworkerd::ProcessCall> selectProcess(const std::string& worker,
-      const AdmissionSlot* slot, const coworkerd::ProcessCall* retired = nullptr);
+      const coworkerd::ProcessCall* retired = nullptr);
 
   InvocationRejection refusal(std::string code, std::string reason, uint status = 503, bool = false) {
     return {status, std::move(code), std::move(reason),
@@ -1218,10 +1204,10 @@ public:
   // What a Worker's executions here are limited to: what it or its tenant names, else this node's.
   coworkerd::WorkerLimits effectiveLimits(const std::string& workerId) const { return runtime.effectiveLimits(workerId); }
   // A trial's process: the tenant's quarantine shard, never an ordinary process.
-  std::shared_ptr<coworkerd::ProcessCall> trialProcess(const std::string& worker, const WorkerSource* source) {
-    return runtime.selectTrial(worker, requiredMemory(source));
+  std::shared_ptr<coworkerd::ProcessCall> trialProcess(const std::string& worker) {
+    return runtime.selectTrial(worker);
   }
-  kj::Promise<bool> waitForTrial(const WorkerSource& source, const coworkerd::catalog::PendingPlacement& placement,
+  kj::Promise<bool> verifyTrial(const coworkerd::catalog::PendingPlacement& placement,
       double deadline);
   bool quarantined(const std::string& worker) const { return runtime.quarantined(worker); }
   bool trialsQuarantined() const { return serverConfig.processPool.quarantineProcesses > 0; }
@@ -1314,10 +1300,9 @@ private:
     return limits;
   }(), {coworkerd::appendPlatformLogRedactions, coworkerd::replacePlatformLogRedactions,
       [this](const std::string& processId, uint64_t generation, const std::string& reason) {
-        // The ordinary rotation of that slot: a new generation takes its calls, the old one drains and exits.
-        auto failed = kj::runCatchingExceptions([&] { runtime.requestAutomaticRotation(processId, reason); });
-        std::cout << "[secret-dictionary] {\"event\":\"rotation-requested\",\"processId\":\"" << jsonEscape(processId)
-                  << "\",\"generation\":" << generation << ",\"queued\":" << (failed == kj::none ? "true" : "false")
+        const bool started = runtime.recover(processId, generation, "secret-retention");
+        std::cout << "[secret-dictionary] {\"event\":\"recovery-requested\",\"processId\":\"" << jsonEscape(processId)
+                  << "\",\"generation\":" << generation << ",\"started\":" << (started ? "true" : "false")
                   << ",\"reason\":\"" << jsonEscape(reason) << "\",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
       }}};
   mutable std::pair<uint64_t, uint64_t> secretDictionaryView{UINT64_MAX, UINT64_MAX};

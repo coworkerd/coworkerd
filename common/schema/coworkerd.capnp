@@ -592,8 +592,7 @@ struct ServerConfig {
   # The Server's exit: how long it waits for its in-flight call trees after
   # announcing that it drains; 0 turns the drain off (exit at once).
   drainTimeoutMs @22 :UInt32 = 30000;
-  # Process rotation; COWORKERD_ROTATION_* environment variables override each field.
-  rotation @23 :RotationConfig;
+  unused23 @23 :Data;  # Retain the old pointer ordinal for wire compatibility.
   # The load check: before a version's first dispatch to a workerd process (and again once
   # the last check there is older than the placement idle period), the Server loads it there as a
   # trial does and dispatches only if it loads; a failure is an explicit refusal, LOAD_FAILED.
@@ -692,8 +691,7 @@ struct ServerConfig {
     snapshotBytes @6 :UInt64 = 67108864;
     snapshotIntervalMs @7 :UInt32 = 86400000;
     snapshotPartBytes @8 :UInt64 = 16777216;
-    # Once this machine's Durable Object files and logs take diskBytes, the node refuses records from the owners it is a
-    # partner of. No file is removed to make room (#952). 0: half of the filesystem the stack is on, measured at startup.
+    # No effect since 0.7.15 (#952). A node uses the disk that it has.
     diskBytes @9 :UInt64 = 0;
     # What one node buffers for the owners it is a peer of. Past it the owners' writes are refused, so their callers get
     # STORAGE_UNAVAILABLE rather than an unbounded buffer here.
@@ -996,21 +994,6 @@ struct ProcessPoolConfig {
   ordinaryCopyLingerMs @19 :UInt32 = 1000;
 }
 
-struct RotationConfig {
-  # How long a previous generation's in-flight calls and request contexts get to finish.
-  drainTimeoutMs @0 :UInt32 = 30000;
-  # SIGKILL this long after SIGTERM.
-  termGraceMs @1 :UInt32 = 5000;
-  # How often the workerd executable is checked for a change; 0 turns that trigger off.
-  binaryCheckMs @2 :UInt32 = 1000;
-  # Reserved for the removed maxAgeMs, maxRequests and residentBytes settings.
-  unused3 @3 :Void;
-  unused4 @4 :Void;
-  unused5 @5 :Void;
-  # First retry after a failed automatic rotation (then doubling).
-  retryMs @6 :UInt32 = 5000;
-}
-
 # Written by workerd resource enforcement, then matched against live invocations.
 struct CpuReport {
   event @0 :Text;
@@ -1096,7 +1079,7 @@ struct MembershipConfig {
   # is checked every minute and only warned of), and how long a new epoch's registration settles before it is read back
   # (a registration that reads back another process's is lost).
   heartbeatIntervalMs @7 :UInt32 = 5000;
-  listIntervalMs @8 :UInt32 = 10000;
+  listIntervalMs @8 :UInt32 = 5000;
   livenessGraceMs @9 :UInt32 = 10000;
   clockSkewToleranceMs @10 :UInt32 = 2000;
   createSettleMs @11 :UInt32 = 1000;
@@ -1120,6 +1103,11 @@ struct DesiredStateConfig {
   # objectStore: how often the tenant index's hint is read (one GET; a changed one reads the index and the manifests it
   # names anew).
   pollIntervalMs @10 :UInt32 = 5000;
+  # Independent RAM budgets for tenant views (including pins and default)
+  # and hot package directories. Zero disables only the latter.
+  tenantCacheMaxBytes @11 :UInt64 = 134217728;
+  packageCacheMaxBytes @12 :UInt64 = 33554432;
+  manifestCacheMaxBytes @13 :UInt64 = 536870912;
 }
 
 struct ObjectStoreConfig {

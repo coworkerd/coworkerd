@@ -862,6 +862,54 @@ void dirtyAdmission(kj::WaitScope& wait) {
   check(ledger.admitsLoad() && serve("c", next), "drained ledger refused a load");
 }
 
+// A loaded Worker that nobody calls costs time in memory only. Its row waits
+// for the end of the hour, and nothing is written for it meanwhile.
+void idleRows(kj::WaitScope& wait) {
+  const auto next = usageHour(start + 3600000);
+  Store store;
+  TenantAccounting ledger(store, "own", start, 5);
+  auto flushed = [&](const std::string& openHour) {
+    const auto due = ledger.dueCount(openHour);
+    for (auto left = due; left;) {
+      auto ids = ledger.flushBatch(left, openHour);
+      check(!ids.empty() && ids.size() <= left, "left out a row that is due");
+      left -= ids.size();
+      for (const auto& key : ids) check(ledger.flush(key).wait(wait), "flush failed");
+    }
+    check(!ledger.dueCount(openHour) && ledger.flushBatch(10, openHour).empty(), "a row stayed due");
+    return due;
+  };
+  for (int minute = 0; minute < 50; ++minute) {
+    ledger.charge("a", hour, {.isolateMs = 60000});
+    check(!ledger.dueCount(hour) && !flushed(hour), "wrote an idle row");
+  }
+  check(ledger.isDirty({"own", hour, "a"}) && !store.writes, "an idle row was lost or written");
+  // One request makes all of it due. Then it waits again.
+  ledger.charge("b", hour, {.isolateMs = 1});
+  ledger.charge("a", hour, {1});
+  check(flushed(hour) == 1 && store.saved.at({"own", hour, "a"}).counts.isolateMs == 3000000 &&
+      store.saved.at({"own", hour, "a"}).counts.requests == 1, "a request did not bring the time along");
+  for (auto delta : {UsageCounts{.logLines = 1}, UsageCounts{.egressBytes = 1}, UsageCounts{.cpuMs = 1}}) {
+    ledger.charge("a", hour, {.isolateMs = 1});
+    check(!flushed(hour), "wrote an idle row");
+    ledger.charge("a", hour, delta);
+    check(flushed(hour) == 1, "left out a row in use");
+  }
+  // The hour is over: whatever is left of it. The new hour waits.
+  ledger.charge("a", hour, {.isolateMs = 5});
+  ledger.charge("a", next, {.isolateMs = 7});
+  check(flushed(next) == 2 && store.saved.at({"own", hour, "a"}).counts.isolateMs == 3000008 &&
+      store.saved.at({"own", hour, "b"}).counts.isolateMs == 1 && ledger.dirtyCount() == 1, "an hour ended without its rows");
+  // A drain writes everything.
+  check(flushed({}) == 1 && !ledger.dirtyCount() && store.saved.at({"own", next, "a"}).counts.isolateMs == 7, "a drain left a row");
+  // A row whose write is unresolved is confirmed, idle or not.
+  ledger.charge("a", next, {1});
+  store.reject = true;
+  for (const auto& key : ledger.flushBatch(10, next)) check(!ledger.flush(key).wait(wait), "accepted");
+  store.reject = false;
+  check(ledger.dueCount(next) == 1 && flushed(next) == 1, "left an unresolved row behind");
+}
+
 // A row dirtied again behind the flush pass gets its next revision before
 // expiry while new identities keep arriving, after the cursor and inside
 // the pass's key range alike.
@@ -1157,6 +1205,7 @@ int main() {
     retiredMarkers(wait);
     dirtyAdmission(wait);
     flushPasses(wait);
+  idleRows(wait);
     scanBounds(wait);
     storage();
     reclaimRetired();

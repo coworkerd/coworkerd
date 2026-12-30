@@ -349,14 +349,13 @@ async function processEvents() {
         const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node],
           { maxBuffer: 32 * 1024 * 1024, cleanup: true });
         events = logs.split('\n').flatMap(line => {
-          const prefix = ['[process] ', '[process-rotation] '].find(value => line.startsWith(value));
-          return prefix ? [{ type: prefix.trim(), ...JSON.parse(line.slice(prefix.length)) }] : [];
+          const prefix = '[process] ';
+          return line.startsWith(prefix) ? [JSON.parse(line.slice(prefix.length))] : [];
         });
-        const exits = new Set(events.filter(event => event.type === '[process]' && event.event === 'exit')
+        const exits = new Set(events.filter(event => event.event === 'reap')
           .map(event => `${event.processId}/${event.generation}`));
-        const ordinaryRotations = events.filter(event =>
-          event.type === '[process-rotation]' && event.event === 'start' && /^p\d+$/.test(event.processId));
-        assert.ok(ordinaryRotations.every(event => exits.has(`${event.processId}/${event.oldGeneration}`)));
+        const drains = events.filter(event => event.event === 'drain' && /^p\d+$/.test(event.processId));
+        assert.ok(drains.every(event => exits.has(`${event.processId}/${event.generation}`)));
       }, { timeout: 15_000, interval: 500 });
     } catch (error) {
       captureError = String(error);

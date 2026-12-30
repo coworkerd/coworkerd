@@ -235,7 +235,7 @@ Secrets' values are sealed before they are stored: AES-256-GCM under the cluster
 
 - **The management token** protects the node's `/__coworkerd/` endpoints on both listeners,
   except `ready` and `probe`. The control plane sends it for state, logs, trials and database
-  requests. The operations tool uses it for trials, drains and rotations. Nodes sign their
+  requests. The operations tool uses it for trials and drains. Nodes sign their
   peer sessions separately. A request missing the required token gets 401 and a
   `[management]` log entry that omits the token. By default the node refuses to start without
   a configured token. Setting `management.allowWithoutToken: true` explicitly opens these

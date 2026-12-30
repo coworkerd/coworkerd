@@ -58,6 +58,10 @@ struct RecoveredDatabase {
   // shard uploads the preserved prefix before opening that term (§6.1).
   // After a registry conflict, the losing binding needs a fresh number.
   std::optional<Term> lastDiscardedTerm = std::nullopt;
+  // The page checksums come from this owner's log of an earlier term, which
+  // kept them itself, commit by commit. Nobody else can have written since,
+  // so no page is read again.
+  bool sidecarKept = false;
 };
 
 // The owner log implements this account. Inject one per node into every
@@ -261,6 +265,8 @@ public:
   // no upload, confirmation, withdrawal or reuse of a number. The budget
   // and recovery adapter must outlive the operation.
   virtual kj::Promise<bool> settleDeleted(Database, Term, DeletionRecovery&) = 0;
+  // Bytes that are not in the bucket yet, reservations included.
+  virtual uint64_t outstanding() const { return 0; }
 };
 std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes = 4ull << 30);
 
@@ -366,6 +372,9 @@ public:
   // A drained log has no registration in flight and starts none.
   void stopConfirming();
   bool drained() const;
+  bool answering() const;  // a write waits for its answer
+  bool confirming() const;  // until stopConfirming(), an upload can still confirm a write
+  bool granted() const;    // one that was admitted can still arrive
   // Reserve both limits or neither. Rollback releases both exactly once.
   Admission reserve(uint64_t recordBytes) override;
   // Allocate the next number once, update checksums, persist, then send.

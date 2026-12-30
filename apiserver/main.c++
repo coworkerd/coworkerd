@@ -230,6 +230,22 @@ int runDrainTool(int argc, char** argv) {
 // TENANT_NOT_FOUND (404), FORBIDDEN (403: a tenant credential acting on another tenant, or an administrator's
 // endpoint), QUOTA_EXCEEDED (422, the reason names the quota), HOSTNAME_NOT_OWNED (403).
 
+constexpr const char* UPLOAD_DIRECTORY = "coworkerd-control-";
+
+// The directory of an upload goes with its request. One that is still there
+// after a day is of a control plane that ended in the middle of it. A younger
+// one can be of another control plane that uses the same directory.
+void removeAbandonedUploads(const fs::path& parent) {
+  std::error_code ignored;
+  const auto old = fs::file_time_type::clock::now() - std::chrono::hours(24);
+  for (auto& entry: fs::directory_iterator(parent, ignored)) {
+    std::error_code code;
+    if (entry.path().filename().string().starts_with(UPLOAD_DIRECTORY) &&
+        fs::is_directory(entry.symlink_status(code)) && fs::last_write_time(entry.path(), code) < old && !code)
+      fs::remove_all(entry.path(), code);
+  }
+}
+
 struct ControlSettings {
   std::string listenAddress, token, tokenSource, configFile;
   // Periodic bucket checks and the deadline for initial control admission.
@@ -848,7 +864,7 @@ private:
       auto received = co_await receiveUpload(writer, caller, tenant, worker, version, activate, settings.maxUploadBytes, body);
       if (auto refusal = std::get_if<ApiAnswer>(&received)) co_return std::move(*refusal);
       auto& archive = std::get<UploadArchive>(received);
-      auto pattern = (settings.temporaryDirectory / "coworkerd-control-XXXXXX").string();
+      auto pattern = (settings.temporaryDirectory / (std::string(UPLOAD_DIRECTORY) + "XXXXXX")).string();
       if (!mkdtemp(pattern.data())) co_return ApiAnswer::error(500, "INTERNAL", "cannot make an upload directory");
       const fs::path directory(pattern);
       KJ_DEFER({ std::error_code ignored; fs::remove_all(directory, ignored); });
@@ -1400,25 +1416,17 @@ std::vector<std::string> controlAddresses(const std::string& listenAddress) {
   return addresses;
 }
 
-kj::Promise<void> checkBucketForever(TenantWriter& writer, kj::Timer& timer, uint32_t intervalMs) {
-  for (;;) {
-    co_await timer.afterDelay(intervalMs * kj::MILLISECONDS);
-    try {
-      co_await writer.check();
-    } catch (const kj::Exception& error) {
-      if (writer.isStopped() || !coworkerd::isStorageFailure(error)) throw;
-    }
-  }
-}
-
 // This control plane renews its own address registration in the object store (members/control-plane-<id>) every
-// CONTROL_PLANE_RENEW_MS so nodes keep its addresses in their cluster egress deny set.
+// CONTROL_PLANE_RENEW_MS so nodes keep its addresses in their cluster egress deny set. It also counts the change notices
+// there: a node that lists the members sees that there is something to read.
 constexpr uint32_t CONTROL_PLANE_RENEW_MS = 10000;
 kj::Promise<void> renewControlPlaneForever(ControlAdmission& admission, kj::Timer& timer) {
   const auto& key = admission.registrationKey();
   uint64_t failures = 0;
   for (;;) {
-    co_await timer.afterDelay(CONTROL_PLANE_RENEW_MS * kj::MILLISECONDS);
+    // At once after a change notice, unless the last write failed.
+    auto due = timer.afterDelay(CONTROL_PLANE_RENEW_MS * kj::MILLISECONDS);
+    co_await (failures ? kj::mv(due) : due.exclusiveJoin(admission.behind()));
     std::string failure;
     try {
       co_await timer.timeoutAfter(CONTROL_PLANE_RENEW_MS * kj::MILLISECONDS, admission.refresh());
@@ -1538,6 +1546,7 @@ int runControlPlane(const std::vector<std::string>& args) {
   settings.sqlReplyGraceMs = config.durableLog.confirmTimeoutMs + 5000;
   KJ_REQUIRE(fs::is_directory(settings.temporaryDirectory), "the control plane's temporary directory does not exist",
       settings.temporaryDirectory.string().c_str());
+  removeAbandonedUploads(settings.temporaryDirectory);
   settings.startedAtUnixMs = wallTimeMsForTest();
   {
     char host[256] = {};
@@ -1567,7 +1576,7 @@ int runControlPlane(const std::vector<std::string>& args) {
     for (auto byte : random) { registrationId += HEX[byte >> 4]; registrationId += HEX[byte & 15]; }
   }
   const auto announced = controlAddresses(settings.listenAddress);
-  ControlAdmission admission(storage, {registrationId, {}, {}, coworkerd::state::MemberFeatures::CONTROL_PLANE},
+  ControlAdmission admission(storage, {registrationId, {}, {coworkerd::state::RECOVERY_FEATURE}, coworkerd::state::MemberFeatures::CONTROL_PLANE},
       {settings.instance, announced});
   const auto& registrationKey = admission.registrationKey();
   const auto started = monotonicTimeMs();
@@ -1589,7 +1598,8 @@ int runControlPlane(const std::vector<std::string>& args) {
         // notice independently. The control plane waits only for local stop.
         coworkerd::requireStorage(admission.active(), "control admission expired during namespace removal");
         co_return;
-      }, &timer});
+      }, &timer, [&]() -> kj::Promise<void> { admission.published(); return kj::READY_NOW; },
+      [&] { admission.abandoned(); }});
   writer.check().wait(io.waitScope);
   ControlService service(settings, storage, timer, io.provider->getNetwork(), *headerTable, admission, writer, secretsKey);
   kj::HttpServer server(timer, *headerTable, [&](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {
@@ -1621,8 +1631,7 @@ int runControlPlane(const std::vector<std::string>& args) {
       .exclusiveJoin(renewControlPlaneForever(admission, timer))
       .exclusiveJoin(pruneControlPlanesForever(storage, timer, admission, writer))
       .exclusiveJoin(service.maintainTenants())
-      .exclusiveJoin(service.pruneChanges())
-      .exclusiveJoin(checkBucketForever(writer, timer, settings.pollIntervalMs)).wait(io.waitScope);
+      .exclusiveJoin(service.pruneChanges()).wait(io.waitScope);
   writer.stop();
   try {
     timer.timeoutAfter(2 * kj::SECONDS, admission.withdraw()).wait(io.waitScope);
@@ -1636,7 +1645,7 @@ int runControlPlane(const std::vector<std::string>& args) {
 constexpr const char* USAGE =
     "usage: coworkerd-apiserver --config FILE  (the control plane's API, default 0.0.0.0:8940)\n"
     "       coworkerd-apiserver --version\n"
-    "       coworkerd-apiserver tool <init|apply|upsert|remove|show|compile|secret|rotate|drain> ...\n";
+    "       coworkerd-apiserver tool <init|apply|upsert|remove|show|compile|secret|drain> ...\n";
 
 }  // namespace
 
@@ -1661,7 +1670,10 @@ int main(int argc, char** argv) {
     // The deployment tool (`tool`), kept for the tests and for this daemon.
     kj::UnixEventPort::captureSignal(SIGTERM);
     kj::UnixEventPort::captureSignal(SIGINT);
-    if (args.size() >= 2 && args[1] == "rotate") return coworkerd::runRotationTool(argc - 3, argv + 3);
+    if (args.size() >= 2 && args[1] == "rotate") {
+      std::cerr << "tool rotate was removed. Drain and replace one node at a time with its matching release.\n";
+      return 2;
+    }
     if (args.size() >= 2 && args[1] == "drain") return runDrainTool(argc - 3, argv + 3);
     if (args.size() >= 2) return coworkerd::runDeploymentTool(argc - 2, argv + 2);
     std::cerr << USAGE;
