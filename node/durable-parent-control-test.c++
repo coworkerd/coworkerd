@@ -162,6 +162,24 @@ void disconnectedWake() {
   KJ_REQUIRE(!retired.requestExecutionDrain() && replacement.requestExecutionDrain());
   KJ_REQUIRE(readable(replacement), "repeated retirement cannot close a reused descriptor");
 }
+void tenantGone() {
+  const auto frame = tenantGoneFrame("acme");
+  uint64_t kind, size;
+  KJ_REQUIRE(frame.size() > sizeof(kind) + sizeof(size));
+  memcpy(&kind, frame.begin(), sizeof(kind));
+  memcpy(&size, frame.begin() + sizeof(kind), sizeof(size));
+  // No message has a length of one or of zero, the two prefixes that are commands themselves.
+  KJ_REQUIRE(kind == v1::rpc::NATIVE_TENANT_GONE_CONTROL && kind == 1 && v1::rpc::NATIVE_EXECUTION_DRAIN_CONTROL == 0);
+  KJ_REQUIRE(size == frame.size() - sizeof(kind) - sizeof(size) && size % sizeof(capnp::word) == 0 &&
+      size <= 64 * sizeof(capnp::word));
+  auto words = kj::heapArray<capnp::word>(size / sizeof(capnp::word));
+  memcpy(words.asBytes().begin(), frame.begin() + sizeof(kind) + sizeof(size), size);
+  capnp::FlatArrayMessageReader reader(words);
+  KJ_REQUIRE(reader.getRoot<v1::rpc::NativeTenantGone>().getTenant() == "acme");
+  // The longest id a tenant can have fits; nothing is sent for no id or for more than a process takes.
+  KJ_REQUIRE(tenantGoneFrame(std::string(63, 'a')).size() != 0);
+  KJ_REQUIRE(tenantGoneFrame("").size() == 0 && tenantGoneFrame(std::string(600, 'a')).size() == 0);
+}
 }
 
-int main() { sqlCancellation(); budgetReturns(); wakePublication(); disconnectedWake(); }
+int main() { sqlCancellation(); budgetReturns(); wakePublication(); disconnectedWake(); tenantGone(); }

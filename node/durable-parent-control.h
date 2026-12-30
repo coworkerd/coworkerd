@@ -14,6 +14,22 @@
 
 namespace coworkerd {
 
+// The frame that tells an ordinary process a tenant was deleted: the prefix
+// that names the kind, the message's byte length, the message. Empty when
+// the id does not fit the 64 words a process takes; a tenant id is shorter.
+inline kj::Array<kj::byte> tenantGoneFrame(const std::string& tenant) {
+  capnp::MallocMessageBuilder message;
+  message.initRoot<v1::rpc::NativeTenantGone>().setTenant(kj::StringPtr(tenant.c_str(), tenant.size()));
+  auto payload = capnp::messageToFlatArray(message);
+  const uint64_t kind = v1::rpc::NATIVE_TENANT_GONE_CONTROL, size = payload.asBytes().size();
+  if (tenant.empty() || size > 64 * sizeof(capnp::word)) return nullptr;
+  auto frame = kj::heapArray<kj::byte>(sizeof(kind) + sizeof(size) + size);
+  memcpy(frame.begin(), &kind, sizeof(kind));
+  memcpy(frame.begin() + sizeof(kind), &size, sizeof(size));
+  memcpy(frame.begin() + sizeof(kind) + sizeof(size), payload.asBytes().begin(), size);
+  return frame;
+}
+
 // Owner-neutral parent-channel commands. Capabilities and the actual parent
 // socket remain on CONTROL. Producers publish prepaid immutable frames and
 // wake its descriptor; no event-loop promise or callback crosses owners.

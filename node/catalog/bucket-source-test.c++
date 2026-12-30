@@ -1877,6 +1877,25 @@ void superseded(kj::WaitScope& wait) {
       retained.worker() == "site", "late recheck left progress or revived an evicted slot");
 }
 
+// A deleted tenant is reported once, when this node had it installed. Never
+// for an id the node did not serve.
+void deletedTenantReported(kj::WaitScope& wait) {
+  Node n(wait);
+  std::vector<std::string> told;
+  n.live.onTenantDeleted([&](const std::string& id) { told.push_back(id); });
+  check(std::holds_alternative<RuntimeRequest>(n.route(wait)), "fixture route did not load");
+  check(std::holds_alternative<LookupError>(n.live.tenants().byId("nobody").wait(wait)) && told.empty(),
+      "reported an id this node never served");
+  auto gone = n.tenant;
+  gone.status = "deleting";
+  gone.revision = 2;
+  n.store.publish(gone);
+  n.feed.records[key(ChangeKey{n.feed.b, 2})].revisions = {{"a", 2}};
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  check(told == std::vector<std::string>{"a"}, "deletion of an installed tenant was not reported once");
+}
+
 
 struct Gateway final: SelectedIngressOwner {
   kj::HttpHeaderTable table;
@@ -5507,4 +5526,5 @@ int main(int argc, char** argv) {
   dispatchPlans();
   outageStatus(wait);
   residentContent(wait);
+  deletedTenantReported(wait);
 }

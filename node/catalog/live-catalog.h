@@ -70,6 +70,11 @@ public:
   using Prepared = std::variant<RuntimeRequest, Refusal>;
   // Queue runtime work without waiting or reentering the catalog.
   using Updates = std::function<void(std::vector<RuntimeTicket>)>;
+  // Called once for a tenant this node had installed, when its deletion is
+  // seen: the node tells its ordinary processes (ProcessPool::tenantGone).
+  // Never for an id this node did not serve, so a lookup of a name that
+  // does not exist costs the processes nothing.
+  void onTenantDeleted(std::function<void(const std::string&)> callback) { deletedTenant = std::move(callback); }
 
   // The node owns the client, revocations, invalidation and accounting.
   // Keep all read adapters on that one client through shutdown, including
@@ -673,6 +678,7 @@ private:
   DeploymentInvalidation& cache;
   LoadAdmission ledger;
   Updates updates;
+  std::function<void(const std::string&)> deletedTenant;
   ConsoleQuotas quotas;
   DeploymentProgress progress;
   TenantCatalog catalog;
@@ -817,6 +823,8 @@ private:
     if (deleted) {
       auto work = runtime.deleted(id, dependencies.dependents(id));
       if (!work.empty()) updates(std::move(work));
+      // New requests are refused from here on. What still runs leaves now.
+      if (deletedTenant) deletedTenant(id);
     } else {
       runtime.evict(id);
     }
