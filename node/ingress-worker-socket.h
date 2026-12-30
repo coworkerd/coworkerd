@@ -30,15 +30,17 @@ public:
     auto direct = native::SocketSender::claim(up);
     if (direct.get()) {
       auto socket = kj::heap<IngressWorkerSocket>(kj::mv(direct));
-      auto receiver = socket->direct->bind(kj::refcounted<Receiver>(socket->state));
+      // The wire decoder and the accepting loop share one inbox. Only
+      // generic upgrades below require a local HTTP WebSocket server.
+      auto receiver = socket->direct->bind(kj::addRef(*socket->state));
       return Call::Endpoint{kj::mv(socket), kj::mv(receiver)};
     }
     auto socket = kj::heap<IngressWorkerSocket>(kj::mv(up));
-    capnp::WebSocket::Client receiver = kj::refcounted<Receiver>(socket->state);
+    capnp::WebSocket::Client receiver = kj::heap<Receiver>(kj::addRef(*socket->state));
     return Call::Endpoint{kj::mv(socket), kj::mv(receiver)};
   }
   explicit IngressWorkerSocket(capnp::WebSocket::Client up): up(kj::mv(up)) {}
-  explicit IngressWorkerSocket(kj::Own<native::SocketSender> direct): direct(kj::mv(direct)) {}
+  explicit IngressWorkerSocket(kj::Own<native::WireWriter> direct): direct(kj::mv(direct)) {}
   ~IngressWorkerSocket() noexcept(false) { detach(); }
 
   bool setReceiveAllocator(ReceiveAllocator allocator) override {
@@ -111,7 +113,7 @@ public:
   kj::Maybe<kj::String> getPreferredExtensions(ExtensionsContext) override { return kj::none; }
 
 private:
-  struct State {
+  struct State final: public native::LocalDelivery {
     Sink* sink = nullptr;
     kj::Maybe<ReceiveAllocator> allocator;
     kj::Own<kj::PromiseFulfiller<void>> ready;
@@ -125,51 +127,32 @@ private:
       watchers.cancel("ingress ended");
       if (sink) sink->ended(end, code, std::move(reason));
     }
-  };
-  class Receiver final: public capnp::WebSocket::Server, public native::LocalDelivery {
-  public:
-    explicit Receiver(std::shared_ptr<State> state): state(std::move(state)) {}
-    ~Receiver() noexcept(false) { state->finish(End::LOST); }
 
-    kj::Promise<void> sendData(SendDataContext context) override {
-      auto data = context.getParams().getData();
-      return put(data, false).attach(kj::mv(context));
-    }
-    kj::Promise<void> sendText(SendTextContext context) override {
-      auto text = context.getParams().getText().asBytes();
-      return put(text, true).attach(kj::mv(context));
-    }
-    kj::Promise<void> close(CloseContext context) override {
-      auto params = context.getParams();
-      auto reason = params.getReason().asBytes();
-      return put(reason, false, params.getCode()).attach(kj::mv(context));
-    }
-  private:
-    std::shared_ptr<State> state;
+    void lost() override { finish(End::LOST); }
     kj::Promise<void> put(kj::ArrayPtr<const kj::byte> data, bool text,
         kj::Maybe<uint16_t> closeCode = kj::none) override {
-      KJ_REQUIRE(!state->ended && !state->detached && !state->busy, "inactive or busy ingress writer");
-      state->busy = true;
+      KJ_REQUIRE(!ended && !detached && !busy, "inactive or busy ingress writer");
+      busy = true;
       bool done = false;
-      KJ_DEFER(state->busy = false; if (!done) state->finish(End::WRITE_FAILED));
-      if (!state->sink) {
+      KJ_DEFER(busy = false; if (!done) finish(End::WRITE_FAILED));
+      if (!sink) {
         // Only an early frame (e.g. a greeting before the 101 flush) waits.
         auto signal = kj::newPromiseAndFulfiller<void>();
-        state->ready = kj::mv(signal.fulfiller);
+        ready = kj::mv(signal.fulfiller);
         co_await signal.promise;
       }
-      KJ_REQUIRE(state->sink != nullptr && !state->detached, "ingress writer is gone");
+      KJ_REQUIRE(sink != nullptr && !detached, "ingress writer is gone");
       KJ_IF_SOME(code, closeCode) {
         // Accept the close before waiting for the worker's terminal result.
-        state->received += data.size() + 2;
-        state->finish(End::CLOSE, code, std::string(data.asChars().begin(), data.size()));
+        received += data.size() + 2;
+        finish(End::CLOSE, code, std::string(data.asChars().begin(), data.size()));
         done = true;
         co_return;
       }
       KJ_REQUIRE(data.size() <= WebSocketReadSlot::MAX_MESSAGE_BYTES);
-      auto allocation = KJ_ASSERT_NONNULL(state->allocator)(data.size() + size_t(text));
+      auto allocation = KJ_ASSERT_NONNULL(allocator)(data.size() + size_t(text));
       if (allocation == kj::none) {
-        state->finish(End::CAPACITY);
+        finish(End::CAPACITY);
         kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "WebSocket frame capacity"));
         co_return;
       }
@@ -177,17 +160,38 @@ private:
       KJ_REQUIRE(buffer.size() == data.size() + size_t(text));
       buffer.first(data.size()).copyFrom(data);
       if (text) buffer.back() = 0;
-      state->received += data.size();
+      received += data.size();
       // The writer owns both the data and its credit through the actual
       // socket write. Withhold the RPC acknowledgement to bound senders.
       auto message = text ? Message(kj::String(buffer.releaseAsChars())) : Message(kj::mv(buffer));
-      co_await state->writing.wrap(state->sink->deliver(kj::mv(message)));
+      co_await writing.wrap(sink->deliver(kj::mv(message)));
       done = true;
     }
   };
-  kj::Own<native::SocketSender> direct;
+  class Receiver final: public capnp::WebSocket::Server {
+  public:
+    explicit Receiver(kj::Own<State> state): state(kj::mv(state)) {}
+    ~Receiver() noexcept(false) { state->lost(); }
+
+    kj::Promise<void> sendData(SendDataContext context) override {
+      auto data = context.getParams().getData();
+      return state->put(data, false).attach(kj::mv(context));
+    }
+    kj::Promise<void> sendText(SendTextContext context) override {
+      auto text = context.getParams().getText().asBytes();
+      return state->put(text, true).attach(kj::mv(context));
+    }
+    kj::Promise<void> close(CloseContext context) override {
+      auto params = context.getParams();
+      auto reason = params.getReason().asBytes();
+      return state->put(reason, false, params.getCode()).attach(kj::mv(context));
+    }
+  private:
+    kj::Own<State> state;
+  };
+  kj::Own<native::WireWriter> direct;
   kj::Maybe<capnp::WebSocket::Client> up;
-  std::shared_ptr<State> state = std::make_shared<State>();
+  kj::Own<State> state = kj::refcounted<State>();
   uint64_t sent = 0;
 };
 

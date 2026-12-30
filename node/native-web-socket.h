@@ -165,6 +165,7 @@ private:
 // Same-loop writers can take a message as soon as the native receiver has
 // checked all fragments. They borrow the payload until their write settles.
 struct LocalDelivery: public kj::Refcounted {
+  virtual void lost() = 0;
   virtual kj::Promise<void> put(kj::ArrayPtr<const kj::byte> data, bool text,
       kj::Maybe<uint16_t> closeCode = kj::none) = 0;
 };
@@ -279,6 +280,9 @@ public:
       : target(kj::mv(target)), transport(std::move(transport)) {}
   ~SocketReceiver() noexcept(false) {
     if (last) last->abort();
+    // A completed receipt can still hold the destination. Losing the wire
+    // endpoint, not destruction of the last receipt, ends delivery.
+    KJ_IF_SOME(local, target.tryGet<kj::Own<LocalDelivery>>()) { local->lost(); }
   }
 
   kj::Promise<void> deliver(DeliverContext context) override {
@@ -379,49 +383,15 @@ private:
   bool closed = false;
 };
 
-class SocketSender final: public capnp::WebSocket::Server, public kj::Refcounted {
+// The frame writer outlives an upgrade. It has no HTTP capability, offer
+// or reverse receiver. A pending write keeps it alive across disconnect.
+class WireWriter: public kj::Refcounted {
 public:
-  SocketSender(WireSocket::Client target, std::shared_ptr<BulkTransport> transport, bool directMessages = false)
+  WireWriter(WireSocket::Client target, std::shared_ptr<BulkTransport> transport, bool directMessages)
       : target(kj::mv(target)), transport(std::move(transport)), directMessages(directMessages) {}
 
-  // The HTTP adapter passes the up-socket to the accepting writer. Only
-  // the exact local client offered for this upgrade can claim the pair.
-  // Unresolved clients, proxies and generic upgrades use the normal bridge.
-  capnp::WebSocket::Client offer() {
-    KJ_REQUIRE(!offering && !claimed);
-    offering = true;
-    return offers().add(kj::addRef(*this));
-  }
-  static kj::Own<SocketSender> claim(capnp::WebSocket::Client& client) {
-    KJ_IF_SOME(server, offers().tryGetLocalServerSync(client)) {
-      auto& sender = kj::downcast<SocketSender>(server);
-      KJ_REQUIRE(sender.offering && !sender.claimed && !sender.closed && !sender.sending && !sender.sequence);
-      sender.claimed = true;
-      return kj::addRef(sender);
-    }
-    return {};
-  }
   WireSocket::Client bind(kj::Own<LocalDelivery> sink) {
-    KJ_REQUIRE(offering && claimed);
     return kj::heap<SocketReceiver>(kj::mv(sink), transport);
-  }
-  capnp::WebSocket::Client finish(capnp::WebSocket::Client down) {
-    KJ_REQUIRE(offering);
-    offering = false;
-    if (claimed) return down;
-    return kj::heap<SocketReceiver>(kj::mv(down), transport);
-  }
-
-  kj::Promise<void> sendText(SendTextContext context) override {
-    KJ_REQUIRE(!claimed);
-    auto bytes = context.getParams().getText().asBytes();
-    return send(bytes, true).attach(kj::mv(context));
-  }
-
-  kj::Promise<void> sendData(SendDataContext context) override {
-    KJ_REQUIRE(!claimed);
-    auto bytes = context.getParams().getData();
-    return send(bytes, false).attach(kj::mv(context));
   }
 
   auto makeClose(uint16_t code, kj::StringPtr reason) {
@@ -431,12 +401,6 @@ public:
     req.setCode(code);
     req.setReason(reason);
     return req;
-  }
-
-  kj::Promise<void> close(CloseContext context) override {
-    KJ_REQUIRE(!claimed);
-    auto params = context.getParams();
-    return context.tailCall(makeClose(params.getCode(), params.getReason()));
   }
 
   kj::Promise<void> send(kj::ArrayPtr<const kj::byte> value, bool text) {
@@ -502,18 +466,69 @@ public:
   }
 
 private:
-  static capnp::CapabilityServerSet<capnp::WebSocket>& offers() {
-    // The set is only an identity token. It owns no clients or servers.
-    static thread_local capnp::CapabilityServerSet<capnp::WebSocket> local;
-    return local;
-  }
-  bool offering = false, claimed = false;
+  friend class SocketSender;
   WireSocket::Client target;
   std::shared_ptr<BulkTransport> transport;
   uint64_t sequence = 0;
   bool sending = false;
   bool closed = false;
   const bool directMessages;
+};
+
+class SocketSender final: public capnp::WebSocket::Server, public WireWriter {
+public:
+  SocketSender(WireSocket::Client target, std::shared_ptr<BulkTransport> transport, bool directMessages = false)
+      : WireWriter(kj::mv(target), std::move(transport), directMessages) {}
+
+  // The HTTP adapter passes the up-socket to the accepting writer. Only
+  // the exact local client offered for this upgrade can claim the pair.
+  // Unresolved clients, proxies and generic upgrades use the normal bridge.
+  capnp::WebSocket::Client offer() {
+    KJ_REQUIRE(!offering && !claimed);
+    offering = true;
+    return offers().add(kj::addRef(*this));
+  }
+  static kj::Own<WireWriter> claim(capnp::WebSocket::Client& client) {
+    KJ_IF_SOME(server, offers().tryGetLocalServerSync(client)) {
+      auto& sender = kj::downcast<SocketSender>(server);
+      KJ_REQUIRE(sender.offering && !sender.claimed && !sender.closed && !sender.sending && !sender.sequence);
+      sender.claimed = true;
+      return kj::refcounted<WireWriter>(kj::mv(sender.target), kj::mv(sender.transport), sender.directMessages);
+    }
+    return {};
+  }
+  capnp::WebSocket::Client finish(capnp::WebSocket::Client down) {
+    KJ_REQUIRE(offering);
+    offering = false;
+    if (claimed) return down;
+    return kj::heap<SocketReceiver>(kj::mv(down), transport);
+  }
+
+  kj::Promise<void> sendText(SendTextContext context) override {
+    KJ_REQUIRE(!claimed);
+    auto bytes = context.getParams().getText().asBytes();
+    return send(bytes, true).attach(kj::mv(context));
+  }
+
+  kj::Promise<void> sendData(SendDataContext context) override {
+    KJ_REQUIRE(!claimed);
+    auto bytes = context.getParams().getData();
+    return send(bytes, false).attach(kj::mv(context));
+  }
+
+  kj::Promise<void> close(CloseContext context) override {
+    KJ_REQUIRE(!claimed);
+    auto params = context.getParams();
+    return context.tailCall(makeClose(params.getCode(), params.getReason()));
+  }
+
+private:
+  static capnp::CapabilityServerSet<capnp::WebSocket>& offers() {
+    // The set is only an identity token. It owns no clients or servers.
+    static thread_local capnp::CapabilityServerSet<capnp::WebSocket> local;
+    return local;
+  }
+  bool offering = false, claimed = false;
 };
 
 enum class HttpSide { DIALER, EXECUTOR };
