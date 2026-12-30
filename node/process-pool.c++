@@ -906,11 +906,10 @@ struct ProcessGeneration {
   bool probePending = false;
   double probeAttemptAt = 0;
   uint64_t probeAttempts = 0, probeFailures = 0;
-  // Limit event channel: the read end of the pipe whose write end the child
-  // inherited. An observer on the event loop moves whatever arrives into `eventTail` (so the pipe
-  // never fills and workerd's writes never wait); rows are parsed and applied only when needed --
-  // supervisor cadence, exit, failure classification, status -- never per dispatch. At the exit the
-  // rest is read up to the end of the pipe.
+  // The observer drains the inherited pipe on readiness. Ordinary processes
+  // decode complete records then, leaving only a partial line in eventTail.
+  // The supervisor still applies counters and decides recovery. Exit,
+  // classification and status still pull any records that raced the observer.
   struct LimitEvent {
     std::string event, isolate, workerId; uint32_t memoryLimitMiB; uint64_t peakUsedBytes;
   };
@@ -2621,7 +2620,12 @@ public:
     p->eventObserver = kj::heap<kj::UnixEventPort::FdObserver>(eventPort, p->eventFd, kj::UnixEventPort::FdObserver::OBSERVE_READ);
     while (!p->eventsFinal && !p->eventsEnded && p->eventFd >= 0) {
       co_await p->eventObserver->whenBecomesReadable();
-      p->drainEvents();
+      // Do not turn a second of ordinary completions into one long CONTROL
+      // callback. pullEvents drains to EAGAIN before decoding. PreparedCpuUsage
+      // holds charges until the dispatch decision. Durable calls lack that
+      // handoff, and quarantine completions can carry probation tickets.
+      if (p->durable || p->quarantine) p->drainEvents();
+      else p->pullEvents();
     }
   }
   bool requestExecutionDrain(ProcessGeneration& process) {
