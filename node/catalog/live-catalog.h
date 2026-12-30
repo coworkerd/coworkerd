@@ -109,6 +109,7 @@ private:
     auto changes = kj::heap<state::PagedChangeStore>(*listing, 1000);
     co_await bucket.checkMarker();
     auto journal = std::make_unique<ChangeRecovery<Objects>>(objects);
+    listing->onListing = [watch = journal.get()](uint64_t date) { watch->observe(date); };
     auto now = (clock.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
     auto heads = co_await journal->open(*changes, std::move(recovery), bucket.checked().clusterId, now);
     bucket.checked();
@@ -370,13 +371,18 @@ public:
           inspectionFailure = std::current_exception();
         }
       }
-      {
+      std::exception_ptr failure;
+      try {
         KJ_DEFER(if (discover) continuing = !reader.reach().ended);
         co_await reader.poll(maxEntries, discover, recheck, journal && journal->reliable() && !journal->due(now));
+      } catch (const kj::Exception& error) {
+        if (!isStorageFailure(error)) throw;
+        failure = std::current_exception();
       }
+      if (journal && discover) co_await journal->afterDiscovery(source.monotonicMs(), recovered);
+      if (failure) std::rethrow_exception(failure);
       if (inspectionFailure) std::rethrow_exception(inspectionFailure);
-      if (journal && reader.reach().complete)
-        co_await journal->completed(reader.applied(), source.monotonicMs(), recovered);
+      if (journal && reader.reach().complete) co_await journal->completed(reader.applied());
       if (running()) {
         watchLastError.clear();
         availability.pollFinished(PollOutcome::OK);

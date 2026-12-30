@@ -644,13 +644,15 @@ void pruneChanges(kj::WaitScope& wait) {
   check(o.data.contains(old) && o.data.contains(retired), "inactive writer pruned changes");
   o.writerAllowed = true;
   const auto first = key(ManifestKey{"a", 1});
-  o.data[pendingPrefix() + first] = "1";
+  const auto malformed = pendingPrefix() + "broken";
+  o.data[malformed] = o.data[pendingPrefix() + first] = "1";
   o.beforeHead = [&](const auto& name) {
     if (name == first) failStorage("unreadable first fact");
   };
   check(isStorageFailure(failed(wait, api.pruneChanges())) && o.data.contains(pendingPrefix() + first),
       "lost a failed fact or hid its read failure");
   check(!o.data.contains(committed) && o.data.contains(unresolved), "removed an unsettled intent");
+  check(o.data.erase(malformed) == 1, "discarded an unknown intent");
   size_t repairs = 0;
   for (const auto& [k, v]: o.data) {
     if (!k.starts_with(changesPrefix()) || pendingChange(k) || k == young || k == tail || k == key(live)) continue;
@@ -665,6 +667,16 @@ void pruneChanges(kj::WaitScope& wait) {
   api.pruneChanges().wait(wait);
   check(!o.data.contains(pendingPrefix() + first) && o.data.contains(unresolved),
       "failed fact was not retried independently");
+
+  // An empty, non-terminal page cannot establish absence of a successor.
+  o.listing = [&](std::string prefix, uint32_t, std::string token) -> std::optional<ObjectListingPage> {
+    check(prefix == manifestsPrefix("gone"), "unexpected successor listing");
+    ObjectListingPage page;
+    if (token.empty()) page.nextToken = "next";
+    else page.objects.push_back({key(ManifestKey{"gone", 4})});
+    return page;
+  };
+  check(confirmedChange(o, key(ManifestKey{"gone", 2})).wait(wait), "missed successor after empty page");
 }
 
 void fencing(kj::WaitScope& wait) {

@@ -2717,24 +2717,89 @@ void recoverChanges(kj::WaitScope& wait) {
     check(store.reads[healthy] == 2, "checkpoint advanced past a failed intent walk");
     store.data.erase(healthy);
   }
-  {
-    // A notice from a writer that appeared and disappeared since the
-    // previous walk can expire while this walk is still in progress.
-    publish("slow", 1);
+  // A writer can disappear entirely before discovery ends. The two
+  // clocks need not advance together (e.g. while a VM is suspended).
+  enum Stall { BOTH, STORE_ONLY, LOCAL_ONLY, SPLIT, EARLY, LIST_FAILED, FACT_FAILED, SPLIT_FAILED,
+    REVERSED, PARTIAL, DISCOVERY_FAILED };
+  for (auto mode: {BOTH, STORE_ONLY, LOCAL_ONLY, SPLIT, EARLY, LIST_FAILED, FACT_FAILED, SPLIT_FAILED,
+      REVERSED, PARTIAL, DISCOVERY_FAILED}) {
+    const bool split = mode == SPLIT || mode == SPLIT_FAILED;
+    const bool badFact = mode == FACT_FAILED || mode == SPLIT_FAILED;
+    const auto id = "slow-" + std::to_string(mode);
+    const auto idle = "idle-" + std::to_string(mode);
+    publish(id, 1);
+    publish(idle, 1);
     auto live = open();
-    check(revision(live, "slow") == 1, "missing initial slow tenant");
-    publish("slow", 2);
-    store.date += 49 * 60000;
-    timer.advanceTo(timer.now() + 49 * kj::MINUTES);
-    store.changePage = [&](std::string) {
-      store.date += 12 * 60000;
-      timer.advanceTo(timer.now() + 12 * kj::MINUTES);
-      return ObjectListingPage{};
+    check(revision(live, id) == 1 && live->restoreSource().read(idle).wait(wait)->revision == 1,
+        "missing pre-stall tenant");
+    publish(id, 2);
+    publish(idle, 2);
+    check(live->restoreSource().cold(idle).wait(wait)->revision == 1, "expected an old disk row");
+    if (mode != EARLY && mode != REVERSED) {
+      store.date += 49 * 60000;
+      // In the split case most of the first interval passes in suspend.
+      timer.advanceTo(timer.now() + (split ? 1 : 49) * kj::MINUTES);
+    }
+    const auto missing = key(TenantIdKey{"missing", true});
+    if (mode == LIST_FAILED) store.errors[pendingPrefix()] = {503, ""};
+    if (badFact) {
+      store.data[intent("missing", 1)] = "1";
+      store.errors[missing] = {503, ""};
+    }
+    unsigned pages = 0;
+    store.changePage = [&](std::string token) {
+      ObjectListingPage page;
+      ++pages;
+      if (mode == REVERSED) {
+        // The last page alone would look like ten minutes of coverage.
+        page.dateUnixMs = store.date + (token.empty() ? 61 : 10) * 60000;
+        if (token.empty()) page.nextToken = "next";
+        else store.date = page.dateUnixMs;
+        return page;
+      }
+      if (token.empty()) {
+        const auto minutes = mode == EARLY ? 61 : 12;
+        if (mode != LOCAL_ONLY && !split) store.date += minutes * 60000;
+        if (mode != STORE_ONLY) timer.advanceTo(timer.now() + minutes * kj::MINUTES);
+      }
+      if (mode == DISCOVERY_FAILED) failStorage("slow discovery failed");
+      if (mode == PARTIAL && pages <= 8) page.nextToken = std::to_string(pages);
+      page.dateUnixMs = store.date;
+      return page;
     };
-    live->poll(16, true, false).wait(wait);
+    auto poll = [&] {
+      bool failed = false;
+      try { live->poll(16, true, false).wait(wait); }
+      catch (const kj::Exception& error) {
+        if (!isStorageFailure(error)) throw;
+        failed = true;
+      }
+      live->drain().wait(wait);
+      check(failed == (mode == LIST_FAILED || badFact || mode == DISCOVERY_FAILED), "unexpected inspection outcome");
+    };
+    poll();
     store.changePage = {};
-    live->drain().wait(wait);
-    check(revision(live, "slow") == 2, "slow discovery certified expired coverage");
+    check(revision(live, id) == 2 && live->restoreSource().cold(idle).wait(wait)->revision == 2,
+        "slow discovery certified expired memory or disk coverage");
+    const bool resume = badFact || mode == LIST_FAILED;
+    if (resume) {
+      store.reads.clear();
+      tick();
+      poll();
+      check(!store.reads[key(TenantIdKey{"default", false})], "same gap interrupted healthy reloads");
+      store.errors.erase(pendingPrefix());
+      store.data.erase(intent("missing", 1));
+      store.errors.erase(missing);
+      tick();
+      live->poll(16, true, false).wait(wait);
+      live->drain().wait(wait);
+      check(live->watchConnected() && !store.reads[key(TenantIdKey{"default", false})],
+          "healthy inspection failed to resume after an expired walk");
+    }
+    live = nullptr;
+    ManifestCache disk(stack.directory / "cache", stack.savedId());
+    check(disk.checkpoint().wait(wait).dateUnixMs == (resume ? store.date : 0),
+        "disk checkpoint did not follow the last complete, covered walk");
   }
   notice(1, 1);
   {

@@ -93,8 +93,11 @@ public:
       pages.advance(page.nextToken);
       for (auto& item: page.objects) {
         if (item.lastModifiedUnixMs + 60000 > page.dateUnixMs) continue;
-        auto fact = item.key.substr(state::pendingPrefix().size());
+        std::string fact;
+        state::Change change;
         try {
+          change = state::checkedPendingChange(item.key);
+          fact = item.key.substr(state::pendingPrefix().size());
           if (!(co_await state::confirmedChange(transport.objects, fact))) continue;
         } catch (const kj::Exception& error) {
           // An unreadable fact cannot prevent repairs of later intents.
@@ -103,7 +106,7 @@ public:
           if (!failure) failure = std::current_exception();
           continue;
         }
-        co_await repair.append(*state::pendingChange(item.key));
+        co_await repair.append(std::move(change));
         co_await storage.settled(std::move(fact));
       }
       token = std::move(page.nextToken);
