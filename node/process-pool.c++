@@ -251,26 +251,16 @@ public:
   static constexpr size_t SIZE = 64 + 2 * (16 + size_t(CAPACITY));
   LifecycleView() = default;
   LifecycleView(const LifecycleView&) = delete;
-  ~LifecycleView() { if (base) munmap(base, mapped); }
-  // Optional trailer after the unchanged snapshots. An older runtime maps only
-  // SIZE and keeps its original per-process limit from the environment.
-  int create(uint64_t poolBytes) {
-    if (poolBytes) mapped = SIZE + 3 * sizeof(uint64_t);
-    int fd = anonymousMemory("coworkerd-lifecycle", mapped);
-    auto mapping = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  ~LifecycleView() { if (base) munmap(base, SIZE); }
+  // Creates and maps the shared memory; the returned descriptor is for the child.
+  int create() {
+    int fd = anonymousMemory("coworkerd-lifecycle", SIZE);
+    auto mapping = mmap(nullptr, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (mapping == MAP_FAILED) { ::close(fd); KJ_FAIL_REQUIRE("cannot map the lifecycle channel"); }
     base = static_cast<char*>(mapping);
     __atomic_store_n(reinterpret_cast<uint32_t*>(base + 8), MAGIC, __ATOMIC_RELAXED);
     __atomic_store_n(reinterpret_cast<uint32_t*>(base + 12), CAPACITY, __ATOMIC_RELEASE);
-    if (poolBytes) __atomic_store_n(reinterpret_cast<uint64_t*>(base + SIZE), poolBytes, __ATOMIC_RELEASE);
     return fd;
-  }
-  void publishPeers(uint64_t sampledAtNs, uint64_t bytes) {
-    if (mapped == SIZE) return;
-    auto* pool = reinterpret_cast<uint64_t*>(base + SIZE);
-    __atomic_store_n(pool + 1, uint64_t(0), __ATOMIC_SEQ_CST);
-    __atomic_store_n(pool + 2, bytes, __ATOMIC_RELAXED);
-    __atomic_store_n(pool + 1, sampledAtNs, __ATOMIC_RELEASE);
   }
   // The latest snapshot; empty before the first one, or while publications overtake every copy.
   // A caller watching for new publications can pass its last successful publication number.
@@ -316,7 +306,6 @@ public:
   }
 private:
   char* base = nullptr;
-  size_t mapped = SIZE;
 };
 std::string hex(const unsigned char* bytes, unsigned int length) {
   std::ostringstream out;
@@ -2305,9 +2294,7 @@ public:
     KJ_REQUIRE(p->eventDigest && EVP_DigestInit_ex(p->eventDigest, EVP_sha256(), nullptr) == 1, "cannot hash the event channel");
     const int listener = listenUnix(p->socketPath, SOMAXCONN);
     auto closeListener = kj::defer([listener] { ::close(listener); });
-    const int lifecycle = p->lifecycle.create(s.durable || s.quarantine ? 0 : config.executionPoolBytes);
-    // The last sample may still include the previous PID, but never this new one.
-    if (executionSampleNs) p->lifecycle.publishPeers(executionSampleNs, executionRssBytes);
+    const int lifecycle = p->lifecycle.create();
     auto closeLifecycle = kj::defer([lifecycle] { ::close(lifecycle); });
     if (p->generation > 1) ++s.restarts;
     auto signal = kj::newPromiseAndFulfiller<void>();
@@ -3156,18 +3143,7 @@ public:
       if (p->pid > 0) reap(s, p);
     });
   }
-  uint64_t executionRssBytes = 0, executionSampleNs = 0;
-  static uint64_t monotonicNs() {
-    timespec time{};
-    KJ_SYSCALL(clock_gettime(CLOCK_MONOTONIC, &time));
-    return uint64_t(time.tv_sec) * 1000000000 + time.tv_nsec;
-  }
   bool readyForDispatch(const ProcessGeneration& p) const {
-    // Ordinary children perform this check locally and initiate idle eviction.
-    // Keep the other roles within both their own limits and the shared envelope.
-    if (config.executionPoolBytes && (p.durable || p.quarantine) &&
-        (executionRssBytes > ordinaryProcessRssAdmissionLine(config.executionPoolBytes) ||
-            (executionSampleNs && monotonicNs() - executionSampleNs > 1500000000))) return false;
     return p.pid > 0 && reportedState(p) == "ready" && p.runtime &&
         (!p.durableBudgets || p.durableBudgets->control->isConnected());
   }
@@ -3282,52 +3258,30 @@ public:
     const auto processBudget = config.threadedMemoryBytes;
     const auto ordinaryLine = ordinaryProcessRssAdmissionLine(processBudget);
     auto& timer = provider.getTimer();
-    // During graceful drain, admitted calls can still invoke local services.
-    // Their pooled admission needs fresh peer RSS until we close the children.
-    while (!closingAll) {
-      const bool pooled = config.executionPoolBytes > 0;
-      co_await timer.afterDelay((pooled ? (executionSampleNs ? 500 : 10) : 1000) * kj::MILLISECONDS);
-      if (closingAll) break;
+    while (!shuttingDown) {
+      co_await timer.afterDelay(1 * kj::SECONDS);
+      if (shuttingDown) break;
       std::vector<std::shared_ptr<ProcessGeneration>> processes;
       std::vector<int> pids;
       for (const auto& slot : slots) {
         const auto& p = slot.current;
-        if (!p || p->pid <= 0 || (!pooled && p->state != "ready")) continue;
+        if (!p || p->pid <= 0 || p->state != "ready") continue;
         processes.push_back(p);
         pids.push_back(p->pid);
       }
       if (pids.empty()) continue;
-      const auto sampledAtNs = monotonicNs();
       auto samples = co_await backgroundValue([pids] {
         std::vector<uint64_t> rss;
         rss.reserve(pids.size());
         for (int pid : pids) rss.push_back(MemoryWatermark::residentBytes(pid));
         return rss;
       });
-      if (closingAll) break;
+      if (shuttingDown) break;
       const auto now = mono();
-      if (pooled) {
-        uint64_t total = 0;
-        bool complete = true;
-        for (size_t i = 0; i < samples.size(); ++i) {
-          if (!samples[i] || processes[i]->pid != pids[i] || samples[i] > UINT64_MAX - total) {
-            complete = false;
-            break;
-          }
-          total += samples[i];
-        }
-        if (complete) {
-          executionRssBytes = total;
-          executionSampleNs = sampledAtNs;
-          for (size_t i = 0; i < samples.size(); ++i)
-            processes[i]->lifecycle.publishPeers(sampledAtNs, total - samples[i]);
-        }
-      }
       for (size_t i = 0; i < processes.size(); ++i) {
         auto& p = *processes[i];
         if (p.pid != pids[i] || p.state != "ready") continue;
-        const auto limit = p.durable ? processBudget : (pooled && !p.quarantine
-            ? ordinaryProcessRssAdmissionLine(config.executionPoolBytes) : ordinaryLine);
+        const auto limit = p.durable ? processBudget : ordinaryLine;
         if (auto elapsed = p.rssWarning.observe(now, samples[i], limit, !p.durable)) {
           std::cout << "[process-rss] {\"event\":\"sustained\",\"processId\":\"" << p.id
               << "\",\"processClass\":\"" << processClass(p) << "\",\"generation\":" << p.generation << ",\"pid\":" << p.pid
@@ -3986,8 +3940,6 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"cpuLimitMs\":" << impl->config.cpuLimitMs
       << ",\"memoryLimitMiB\":" << impl->config.memoryLimitMiB
       << ",\"threadedMemoryBytes\":" << impl->config.threadedMemoryBytes
-      << ",\"executionPoolBytes\":" << impl->config.executionPoolBytes
-      << ",\"executionRssBytes\":" << impl->executionRssBytes
       << ",\"threadedResidentLimit\":" << impl->config.threadedResidentLimit
       << ",\"ordinaryCopyLingerMs\":" << impl->config.ordinaryCopyLingerMs
       << ",\"wasmMemoryCapMiB\":" << impl->wasmMemoryCapMiB()

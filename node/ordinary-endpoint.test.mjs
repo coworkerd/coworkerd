@@ -270,7 +270,10 @@ async function run(name) {
   async function checkDrain() {
     assert.equal(await request('binding'), 'ok');
     const warm = await state();
-    assert.ok(warm.processes.configuration.executionPoolBytes > 0);
+    const bytes = warm.memory.budgetBytes;
+    const perProcess = Math.floor((bytes - Math.floor(bytes / 5)) / warm.processes.entries.length);
+    assert.equal(warm.processes.configuration.threadedMemoryBytes, perProcess);
+    assert.equal(warm.processes.configuration.executionPoolBytes, undefined);
     const previous = new Set(warm.executions.map(row => row.invocationId));
     let upload;
     const response = fetch(base + path + 'binding/' + object, {
@@ -300,7 +303,7 @@ async function run(name) {
         assert.ok(performance.now() < announceBy, 'the node did not enter drain');
         await delay(20);
       }
-      // Even a sample taken just before the transition has expired after 1.5 s.
+      // Cross the RSS sample expiry interval while the admitted request drains.
       await delay(2200);
     } finally {
       upload.close();
