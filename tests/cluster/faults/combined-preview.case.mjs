@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { eventually } from '../cluster.mjs';
-import { firstSmokeOptions } from './first-smoke.mjs';
+import { smokeRelayOptions } from './first-smoke.mjs';
 import { oxKeys } from './ox.mjs';
 import { checkCold } from './restart-evidence.mjs';
 
@@ -144,7 +144,7 @@ async function run(cluster, barriers) {
 export default {
   name: 'combined-preview', run,
   options: {
-    ...firstSmokeOptions,
+    ...smokeRelayOptions,
     composeOverlay: fileURLToPath(new URL('./combined-preview.yml', import.meta.url)),
   },
 };

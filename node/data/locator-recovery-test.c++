@@ -544,7 +544,7 @@ void cancelledDeletion(kj::WaitScope& wait, Check check) {
   ColdCase f;
   CacheSource storage;
   state::ManifestContentGraph graph;
-  catalog::TenantCatalog tenants(storage, {1, 8, 100, 10, 100, 1}, "base.test", graph);
+  catalog::TenantCatalog tenants(storage, {4096, 8, 100, 10, 100, 1}, "base.test", graph);
   catalog::NamespaceDispatch dispatch(storage, tenants, *f.store.revoked);
   Shard adjacent{shard.namespaceId, 4};
   Object object{shard.namespaceId, "0000000000000004" + std::string(48, 'b')};

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "state/node-bucket.h"
+#include "state/change-recovery.h"
 #include "support.h"
 
 #include <kj/timer.h>
@@ -17,7 +18,7 @@ class NodeBinding final {
 public:
   NodeBinding(Objects& objects, std::string node, std::filesystem::path directory)
       : objects(objects), markers(objects), directory(std::move(directory)),
-        local{std::move(node), {}, {}, state::MemberFeatures::NODE} {
+        local{std::move(node), {}, {state::RECOVERY_FEATURE}, state::MemberFeatures::NODE} {
     KJ_REQUIRE(nodeIdName(local.memberId), "invalid node id");
   }
   KJ_DISALLOW_COPY_AND_MOVE(NodeBinding);

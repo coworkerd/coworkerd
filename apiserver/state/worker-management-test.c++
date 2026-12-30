@@ -659,7 +659,8 @@ void interruptedLimits(kj::WaitScope& wait) {
     auto notices = [&] {
       size_t found = 0;
       for (auto& [name, data]: objects.data)
-        if (name.starts_with(changesPrefix()) && decodeChange(data)->revisions == Cursor{{"a", 3}}) ++found;
+        if (name.starts_with(changesPrefix()) && !pendingChange(name) &&
+            decodeChange(data).value().revisions == Cursor{{"a", 3}}) ++found;
       return found;
     };
     {
@@ -690,7 +691,7 @@ void interruptedLimits(kj::WaitScope& wait) {
     };
     auto noticeCount = [&] {
       return std::ranges::count_if(objects.data, [](const auto& item) {
-        return item.first.starts_with(changesPrefix());
+        return item.first.starts_with(changesPrefix()) && !pendingChange(item.first);
       });
     };
     if (scenario == PRUNED_BEFORE_RETRY) {

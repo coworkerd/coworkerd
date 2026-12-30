@@ -1576,7 +1576,7 @@ int runControlPlane(const std::vector<std::string>& args) {
     for (auto byte : random) { registrationId += HEX[byte >> 4]; registrationId += HEX[byte & 15]; }
   }
   const auto announced = controlAddresses(settings.listenAddress);
-  ControlAdmission admission(storage, {registrationId, {}, {}, coworkerd::state::MemberFeatures::CONTROL_PLANE},
+  ControlAdmission admission(storage, {registrationId, {}, {coworkerd::state::RECOVERY_FEATURE}, coworkerd::state::MemberFeatures::CONTROL_PLANE},
       {settings.instance, announced});
   const auto& registrationKey = admission.registrationKey();
   const auto started = monotonicTimeMs();

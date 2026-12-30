@@ -1,4 +1,5 @@
 #include "runtime-consumers.h"
+#include "catalog-test-limits.h"
 
 #include "../durable-shards.h"
 #include "state/route-rule.h"
@@ -1147,7 +1148,7 @@ void ownedReloads(kj::WaitScope& wait) {
   a->manifest.workers.at("app").namespaces["Class"] = {reader.record.namespaceId, 1};
   store.registrations = {{"default", loaded("default", 1, 64)}, {"a", a}};
   state::ManifestContentGraph graph;
-  TenantCatalog catalog(store, {2, 8, 10, 4, 100, 1000}, "entry.example", graph);
+  TenantCatalog catalog(store, fixtureLimits(2, 8, 10, 4, 100, 1000), "entry.example", graph);
   catalog.start({{"0000000000000001", 1}}).wait(wait);
   std::vector<std::unique_ptr<RuntimeOwnership>> grants;
   for (unsigned shard = 0; shard < 100; ++shard) {
@@ -1180,7 +1181,7 @@ void coldPolicy(kj::WaitScope& wait) {
   a->manifest.outbound = TenantOutbound{"b/app", "entry"};
   store.registrations = {{"default", loaded("default", 1, 64)}, {"a", a}, {"b", loaded("b", 1, 64)}};
   state::ManifestContentGraph graph;
-  TenantCatalog catalog(store, {2, 8, 10, 4, 100, 1000}, "entry.example", graph);
+  TenantCatalog catalog(store, fixtureLimits(2, 8, 10, 4, 100, 1000), "entry.example", graph);
   catalog.start({{"0000000000000001", 1}}).wait(wait);
   auto source = std::get<Tenant>(catalog.byId("a").wait(wait));
   auto policy = std::get<Tenant>(catalog.byId("b").wait(wait));
@@ -1210,7 +1211,7 @@ void coldTraffic(kj::WaitScope& wait, unsigned count) {
     store.registrations[id] = view(id);
   }
   state::ManifestContentGraph graph;
-  TenantCatalog catalog(store, {8, 8, 10, 4, 100, 1000}, "entry.example", graph);
+  TenantCatalog catalog(store, fixtureLimits(8, 8, 10, 4, 100, 1000), "entry.example", graph);
   constexpr auto writer = "0000000000000001";
   catalog.start({{writer, 1}}).wait(wait);
   catalog.recheckDue().wait(wait);

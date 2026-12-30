@@ -44,6 +44,11 @@ struct Changes {
   // With recheckLoaded: the periodic check is due and no entry was lost.
   // What is in memory goes on until the check has found something else.
   bool routine = false;
+  // Directly verified outbox facts invalidate without a writer position.
+  bool recovered = false;
+  // A complete listing retired only positions already consumed under a
+  // covered recovery window. Forget those writers without a gap refresh.
+  bool retirement = false;
 };
 
 struct ChangeWindow {
@@ -216,7 +221,9 @@ public:
   using Refresh = std::function<kj::Promise<void>(Changes)>;
   ChangeReader(ChangeStore&, Cursor start, Refresh);
   KJ_DISALLOW_COPY_AND_MOVE(ChangeReader);
-  kj::Promise<void> poll(uint32_t maxEntries, bool discover, bool recheck);
+  // With a durable outbox and a recent recovery boundary, discovery
+  // need only read listed positions. A fully consumed writer can expire.
+  kj::Promise<void> poll(uint32_t maxEntries, bool discover, bool recheck, bool covered = false);
   const Cursor& applied() const { return cursor; }
   // What the last poll established, also after it threw.
   // A walk over the writers can take several polls. Ended: this poll

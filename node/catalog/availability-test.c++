@@ -1,4 +1,5 @@
 #include "availability.h"
+#include "catalog-test-limits.h"
 #include "../egress-lease.h"
 #include "state/route-rule.h"
 
@@ -209,7 +210,7 @@ struct Fixture {
   kj::WaitScope& wait;
   unsigned calls = 0;
 
-  Fixture(kj::WaitScope& wait, CatalogLimits limits = {4, 8, 100, 100, 1000, 200})
+  Fixture(kj::WaitScope& wait, CatalogLimits limits = fixtureLimits(4, 8, 100, 100, 1000, 200))
       : catalog(store, limits, "base.test", store),
         node([this](Tenant selected) -> kj::Promise<ResolvedTenants> {
           ++calls;
@@ -270,7 +271,7 @@ void policyRecovery(kj::WaitScope& wait) {
 }
 
 void window(kj::WaitScope& wait) {
-  Fixture partial(wait, {4, 8, 100, 2, 2500, 200});
+  Fixture partial(wait, fixtureLimits(4, 8, 100, 2, 2500, 200));
   partial.store.now = 1;
   check(partial.catalog.missRetryAfterMs() == 0, "unused allowance");
   check(std::holds_alternative<Tenant>(partial.catalog.byId("warm").wait(wait)), "first reservation");
@@ -278,7 +279,7 @@ void window(kj::WaitScope& wait) {
   check(std::holds_alternative<Tenant>(partial.catalog.byId("cold").wait(wait)), "second reservation");
   check(partial.catalog.missRetryAfterMs() == 2499, "spent allowance");
 
-  Fixture f(wait, {4, 8, 100, 1, 2500, 200});
+  Fixture f(wait, fixtureLimits(4, 8, 100, 1, 2500, 200));
   auto& s = f.store;
   s.now = 3100;
   refused(f.request("ready.test", "/app"), 503, "MISS_LIMIT", true, 3);
@@ -301,7 +302,7 @@ void window(kj::WaitScope& wait) {
 }
 
 void delayedRefusal(kj::WaitScope& wait, uint64_t allowance) {
-  Fixture f(wait, {4, 8, 100, allowance, 2500, 200});
+  Fixture f(wait, fixtureLimits(4, 8, 100, allowance, 2500, 200));
   f.store.now = 1;
   if (allowance) f.catalog.byId("other").wait(wait);
   auto reads = f.store.reads;
@@ -329,13 +330,13 @@ void delayedRefusal(kj::WaitScope& wait, uint64_t allowance) {
 }
 
 void capacity(kj::WaitScope& wait) {
-  Fixture full(wait, {2, 8, 100, 10, 1000, 200});
+  Fixture full(wait, fixtureLimits(2, 8, 100, 10, 1000, 200));
   full.catalog.pin(std::get<Tenant>(full.catalog.byId("warm").wait(wait)));
   refused(full.request("ready.test", "/app"), 503, "CACHE_FULL", true);
   full.catalog.unpin("warm");
   refused(full.request("ready.test", "/app"), 503, "CACHE_FULL", true);
 
-  Fixture spare(wait, {3, 8, 100, 10, 1000, 200});
+  Fixture spare(wait, fixtureLimits(3, 8, 100, 10, 1000, 200));
   spare.catalog.pin(std::get<Tenant>(spare.catalog.byId("other").wait(wait)));
   refused(spare.request("ready.test", "/app"), 503, "CACHE_FULL", true);
   spare.catalog.unpin("other");

@@ -106,6 +106,10 @@ struct Objects final: MarkerStore {
     }
     co_return answer;
   }
+  kj::Promise<ObjectResponse> remove(std::string k) {
+    data.erase(k);
+    co_return ObjectResponse{204, {}};
+  }
   kj::Promise<ObjectResponse> put(std::string k, std::string bytes) {
     check(ObjectStore::stateKey(k, false), "invalid PUT name");
     writes.push_back(k);
@@ -194,6 +198,8 @@ void publication(kj::WaitScope& wait) {
   check(store.randomComputation() != store.randomComputation(), "reused computation");
   auto bytes = encodeManifest(view(), {});
   auto won = store.createRevision(name, bytes).wait(wait);
+  check(o.writes == std::vector<std::string>{pendingPrefix() + revision, revision} &&
+      o.data.at(pendingPrefix() + revision) == "1", "missing intent before revision");
   check(won.created && !won.definitelyRejected && o.data.at(revision) == bytes && !o.data.contains("tenants/a/current"),
       "misplaced revision");
   for (auto answer: {CreateResult{false, 412}, CreateResult{false, 409}, CreateResult{false, 412, 0, true},
@@ -205,7 +211,7 @@ void publication(kj::WaitScope& wait) {
   }
   o.lose = true;
   auto error = failed(wait, store.createRevision(name, bytes));
-  check(isWriteOutcomeUnknown(error) && o.writes.size() == 7, "retried or hid ambiguous create");
+  check(isWriteOutcomeUnknown(error) && o.writes.size() == 14, "retried or hid ambiguous create");
   failed(wait, store.createRevision({"a", 0}, bytes));
   auto code = state::module("a", "worker");
   o.writer = false;
@@ -216,7 +222,7 @@ void publication(kj::WaitScope& wait) {
   o.optional = false;
   o.marker = newBucket(o.marker.format);
   failed(wait, store.createRevision(name, bytes));
-  check(o.writes.size() == 7, "unexpected publication");
+  check(o.writes.size() == 14, "unexpected publication");
 }
 
 void content(kj::WaitScope& wait) {

@@ -259,7 +259,7 @@ test('control plane registers, prunes stale registrations, and removes its regis
   assert.equal(ownBody.clusterId, JSON.parse(objects.get('cluster/bucket').bytes).clusterId);
   assert.equal(ownBody.memberId, ownKey.slice('members/control-plane-'.length));
   assert.equal(ownBody.role, 'control-plane');
-  assert.deepEqual(ownBody.knownFeatures, []);
+  assert.deepEqual(ownBody.knownFeatures, ['change-recovery']);
 
   // Wait briefly for the startup prune pass to remove the >24h object while keeping the 1h-old one.
   const pruneDeadline = Date.now() + 5000;
