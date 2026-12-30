@@ -19,13 +19,27 @@ struct RpcMessageCounts {
 };
 
 struct RpcWriteObservation {
+  // Every write contributes to accounting. Only an open whose reply arrives
+  // before the enclosing batch settles needs to wait for that batch.
+  struct Waiters {
+    kj::PromiseFulfillerPair<void> signal = kj::newPromiseAndFulfiller<void>();
+    kj::ForkedPromise<void> finished = signal.promise.fork();
+  };
   size_t activeBytes = 0;
   kj::Maybe<kj::Function<void(size_t, size_t, size_t)>> sample;
-  kj::Maybe<kj::ForkedPromise<void>> finished;
+  kj::Maybe<Waiters> waiters;
 
   kj::Promise<void> whenActiveWriteFinishes() {
-    KJ_IF_SOME(write, finished) { return write.addBranch(); }
-    return kj::READY_NOW;
+    if (activeBytes == 0) return kj::READY_NOW;
+    if (waiters == kj::none) waiters.emplace();
+    return KJ_ASSERT_NONNULL(waiters).finished.addBranch();
+  }
+  void finishWrite() {
+    activeBytes = 0;
+    KJ_IF_SOME(pending, waiters) {
+      pending.signal.fulfiller->fulfill();
+      waiters = kj::none;
+    }
   }
 };
 
@@ -35,8 +49,10 @@ public:
       : stream(connection), counts(counts), writes(writes) {}
   kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>> tryReadMessage(
       kj::ArrayPtr<kj::OwnFd> fdSpace, capnp::ReaderOptions options, kj::ArrayPtr<capnp::word> scratch) override {
-    return stream.tryReadMessage(fdSpace, options, scratch).then([this](auto message) {
-      if (counts != nullptr && message != kj::none) ++counts->received;
+    auto read = stream.tryReadMessage(fdSpace, options, scratch);
+    if (counts == nullptr) return read;
+    return read.then([this](auto message) {
+      if (message != kj::none) ++counts->received;
       return message;
     });
   }
@@ -72,16 +88,16 @@ private:
     return size;
   }
   kj::Promise<void> observeWrite(kj::Promise<void> result, size_t bytes, size_t largest, size_t tables) {
-    KJ_ASSERT(writes != nullptr && writes->finished == kj::none);
-    auto signal = kj::newPromiseAndFulfiller<void>();
+    // A nonempty batch always has at least its segment table on the wire.
+    KJ_ASSERT(writes != nullptr && writes->activeBytes == 0 && bytes != 0);
     writes->activeBytes = bytes;
-    writes->finished = signal.promise.fork();
-    KJ_IF_SOME(sample, writes->sample) { sample(bytes, largest, tables); }
-    return result.attach(kj::defer([state = writes, complete = kj::mv(signal.fulfiller), bytes, largest, tables]() mutable {
+    KJ_IF_SOME(sample, writes->sample) {
+      KJ_ON_SCOPE_FAILURE(writes->finishWrite());
+      sample(bytes, largest, tables);
+    }
+    return result.attach(kj::defer([state = writes, bytes, largest, tables] {
+      KJ_DEFER(state->finishWrite());
       KJ_IF_SOME(sample, state->sample) { sample(bytes, largest, tables); }
-      state->activeBytes = 0;
-      state->finished = kj::none;
-      complete->fulfill();
     }));
   }
   capnp::AsyncIoMessageStream stream;

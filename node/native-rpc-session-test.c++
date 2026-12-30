@@ -1,6 +1,7 @@
 #include "native-rpc-session.h"
 #include "native-resource-plan.h"
 
+#include <capnp/rpc.capnp.h>
 #include <kj/timer.h>
 #include <sys/socket.h>
 
@@ -76,6 +77,66 @@ public:
 private:
   uint& dispatches;
 };
+
+void exerciseWriteObservation() {
+  auto io = kj::setupAsyncIo();
+  auto& wait = io.waitScope;
+  capnp::MallocMessageBuilder call, reply;
+  call.initRoot<capnp::rpc::Message>().initCall().setQuestionId(17);
+  reply.initRoot<capnp::rpc::Message>().initReturn().setAnswerId(19);
+  auto messages = kj::arr(call.getSegmentsForOutput(), reply.getSegmentsForOutput());
+  for (bool counted: {false, true}) {
+    // The in-process pipe cannot complete a write until the other end reads it.
+    auto pipe = kj::newTwoWayPipe();
+    coworkerd::RpcMessageCounts counts;
+    coworkerd::RpcWriteObservation writes;
+    coworkerd::CountedRpcStream writer(*pipe.ends[0], nullptr, &writes);
+    coworkerd::CountedRpcStream reader(*pipe.ends[1], counted ? &counts : nullptr);
+    writes.whenActiveWriteFinishes().wait(wait);
+    auto batch = writer.writeMessages(messages);
+    KJ_REQUIRE(!batch.poll(wait) && writes.activeBytes != 0 && writes.waiters == kj::none);
+    if (counted) {
+      // Multiple opens can finish while the same batch is still active.
+      auto abandoned = writes.whenActiveWriteFinishes();
+      KJ_REQUIRE(!abandoned.poll(wait));
+    }
+    auto first = reader.readMessage().wait(wait);
+    kj::Promise<void> one = kj::READY_NOW, two = kj::READY_NOW;
+    if (counted) {
+      one = writes.whenActiveWriteFinishes();
+      two = writes.whenActiveWriteFinishes();
+      KJ_REQUIRE(!one.poll(wait) && !two.poll(wait));
+    }
+    auto second = reader.readMessage().wait(wait);
+    KJ_REQUIRE(first->getRoot<capnp::rpc::Message>().getCall().getQuestionId() == 17);
+    KJ_REQUIRE(second->getRoot<capnp::rpc::Message>().getReturn().getAnswerId() == 19);
+    if (!counted) KJ_REQUIRE(writes.waiters == kj::none);
+    batch.wait(wait);
+    one.wait(wait);
+    two.wait(wait);
+    KJ_REQUIRE(writes.activeBytes == 0 && writes.waiters == kj::none);
+    writer.end().wait(wait);
+    KJ_REQUIRE(reader.tryReadMessage(nullptr, {}, nullptr).wait(wait) == kj::none);
+    KJ_REQUIRE(counts.received == (counted ? 2 : 0));
+  }
+  for (bool cancel: {false, true}) {
+    auto pipe = kj::newTwoWayPipe();
+    coworkerd::RpcWriteObservation writes;
+    coworkerd::CountedRpcStream writer(*pipe.ends[0], nullptr, &writes);
+    auto write = writer.writeMessage(nullptr, call.getSegmentsForOutput());
+    auto settled = writes.whenActiveWriteFinishes();
+    KJ_REQUIRE(!settled.poll(wait));
+    if (cancel) {
+      write = nullptr;
+    } else {
+      pipe.ends[1]->abortRead();
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { write.wait(wait); }) != kj::none);
+    }
+    // The observer tracks memory lifetime. The write itself carries the failure.
+    settled.wait(wait);
+    KJ_REQUIRE(writes.activeBytes == 0 && writes.waiters == kj::none);
+  }
+}
 
 void exerciseSession() {
   int fds[2];
@@ -1228,6 +1289,7 @@ int main() {
         std::chrono::steady_clock::now() - start).count();
     std::fprintf(stderr, "PASS %s (%lld ms)\n", name, static_cast<long long>(elapsed));
   };
+  run("write observation", exerciseWriteObservation);
   run("session", exerciseSession);
   run("idle eviction", exerciseIdleEviction);
   run("execution receipts", exerciseExecutionReceipts);
