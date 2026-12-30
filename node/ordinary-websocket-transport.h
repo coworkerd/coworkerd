@@ -255,7 +255,7 @@ private:
   kj::Promise<void> deliver(kj::WebSocket::Message message) override {
     ++progress.toClient;
     handoffProgress.beganWrite();
-    return outerWriter.send(*outer, kj::mv(message))
+    return outerWriter.send(*outer, kj::mv(message), true)
         .attach(kj::defer([this] { handoffProgress.finishedWrite(); }));
   }
 
@@ -295,7 +295,7 @@ private:
       handoffProgress.beganWrite();
       auto written = kj::defer([this] { handoffProgress.finishedWrite(); });
       if (hooks.message) hooks.message({progress.toWorker, timer.now()});
-      auto send = kj::evalNow([&] { return innerWriter.send(*inner, kj::mv(message)); });
+      auto send = kj::evalNow([&] { return innerWriter.send(*inner, kj::mv(message), true); });
       // The credit and frame stay with the writer through the RPC send. The
       // next public read cannot start while that write is outstanding.
       tasks.add(send.attach(kj::mv(written)).then([this] { readClient(); },
@@ -332,16 +332,19 @@ private:
   // while the write can still be needed by a close or a canceled pump.
   class Writer {
   public:
-    kj::Promise<void> send(kj::WebSocket& socket, kj::WebSocket::Message message) {
+    kj::Promise<void> send(kj::WebSocket& socket, kj::WebSocket::Message message, bool direct = false) {
       if (closed) return kj::READY_NOW;
       KJ_ASSERT(!pending);
-      pending.emplace(kj::evalLater([&socket, message = kj::mv(message)]() mutable {
+      auto write = [&socket, message = kj::mv(message)]() mutable {
         KJ_IF_SOME(text, message.tryGet<kj::String>()) {
           return socket.send(text).attach(kj::mv(text));
         }
         auto& bytes = message.get<kj::Array<kj::byte>>();
         return socket.send(bytes).attach(kj::mv(bytes));
-      }).fork());
+      };
+      // A subscribed direct socket cannot hand off its reads. Start on its
+      // owner loop now. A racing close still joins this same operation.
+      pending.emplace((direct ? kj::evalNow(kj::mv(write)) : kj::evalLater(kj::mv(write))).fork());
       return pending->addBranch().then([this] {
         // A concurrent close has already installed its own operation.
         if (!closed) pending.reset();

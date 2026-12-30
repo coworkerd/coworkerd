@@ -33,6 +33,13 @@ public:
   BulkTransport(kj::Maybe<int> fd, Reserve reserve)
       : sendWindow(socketWindow(fd)), reserve(kj::mv(reserve)), draining(*this) {}
 
+  // An immediately writable message has one lifetime for its source and
+  // wire bytes. Reserve the same total once, including through cancellation.
+  kj::Maybe<kj::Own<void>> tryReserveSmallMessage(size_t bytes) {
+    KJ_REQUIRE(bytes <= FRAGMENT_BYTES);
+    return tryReserveWrite(bytes, bytes + 4096, 2 * bytes + MESSAGE_OVERHEAD + 4096);
+  }
+
   kj::Promise<kj::Own<void>> reserveOutgoingMessage(size_t bytes) {
     KJ_REQUIRE(bytes <= MESSAGE_BYTES, "native message is too large");
     // Keep the source charged if it waits for space to write.
@@ -102,17 +109,22 @@ private:
   };
 
   kj::Promise<kj::Own<void>> reserveWrite(size_t bytes, size_t window, size_t charge) {
-    const auto limit = bytes <= FRAGMENT_BYTES ? WIRE_LIMIT : BULK_WIRE_LIMIT;
-    if (window > limit)
-      kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "native session streaming window"));
-    while (wireReserved->bytes > limit - window) {
+    for (;;) {
+      KJ_IF_SOME(credit, tryReserveWrite(bytes, window, charge)) { co_return kj::mv(credit); }
       if (wireReserved->available == kj::none) wireReserved->available.emplace();
       co_await KJ_ASSERT_NONNULL(wireReserved->available).ready.addBranch();
     }
+  }
+
+  kj::Maybe<kj::Own<void>> tryReserveWrite(size_t bytes, size_t window, size_t charge) {
+    const auto limit = bytes <= FRAGMENT_BYTES ? WIRE_LIMIT : BULK_WIRE_LIMIT;
+    if (window > limit)
+      kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "native session streaming window"));
+    if (wireReserved->bytes > limit - window) return kj::none;
     auto credit = reserveDirection(charge, true);
     wireReserved->bytes += window;
     ++wireReserved->senders;
-    co_return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
+    return kj::mv(credit).attach(kj::defer([reserved = wireReserved, window] {
       reserved->release(window);
     }));
   }
@@ -407,16 +419,22 @@ public:
     KJ_REQUIRE(!closed && !sending && sequence != kj::maxValue, "invalid native WebSocket send");
     sending = true;
     KJ_DEFER(sending = false);
-    auto credit = co_await transport->reserveOutgoingMessage(value.size());
-    if (directMessages && value.size() <= BulkTransport::FRAGMENT_BYTES) {
+    const bool direct = directMessages && value.size() <= BulkTransport::FRAGMENT_BYTES;
+    auto ready = direct ? transport->tryReserveSmallMessage(value.size()) : kj::none;
+    auto credit = ready == kj::none ? co_await transport->reserveOutgoingMessage(value.size())
+                                    : kj::mv(KJ_ASSERT_NONNULL(ready));
+    if (direct) {
       // Upgrade resolution and disconnect can replace target during the write.
       // Cancellation belongs to the same ordered capability as delivery.
       auto endpoint = kj::cp(target);
-      auto request = endpoint.deliverRequest();
+      // RPC adds the envelope. The parameters contain one byte list and no capabilities.
+      const size_t words = (value.size() + sizeof(capnp::word) - 1) / sizeof(capnp::word);
+      auto request = endpoint.deliverRequest(
+          capnp::MessageSize{capnp::sizeInWords<WireSocket::DeliverParams>() + words, 0});
       request.setSequence(++sequence);
       request.setText(text);
       request.setData(value);
-      auto sent = request.send();
+      auto sent = request.sendIgnoringResult();
       bool delivered = false;
       KJ_DEFER(if (!delivered) {
         // Never retry a lost result. Cancel by sequence on the already-owned
