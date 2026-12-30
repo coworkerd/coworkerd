@@ -1,7 +1,5 @@
 #pragma once
 
-#include <set>
-
 #include "admitted-nodes.h"
 #include "availability.h"
 #include "bucket-source.h"
@@ -76,11 +74,6 @@ public:
   // Never for an id this node did not serve, so a lookup of a name that
   // does not exist costs the processes nothing.
   void onTenantDeleted(std::function<void(const std::string&)> callback) { deletedTenant = std::move(callback); }
-  // Tells which tenants have work running on this node (ProcessPool::tenantsAtWork).
-  // The list holds a bounded number of tenants, so one can leave it while
-  // its work runs on; with this, a change that names such a tenant makes
-  // the node read that tenant's record and see a deletion (deliver, recheck).
-  void onUnlistedChange(std::function<std::set<std::string>()> atWork) { tenantsAtWork = std::move(atWork); }
 
   // The node owns the client, revocations, invalidation and accounting.
   // Keep all read adapters on that one client through shutdown, including
@@ -335,7 +328,6 @@ public:
   kj::Promise<void> poll(uint32_t maxEntries, bool discover, bool recheck) {
     KJ_REQUIRE(running() && !polling, "catalog poll unavailable");
     polling = true;
-    retryUnanswered();
     auto done = kj::newPromiseAndFulfiller<void>();
     polled = done.promise.fork();
     KJ_DEFER({ polling = false; done.fulfiller->fulfill(); });
@@ -643,9 +635,6 @@ private:
   LoadAdmission ledger;
   Updates updates;
   std::function<void(const std::string&)> deletedTenant;
-  std::function<std::set<std::string>()> tenantsAtWork;
-  std::set<std::string> rechecking;  // reads of unlisted tenants in flight
-  std::set<std::string> unanswered;  // the store did not answer; asked again at the next poll
   ConsoleQuotas quotas;
   DeploymentProgress progress;
   TenantCatalog catalog;
@@ -721,20 +710,6 @@ private:
         for (const auto& [id, revision]: entry.revisions) binding.dispatch.onTenantChange(id);
       }
     }
-    if (tenantsAtWork) {
-      // Asked once for a batch, and only when it names a tenant that is not
-      // listed: a change of a tenant without work here still costs no read.
-      std::optional<std::set<std::string>> atWork;
-      for (const auto& entry: part.entries) {
-        for (const auto& [id, revision]: entry.revisions) {
-          if (progress.resident(id) || rechecking.contains(id)) continue;
-          if (!atWork) atWork = tenantsAtWork();
-          if (!atWork->contains(id)) continue;
-          rechecking.insert(id);
-          tasks.add(recheck(id));
-        }
-      }
-    }
     auto tickets = deliverChanges(progress, binding.dispatch, cache, batch, part);
     if (tickets) {
       batch = progress.batchVersion();
@@ -746,36 +721,6 @@ private:
     tasks.add(catalog.refresh(std::move(part)));
     KJ_REQUIRE(tickets.has_value(), "incomplete catalog invalidation");
     co_return;
-  }
-
-  // The record itself is read, not through the list: the list can be full
-  // of tenants it cannot let go, or over its rate of new loads, and neither
-  // may hide a deletion. A tenant that is alive stays unlisted, as before.
-  // When the store does not answer, the next poll asks again (retryUnanswered).
-  kj::Promise<void> recheck(std::string id) {
-    KJ_DEFER(rechecking.erase(id));
-    std::optional<state::Manifest> record;
-    try {
-      record = co_await source.read(id);
-    } catch (const kj::Exception& failure) {
-      KJ_LOG(WARNING, "a changed tenant with work here could not be read", id.c_str(), failure);
-      unanswered.insert(id);
-      co_return;
-    }
-    if (record && record->status != "deleting") co_return;
-    if (progress.resident(id)) co_return;  // Listed meanwhile: retired() reports it.
-    auto work = runtime.deleted(id, dependencies.dependents(id));
-    if (!work.empty()) updates(std::move(work));
-    if (deletedTenant) deletedTenant(id);
-  }
-
-  void retryUnanswered() {
-    if (unanswered.empty() || !tenantsAtWork) return;
-    const auto atWork = tenantsAtWork();
-    for (auto& id: std::exchange(unanswered, {})) {
-      if (!atWork.contains(id) || progress.resident(id) || !rechecking.insert(id).second) continue;
-      tasks.add(recheck(id));
-    }
   }
 
   void taskFailed(kj::Exception&& error) override {

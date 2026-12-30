@@ -2634,19 +2634,6 @@ public:
     return told;
   }
 
-  std::set<std::string> tenantsAtWork() const {
-    std::set<std::string> tenants;
-    auto add = [&](const std::string& workerId) {
-      const auto slash = workerId.find('/');
-      if (slash != std::string::npos) tenants.emplace(workerId, 0, slash);
-    };
-    for (const auto& s : slots) withCurrent(s, [&](const auto& p) {
-      for (const auto& [_, call] : p->calls) add(call->workerId);
-      for (const auto& [_, context] : p->openContexts) add(context.workerId);
-    });
-    return tenants;
-  }
-
   kj::Promise<void> writeDurableParentControl(ProcessGeneration& p, kj::UnixEventPort::FdObserver& observer) {
     auto control = p.durableBudgets->control;
     kj::UnixEventPort::FdObserver wake(eventPort, control->wakeDescriptor(),
@@ -4285,7 +4272,6 @@ kj::Promise<std::string> ProcessPool::closeAll() {
 }
 
 uint32_t ProcessPool::tenantGone(const std::string& tenant) { return impl->tenantGone(tenant); }
-std::set<std::string> ProcessPool::tenantsAtWork() const { return impl->tenantsAtWork(); }
 
 kj::Promise<std::string> ProcessPool::closeDurable(double deadline) {
   impl->refresh();

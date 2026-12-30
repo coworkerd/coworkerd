@@ -829,10 +829,6 @@ int run(Launch launch) {
     runtime.tenantGone(tenant);
   });
   KJ_DEFER(if (deployment) deployment->catalog().onTenantDeleted({}));
-  // With more tenants than the node lists, one whose work runs on can have
-  // left the list: a change that names it is then looked at all the same.
-  if (deployment) deployment->catalog().onUnlistedChange([&runtime] { return runtime.tenantsAtWork(); });
-  KJ_DEFER(if (deployment) deployment->catalog().onUnlistedChange({}));
   // Follow membership on CONTROL before publishing to the log loop.
   // Keep the subscription inside both the log and the catalog lifetime.
   kj::Own<void> subscription;

@@ -22,7 +22,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -173,8 +172,6 @@ public:
   // once with the calls that run in them (the kernel's NativeTenantGone). Durable processes are not told: the log
   // closes their objects. Returns how many processes were told; one whose socket takes no more is left to its idle rule.
   uint32_t tenantGone(const std::string& tenant);
-  // The tenants that have a call or a request context open in a process of this node, read from the pool's own tables.
-  std::set<std::string> tenantsAtWork() const;
   // The drain's close of the durable processes alone (as closeAll() closes every process), before the node lets its
   // shards go: no durable generation starts from then on. Resolves with the record once they exited. The log may still
   // read what they wrote last: its stop comes after that and has a limit, so nothing here waits for the log.

@@ -1352,7 +1352,9 @@ after it, the tenant's requests in progress and open WebSockets are closed, its 
 leaves the node's processes. A client of such a request sees its connection close. Other tenants in the same processes
 are not touched, and nothing has to be restarted. Up to 0.7.17 that work went on until it ended by itself, and could go
 on calling out with `fetch()`; there, [restart all nodes one after the other](outbound-tcp.md#take-the-grant-back) after
-deleting a tenant you do not trust.
+deleting a tenant you do not trust. One case is still open in 0.7.18: a node that serves more than 256 tenants
+can miss the deletion of a tenant whose work is still running there, and that work then goes on as before
+([#1204](https://github.com/coworkerd/coworkerd/issues/1204)).
 
 **Deploying with `cowctl`**: in the directory of a wrangler project, `cowctl init --tenant T` and `cowctl deploy`, then `logs`, `versions`, `rollback`, `secret put` and `usage` --
 see the [quickstart](quickstart.md). It talks only to the control plane and needs neither the address nor the credentials of object storage, only the tenant credential; which wrangler features work is in the [compatibility scope](compat.md).

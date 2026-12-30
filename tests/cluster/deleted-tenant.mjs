@@ -11,7 +11,9 @@ import { eventually, request } from './cluster.mjs';
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
 
 // One line every 200 ms for as long as the request lives; a socket that
-// answers every message. Both by the Worker itself and by an object.
+// answers every message. Both by the Worker itself and by an object. A
+// second object accepts its sockets for hibernation: once it is out of
+// memory the node alone holds them.
 const worker = `
   import { DurableObject } from 'cloudflare:workers';
   const ticking = who => {
@@ -34,12 +36,19 @@ const worker = `
   const serve = (request, who) =>
     request.headers.get('upgrade') === 'websocket' ? held(who) : ticking(who);
   export class Holder extends DurableObject {
-    fetch(request) { return serve(request, 'object'); }
+    fetch(request) {
+      if (!new URL(request.url).searchParams.has('parked')) return serve(request, 'object');
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server);
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    webSocketMessage(socket) { socket.send('parked'); }
   }
   export default {
     fetch(request, env) {
       const url = new URL(request.url);
       if (url.searchParams.has('here')) return new Response('here');
+      if (url.searchParams.has('parked')) return env.HOLDERS.getByName('quiet').fetch(request);
       if (url.searchParams.has('object')) return env.HOLDERS.getByName('one').fetch(request);
       return serve(request, 'worker');
     },
@@ -80,13 +89,15 @@ export async function deletedTenantRunningWork(cluster) {
     return work;
   };
   const socket = async (node, tenant, holder) => {
-    const url = new URL(path(tenant) + (holder === 'object' ? '?object' : ''), cluster.urls[node]);
+    const url = new URL(path(tenant) + { worker: '', object: '?object', parked: '?parked' }[holder], cluster.urls[node]);
     url.protocol = 'ws:';
     const ws = new WebSocket(url);
     ws.on('error', () => {});
     await once(ws, 'open', { signal: AbortSignal.timeout(10000) });
-    const work = { name: `the socket held by the ${holder} of ${tenant.name} through ${node}`, tenant, ws, ended: 0 };
-    ws.on('close', () => { work.ended ||= Date.now(); });
+    const name = holder === 'parked' ? `the hibernating socket of ${tenant.name} through ${node}`
+        : `the socket held by the ${holder} of ${tenant.name} through ${node}`;
+    const work = { name, tenant, ws, ended: 0, code: 0 };
+    ws.on('close', code => { work.ended ||= Date.now(); work.code ||= code; });
     return work;
   };
   const answers = async ({ ws }) => {
@@ -106,8 +117,13 @@ export async function deletedTenantRunningWork(cluster) {
     }
     return rows.sort();
   };
+  const parkedOnNodes = async () => {
+    let count = 0;
+    for (const node of cluster.nodes) count += (await cluster.state(node)).webSockets.parked;
+    return count;
+  };
 
-  const streams = [], sockets = [];
+  const streams = [], sockets = [], parked = [];
   try {
     for (const node of cluster.nodes) for (const tenant of [gone, stays]) for (const holder of ['worker', 'object']) {
       streams.push(await stream(node, tenant, holder));
@@ -117,6 +133,12 @@ export async function deletedTenantRunningWork(cluster) {
       for (const work of streams) assert.ok(work.lines >= 3 && !work.ended, work.name);
     });
     for (const work of sockets) assert.match(await answers(work), /^(worker|object) 1$/, work.name);
+    const parkedBefore = await parkedOnNodes();
+    for (const node of cluster.nodes) for (const tenant of [gone, stays]) parked.push(await socket(node, tenant, 'parked'));
+    for (const work of parked) assert.equal(await answers(work), 'parked', work.name);
+    await eventually('the quiet objects hibernate and the nodes hold their sockets', async () => {
+      assert.equal(await parkedOnNodes(), parkedBefore + parked.length);
+    }, { timeout: 60000 });
     assert.ok((await copies(gone)).length >= 1, 'the tenant has copies before it is deleted');
     const neighborCopies = await copies(stays);
     assert.ok(neighborCopies.length >= 1, 'the neighbor has copies');
@@ -127,10 +149,11 @@ export async function deletedTenantRunningWork(cluster) {
 
     const mine = work => work.tenant === gone;
     await eventually('the deleted tenant\'s streams end and its sockets close', async () => {
-      for (const work of [...streams, ...sockets].filter(mine)) assert.ok(work.ended, `${work.name} still runs`);
+      for (const work of [...streams, ...sockets, ...parked].filter(mine)) assert.ok(work.ended, `${work.name} still runs`);
     }, { timeout: 30000 });
-    const slowest = Math.max(...[...streams, ...sockets].filter(mine).map(work => work.ended)) - deletedAt;
+    const slowest = Math.max(...[...streams, ...sockets, ...parked].filter(mine).map(work => work.ended)) - deletedAt;
     assert.ok(slowest < 20000, `the last of them ended ${slowest} ms after the deletion`);
+    for (const work of parked.filter(mine)) assert.equal(work.code, 1001, `${work.name} was closed by the node`);
     await eventually('the deleted tenant has no copy left in any ordinary process', async () => {
       assert.deepEqual(await copies(gone), []);
     }, { timeout: 30000 });
@@ -145,9 +168,12 @@ export async function deletedTenantRunningWork(cluster) {
     for (const work of sockets.filter(work => !mine(work)))
       assert.match(await answers(work), /^(worker|object) 2$/, work.name);
     assert.deepEqual(await copies(stays), neighborCopies, 'the neighbor keeps its copies and its processes');
+    const neighborParked = parked.filter(work => !mine(work));
+    assert.equal(await parkedOnNodes(), parkedBefore + neighborParked.length, 'the neighbor\'s sockets stay parked');
+    for (const work of neighborParked) assert.equal(await answers(work), 'parked', work.name);
   } finally {
     for (const work of streams) work.stop.abort();
-    for (const work of sockets) work.ws.terminate();
+    for (const work of [...sockets, ...parked]) work.ws.terminate();
     await Promise.allSettled(streams.map(work => work.done));
   }
 }

@@ -182,7 +182,7 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
 # one NativeRegistrationUnavailableCause ordinal, or refuses with L followed
 # by one NativeResource ordinal. U proves that no execution was claimed,
 # regardless of whether the node recognizes the cause.
-const nativeExecutionSessionProtocol :UInt16 = 9;
+const nativeExecutionSessionProtocol :UInt16 = 10;
 # A zero length prefix on the inherited parent socket starts generation drain.
 const nativeExecutionDrainControl :UInt64 = 0;
 # A prefix of one says that the next message on that socket, with its own

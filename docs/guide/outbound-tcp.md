@@ -157,10 +157,7 @@ connection ended.
 deleting a tenant may leave an existing connection open until it closes
 or is idle for 15 minutes by default. If access must end immediately,
 revoke access at the destination and terminate the tenant's active sessions
-there. Verify that the sessions have ended. From 0.7.18 a node looks at a
-deleted tenant again when it still has work of it running, also when it
-serves more tenants than it keeps listed, and ends that work with its
-connections.
+there. Verify that the sessions have ended.
 
 ## Set up the nodes
 
@@ -223,7 +220,10 @@ WebSockets are closed and its Durable Objects are reset, so nothing of it goes
 on calling out and nothing has to be restarted. Up to 0.7.17 that work could go
 on calling out with `fetch()`, to public addresses and, with the grant, to
 private ones, until it ended by itself; there, restart all nodes one after the
-other if you do not trust the tenant.
+other if you do not trust the tenant. Do the same in 0.7.18 on nodes that
+serve more than 256 tenants: such a node can miss the deletion of a tenant
+whose work is still running there
+([#1204](https://github.com/coworkerd/coworkerd/issues/1204)).
 
 **And when you attach an outbound Worker.** `fetch()` of what is already running
 goes past it until it ends.
