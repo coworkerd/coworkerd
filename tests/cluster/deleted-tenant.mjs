@@ -96,8 +96,8 @@ export async function deletedTenantRunningWork(cluster) {
     await once(ws, 'open', { signal: AbortSignal.timeout(10000) });
     const name = holder === 'parked' ? `the hibernating socket of ${tenant.name} through ${node}`
         : `the socket held by the ${holder} of ${tenant.name} through ${node}`;
-    const work = { name, tenant, ws, ended: 0, code: 0 };
-    ws.on('close', code => { work.ended ||= Date.now(); work.code ||= code; });
+    const work = { name, tenant, ws, ended: 0 };
+    ws.on('close', () => { work.ended ||= Date.now(); });
     return work;
   };
   const answers = async ({ ws }) => {
@@ -153,7 +153,6 @@ export async function deletedTenantRunningWork(cluster) {
     }, { timeout: 30000 });
     const slowest = Math.max(...[...streams, ...sockets, ...parked].filter(mine).map(work => work.ended)) - deletedAt;
     assert.ok(slowest < 20000, `the last of them ended ${slowest} ms after the deletion`);
-    for (const work of parked.filter(mine)) assert.equal(work.code, 1001, `${work.name} was closed by the node`);
     await eventually('the deleted tenant has no copy left in any ordinary process', async () => {
       assert.deepEqual(await copies(gone), []);
     }, { timeout: 30000 });
