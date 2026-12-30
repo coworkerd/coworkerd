@@ -73,12 +73,21 @@ execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
   "${CMAKE_CURRENT_SOURCE_DIR}/patches/kj-websocket-read-on-demand.diff"
   WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE kj_read_patch
   OUTPUT_QUIET ERROR_QUIET)
-if(kj_read_event_patch EQUAL 0)
+execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check
+  "${CMAKE_CURRENT_SOURCE_DIR}/patches/kj-websocket-control-read.diff"
+  WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE kj_control_read_patch
+  OUTPUT_QUIET ERROR_QUIET)
+if(kj_control_read_patch EQUAL 0)
   set(kj_upgrade_patches)
-elseif(kj_read_patch EQUAL 0)
-  set(kj_upgrade_patches kj-websocket-read-event.diff)
 else()
-  list(APPEND kj_upgrade_patches kj-websocket-read-event.diff)
+  if(kj_read_event_patch EQUAL 0)
+    set(kj_upgrade_patches)
+  elseif(kj_read_patch EQUAL 0)
+    set(kj_upgrade_patches kj-websocket-read-event.diff)
+  else()
+    list(APPEND kj_upgrade_patches kj-websocket-read-event.diff)
+  endif()
+  list(APPEND kj_upgrade_patches kj-websocket-control-read.diff)
 endif()
 foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-epoll-stream-disconnect.diff kj-tsan-refcount.diff kj-unix-listen-addresses.diff
     capnp-rpc-result-lifetime.diff ${kj_receive_patch} ${kj_upgrade_patches}

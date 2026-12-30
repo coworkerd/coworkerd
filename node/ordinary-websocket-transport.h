@@ -280,13 +280,15 @@ private:
   // the readable event between messages when the decoder can park its input.
   struct ClientRead final: kj::ReadReadyEvent {
     explicit ClientRead(OrdinaryWebSocketTransport& owner): owner(owner) {}
-    void readable() override { owner.readClient(); }
+    void readable() override { if (!ended) owner.readClient(); }
+    kj::WebSocket::ReadGate gate;
+    bool ended = false;
     OrdinaryWebSocketTransport& owner;
   } clientRead{*this};
   void readClient() {
-    auto read = kj::evalNow([this] { return outer->receiveOrPark(MAX_MESSAGE_BYTES, clientRead); });
+    auto read = kj::evalNow([this] { return outer->receiveOrPark(MAX_MESSAGE_BYTES, clientRead, &clientRead.gate); });
     tasks.add(read.then([this](kj::WebSocket::Message message) {
-      if (message == nullptr) return;  // The fd will wake clientRead, no writer or credit yet.
+      if (clientRead.ended || message == nullptr) return;  // The fd or the gate will wake us.
       KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) {
         toWorker = endClient(closeFrom(true, close.code, std::string(close.reason.begin(), close.reason.size())));
         return;
@@ -296,11 +298,18 @@ private:
       auto written = kj::defer([this] { handoffProgress.finishedWrite(); });
       if (hooks.message) hooks.message({progress.toWorker, timer.now()});
       auto send = kj::evalNow([&] { return innerWriter.send(*inner, kj::mv(message), true); });
-      // The credit and frame stay with the writer through the RPC send. The
-      // next public read cannot start while that write is outstanding.
-      tasks.add(send.attach(kj::mv(written)).then([this] { readClient(); },
-          [this](kj::Exception&&) { toWorker = endClient(sideFailed(true)); }));
+      // The writer owns the frame until the Worker accepts it. Keep the
+      // single decoder live for Ping/Pong. The next data or Close header
+      // parks on this gate instead of starting a second delivery.
+      clientRead.gate.hold();
+      tasks.add(send.attach(kj::mv(written)).then([this] {
+        if (!clientRead.ended) clientRead.gate.release();
+      }, [this](kj::Exception&&) {
+        if (!clientRead.ended) toWorker = endClient(sideFailed(true));
+      }));
+      readClient();
     }, [this](kj::Exception&& error) {
+      if (clientRead.ended) return;
       if (hooks.clientReceiveBudgeted && webSocketFrameCapacityExceeded(error)) {
         nodeClose(1013, FRAME_CAPACITY_REASON, "frame-capacity");
         toWorker = endClient(kj::READY_NOW);
@@ -308,12 +317,17 @@ private:
         toWorker = endClient(sideFailed(false));
       }
     }).catch_([this](kj::Exception&& error) {
+      if (clientRead.ended) return;
       // Preserve a throwing observation hook for the same two-sided join
       // as the transferable relay. It isn't a read or write failure.
       toWorker = endClient(kj::mv(error));
     }));
   }
   kj::Promise<void> endClient(kj::Promise<void> terminal) {
+    // An EOF and an outstanding write failure may now arrive together.
+    KJ_ASSERT(!clientRead.ended);
+    clientRead.ended = true;
+    clientRead.cancel();
     KJ_DEFER(if (--activePumps == 0) finish());
     co_await terminal;
   }

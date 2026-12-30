@@ -11,6 +11,7 @@ The product build applies these changes when it fetches and builds Cap'n Proto.
 | `capnp-http-websocket-call.diff` | After `capnp-http-retain-websocket.diff`, keeps the bodyless upgrade call alive until the worker acknowledges endpoint adoption or reports a legacy terminal result |
 | `kj-websocket-read-on-demand.diff` | A detached WebSocket waits for readable input before allocating its next frame buffer. Buffered upgrade data still takes priority |
 | `kj-websocket-read-event.diff` | Detached WebSockets on Linux can arm a one-shot readable event between messages and release the pending receive chain until the next edge |
+| `kj-websocket-control-read.diff` | Keep Ping and Pong moving up to the next data or Close header while an ingress delivery awaits acknowledgement |
 | `capnp-http-native-websocket.diff` | Lets the native adapter skip path shortening and duplicate abort waits when the transport owns cancellation and there is no shorter path |
 | `capnp-http-ingress-events.diff` | Lets the accepting loop bind a native RPC receiver to its existing public writer. Transferable reads retain their original pipe |
 | `kj-tsan-refcount.diff` | Uses an acquire-release reference count decrement in sanitizer builds so ThreadSanitizer can observe the ownership transfer |

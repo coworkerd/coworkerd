@@ -352,6 +352,34 @@ void test(kj::AsyncIoContext& io, Mode mode, size_t split = 0, unsigned buffered
         resume(std::string("\x89\x81\x01\x02\x03\x04\x71", 7));
         park();
         verify("\x8a\x01p");
+        // A busy consumer still receives control frames at the front of
+        // the stream. The next data header and all following frames stay put.
+        kj::WebSocket::ReadGate gate;
+        gate.hold();
+        auto ping = std::string("\x89\x81\x01\x02\x03\x04\x71", 7);
+        resume(ping + hi + ping);
+        auto paused = state.socket->receiveOrPark(512, wake, &gate);
+        KJ_REQUIRE(paused.wait(wait) == nullptr);
+        verify("\x8a\x01p");
+        auto resumed = kj::newPromiseAndFulfiller<void>();
+        wake.next = kj::mv(resumed.fulfiller);
+        KJ_REQUIRE(!resumed.promise.poll(wait));
+        gate.release();
+        io.provider->getTimer().timeoutAfter(kj::SECONDS, kj::mv(resumed.promise)).wait(wait);
+        auto held = state.socket->receiveOrPark(512, wake, &gate).wait(wait);
+        KJ_REQUIRE(held.get<kj::String>() == "hi");
+        park();
+        verify("\x8a\x01p");
+        // Cancel even a queued wake without consuming the held frame.
+        gate.hold();
+        resume(hi);
+        KJ_REQUIRE(state.socket->receiveOrPark(512, wake, &gate).wait(wait) == nullptr);
+        auto before = wake.count;
+        gate.release();
+        wake.cancel();
+        auto again = state.socket->receiveOrPark(512, wake, &gate).wait(wait);
+        KJ_REQUIRE(again.get<kj::String>() == "hi" && wake.count == before);
+        park();
         // Preserve a partial mask across EAGAIN and coalesced input across receives.
         resume(hi.substr(0, 4));
         park();
