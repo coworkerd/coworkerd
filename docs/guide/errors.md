@@ -122,13 +122,11 @@ Before dispatch, the node selects a route and verifies any required outbound pol
 | --- | --- | --- | --- |
 | 503 | `STORAGE_UNAVAILABLE` | true | The node could not verify a tenant, hostname or policy. Retry when the store is reachable. |
 | 404 | `ROUTE_NOT_FOUND` | false | Check the hostname and path. A verified owner with no matching route also returns 404. |
-| 503 | `MISS_LIMIT` | true | A node using an older lookup policy exhausted its allowance. Wait at least the number of seconds in `Retry-After` before trying again. |
-| 503 | `CACHE_FULL` | true | The node is under memory pressure, lacks a current memory reading or has too many simultaneous lookups. Try another node or wait for capacity. |
+| 503 | `MISS_LIMIT` | true | Cold lookups exhausted this node’s allowance. Wait at least the number of seconds in `Retry-After` before trying again. |
+| 503 | `CACHE_FULL` | true | The node cannot admit another tenant or hostname lookup. Try another node or wait for a slot to become available. |
 | 503 | `WORKER_INVALID` | false | The Worker, a binding or its required outbound policy is unavailable or invalid. Check the entry named in `reason`. |
 
-An object-store node caches up to 256 evictable tenants in addition to the system tenant and tenants pinned by active work or shard ownership. A full cache replaces the least recently used entry. Successive cold lookups can exceed 256 per second. The node permits up to 256 concurrent tenant reads, 256 concurrent hostname reads and 256 distinct pending hostname decisions. Callers share reads in progress. A new cold lookup that needs an occupied slot can retry as soon as capacity returns.
-
-The node keeps up to 512 verified negative answers for hostnames and tenant ids. A change naming the entry clears it. When an answer older than a second is used, the node checks again in the background.
+By default one node admits 256 cold lookups per one-second window. After a restart, traffic for 256 distinct tenants can spend the allowance. A cache hit or a caller joining a load spends none. The 256 tenant slots include the system tenant. A node holding shards for 255 other tenants can have every slot pinned. The node also bounds pending hostname decisions at 256 and keeps up to 512 answers that nobody owns a hostname or a tenant id. Such an answer ends with the change that names it. When one older than a second is used, the node looks again beside the request. `Retry-After` uses the remaining window at reply time, rounded up to at least one second. It reserves no capacity.
 
 ## 2. The control plane (`/v1` and `cowctl`)
 

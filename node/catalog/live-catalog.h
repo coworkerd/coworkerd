@@ -21,10 +21,12 @@
 
 namespace coworkerd::catalog {
 
-// Cache retention and concurrent work have separate limits. A completed
-// lookup immediately frees its read slot, including during a cold restart.
+// One cold lookup per resident slot per second. At the default size,
+// 512 negative entries cover two waves across a window boundary.
+// Use the same recheck interval as namespace retention and claim expiry.
 inline CatalogLimits defaultCatalogLimits(uint64_t recheckMs, uint64_t maxTenants = 256) {
-  return {maxTenants, 512, 1000, 0, 0, recheckMs, 256};
+  constexpr uint64_t windowMs = 1000;
+  return {maxTenants, 512, windowMs, maxTenants, windowMs, recheckMs};
 }
 
 // The drainer owns one rate window and one history per tenant. Never

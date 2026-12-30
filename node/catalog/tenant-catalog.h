@@ -8,7 +8,6 @@
 #include <kj/async.h>
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -38,14 +37,10 @@ using Tenant = std::shared_ptr<const LoadedTenant>;
 enum class LookupError { NOT_FOUND, MISS_LIMIT, CACHE_FULL, STORAGE_UNAVAILABLE };
 using Lookup = std::variant<Tenant, LookupError>;
 struct CatalogLimits {
-  // With a live memory signal the cache only counts evictable views.
-  // Standalone catalogs without a sampler must bound all residents.
+  // The age from which the use of a miss has it looked up again, beside the
+  // request. Zero for this or the number of entries: no misses are kept.
   uint64_t maxTenants, maxNegativeEntries, negativeTtlMs;
-  // A zero window disables rate limiting. Negative caching is independent.
   uint64_t missesPerWindow, windowMs, recheckMs;
-  // Separate bounds for ID reads, hostname reads and hostname decisions.
-  uint64_t maxConcurrent = maxTenants;
-  std::function<bool()> memoryPressure = {};
 };
 
 // Fake tenant-scoped reads, delayed revisions, absent objects, a clock and a
@@ -253,7 +248,8 @@ public:
   Tenant resident(const std::string& id) const;
   bool isCurrent(const Tenant&) const override;
   std::optional<Identity> identity(const std::string&) const override;
-  // A pinned tenant stays resident until the last release.
+  // Pin per owned shard until the last release. If all slots are pinned,
+  // report CACHE_FULL rather than evicting a pinned tenant.
   void pin(const Tenant&) override;
   void unpin(std::string tenantId) override;
   void evict();

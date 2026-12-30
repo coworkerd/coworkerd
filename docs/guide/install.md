@@ -1498,8 +1498,8 @@ Use the tenant's writer and sequence to check publication across nodes.
   `writersCut` still permits using a position that is present.
 - A pending first read or refresh for this tenant blocks confirmation. With `pendingCut: true`
   the 256 KiB summary omitted part of the list, so that node cannot confirm any tenant.
-  A missing or stale summary also leaves the node unconfirmed. For example, if 256 residents
-  wait for refresh, 255 ids of 63 bytes plus `default` fit with 245,206 other
+  A missing or stale summary also leaves the node unconfirmed. For example, if all 256 default
+  catalog slots wait for refresh, 255 ids of 63 bytes plus `default` fit with 245,206 other
   summary bytes. One more byte cuts the list.
 
 **Inspect one node** with the management token. `GET /__coworkerd/deployment` reports poll
@@ -1513,7 +1513,7 @@ absent from those maps even though it is active.
 
 Nodes start with `default` resident and load ordinary tenants on demand. If storage fails,
 a verified resident can still serve while a cold tenant, hostname or required policy lookup
-gets `503 STORAGE_UNAVAILABLE` before dispatch. On older nodes returning `MISS_LIMIT`, respect `Retry-After`.
+gets `503 STORAGE_UNAVAILABLE` before dispatch. For `MISS_LIMIT` respect `Retry-After`.
 For `CACHE_FULL` wait for capacity or try another node. See
 [tenant admission errors](errors.md#1a-tenant-catalog-admission-in-07) and
 [deployment confirmation](../control-plane-api.md#deployment-confirmation-in-07).

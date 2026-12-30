@@ -791,38 +791,49 @@ Only the internal tool changes the system tenant's manifest.
   registration and deletion checks (section 9 and durable-data-format.md,
   section 6).
   Keep the tenant pinned through release of its last shard, even if the
-  Worker stays paused throughout. All shards of the same tenant share one resident view.
+  Worker stays paused throughout. This costs one cache slot per such tenant,
+  however many shards it owns.
   Keep pending alarms and withhold event delivery while paused. On resume,
   recheck the active class, namespace and term before dispatch. Never
   acquire a shard of a deleting namespace. While a database is restoring,
   only the eligible destination owner may acquire its shard, solely for
   the reserved restore under section 9.
-- The object-store node keeps the system tenant and pinned tenants resident.
-  It caches up to 256 additional evictable views, replacing the least recently used
-  as needed. After the last pin is released, the view returns to the cache.
-  A shard, a pending placement and an in-progress policy lookup can all require a pin.
-  Holding 256 tenants pinned still allows a request for a new tenant.
-- Check the existing node memory signal before starting a new cold tenant or
-  hostname read and again before installing a newly loaded tenant. A refusal
-  leaves existing views available. Hits and callers joining a read add no store work.
-  Concurrent tenant reads, hostname reads and distinct pending hostname decisions
-  each have a separate bound of 256. Background rechecks of old misses share those
-  read bounds. A caller joining a pending decision for the same hostname shares
-  its entry until the last caller finishes.
-- Return HTTP 503 with `CACHE_FULL`, `retryable: true` and `dispatched: false`
-  when the memory check fails or a new lookup needs an unavailable slot.
-  Each completed or cancelled read releases its slot immediately. The node has
-  no per-second cold lookup allowance. A restart can serve many successive
-  waves of cold tenants within a second.
-- A refresh after missed changes can cover more tenants than can read at once.
-  Record the required revision for every affected resident before yielding.
-  Queue only the resident rechecks that need to wait, one per tenant id.
-  A later change updates the required revision on the same pending read.
-  A cancelled last listener removes the queued read.
-- Once a claim read finishes, the decision for its hostname may still be waiting
-  for path fallback. A second request can share the decision entry. If the
-  negative answer was evicted or negative caching is disabled, it needs a fresh
-  claim read. With the hostname still unowned it can join the pending tenant load.
+- Cache hits and callers joining an existing load spend no miss allowance.
+  Check tenant capacity only when a new slot is known to be needed.
+  If a lookup starts with a tenant id that needs a slot and none is
+  available or evictable, return HTTP 503 with `CACHE_FULL`, `retryable: true` and
+  `dispatched: false` before reading the store or charging a miss.
+  This takes precedence even when the node's miss allowance is exhausted.
+  Free a slot and retry in the same exhausted window to get `MISS_LIMIT`.
+- Pending hostname decisions have their own table. A caller joining a
+  claim read in progress needs no new slot or reservation.
+  If the table has no room for another distinct hostname, return
+  `CACHE_FULL` before checking the miss allowance, reading the store or
+  dispatching. A slot frees when its decision finishes.
+  For example, let two pending claims fill the table and
+  spend the last two reservations. A third hostname gets `CACHE_FULL`.
+  Finish one decision and retry the third hostname in the same exhausted
+  window to get `MISS_LIMIT`.
+- With room for a hostname decision, a cold lookup can lead to a resident
+  tenant even when every tenant slot is pinned. With no allowance left, return
+  `MISS_LIMIT` before any read. Otherwise spend one reservation to resolve
+  the claim and manifest under section 5. A resident owner can serve
+  without a new slot. If the confirmed owner needs a slot and none is
+  available or evictable, return `CACHE_FULL` before dispatch. Neither
+  charge a second reservation nor refund the first.
+- A caller can join a hostname's claim read for free while it is in
+  progress. Once that read ends, a second request can reuse the
+  hostname's slot while path fallback waits. The slot alone shares no
+  result. Each request needs its own reservation to start an independent
+  cold read, even if it joined an earlier read for free.
+  For example, disable negative caching and allow one miss. A spends it
+  checking hostname H, finds no owner and waits for the path tenant.
+  B requests the same host and path. The completed miss cannot be reused,
+  so B gets `MISS_LIMIT` without a read or dispatch. With one miss to
+  spare, B reads H again and, if still unowned, joins the pending tenant
+  load. The two requests then make two claim reads and one tenant load.
+  Starting a separate cold load for a different path tenant still
+  requires admission.
 - On observing a new claim, immediately discard any cached miss and
   invalidate any pending path fallback for that hostname. This includes
   the first claim, when there is no previous owner to evict. Neither
@@ -835,27 +846,40 @@ Only the internal tool changes the system tenant's manifest.
   to blue during verification. Once red's active manifest confirms the
   sequence and claim number, only red's routes apply. A failed read
   cannot establish that H is unowned.
-- If B sees red's first claim and cancels before verification, A must still
-  discard the stale fallback. Without a cached answer or a read to join, A
-  rereads H. It checks the exact sequence and claim number in red's active
-  manifest and selects red on success. If this cannot be verified, refuse
-  the request before dispatch.
+- An admitted request keeps its reservation through any required ownership
+  recheck for that hostname. For example, let A and B above spend the last
+  two reservations. B sees red's first claim and cancels before verification.
+  With no cached answer or read to join, A discards the stale fallback and
+  rereads H under A's original reservation, even in the exhausted window.
+  B's charge stands. A checks the exact sequence and claim number in red's
+  active manifest and selects red on success. That makes three claim reads
+  for two reservations. A first claim arriving while A waits ordinarily
+  causes one recheck.
 - A new announcement can invalidate a recheck even when the claim is
   unchanged. For example, let A alone check H and wait for blue. Announce
   red's first claim, then pause A's recheck while it reads red's manifest.
   Repeat the add under section 6.2, step 6. The claim keeps its sequence
   and number. When the node sees H announced again at a new change-list
   position (section 7.1), discard the pending result and read H again.
-  A makes three claim reads in all.
-- Standalone catalog callers can provide an explicit miss window. In that
-  mode only, the first cold read of each request spends a reservation, including
-  failed or cancelled reads. A caller joining an existing read spends one only
-  if it subsequently starts independent work. Required ownership rechecks share
-  the request's reservation. Return HTTP 503 with `MISS_LIMIT`, `retryable: true`
-  and `dispatched: false` when a reservation is unavailable. At reply time
-  round the remaining exhausted window up to whole seconds for `Retry-After`,
-  with a minimum of one second even if the window expired. A standalone
-  catalog without a node memory signal also bounds total resident views.
+  A makes three claim reads in all under its original reservation.
+- Each admitted cold lookup, including one for an existing tenant, draws
+  on the node's miss allowance. With room in the cache and two lookups left,
+  start a load for A, join it while its read waits, then load B. B gets
+  the second lookup. Refuse a cold lookup for C in the same window.
+  If a cold lookup reaches admission with no allowance left, refuse it
+  before reading the store or dispatching. Return HTTP 503 with `MISS_LIMIT`,
+  `retryable: true` and `dispatched: false`.
+- Prepare `Retry-After` for `MISS_LIMIT` from the node's current miss
+  budget at reply time. Spend no reservation and keep no deadline per
+  refusal. If the current window is exhausted and still running, round
+  its remaining time up to whole seconds, with a minimum of 1. Return 1
+  if the window has expired or a reservation is available.
+  For example, with zero allowance and a 2,500 ms window starting at 0,
+  refuse A at 1 ms. An immediate reply gives 3. Delay the reply until
+  3,000 ms with no intervening lookup and it gives 1. If B starts a new
+  window at 3,000 ms just before A's reply, that window is already
+  exhausted and A gets 3. Neither lookup reads the store. Warm hits
+  still work and the delay promises no future admission.
 - Only the internal tool writes the manifest of the system tenant `default`, which every node keeps loaded.
   An ordinary tenant can specify an exact hostname it holds. For the default host or the
   wildcard `*`, the first complete path segment must be its tenant id. Turning off

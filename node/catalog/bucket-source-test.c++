@@ -1508,28 +1508,18 @@ void replies(kj::WaitScope& wait) {
   check(miss.status == 404 && answer(miss).empty(), "miss inherited retry delay");
 
   auto limits = defaultCatalogLimits(100);
-  check(limits.maxTenants == 256 && !limits.windowMs && limits.maxConcurrent == 256,
-      "wrong cold-start defaults");
-  limits.memoryPressure = [] { return false; };
+  check(limits.maxTenants == 256 && limits.missesPerWindow == limits.maxTenants &&
+      limits.windowMs == 1000, "wrong cold-start defaults");
   Node cold(wait, limits);
-  for (unsigned i = 0; i < 2 * limits.maxTenants; ++i) {
+  for (unsigned i = 0; i < limits.missesPerWindow; ++i) {
     auto id = "tenant" + std::to_string(i);
     cold.store.publish(active(id));
-    auto result = cold.live.tenants().byId(id).wait(wait);
-    check(std::holds_alternative<Tenant>(result), "a completed lookup blocked a cold start");
-    if (i < limits.maxTenants) cold.live.tenants().pin(std::get<Tenant>(result));
+    check(std::holds_alternative<Tenant>(cold.live.tenants().byId(id).wait(wait)), "cold burst denied early");
   }
-  for (unsigned i = 0; i < 2 * limits.maxTenants; ++i)
-    check(cold.live.deployment().resident("tenant" + std::to_string(i)), "pins consumed cache space");
   auto before = cold.store.reads;
-  check(std::holds_alternative<Tenant>(cold.live.tenants().byId("tenant255").wait(wait)) &&
-      cold.store.reads == before, "a pinned tenant was reloaded");
-  for (unsigned i = 0; i < limits.maxTenants; ++i) cold.live.tenants().unpin("tenant" + std::to_string(i));
-  wait.poll();
-  check(cold.live.deployment().resident("default"), "the default tenant lost its pin");
-  for (unsigned i = 0; i < 2 * limits.maxTenants; ++i)
-    check(cold.live.deployment().resident("tenant" + std::to_string(i)) == (i < limits.maxTenants),
-        "released views escaped the LRU");
+  check(std::get<LookupError>(cold.live.tenants().byId("next").wait(wait)) == LookupError::MISS_LIMIT &&
+      std::holds_alternative<Tenant>(cold.live.tenants().byId("tenant255").wait(wait)) &&
+      cold.store.reads == before, "node budget affected a hit or allowed another read");
 }
 
 void contraryEvidence(kj::WaitScope& wait) {
@@ -2701,7 +2691,8 @@ struct RestartGateway final: kj::HttpService {
   kj::Promise<void> first(std::string id) {
     auto client = kj::newHttpClient(*this);
     kj::HttpHeaders headers(table);
-    // Include a cold hostname lookup for the always-resident default tenant.
+    // default is always resident. Include a cold hostname lookup for
+    // it so this burst spends exactly maxTenants reservations.
     headers.setPtr(kj::HttpHeaderId::HOST, id == "default" ? "new.test" : "entry.test");
     auto path = kj::str("/", id.c_str());
     auto request = client->request(kj::HttpMethod::GET, path, headers, uint64_t{0});
@@ -2732,16 +2723,11 @@ void restartBurst(int argc, char** argv) {
     store.publish(f.tenant);
   }
   check(ids.size() == 4 && ports.size() == ids.size() && ids.front() == "default", "wrong restart fixture");
+  auto limits = defaultCatalogLimits(100, ids.size());
   const auto config = deploymentConfig(stack);
   // Each boot starts with the same bucket, proposal and identity file
-  // but no catalog. Exercise the default and an explicit window across restarts.
+  // but no catalog. A fixed clock keeps slow replies in the same window.
   for (unsigned boot = 0; boot < 4; ++boot) {
-    auto limits = defaultCatalogLimits(100, ids.size());
-    const bool rateLimited = boot % 2 == 1;
-    if (rateLimited) {
-      limits.missesPerWindow = ids.size();
-      limits.windowMs = 1000;
-    }
     if (boot) check(stack.savedId() == stack.proposal.clusterId, "lost the previous boot's cluster id");
     kj::TimerImpl clock{kj::origin<kj::TimePoint>()};
     Feed cache;
@@ -2776,17 +2762,14 @@ void restartBurst(int argc, char** argv) {
       check(live.deployment().resident(id) && store.reads[key(TenantIdKey{id, false})] == 1,
           "missing resident, reused local state or duplicated a read");
     }
-    if (rateLimited) {
-      check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).code == "MISS_LIMIT",
-          "burst did not spend the exact budget");
-      clock.advanceTo(kj::origin<kj::TimePoint>() + 999 * kj::MILLISECONDS);
-      check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).code == "MISS_LIMIT",
-          "window ended early");
-      clock.advanceTo(kj::origin<kj::TimePoint>() + 1000 * kj::MILLISECONDS);
-    }
-    check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).status == 404 &&
-        store.reads[key(TenantIdKey{"overflow", false})] == 1,
-        "a free read slot must admit the next lookup immediately or at the configured window boundary");
+    check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).code == "MISS_LIMIT",
+        "burst did not spend the exact budget");
+    clock.advanceTo(kj::origin<kj::TimePoint>() + 999 * kj::MILLISECONDS);
+    check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).code == "MISS_LIMIT",
+        "window ended early");
+    clock.advanceTo(kj::origin<kj::TimePoint>() + 1000 * kj::MILLISECONDS);
+    check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).status == 404,
+        "window failed to reset");
     live.drain().wait(wait);
   }
 }
