@@ -15,7 +15,8 @@ import xml.etree.ElementTree as ET
 # CTest registers these only with the pinned kernel at hand. Without them the full list itself would be short.
 KERNEL_CASES = {
     'node-log-redaction', 'node-child-memory',
-    'node-ordinary-websocket-endpoint', 'node-threaded-durable-storage-lifecycle',
+    'node-ordinary-websocket-endpoint', 'node-ordinary-admission-after-load',
+    'node-threaded-durable-storage-lifecycle',
     'node-threaded-durable-process-memory', 'node-threaded-durable-process-heap',
     'node-threaded-durable-reset-progress',
     'node-threaded-durable-cpu-events', 'node-threaded-durable-rpc-cpu',
