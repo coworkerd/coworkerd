@@ -1218,7 +1218,19 @@ void executionCompletionReservations() {
   KJ_REQUIRE(queue.size() == 0 && !queue.publish(*unissued, {}));
   KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
   KJ_REQUIRE(!queue.reserve(78, 82, 10, UINT64_MAX));
+  KJ_REQUIRE(!queue.reserve(78, 82, 10, UINT64_MAX - Queue::RECORD_BYTES, "overflow"));
 
+  // CONTROL supplies the name at reservation. Publication needs only the ID,
+  // even if the producer runs after the original name has been freed.
+  const std::string expected = "a-long-invocation-outliving-the-grant";
+  auto first = queue.reserve(80, 82, 10, 0, std::string(expected));
+  auto second = queue.reserve(81, 83, 10, 0, "other");
+  KJ_REQUIRE(first.has_value() && second.has_value() && queue.publish(*second, {}) && queue.publish(*first, {}));
+  auto returned = queue.take();
+  KJ_REQUIRE(returned.has_value() && returned->id == *second && returned->invocation == "other");
+  returned = queue.take();
+  KJ_REQUIRE(returned.has_value() && returned->id == *first && returned->invocation == expected);
+  KJ_REQUIRE(queue.size() == 0 && memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
 }
 
 void executionBudgetReturnLifecycle() {
@@ -1270,6 +1282,7 @@ void executionBudgetReturnLifecycle() {
   while (auto returned = returns.take()) {
     KJ_REQUIRE(returned->id.processGeneration == 9);
     const auto index = returned->id.invocationSequence - 1;
+    KJ_REQUIRE(returned->invocation == name + (index < 10 ? "0" : "") + std::to_string(index));
     const auto expired = leases.releaseBudget(returned->invocation,
         InvocationLeaseGeneration(returned->id.leaseGeneration), 200);
     KJ_REQUIRE(expired == (index != 0));
@@ -2563,11 +2576,37 @@ void invocationLeaseLifecycle() {
     leases.holdSocket("finished-socket", finished, 130);
     auto event = leases.shareTaskLease(*leases.find("finished-socket"));
     leases.releaseSocket("finished-socket", finished, timer.now(), 2000, abandoned);
-    KJ_REQUIRE(!event->isClosed());
+    KJ_REQUIRE(!event->isClosed() && leases.expiryCount() == 1);
     KJ_REQUIRE(!leases.releaseBudget("finished-socket", finished, 2001) &&
-        event->isClosed() && !leases.find("finished-socket"),
-        "native event completion closes its connection drain immediately");
-    leases.expire(32'000);
+        event->isClosed() && !leases.find("finished-socket") && leases.expiryCount() == 0,
+        "native event completion retires the drain and its deadline immediately");
+  }
+
+  // A burst of closes shares one deadline. Only the unfinished waitUntil
+  // retains a record, even when a later connection reuses an invocation ID.
+  {
+    auto startDrain = [&](const std::string& id) {
+      auto lease = make(std::make_shared<RequestLease>(timer));
+      lease.webSocketUpgrade = true;
+      const auto generation = leases.add(id, std::move(lease));
+      leases.holdBudget(id, generation);
+      leases.holdSocket(id, generation, 130);
+      leases.releaseSocket(id, generation, timer.now(), 2000);
+      return generation;
+    };
+    startDrain("still-running");
+    auto pending = leases.find("still-running")->requestLease;
+    const std::string key = "reused-socket-invocation";
+    const auto discarded = startDrain(key);
+    leases.discard(key, discarded);
+    for (unsigned i = 0; i < 256; ++i) {
+      const auto generation = startDrain(key);
+      KJ_REQUIRE(!leases.releaseBudget(key, discarded, 2001) && leases.expiryCount() == 2);
+      KJ_REQUIRE(!leases.releaseBudget(key, generation, 2001) && !leases.find(key) && leases.expiryCount() == 1);
+    }
+    KJ_REQUIRE(leases.expire(31'999) == 0 && !pending->isClosed());
+    timer.advanceTo(timer.now() + REQUEST_DRAIN_LIMIT);
+    KJ_REQUIRE(leases.expire(32'000) == 1 && pending->isClosed() && leases.expiryCount() == 0);
   }
 
   // A local endpoint publishes without a per-frame CONTROL callback.
@@ -2689,10 +2728,10 @@ void invocationLeaseGeneration(const std::string_view which) {
   auto oldRequest = std::make_shared<RequestLease>(timer);
   InvocationLeaseState previous{"old-tree", {4, 2}, 0, 100, nullptr, "ingress"};
   if (which == "expiry") {
-    // A fixed lease queues an expiry. The replacement is live and has no
-    // queued expiry, even though it has the same presented deadline.
+    // Discard removes the fixed expiry before reusing the invocation ID.
     const auto old = leases.add(key, std::move(previous));
     leases.discard(key, old);
+    KJ_REQUIRE(leases.expiryCount() == 0);
     auto replacement = std::make_shared<RequestLease>(timer);
     InvocationLeaseState next{"new-tree", {4, 2}, 0, 100, nullptr, "ingress"};
     next.requestLease = replacement;
@@ -2799,7 +2838,8 @@ void invocationLeaseSocketLogEvent() {
   const auto old = open("old-tree");
   KJ_REQUIRE(receive(old, 1, 100) == SocketMessage::ACCEPTED && log.bytes == 0 && !log.warned,
       "a current message starts a log event without advancing the deadline");
-  KJ_REQUIRE(leases.find(key)->expiresAtMonotonicMs == 100 && leases.expiryCount() == 1);
+  KJ_REQUIRE(leases.find(key)->expiresAtMonotonicMs == 100 && leases.expiryCount() == 0,
+      "holding a socket retires the preparation deadline");
 
   KJ_REQUIRE(!leases.find(key)->requestLease, "a pure echo does not create a task lease");
   leases.releaseSocket(key, old, timer.now(), 100);
@@ -2811,7 +2851,7 @@ void invocationLeaseSocketLogEvent() {
   const auto stale = receive(old, 2, 200);
   KJ_REQUIRE(log.bytes == exhausted.bytes && log.warned, "a stale message must not reset the replacement's log event");
   KJ_REQUIRE(stale == SocketMessage::STALE && current->expiresAtMonotonicMs == 100 &&
-      current->budget.remaining == 3 && current->budget.d1Remaining == 1 && leases.expiryCount() == 1);
+      current->budget.remaining == 3 && current->budget.d1Remaining == 1 && leases.expiryCount() == 0);
   KJ_REQUIRE(receive(replacement, 2, 200) == SocketMessage::STALE &&
       current->budget.remaining == 3 && log.warned, "a gap cannot skip a frame's policy update");
   KJ_REQUIRE(receive(replacement, 1, 120) == SocketMessage::RENEWED && log.bytes == 0 && !log.warned);

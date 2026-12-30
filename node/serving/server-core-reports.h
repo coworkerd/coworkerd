@@ -615,7 +615,7 @@ std::string ServerCore::retainedMemoryJson() const {
   out.count("decisionTimes", decisionTimes.size());  // Latest MAX_EXECUTION_RECORDS (1024) placement timings.
   out.count("recentTrials", recentTrials.size());  // Latest 32 trial records.
   out.count("leases", leases.records().size());  // Held connections, or unheld invocations until their lease deadline.
-  out.count("leaseExpiries", leases.expiryCount());  // Deadline queue, including stale renewals until their deadline.
+  out.count("leaseExpiries", leases.expiryCount());  // Only live deadlines, removed on renewal or early release.
   out.count("nextArrivalOrder", nextArrivalOrder.size());  // Naive-order mode only; retained for the daemon lifetime.
   out.count("loadConfirmed", loadConfirmed.size());  // Old process/version confirmations reaped every 50 reaper runs.
   out.count("objects", objects.size());  // Recent object activity; objectBegin prunes quiet, inactive entries after ten minutes.

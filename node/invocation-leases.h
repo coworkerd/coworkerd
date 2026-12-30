@@ -8,14 +8,11 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
-#include <queue>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace coworkerd {
 
@@ -106,7 +103,7 @@ public:
     auto [lease, inserted] = leases.emplace(id, std::move(state));
     KJ_ASSERT(inserted, "duplicate invocation lease");
     KJ_ON_SCOPE_FAILURE(leases.erase(lease));
-    if (!lease->second.requestLease) queueExpiry(lease, lease->second.expiresAtMonotonicMs);
+    if (!lease->second.requestLease) queueExpiry(lease);
     return lease->second.generation;
   }
 
@@ -123,7 +120,7 @@ public:
 
   void discard(const std::string& id, InvocationLeaseGeneration generation) {
     auto lease = current(id, generation);
-    if (lease != leases.end()) leases.erase(lease);
+    if (lease != leases.end()) erase(lease);
   }
 
   void holdBudget(const std::string& id, InvocationLeaseGeneration generation) {
@@ -146,7 +143,7 @@ public:
     if (state.held || (!state.requestLease && !expired)) return false;
     if (state.webSocketUpgrade && !state.socketDraining && !expired) return false;
     if (state.socketDraining) state.requestLease->close();
-    leases.erase(lease);
+    erase(lease);
     return expired;
   }
 
@@ -158,7 +155,7 @@ public:
     auto& state = lease->second;
     if (!state.webSocketUpgrade || state.held || state.socketDraining) return;
     state.webSocketUpgrade = false;
-    if (state.requestLease && !state.budgetHeld) leases.erase(lease);
+    if (state.requestLease && !state.budgetHeld) erase(lease);
   }
 
   void holdSocket(const std::string& id, InvocationLeaseGeneration generation, double deadline) {
@@ -166,6 +163,8 @@ public:
     if (lease == leases.end()) return;
     auto& state = lease->second;
     if (state.held || state.socketDraining) return;
+    // A fixed preparation deadline stops governing lifetime at the 101.
+    cancelExpiry(state);
     state.held = true;
     if (state.presentedExpiresAtMonotonicMs == 0)
       state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
@@ -236,7 +235,7 @@ public:
     auto& state = lease->second;
     // No running event and no task ever borrowed this socket's lifetime.
     if (!state.budgetHeld && !state.requestLease) {
-      leases.erase(lease);
+      erase(lease);
       return;
     }
     // An event still handling close may start its first subcall during the
@@ -251,57 +250,59 @@ public:
     else state.requestLease->beginDrainAt(observedAt);
     if (!state.budgetHeld) {
       state.requestLease->close();
-      leases.erase(lease);
+      erase(lease);
     } else {
       // Registered work keeps its existing budget until the native event ends,
       // bounded by this one drain. The record must also retire at the limit if
       // a native budget token has not been returned yet.
       state.expiresAtMonotonicMs = now + state.requestLease->remainingMs();
-      queueExpiry(lease, state.expiresAtMonotonicMs);
+      queueExpiry(lease);
     }
   }
 
   size_t expire(double now) {
     size_t removed = 0;
-    while (!expiries.empty() && expiries.top().deadline <= now) {
-      const auto& expiry = expiries.top();
-      auto lease = current(expiry.id, expiry.generation);
-      const auto deadline = expiry.deadline;
-      expiries.pop();
-      if (lease != leases.end() && !lease->second.held &&
-          (!lease->second.budgetHeld || lease->second.socketDraining) &&
-          lease->second.expiresAtMonotonicMs == deadline) {
-        if (lease->second.socketDraining) lease->second.requestLease->close();
-        leases.erase(lease);
-        ++removed;
-      }
+    while (!expiries.empty()) {
+      auto first = expiries.begin();
+      auto [deadline, generation] = first->first;
+      if (deadline > now) break;
+      auto lease = first->second;
+      expiries.erase(first);
+      auto& state = lease->second;
+      KJ_ASSERT(state.generation == generation && !state.held && state.expiresAtMonotonicMs == deadline);
+      if (state.budgetHeld && !state.socketDraining) continue;
+      if (state.socketDraining) state.requestLease->close();
+      leases.erase(lease);
+      ++removed;
     }
     return removed;
   }
 
 private:
-  struct Expiry {
-    double deadline;
-    std::string id;
-    InvocationLeaseGeneration generation;
-
-    bool operator>(const Expiry& other) const {
-      if (deadline != other.deadline) return deadline > other.deadline;
-      return id > other.id;
-    }
-  };
-
   Records::iterator current(const std::string& id, InvocationLeaseGeneration generation) {
     auto lease = leases.find(id);
     return lease != leases.end() && lease->second.generation == generation ? lease : leases.end();
   }
-  void queueExpiry(Records::const_iterator lease, double deadline) {
-    expiries.push({deadline, lease->first, lease->second.generation});
+  // The lease map owns the invocation name. Its iterators stay valid until
+  // erase(), which also cancels a drain when the last task finishes early.
+  using Expiry = std::pair<double, InvocationLeaseGeneration>;
+  void queueExpiry(Records::iterator lease) {
+    const auto& state = lease->second;
+    expiries.emplace(Expiry{state.expiresAtMonotonicMs, state.generation}, lease);
+  }
+  void cancelExpiry(const InvocationLeaseState& state) {
+    if (state.socketDraining || (!state.requestLease && !state.held)) {
+      expiries.erase(Expiry{state.expiresAtMonotonicMs, state.generation});
+    }
+  }
+  void erase(Records::iterator lease) {
+    cancelExpiry(lease->second);
+    leases.erase(lease);
   }
 
   kj::Timer& timer;
   Records leases;
-  std::priority_queue<Expiry, std::vector<Expiry>, std::greater<Expiry>> expiries;
+  std::map<Expiry, Records::iterator> expiries;
   uint64_t nextGeneration = 1;
 };
 
