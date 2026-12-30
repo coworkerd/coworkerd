@@ -8,11 +8,14 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <queue>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace coworkerd {
 
@@ -35,12 +38,12 @@ struct InvocationLeaseState {
   double presentedExpiresAtMonotonicMs = 0;
   bool held = false;
   bool budgetHeld = false;
-  // Only a platform event can load this immutable, server-owned definition.
-  // The selected worker and process are already pinned by executionSource.
-  const PlatformDefinition* platformSource = nullptr;
-  // HTTP has a caller from the start. On a socket, only a dependent task or
-  // a drain needs a shareable cancellation scope. Use shareTaskLease() when
-  // handing lifetime to another owner.
+  struct PlatformSource {
+    const PlatformDefinition* definition;
+    VersionPin pin;
+    std::string processId, generation;
+  };
+  std::optional<PlatformSource> platformSource;
   std::shared_ptr<RequestLease> requestLease;
   InvocationLeaseGeneration generation{};
   bool webSocketUpgrade = false;
@@ -50,9 +53,6 @@ struct InvocationLeaseState {
   // The shard of the Durable Object whose event this is: its raw connections end when this node no longer holds it.
   std::optional<std::pair<std::string, uint32_t>> durableShard;
   uint64_t socketMessageSequence = 0;
-  // Only the current generation can publish progress. Copies taken for
-  // diagnostics must not extend the transport's lifetime.
-  std::weak_ptr<WebSocketPolicyReports> socketReports;
   // The execution, including its loader callback, retains the admitted
   // tenant closure independently of subsequent catalog publications.
   std::shared_ptr<const catalog::WorkerSource> workerSource;
@@ -65,11 +65,10 @@ struct InvocationLeaseState {
     return presentsLease(value, expiresAtMonotonicMs, presentedExpiresAtMonotonicMs);
   }
   bool live(double now) const {
-    return requestLease ? requestLease->remainingMs() > 0 : held || expiresAtMonotonicMs > now;
+    return requestLease ? requestLease->remainingMs() > 0 : expiresAtMonotonicMs > now;
   }
   double childDeadline(double now, double preparationLimitMs) const {
-    if (requestLease) return now + std::min(preparationLimitMs, requestLease->remainingMs());
-    return held ? now + preparationLimitMs : expiresAtMonotonicMs;
+    return requestLease ? now + std::min(preparationLimitMs, requestLease->remainingMs()) : expiresAtMonotonicMs;
   }
   bool hasActiveBudget(double now) const { return budgetHeld || held || live(now); }
 };
@@ -88,14 +87,7 @@ class InvocationLeases {
 
 public:
   KJ_DISALLOW_COPY_AND_MOVE(InvocationLeases);
-  explicit InvocationLeases(kj::Timer& timer): timer(timer) {}
-
-  // CONTROL is the only owner. No suspension between first use and publication,
-  // so all descendants of this socket share exactly one cancellation scope.
-  std::shared_ptr<RequestLease> shareTaskLease(InvocationLeaseState& state) {
-    if (state.held && !state.requestLease) state.requestLease = std::make_shared<RequestLease>(timer);
-    return state.requestLease;
-  }
+  InvocationLeases() = default;
 
   InvocationLeaseGeneration add(const std::string& id, InvocationLeaseState state) {
     KJ_REQUIRE(nextGeneration != 0, "invocation lease generation exhausted");
@@ -103,7 +95,7 @@ public:
     auto [lease, inserted] = leases.emplace(id, std::move(state));
     KJ_ASSERT(inserted, "duplicate invocation lease");
     KJ_ON_SCOPE_FAILURE(leases.erase(lease));
-    if (!lease->second.requestLease) queueExpiry(lease);
+    if (!lease->second.requestLease) queueExpiry(lease, lease->second.expiresAtMonotonicMs);
     return lease->second.generation;
   }
 
@@ -120,7 +112,7 @@ public:
 
   void discard(const std::string& id, InvocationLeaseGeneration generation) {
     auto lease = current(id, generation);
-    if (lease != leases.end()) erase(lease);
+    if (lease != leases.end()) leases.erase(lease);
   }
 
   void holdBudget(const std::string& id, InvocationLeaseGeneration generation) {
@@ -143,7 +135,7 @@ public:
     if (state.held || (!state.requestLease && !expired)) return false;
     if (state.webSocketUpgrade && !state.socketDraining && !expired) return false;
     if (state.socketDraining) state.requestLease->close();
-    erase(lease);
+    leases.erase(lease);
     return expired;
   }
 
@@ -155,22 +147,22 @@ public:
     auto& state = lease->second;
     if (!state.webSocketUpgrade || state.held || state.socketDraining) return;
     state.webSocketUpgrade = false;
-    if (state.requestLease && !state.budgetHeld) erase(lease);
+    if (state.requestLease && !state.budgetHeld) leases.erase(lease);
   }
 
-  void holdSocket(const std::string& id, InvocationLeaseGeneration generation, double deadline) {
+  void holdSocket(const std::string& id, InvocationLeaseGeneration generation, double deadline,
+      std::shared_ptr<RequestLease> socketLease) {
     auto lease = current(id, generation);
     if (lease == leases.end()) return;
     auto& state = lease->second;
     if (state.held || state.socketDraining) return;
-    // A fixed preparation deadline stops governing lifetime at the 101.
-    cancelExpiry(state);
+    KJ_REQUIRE(socketLease != nullptr && !socketLease->isClosed(), "holding a closed socket lease");
     state.held = true;
     if (state.presentedExpiresAtMonotonicMs == 0)
       state.presentedExpiresAtMonotonicMs = state.expiresAtMonotonicMs;
-    // The original HTTP caller and its children drain independently at 101.
-    // The held registration itself keeps the socket alive between events.
-    state.requestLease.reset();
+    // The HTTP upgrade begins its own drain at 101. New socket callbacks and
+    // their descendants instead share the connection's own lifetime and drain.
+    state.requestLease = std::move(socketLease);
     state.expiresAtMonotonicMs = deadline;
   }
 
@@ -199,7 +191,7 @@ private:
     auto lease = current(id, generation);
     if (lease == leases.end()) return SocketMessage::STALE;
     auto& state = lease->second;
-    if (!state.held || (state.requestLease && state.requestLease->isClosed())) return SocketMessage::STALE;
+    if (!state.held || state.requestLease->isClosed()) return SocketMessage::STALE;
     if (sequence <= state.socketMessageSequence || (!coalesced && sequence - state.socketMessageSequence != 1)) {
       return SocketMessage::STALE;
     }
@@ -233,15 +225,6 @@ public:
     auto lease = current(id, generation);
     if (lease == leases.end() || !lease->second.held) return;
     auto& state = lease->second;
-    // No running event and no task ever borrowed this socket's lifetime.
-    if (!state.budgetHeld && !state.requestLease) {
-      erase(lease);
-      return;
-    }
-    // An event still handling close may start its first subcall during the
-    // drain. Fix the deadline from the actual end, even in that case.
-    shareTaskLease(state);
-    state.socketReports.reset();
     state.held = false;
     state.socketDraining = true;
     // A queued terminal report can consume some or all of the one drain
@@ -250,59 +233,56 @@ public:
     else state.requestLease->beginDrainAt(observedAt);
     if (!state.budgetHeld) {
       state.requestLease->close();
-      erase(lease);
+      leases.erase(lease);
     } else {
       // Registered work keeps its existing budget until the native event ends,
       // bounded by this one drain. The record must also retire at the limit if
       // a native budget token has not been returned yet.
       state.expiresAtMonotonicMs = now + state.requestLease->remainingMs();
-      queueExpiry(lease);
+      queueExpiry(lease, state.expiresAtMonotonicMs);
     }
   }
 
   size_t expire(double now) {
     size_t removed = 0;
-    while (!expiries.empty()) {
-      auto first = expiries.begin();
-      auto [deadline, generation] = first->first;
-      if (deadline > now) break;
-      auto lease = first->second;
-      expiries.erase(first);
-      auto& state = lease->second;
-      KJ_ASSERT(state.generation == generation && !state.held && state.expiresAtMonotonicMs == deadline);
-      if (state.budgetHeld && !state.socketDraining) continue;
-      if (state.socketDraining) state.requestLease->close();
-      leases.erase(lease);
-      ++removed;
+    while (!expiries.empty() && expiries.top().deadline <= now) {
+      const auto& expiry = expiries.top();
+      auto lease = current(expiry.id, expiry.generation);
+      const auto deadline = expiry.deadline;
+      expiries.pop();
+      if (lease != leases.end() && !lease->second.held &&
+          (!lease->second.budgetHeld || lease->second.socketDraining) &&
+          lease->second.expiresAtMonotonicMs == deadline) {
+        if (lease->second.socketDraining) lease->second.requestLease->close();
+        leases.erase(lease);
+        ++removed;
+      }
     }
     return removed;
   }
 
 private:
+  struct Expiry {
+    double deadline;
+    std::string id;
+    InvocationLeaseGeneration generation;
+
+    bool operator>(const Expiry& other) const {
+      if (deadline != other.deadline) return deadline > other.deadline;
+      return id > other.id;
+    }
+  };
+
   Records::iterator current(const std::string& id, InvocationLeaseGeneration generation) {
     auto lease = leases.find(id);
     return lease != leases.end() && lease->second.generation == generation ? lease : leases.end();
   }
-  // The lease map owns the invocation name. Its iterators stay valid until
-  // erase(), which also cancels a drain when the last task finishes early.
-  using Expiry = std::pair<double, InvocationLeaseGeneration>;
-  void queueExpiry(Records::iterator lease) {
-    const auto& state = lease->second;
-    expiries.emplace(Expiry{state.expiresAtMonotonicMs, state.generation}, lease);
-  }
-  void cancelExpiry(const InvocationLeaseState& state) {
-    if (state.socketDraining || (!state.requestLease && !state.held)) {
-      expiries.erase(Expiry{state.expiresAtMonotonicMs, state.generation});
-    }
-  }
-  void erase(Records::iterator lease) {
-    cancelExpiry(lease->second);
-    leases.erase(lease);
+  void queueExpiry(Records::const_iterator lease, double deadline) {
+    expiries.push({deadline, lease->first, lease->second.generation});
   }
 
-  kj::Timer& timer;
   Records leases;
-  std::map<Expiry, Records::iterator> expiries;
+  std::priority_queue<Expiry, std::vector<Expiry>, std::greater<Expiry>> expiries;
   uint64_t nextGeneration = 1;
 };
 

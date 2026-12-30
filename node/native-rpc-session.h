@@ -73,8 +73,6 @@ struct NativeExecutionRegistrationResult {
 struct NativeExecutionPrepared {
   v1::rpc::EventDispatcher::Client dispatcher;
   bool budgetAccepted;
-  uint64_t residentInstance = 0;
-  kj::Maybe<capnp::HttpService::Client> http;
 };
 
 struct NativeExecutionRefused {
@@ -140,13 +138,12 @@ public:
   private:
     friend class NativeRpcSession;
     PreparedOpen(Use session, ExecutionOpenRequest request,
-        kj::Own<capnp::MembranePolicy> values, std::shared_ptr<native::UpgradeRoute> upgrade)
-        : session(std::move(session)), request(kj::mv(request)), values(kj::mv(values)), upgrade(std::move(upgrade)) {}
+        kj::Own<capnp::MembranePolicy> values)
+        : session(std::move(session)), request(kj::mv(request)), values(kj::mv(values)) {}
 
     Use session;
     ExecutionOpenRequest request;
     kj::Own<capnp::MembranePolicy> values;
-    std::shared_ptr<native::UpgradeRoute> upgrade;
   };
 
   static std::shared_ptr<NativeRpcSession> create(kj::TaskSet& deferredDeletes) {
@@ -260,8 +257,7 @@ public:
     receiptOptions.traversalLimitInWords = 64;
     receiptOptions.nestingLimit = 4;
     auto envelope = co_await capnp::readMessage(stream(), receiptOptions);
-    auto receipt = envelope->getRoot<v1::rpc::NativeExecutionEndpoint>();
-    auto confirmed = NativeExecutionEndpoint::read(receipt);
+    auto confirmed = NativeExecutionEndpoint::read(envelope->getRoot<v1::rpc::NativeExecutionEndpoint>());
     KJ_REQUIRE(confirmed.executionOwner != 0 && confirmed.executionIncarnation != 0 &&
         confirmed.sessionIncarnation != 0,
         "native execution registration did not identify its owner");
@@ -271,51 +267,24 @@ public:
     KJ_REQUIRE(confirmed == requested, "native execution registration belongs to a different generation or session");
     if (decision == 'A') {
       auto state = kj::heap<ExecutionState>(confirmed, durable);
-      // Concurrent waiters on a newly registered session should also benefit
-      // from an already installed version. An H reply never mutates a live
-      // session. The next Open still checks the current incarnation and route.
-      if (!durable && receipt.getRegistrationResident() != 0) {
-        auto registered = offer.getOrdinaryRoute();
-        state->residentRoute.assign(registered.begin(), registered.size());
-        state->residentInstance = receipt.getRegistrationResident();
-      }
       startRpc(options, true);
       execution = kj::mv(state);
     }
     co_return NativeExecutionRegistrationResult{std::move(confirmed), decision == 'H'};
   }
 
-  // The authenticated session is tied to a single execution owner. Bound this
-  // to one route and ignore delayed receipts from older attempts. Losing the
-  // session (including process restart) automatically drops the hint.
-  uint64_t residentInstance(std::string_view route) const {
-    KJ_REQUIRE(execution.get() != nullptr);
-    return execution->residentRoute == route
-        ? execution->residentInstance : 0;
-  }
-  void noteResident(const std::string& route, uint64_t sequence, uint64_t instance) {
-    KJ_REQUIRE(execution.get() != nullptr && !route.empty() &&
-        sequence > 0 && sequence <= execution->lastSequence);
-    if (sequence <= execution->residentSequence) return;
-    execution->residentSequence = sequence;
-    execution->residentRoute = route;
-    execution->residentInstance = instance;
-  }
-
   PreparedOpen prepareOpen(kj::StringPtr invocationId, kj::StringPtr descriptor,
       kj::Maybe<capnp::AnyPointer::Reader> props = kj::none,
       capnp::Capability::Client budgetLifetime = nullptr, uint64_t budgetTicket = 0,
       kj::Maybe<v1::rpc::NativeLeaseControl::Client> lease = kj::none, bool ordinaryCpuHeadroom = false,
-      bool ordinaryReselected = false, uint64_t residentInstance = 0, bool offerSocketUpgrade = false,
-      bool ingressHttp = false) {
+      bool ordinaryReselected = false) {
     KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
     KJ_REQUIRE(invocationId.size() > 0, "native invocation needs an identity");
     auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().openRequest();
     request.initAttempt().setInvocationId(invocationId);
     request.setCfBlobJson(descriptor);
     kj::Own<capnp::MembranePolicy> values;
-    if (bulk && (!ingressHttp || props != kj::none))
-      values = kj::refcounted<native::ValueMembrane>(bulk);
+    if (bulk) values = kj::refcounted<native::ValueMembrane>(bulk);
     KJ_IF_SOME(value, props) {
       auto target = request.getCoworkerdProps();
       if (values.get() == nullptr) target.set(value);
@@ -325,27 +294,9 @@ public:
     request.setBudgetLifetime(kj::mv(budgetLifetime));
     request.setBudgetTicket(budgetTicket);
     KJ_IF_SOME(control, lease) { request.setLease(kj::mv(control)); }
-    if (ingressHttp) {
-      KJ_REQUIRE(!execution->durable && request.hasLease(), "HTTP delivery requires an ordinary request lease");
-      request.setIngressHttp(true);
-      request.setFixedResponse(bulk != nullptr);
-      request.setDirectResponse(bulk != nullptr);
-    }
     request.setOrdinaryCpuHeadroom(ordinaryCpuHeadroom);
     request.setOrdinaryReselected(ordinaryReselected);
-    if (residentInstance != 0) {
-      KJ_REQUIRE(!ordinaryReselected && residentInstance == execution->residentInstance);
-      request.setResidentInstance(residentInstance);
-    }
-    // Per Open, without a second lookup by invocation ID.
-    std::shared_ptr<native::UpgradeRoute> upgrade;
-    if (offerSocketUpgrade && bulk && !execution->durable && request.hasLease() &&
-        request.totalSize().capCount < 64) {
-      upgrade = std::make_shared<native::UpgradeRoute>();
-      request.setSocketUpgrade(kj::heap<native::UpgradeRoute::Offer>(upgrade));
-      request.setDirectMessages(ingressHttp);
-    }
-    return PreparedOpen(use(), kj::mv(request), kj::mv(values), std::move(upgrade));
+    return PreparedOpen(use(), kj::mv(request), kj::mv(values));
   }
 
   v1::rpc::EventDispatcher::Client retainInvocation(v1::rpc::EventDispatcher::Client dispatcher) {
@@ -474,14 +425,13 @@ private:
 
   class SharedDispatcher final: public v1::rpc::EventDispatcher::Server {
   public:
-    SharedDispatcher(v1::rpc::EventDispatcher::Client target, std::shared_ptr<native::BulkTransport> bulk,
-        std::shared_ptr<native::UpgradeRoute> upgrade)
-        : target(kj::mv(target)), bulk(std::move(bulk)), upgrade(std::move(upgrade)) {}
+    SharedDispatcher(v1::rpc::EventDispatcher::Client target, std::shared_ptr<native::BulkTransport> bulk)
+        : target(kj::mv(target)), bulk(std::move(bulk)) {}
 
     kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
       auto reply = target.getHttpServiceRequest().send();
       capnp::HttpService::Client http = kj::heap<native::HttpBridge>(
-          reply.getHttp(), bulk, native::HttpSide::DIALER, std::move(upgrade));
+          reply.getHttp(), bulk, native::HttpSide::DIALER);
       capnp::PipelineBuilder<GetHttpServiceResults> pipeline;
       pipeline.setHttp(kj::cp(http));
       context.setPipeline(pipeline.build());
@@ -496,7 +446,6 @@ private:
   private:
     v1::rpc::EventDispatcher::Client target;
     std::shared_ptr<native::BulkTransport> bulk;
-    std::shared_ptr<native::UpgradeRoute> upgrade;
   };
 
   kj::Promise<NativeExecutionOpenResult> submitOpen(PreparedOpen& open,
@@ -514,7 +463,6 @@ private:
     state.submitting = true;
     KJ_DEFER(state.submitting = false);
     registerAttempt(attempt);
-    const bool ingressHttp = request.getIngressHttp();
     auto sent = request.send();
     if (!state.submittedOpen) {
       state.submittedOpen = true;
@@ -523,8 +471,7 @@ private:
         state.firstSubmission = nullptr;
       }
     }
-    return sent.then([self = std::move(self), attempt = kj::mv(attempt), values = kj::mv(open.values),
-                         upgrade = std::move(open.upgrade), ingressHttp](auto response) mutable
+    return sent.then([self = std::move(self), attempt = kj::mv(attempt), values = kj::mv(open.values)](auto response) mutable
         -> NativeExecutionOpenResult {
       auto result = response.getResult();
       auto receipt = result.getAttempt();
@@ -532,31 +479,12 @@ private:
           "native execution receipt belongs to a different attempt");
       if (result.isPrepared()) {
         auto prepared = result.getPrepared();
-        if (prepared.hasHttp()) {
-          KJ_REQUIRE(ingressHttp && !prepared.hasDispatcher(), "unexpected or ambiguous HTTP execution receipt");
-          if (prepared.getDirectMessages()) {
-            KJ_REQUIRE(upgrade != nullptr, "unoffered native WebSocket delivery");
-            upgrade->directMessages = true;
-          }
-          auto http = prepared.getHttp();
-          // The typed HTTP contract has no JS targets. Keep session lifetime
-          // protection without installing the JS codec on body callbacks.
-          http = capnp::membrane(kj::mv(http), kj::refcounted<InvocationLifetime>(self->use()));
-          if (self->bulk) http = kj::heap<native::HttpBridge>(
-              kj::mv(http), self->bulk, native::HttpSide::DIALER, std::move(upgrade));
-          return NativeExecutionPrepared{nullptr, prepared.getBudgetAccepted(),
-              prepared.getResidentInstance(), kj::mv(http)};
-        }
-        // A legacy peer ignores ingressHttp. Consume the same prepared event,
-        // never issue another open when the HTTP field is absent.
         KJ_REQUIRE(prepared.hasDispatcher(), "native execution receipt is missing its dispatcher");
         auto dispatcher = prepared.getDispatcher();
-        // A legacy execution process may return a dispatcher for a typed offer.
-        if (self->bulk && !values.get()) values = kj::refcounted<native::ValueMembrane>(self->bulk);
         if (values.get() != nullptr) dispatcher = capnp::reverseMembrane(kj::mv(dispatcher), kj::mv(values));
         dispatcher = self->retainInvocation(kj::mv(dispatcher));
-        if (self->bulk) dispatcher = kj::heap<SharedDispatcher>(kj::mv(dispatcher), self->bulk, std::move(upgrade));
-        return NativeExecutionPrepared{kj::mv(dispatcher), prepared.getBudgetAccepted(), prepared.getResidentInstance()};
+        if (self->bulk) dispatcher = kj::heap<SharedDispatcher>(kj::mv(dispatcher), self->bulk);
+        return NativeExecutionPrepared{kj::mv(dispatcher), prepared.getBudgetAccepted()};
       }
       KJ_REQUIRE(result.isRefused(), "native execution receipt has no disposition");
       auto refused = result.getRefused();
@@ -619,9 +547,6 @@ private:
     NativeExecutionEndpoint endpoint;
     const bool durable;
     uint64_t lastSequence = 0;
-    uint64_t residentSequence = 0;
-    uint64_t residentInstance = 0;
-    std::string residentRoute;
     bool submittedOpen = false;
     kj::Own<kj::PromiseFulfiller<void>> firstSubmission;
     bool submitting = false;

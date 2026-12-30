@@ -320,8 +320,7 @@ function defaultSuites() {
     })),
     // Candidate selection counts peer grants from zero on a home with two forwarding loops.
     { selected: [['accepting-placement-candidates', cluster => ingressPlacementEnabled(cluster, { acceptingLoops: 2 })]], options: {
-      configureNode: () => ({ ingressPlacement: true, placement: { homeProbability: 0 },
-        processPool: { count: 1 }, durableObjects: { processes: 0 } }),
+      configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
     // Only the Object variant needs the drain gate mounted on the nodes.
@@ -964,10 +963,6 @@ export async function main(args, executeSuite = runSuite) {
           // The local Open now waits to the caller's deadline. Leave the
           // ingress lease longer than its independent peer timeout.
           ...(!transitionOnly && {
-            // A successful deploy trial confirms the load on its process. Run the trial
-            // separately so the home process must probe before its first dispatch.
-            configureNode: node => ({ ...statelessPlacementOptions.configureNode(node),
-              quarantineProcesses: node === 'node-1' ? 1 : 0 }),
             nodeEnvironment: node => node === 'node-1' ? { COWORKERD_LEASE_TTL_MS: '3000' } : {},
           }),
         } }];

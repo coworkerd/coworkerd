@@ -92,8 +92,6 @@ struct NativeExecutionState {
   const uint64_t generation;
   const std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes;
   const bool ordinaryCpuHeadroom;
-  enum class Delivery { EVENT, PUBLIC_HTTP, PUBLIC_UPGRADE };
-  Delivery delivery = Delivery::EVENT;
   const std::shared_ptr<NativeExecutionLifetime> lifetime;
   // Only CONTROL adapters install this. true is an explicit coroutine
   // completion/error boundary; false is frame cancellation and may only enqueue

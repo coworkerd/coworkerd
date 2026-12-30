@@ -19,61 +19,38 @@ struct RpcMessageCounts {
 };
 
 struct RpcWriteObservation {
-  // Every write contributes to accounting. Only an open whose reply arrives
-  // before the enclosing batch settles needs to wait for that batch.
-  struct Waiters {
-    kj::PromiseFulfillerPair<void> signal = kj::newPromiseAndFulfiller<void>();
-    kj::ForkedPromise<void> finished = signal.promise.fork();
-  };
   size_t activeBytes = 0;
   kj::Maybe<kj::Function<void(size_t, size_t, size_t)>> sample;
-  kj::Maybe<Waiters> waiters;
+  kj::Maybe<kj::ForkedPromise<void>> finished;
 
   kj::Promise<void> whenActiveWriteFinishes() {
-    if (activeBytes == 0) return kj::READY_NOW;
-    if (waiters == kj::none) waiters.emplace();
-    return KJ_ASSERT_NONNULL(waiters).finished.addBranch();
-  }
-  void finishWrite() {
-    activeBytes = 0;
-    KJ_IF_SOME(pending, waiters) {
-      pending.signal.fulfiller->fulfill();
-      waiters = kj::none;
-    }
+    KJ_IF_SOME(write, finished) { return write.addBranch(); }
+    return kj::READY_NOW;
   }
 };
 
 class CountedRpcStream final: public capnp::MessageStream {
 public:
   CountedRpcStream(kj::AsyncIoStream& connection, RpcMessageCounts* counts, RpcWriteObservation* writes = nullptr)
-      : stream(kj::heap<capnp::AsyncIoMessageStream>(connection)), counts(counts), writes(writes) {}
-  // The registered session multiplexes calls, returns and control messages.
-  // Read a batch in one system call, still delivering one record in order.
-  // Keep one 4 KiB buffer per session. Only short-lived controls may borrow it.
-  CountedRpcStream(kj::AsyncIoStream& connection, RpcWriteObservation& writes)
-      : stream(kj::heap<capnp::BufferedMessageStream>(connection,
-            capnp::IncomingRpcMessage::getShortLivedCallback(), 4096 / sizeof(capnp::word))),
-        counts(nullptr), writes(&writes) {}
+      : stream(connection), counts(counts), writes(writes) {}
   kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>> tryReadMessage(
       kj::ArrayPtr<kj::OwnFd> fdSpace, capnp::ReaderOptions options, kj::ArrayPtr<capnp::word> scratch) override {
-    auto read = stream->tryReadMessage(fdSpace, options, scratch);
-    if (counts == nullptr) return read;
-    return read.then([this](auto message) {
-      if (message != kj::none) ++counts->received;
+    return stream.tryReadMessage(fdSpace, options, scratch).then([this](auto message) {
+      if (counts != nullptr && message != kj::none) ++counts->received;
       return message;
     });
   }
   kj::Promise<void> writeMessage(kj::ArrayPtr<const int> fds,
       kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>> segments) override {
     if (counts != nullptr) ++counts->sent;
-    auto result = stream->writeMessage(fds, segments);
+    auto result = stream.writeMessage(fds, segments);
     if (writes == nullptr) return result;
     const auto bytes = capnp::computeSerializedSizeInWords(segments) * sizeof(capnp::word);
     return observeWrite(kj::mv(result), bytes, bytes, framing(segments, bytes));
   }
   kj::Promise<void> writeMessages(kj::ArrayPtr<kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>>> messages) override {
     if (counts != nullptr) counts->sent += messages.size();
-    auto result = stream->writeMessages(messages);
+    auto result = stream.writeMessages(messages);
     if (writes == nullptr) return result;
     size_t bytes = 0, largest = 0, tables = 0;
     for (auto segments: messages) {
@@ -86,8 +63,8 @@ public:
     }
     return observeWrite(kj::mv(result), bytes, largest, tables);
   }
-  kj::Maybe<int> getSendBufferSize() override { return stream->getSendBufferSize(); }
-  kj::Promise<void> end() override { return stream->end(); }
+  kj::Maybe<int> getSendBufferSize() override { return stream.getSendBufferSize(); }
+  kj::Promise<void> end() override { return stream.end(); }
 private:
   size_t framing(kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>> segments, size_t size) {
     if (writes->sample == kj::none) return 0;
@@ -95,19 +72,19 @@ private:
     return size;
   }
   kj::Promise<void> observeWrite(kj::Promise<void> result, size_t bytes, size_t largest, size_t tables) {
-    // A nonempty batch always has at least its segment table on the wire.
-    KJ_ASSERT(writes != nullptr && writes->activeBytes == 0 && bytes != 0);
+    KJ_ASSERT(writes != nullptr && writes->finished == kj::none);
+    auto signal = kj::newPromiseAndFulfiller<void>();
     writes->activeBytes = bytes;
-    KJ_IF_SOME(sample, writes->sample) {
-      KJ_ON_SCOPE_FAILURE(writes->finishWrite());
-      sample(bytes, largest, tables);
-    }
-    return result.attach(kj::defer([state = writes, bytes, largest, tables] {
-      KJ_DEFER(state->finishWrite());
+    writes->finished = signal.promise.fork();
+    KJ_IF_SOME(sample, writes->sample) { sample(bytes, largest, tables); }
+    return result.attach(kj::defer([state = writes, complete = kj::mv(signal.fulfiller), bytes, largest, tables]() mutable {
       KJ_IF_SOME(sample, state->sample) { sample(bytes, largest, tables); }
+      state->activeBytes = 0;
+      state->finished = kj::none;
+      complete->fulfill();
     }));
   }
-  kj::Own<capnp::MessageStream> stream;
+  capnp::AsyncIoMessageStream stream;
   RpcMessageCounts* counts;
   RpcWriteObservation* writes;
 };
@@ -122,7 +99,7 @@ public:
         network(*counted, capnp::rpc::twoparty::Side::CLIENT, capnp::ReaderOptions(), kj::systemCoarseMonotonicClock()),
         rpcSystem(capnp::makeRpcClient(network)) {}
   CoarseTwoPartyClient(kj::AsyncIoStream& connection, capnp::ReaderOptions options, RpcWriteObservation& writes)
-      : counted(kj::heap<CountedRpcStream>(connection, writes)),
+      : counted(kj::heap<CountedRpcStream>(connection, nullptr, &writes)),
         network(*counted, capnp::rpc::twoparty::Side::CLIENT, options, kj::systemCoarseMonotonicClock()),
         rpcSystem(capnp::makeRpcClient(network)) {}
   KJ_DISALLOW_COPY_AND_MOVE(CoarseTwoPartyClient);

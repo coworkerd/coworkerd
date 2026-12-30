@@ -3,8 +3,6 @@
 #include "native-resource-plan.h"
 #include <map>
 #include <optional>
-#include <string>
-#include <string_view>
 #include <type_traits>
 
 namespace coworkerd {
@@ -28,34 +26,26 @@ class ExecutionCompletions {
   struct Entry {
     ExecutionReturnId id;
     std::unique_ptr<NativeExecutionByteCredit> credit;
-    // Copied before publication, moved out by CONTROL. Producers only see id.
-    std::string invocation;
     Report report{};
     Entry* next = nullptr;
     bool ready = false;
   };
 public:
-  struct Completion { ExecutionReturnId id; Report report; std::string invocation; };
-  static constexpr uint64_t RECORD_BYTES = sizeof(Entry) + sizeof(NativeExecutionByteCredit);
+  struct Completion { ExecutionReturnId id; Report report; };
+  // Include the tree node, allocations and bookkeeping, not just the payload.
+  static constexpr uint64_t RECORD_BYTES = sizeof(Entry) + sizeof(NativeExecutionByteCredit) + 256;
 
   explicit ExecutionCompletions(std::shared_ptr<NativeExecutionByteBudget> memory)
       : memory(std::move(memory)) {}
   ExecutionCompletions(const ExecutionCompletions&) = delete;
   ExecutionCompletions& operator=(const ExecutionCompletions&) = delete;
 
-  std::optional<ExecutionReturnId> reserve(uint64_t sequence, uint64_t lease, uint64_t generation,
-      uint64_t ownerBytes = 0, std::string_view invocation = {}) {
+  std::optional<ExecutionReturnId> reserve(uint64_t sequence, uint64_t lease, uint64_t generation, uint64_t ownerBytes = 0) {
     if (ownerBytes > UINT64_MAX - RECORD_BYTES) return {};
-    auto bytes = RECORD_BYTES + ownerBytes;
-    if (!invocation.empty()) {
-      if (invocation.size() >= UINT64_MAX - bytes) return {};
-      bytes += invocation.size() + 1;
-    }
-    auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::ATTEMPT, bytes);
+    auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::ATTEMPT, RECORD_BYTES + ownerBytes);
     if (!credit->isAcquired()) return {};
     auto entry = std::make_unique<Entry>();
     entry->credit = std::move(credit);
-    entry->invocation = invocation;
     std::lock_guard lock(mutex);
     KJ_REQUIRE(nextTicket != UINT64_MAX, "execution completion ticket exhausted");
     entry->id = {++nextTicket, sequence, lease, generation};
@@ -108,7 +98,7 @@ public:
       head = entry->next;
       if (head == nullptr) tail = nullptr;
     }
-    return Completion{entry->id, entry->report, std::move(entry->invocation)};
+    return Completion{entry->id, entry->report};
   }
 
   size_t size() const { std::lock_guard lock(mutex); return pending.size(); }

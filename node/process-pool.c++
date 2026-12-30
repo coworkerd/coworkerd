@@ -4,8 +4,6 @@
 #include "native-resource-plan.h"
 #include "request-lease.h"
 #include "native-execution-transport.h"
-#include "native-execution-owner.h"
-#include "native-rpc-session.h"
 #include "durable-budget-registry.h"
 #include "event-loop.h"
 #include "memory-events.h"
@@ -895,10 +893,11 @@ struct ProcessGeneration {
   bool probePending = false;
   double probeAttemptAt = 0;
   uint64_t probeAttempts = 0, probeFailures = 0;
-  // The observer drains the inherited pipe on readiness. Ordinary processes
-  // decode complete records then, leaving only a partial line in eventTail.
-  // The supervisor still applies counters and decides recovery. Exit,
-  // classification and status still pull any records that raced the observer.
+  // Limit event channel: the read end of the pipe whose write end the child
+  // inherited. An observer on the event loop moves whatever arrives into `eventTail` (so the pipe
+  // never fills and workerd's writes never wait); rows are parsed and applied only when needed --
+  // supervisor cadence, exit, failure classification, status -- never per dispatch. At the exit the
+  // rest is read up to the end of the pipe.
   struct LimitEvent {
     std::string event, isolate, workerId; uint32_t memoryLimitMiB; uint64_t peakUsedBytes;
   };
@@ -1271,7 +1270,7 @@ void ProcessCall::noteNativeRefused(PreExecutionRefusal reason, kj::StringPtr me
 void ProcessCall::sqlClientDisconnected() noexcept {
   nativeLifetime.sqlClientDisconnected();
 }
-static void snapshotFailedCall(ProcessGeneration* process) noexcept {
+void ProcessCall::snapshotAfterFailure() noexcept {
   if (process->crashInFlight) return;
   try {
     // RPC rejection can beat the pipe observer. This read is confined to the
@@ -1281,17 +1280,6 @@ static void snapshotFailedCall(ProcessGeneration* process) noexcept {
   } catch (...) {
     // Diagnostics must not replace the request's original failure.
   }
-}
-void ProcessCall::snapshotAfterFailure() noexcept {
-  snapshotFailedCall(process.get());
-}
-std::string SocketGeneration::limitAfterFailure(const std::string& invocationId,
-    const std::string& workerId, const std::string& versionId) const {
-  snapshotFailedCall(process.get());
-  if (process->terminated(2, invocationId, workerId, versionId)) return "PROCESS_MEMORY_PRESSURE";
-  if (process->terminated(1, invocationId, workerId, versionId)) return "MEMORY_LIMIT_EXCEEDED";
-  if (process->terminated(0, invocationId, workerId, versionId)) return "CPU_LIMIT_EXCEEDED";
-  return {};
 }
 kj::Promise<void> ProcessCall::rejectAfterCrash(kj::Exception&& error) {
   snapshotAfterFailure();
@@ -1342,8 +1330,7 @@ void ProcessCall::finish() {
   if (auto found = process->calls.find(invocationId);
       found != process->calls.end() && found->second == this) process->calls.erase(found);
 }
-kj::Promise<void> ProcessCall::onExit() { return socketGeneration().onExit(); }
-kj::Promise<void> SocketGeneration::onExit() const {
+kj::Promise<void> ProcessCall::onExit() {
   return KJ_ASSERT_NONNULL(process->exitSignal).addBranch().then([]() -> kj::Promise<void> {
     return KJ_EXCEPTION(DISCONNECTED, "dispatched workerd generation exited; result uncertain");
   });
@@ -1371,12 +1358,12 @@ template <typename T> uint32_t processClassCode(const T& p) { return p.durable ?
 
 // This receiver and its weak ProcessCalls remain on CONTROL. Transport sources
 // know only their reserved identities/values, not this map or its callbacks.
-constexpr uint64_t DURABLE_ATTEMPT_RECORD_BYTES = sizeof(ProcessCall) + sizeof(NativeExecutionByteCredit);
+constexpr uint64_t DURABLE_ATTEMPT_RECORD_BYTES = 4096;
 
 class ControlNativeStarts {
   using Owner = ControlNativeExecution<ProcessCall>;
 public:
-  static constexpr uint64_t OWNER_BYTES = sizeof(Owner);
+  static constexpr uint64_t OWNER_BYTES = sizeof(Owner) + 256;
   static constexpr uint64_t RECORD_BYTES = NativeStartReports::RECORD_BYTES + OWNER_BYTES;
   explicit ControlNativeStarts(std::shared_ptr<NativeExecutionByteBudget> memory): reports(std::move(memory)) {}
   std::optional<NativeStartReports::Sender> reserve(const std::shared_ptr<ProcessCall>& call, uint64_t lease) {
@@ -1451,16 +1438,7 @@ public:
   RetirementCallback retiring;
   ProcessPoolConfig config;
   std::shared_ptr<InvocationSocketBudget> ordinaryBudget;
-  // The first ingress request often uses another loop after CONTROL has
-  // checked a replica. Only the most recently idle probe is useful for an
-  // immediate follow-up. Do not pin a parallel session per resident replica.
-  std::shared_ptr<NativeSessionIdleBudget> idleProbe = std::make_shared<NativeSessionIdleBudget>(1);
   std::shared_ptr<NativeExecutionByteBudget> sharedMemory;
-  // Declared before the owners so this is destroyed last. Immediate shutdown
-  // skips closeConnections(): dropping a generation or a pending start may
-  // still enqueue the last RPC session's deletion. Ordinary tasks, including
-  // the probes using these generations, must still be cancelled before slots.
-  kj::TaskSet sessionDeletes{*this};
   std::shared_ptr<ControlNativeStarts> nativeStarts;
   std::string directory, runDirectory, bindingAddress, sourceAddress, bindingAddressesJson;
   std::string egressAddress;  // empty while tenant Workers have no network
@@ -2607,12 +2585,7 @@ public:
     p->eventObserver = kj::heap<kj::UnixEventPort::FdObserver>(eventPort, p->eventFd, kj::UnixEventPort::FdObserver::OBSERVE_READ);
     while (!p->eventsFinal && !p->eventsEnded && p->eventFd >= 0) {
       co_await p->eventObserver->whenBecomesReadable();
-      // Do not turn a second of ordinary completions into one long CONTROL
-      // callback. pullEvents drains to EAGAIN before decoding. PreparedCpuUsage
-      // holds charges until the dispatch decision. Durable calls lack that
-      // handoff, and quarantine completions can carry probation tickets.
-      if (p->durable || p->quarantine) p->drainEvents();
-      else p->pullEvents();
+      p->drainEvents();
     }
   }
   bool requestExecutionDrain(ProcessGeneration& process) {
@@ -2782,12 +2755,11 @@ public:
         r->threadedDurable = p->durable;
         KJ_REQUIRE(executionIncarnation != nullptr, "native execution requires the published node incarnation");
         r->nativeSockets = ordinaryBudget;
-        if (!p->durable) r->idleSessions = idleProbe;
         r->sharedMemory = sharedMemory;
         r->executionIncarnation = executionIncarnation;
         r->durableBudgets = p->durableBudgets;
         r->durableControl = destination->durableControl;
-        r->deferredDeletes = &sessionDeletes;
+        r->deferredDeletes = &tasks;
         r->pendingAdmissions = &pendingAdmissions;
         // parseAddress yielded. A late completion cannot undo shutdown or recovery.
         if (p->pid == 0 || p->closing || p->state != "starting") co_return;
@@ -3432,9 +3404,9 @@ bool ProcessPool::durableAvailable(const std::string& objectKey) {
   return false;
 }
 std::shared_ptr<ProcessCall> ProcessPool::admitDurableAttempt(std::shared_ptr<ProcessGeneration> process) {
-  // Track the fixed call and credit objects until the last reference is released.
-  // Registration and wire buffers are separate. Allocator pressure also covers
-  // dynamic identity strings and map nodes.
+  // Holds the call record, identity strings and associated map entries until the
+  // last reference to the call is released. Pending registration and wire
+  // envelopes have their own charges.
   auto memory = kj::heap<NativeExecutionByteCredit>(
       impl->sharedMemory, NativeExecutionBytes::ATTEMPT, DURABLE_ATTEMPT_RECORD_BYTES);
   if (!memory->isAcquired()) throw DurableAttemptMemoryRefused{};
@@ -3822,7 +3794,7 @@ OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionG
     auto result = call->process->runtime->open(std::move(grant.descriptor), std::move(nativeProps),
         kj::mv(budgetLifetime), [owner] { owner->submitted(); },
         [owner](PreExecutionRefusal reason, kj::StringPtr message) { owner->refused(reason, message); },
-        false, std::move(requestLease), std::move(operation), {}, {}, std::move(grant.load));
+        false, std::move(requestLease), std::move(operation), {});
     result.httpEvents = {[owner] { owner->httpResponseStarted(); },
         [owner] { owner->httpRequestFinished(); },
         [owner](uint status, kj::StringPtr code) { owner->httpOutcome(status, code); }};
@@ -3843,7 +3815,7 @@ OpenEvent ProcessPool::openTracked(std::shared_ptr<ProcessCall> call, ExecutionG
   KJ_REQUIRE(!grant.budgetReturn, "durable grant cannot carry an ordinary budget return");
   return openOwned(std::move(call), std::move(grant.descriptor),
       std::move(nativeProps), kj::mv(budgetLifetime), grant.threadedSql,
-      std::move(requestLease), std::move(pendingDurableAdmission), std::move(grant.load));
+      std::move(requestLease), std::move(pendingDurableAdmission));
 }
 OpenEvent ProcessPool::open(std::shared_ptr<ProcessCall> call, kj::StringPtr descriptor, const std::string& hash,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
@@ -3874,8 +3846,7 @@ void ProcessPool::beginExecutionTracking(const std::shared_ptr<ProcessCall>& cal
 OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string descriptor,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
     kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
-    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission,
-    ExecutionLoad load) {
+    std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission) {
   KJ_REQUIRE(call->executionTracked && !call->finished && !call->nativeOpened,
       "native open must consume a live tracked operation exactly once");
   call->nativeOpened = true;
@@ -3888,7 +3859,7 @@ OpenEvent ProcessPool::openOwned(std::shared_ptr<ProcessCall> call, std::string 
   auto result = call->process->runtime->open(std::move(descriptor), std::move(nativeProps), kj::mv(budgetLifetime),
       [call] { call->noteNativeSubmitted(); },
       [call](PreExecutionRefusal reason, kj::StringPtr message) { call->noteNativeRefused(reason, message); },
-      threadedSql, std::move(requestLease), std::move(operation), std::move(pendingDurableAdmission), {}, std::move(load));
+      threadedSql, std::move(requestLease), std::move(operation), std::move(pendingDurableAdmission));
   result.ready = kj::mv(result.ready).exclusiveJoin(call->onExit()).catch_([call](kj::Exception&& error) -> kj::Promise<void> {
     return call->rejectAfterCrash(kj::mv(error));
   }).attach(std::shared_ptr<ProcessCall>(call));
@@ -3971,8 +3942,6 @@ kj::Promise<std::string> ProcessPool::stateJson(uint32_t idleMs, kj::Timer& time
       << ",\"sessionBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::SESSION)]
       << ",\"openBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::OPEN)]
       << ",\"attemptBytes\":" << nativeMemory[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)]
-      << ",\"ownerEntryBytes\":" << NativeExecutionOwner::ENTRY_BYTES
-      << ",\"openWriteRecordBytes\":" << sizeof(NativeRpcSession::OpenWriteCredit)
       << ",\"durableAttemptRecordBytes\":" << DURABLE_ATTEMPT_RECORD_BYTES
       << ",\"mailboxAttemptRecordBytes\":" <<
           ControlNativeStarts::RECORD_BYTES + ExecutionClientState::recordBytes()

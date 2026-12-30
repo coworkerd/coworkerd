@@ -1,7 +1,6 @@
 #include "native-rpc-session.h"
 #include "native-resource-plan.h"
 
-#include <capnp/rpc.capnp.h>
 #include <kj/timer.h>
 #include <sys/socket.h>
 
@@ -77,68 +76,6 @@ public:
 private:
   uint& dispatches;
 };
-
-void exerciseWriteObservation() {
-  auto io = kj::setupAsyncIo();
-  auto& wait = io.waitScope;
-  capnp::MallocMessageBuilder call, reply;
-  call.initRoot<capnp::rpc::Message>().initCall().setQuestionId(17);
-  reply.initRoot<capnp::rpc::Message>().initReturn().setAnswerId(19);
-  auto messages = kj::arr(call.getSegmentsForOutput(), reply.getSegmentsForOutput());
-  for (bool counted: {false, true}) {
-    // The in-process pipe cannot complete a write until the other end reads it.
-    auto pipe = kj::newTwoWayPipe();
-    coworkerd::RpcMessageCounts counts;
-    coworkerd::RpcWriteObservation writes;
-    coworkerd::CountedRpcStream writer(*pipe.ends[0], nullptr, &writes);
-    coworkerd::RpcWriteObservation reverse;
-    auto reader = counted ? kj::heap<coworkerd::CountedRpcStream>(*pipe.ends[1], &counts)
-                          : kj::heap<coworkerd::CountedRpcStream>(*pipe.ends[1], reverse);
-    writes.whenActiveWriteFinishes().wait(wait);
-    auto batch = writer.writeMessages(messages);
-    KJ_REQUIRE(!batch.poll(wait) && writes.activeBytes != 0 && writes.waiters == kj::none);
-    if (counted) {
-      // Multiple opens can finish while the same batch is still active.
-      auto abandoned = writes.whenActiveWriteFinishes();
-      KJ_REQUIRE(!abandoned.poll(wait));
-    }
-    auto first = reader->readMessage().wait(wait);
-    kj::Promise<void> one = kj::READY_NOW, two = kj::READY_NOW;
-    if (counted) {
-      one = writes.whenActiveWriteFinishes();
-      two = writes.whenActiveWriteFinishes();
-      KJ_REQUIRE(!one.poll(wait) && !two.poll(wait));
-    }
-    auto second = reader->readMessage().wait(wait);
-    KJ_REQUIRE(first->getRoot<capnp::rpc::Message>().getCall().getQuestionId() == 17);
-    KJ_REQUIRE(second->getRoot<capnp::rpc::Message>().getReturn().getAnswerId() == 19);
-    if (!counted) { KJ_REQUIRE(writes.waiters == kj::none); }
-    batch.wait(wait);
-    one.wait(wait);
-    two.wait(wait);
-    KJ_REQUIRE(writes.activeBytes == 0 && writes.waiters == kj::none);
-    writer.end().wait(wait);
-    KJ_REQUIRE(reader->tryReadMessage(nullptr, {}, nullptr).wait(wait) == kj::none);
-    KJ_REQUIRE(counts.received == (counted ? 2 : 0));
-  }
-  for (bool cancel: {false, true}) {
-    auto pipe = kj::newTwoWayPipe();
-    coworkerd::RpcWriteObservation writes;
-    coworkerd::CountedRpcStream writer(*pipe.ends[0], nullptr, &writes);
-    auto write = writer.writeMessage(nullptr, call.getSegmentsForOutput());
-    auto settled = writes.whenActiveWriteFinishes();
-    KJ_REQUIRE(!settled.poll(wait));
-    if (cancel) {
-      write = nullptr;
-    } else {
-      pipe.ends[1]->abortRead();
-      KJ_REQUIRE(kj::runCatchingExceptions([&] { write.wait(wait); }) != kj::none);
-    }
-    // The observer tracks memory lifetime. The write itself carries the failure.
-    settled.wait(wait);
-    KJ_REQUIRE(writes.activeBytes == 0 && writes.waiters == kj::none);
-  }
-}
 
 void exerciseSession() {
   int fds[2];
@@ -245,13 +182,6 @@ public:
       return kj::READY_NOW;
     }
     if (descriptor == "unset") return kj::READY_NOW;
-    if (descriptor == "mixed-endpoint" || descriptor == "unsolicited-http") {
-      class UnusedHttp final: public capnp::HttpService::Server {};
-      auto pair = result.initPrepared();
-      pair.setHttp(kj::heap<UnusedHttp>());
-      if (descriptor == "mixed-endpoint") pair.setDispatcher(kj::heap<Dispatcher>(dispatches));
-      return kj::READY_NOW;
-    }
     if (params.hasLease()) {
       return params.getLease().whenEndedRequest().send().ignoreResult().then(
           [this, context = kj::mv(context)]() mutable {
@@ -261,8 +191,6 @@ public:
     auto prepared = result.initPrepared();
     prepared.setDispatcher(kj::heap<Dispatcher>(dispatches));
     prepared.setBudgetAccepted(params.getBudgetTicket() != 0);
-    if (attempt.getInvocationId() == "A") prepared.setResidentInstance(37);
-    if (descriptor == "compact") KJ_REQUIRE(params.getResidentInstance() == 37);
     return kj::READY_NOW;
   }
 
@@ -301,10 +229,7 @@ kj::Promise<void> acknowledgeRegistration(kj::AsyncIoStream& stream, coworkerd::
   if (stale) ++endpoint.processGeneration;
   co_await stream.write(kj::arrayPtr(&accepted, 1));
   capnp::MallocMessageBuilder reply;
-  auto receipt = reply.initRoot<rpc::NativeExecutionEndpoint>();
-  endpoint.write(receipt);
-  // A registration hint is not proof for a particular tenant object's route.
-  if (accepted == 'A') receipt.setRegistrationResident(26);
+  endpoint.write(reply.initRoot<rpc::NativeExecutionEndpoint>());
   co_await capnp::writeMessage(stream, reply);
 }
 
@@ -358,7 +283,6 @@ void exerciseExecutionReceipts() {
       session->registerExecution({}, "fixture:42", requested, "route", false)).wait(io.waitScope);
   const auto& result = KJ_REQUIRE_NONNULL(registration);
   KJ_REQUIRE(result.endpoint == endpoint && !result.reuseRegisteredSession);
-  KJ_REQUIRE(session->residentInstance("route") == 26 && session->residentInstance("other") == 0);
 
   auto idleBudget = std::make_shared<coworkerd::NativeSessionIdleBudget>(32);
   {
@@ -400,13 +324,6 @@ void exerciseExecutionReceipts() {
     auto secondReady = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(sentA)).wait(io.waitScope);
     KJ_REQUIRE(firstReady.is<coworkerd::NativeExecutionPrepared>() &&
         secondReady.is<coworkerd::NativeExecutionPrepared>());
-    auto instance = secondReady.get<coworkerd::NativeExecutionPrepared>().residentInstance;
-    KJ_REQUIRE(instance == 37 && firstReady.get<coworkerd::NativeExecutionPrepared>().residentInstance == 0);
-    KJ_REQUIRE(session->residentInstance("route") == 26);
-    session->noteResident("route", 2, instance);
-    session->noteResident("route", 1, 0);
-    KJ_REQUIRE(session->residentInstance("route") == instance &&
-        session->residentInstance("new-version") == 0);
     const ExecutionBootstrap::Opens expected{{"B", 1}, {"A", 2}};
     KJ_REQUIRE(opens == expected && registered == expected,
         "every submitted open arrives in submission order, and an abandoned open consumes no sequence");
@@ -414,14 +331,6 @@ void exerciseExecutionReceipts() {
   }
 
   KJ_REQUIRE(idleBudget->used() == 1, "final dispatcher release returns session to idle");
-  {
-    auto compact = session->prepareOpen("compact", "compact", kj::none, nullptr, 0,
-        kj::none, false, false, session->residentInstance("route"));
-    auto reply = compact.send(registerAttempt).wait(io.waitScope);
-    KJ_REQUIRE(reply.is<coworkerd::NativeExecutionPrepared>());
-    session->noteResident("route", registered.back().second, 0);
-    KJ_REQUIRE(session->residentInstance("route") == 0);
-  }
 
   auto open = [&](kj::StringPtr id, kj::StringPtr descriptor, uint64_t ticket = 0) {
     return timer.timeoutAfter(5 * kj::SECONDS,
@@ -502,13 +411,6 @@ void exerciseExecutionReceipts() {
   expectFailure(session->prepareOpen("unready-wal", "wal-unavailable").send(registerAttempt),
       "received a durable refusal on an ordinary execution session");
 
-  uint extraLeaseCalls = 0;
-  expectFailure(session->prepareOpen("mixed", "mixed-endpoint", kj::none, nullptr, 0,
-      rpc::NativeLeaseControl::Client(kj::heap<EndedLease>(extraLeaseCalls)), false, false, 0, false, true)
-      .send(registerAttempt), "ambiguous HTTP execution receipt");
-  expectFailure(session->prepareOpen("unexpected", "unsolicited-http").send(registerAttempt),
-      "unexpected or ambiguous HTTP execution receipt");
-  KJ_REQUIRE(extraLeaseCalls == 0);
   auto received = kj::newPromiseAndFulfiller<void>();
   auto dropped = kj::newPromiseAndFulfiller<void>();
   auto unanswered = session->prepareOpen("sixth", "held", kj::none, nullptr, 0,
@@ -523,7 +425,7 @@ void exerciseExecutionReceipts() {
   } catch (const kj::Exception& error) {
     KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED, error);
   }
-  KJ_REQUIRE(opens.size() == 14 && opens == registered && dispatches == 1);
+  KJ_REQUIRE(opens.size() == 11 && opens == registered && dispatches == 1);
   session.reset();
   timer.timeoutAfter(5 * kj::SECONDS, deferredDeletes.onEmpty()).wait(io.waitScope);
 }
@@ -549,27 +451,6 @@ void exerciseDurableExecutionRefusals() {
   auto registered = timer.timeoutAfter(5 * kj::SECONDS,
       session->registerExecution({}, "fixture:42", requested, "route", true)).wait(io.waitScope);
   KJ_REQUIRE(KJ_REQUIRE_NONNULL(registered).endpoint == endpoint);
-  {
-    const std::string key = "namespace\nobject\n11\n11\n1\nrevision";
-    const std::string newEpoch = "namespace\nobject\n12\n12\n1\nrevision";
-    KJ_REQUIRE(session->residentInstance("route") == 0 && session->residentInstance(key) == 0);
-    auto submit = [&](kj::StringPtr id, kj::StringPtr descriptor, uint64_t instance) {
-      auto pending = session->prepareOpen(id, descriptor, kj::none, nullptr, 0, kj::none, false, false, instance);
-      auto result = timer.timeoutAfter(5 * kj::SECONDS,
-          pending.send([](const auto&) {})).wait(io.waitScope);
-      return result.get<coworkerd::NativeExecutionPrepared>().residentInstance;
-    };
-    const auto instance = submit("A", "accepted", 0);
-    KJ_REQUIRE(instance == 37);
-    session->noteResident(key, 1, instance);
-    KJ_REQUIRE(session->residentInstance(key) == 37 && session->residentInstance(newEpoch) == 0 &&
-        session->residentInstance(key + "-new-version") == 0);
-    auto oldPeer = submit("compact", "compact", session->residentInstance(key));
-    KJ_REQUIRE(oldPeer == 0);
-    session->noteResident(key, 2, oldPeer);
-    session->noteResident(key, 1, instance);
-    KJ_REQUIRE(session->residentInstance(key) == 0, "delayed proof must not restore a stale route");
-  }
   auto open = [&](kj::StringPtr descriptor) {
     auto request = session->prepareOpen("unready-wal", descriptor);
     return timer.timeoutAfter(5 * kj::SECONDS,
@@ -582,7 +463,7 @@ void exerciseDurableExecutionRefusals() {
     KJ_REQUIRE(error != kj::none, "invalid durable capacity fields yielded a receipt", descriptor);
     KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains("unexpected capacity fields"));
   }
-  KJ_REQUIRE(dispatches == 0 && opens.size() == 5);
+  KJ_REQUIRE(dispatches == 0 && opens.size() == 3);
   session.reset();
   timer.timeoutAfter(5 * kj::SECONDS, deferredDeletes.onEmpty()).wait(io.waitScope);
 }
@@ -733,48 +614,6 @@ void rejectStaleRegistration() {
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(stale)).wait(io.waitScope);
   KJ_REQUIRE(session->getFd() == kj::none, "the failed registration owns no transport");
 }
-void exerciseSocketOffer() {
-  using Route = coworkerd::native::UpgradeRoute;
-  using Context = Route::Context;
-  auto io = kj::setupAsyncIo();
-  struct Sink final: Context::Server {
-    explicit Sink(uint& calls): calls(calls) {}
-    kj::Promise<void> startWebSocket(StartWebSocketContext context) override {
-      ++calls;
-      auto headers = context.getParams().getHeaders();
-      KJ_REQUIRE(headers.size() == 1 && headers[0].getUncommon().getValue() == "hello");
-      return kj::READY_NOW;
-    }
-    uint& calls;
-  };
-  uint calls = 0;
-  auto invoke = [&](Context::Client& offer, bool accept) {
-    auto request = offer.startWebSocketRequest();
-    request.initHeaders(1)[0].initUncommon().setValue("hello");
-    bool success = false;
-    try {
-      request.send().wait(io.waitScope);
-      success = true;
-    } catch (const kj::Exception& error) {
-      KJ_REQUIRE(!accept && error.getType() == kj::Exception::Type::FAILED, error);
-    }
-    KJ_REQUIRE(success == accept);
-  };
-  auto route = std::make_shared<Route>();
-  Context::Client early = kj::heap<Route::Offer>(route);
-  invoke(early, false);
-  route->target = Context::Client(kj::heap<Sink>(calls));
-  invoke(early, false);
-  Context::Client live = kj::heap<Route::Offer>(route);
-  invoke(live, true);
-  KJ_REQUIRE(route->target == kj::none);
-  invoke(live, false);
-  Context::Client expired = kj::heap<Route::Offer>(route);
-  route.reset();
-  invoke(expired, false);
-  KJ_REQUIRE(calls == 1);
-}
-
 class WholeSocket final: public capnp::WebSocket::Server {
 public:
   WholeSocket(size_t& messages, bool& stalled, kj::Promise<void> blocked,
@@ -809,7 +648,7 @@ private:
 };
 
 void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'731,
-    kj::Duration completionTimeout = 2 * kj::SECONDS, bool cancelComplete = false, bool direct = false) {
+    kj::Duration completionTimeout = 2 * kj::SECONDS) {
   namespace native = coworkerd::native;
   int pair[2];
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
@@ -839,7 +678,7 @@ void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'
   tasks.add(server.accept(*right));
   coworkerd::CoarseTwoPartyClient client(*left);
   auto receiver = client.bootstrap().castAs<native::WireSocket>();
-  capnp::WebSocket::Client source = kj::refcounted<native::SocketSender>(kj::cp(receiver), sending, direct);
+  capnp::WebSocket::Client source = kj::heap<native::SocketSender>(kj::cp(receiver), sending);
   for (const size_t messageBytes: {size_t(137), textBytes}) {
     auto message = source.sendTextRequest();
     auto chars = message.initText(messageBytes).asArray();
@@ -849,44 +688,6 @@ void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'
   }
   KJ_REQUIRE(messages == 2);
   {
-    if (cancelComplete && direct) {
-      auto start = receiver.deliverRequest();
-      start.setSequence(3);
-      auto data = start.initData(binaryBytes);
-      std::memset(data.begin(), 73, data.size());
-      auto pending = start.send();
-      const auto limit = timer.now() + completionTimeout;
-      while (!stalled && timer.now() < limit) timer.afterDelay(kj::MILLISECONDS).wait(wait);
-      KJ_REQUIRE(stalled && !pending.poll(wait) && messages == 3 && used[0] > 0);
-      for (uint64_t seq: {2u, 3u}) {
-        auto cancel = receiver.cancelDeliveryRequest();
-        cancel.setSequence(seq);
-        timer.timeoutAfter(completionTimeout, cancel.send()).wait(wait);
-        if (seq == 2) { KJ_REQUIRE(!pending.poll(wait) && used[0] > 0); }
-      }
-      KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none);
-      KJ_REQUIRE(!used[0] && !used[1]);
-      hold.fulfiller->fulfill();
-      return;
-    }
-    if (cancelComplete) {
-      // The receipt must be callable across a real two-party stream before
-      // startMessage returns. Otherwise a stalled writer could never be aborted.
-      auto start = receiver.startMessageRequest();
-      start.setSequence(3);
-      start.setBytes(binaryBytes);
-      auto bytes = start.initComplete(binaryBytes);
-      std::memset(bytes.begin(), 73, bytes.size());
-      auto pending = start.send();
-      const auto limit = timer.now() + completionTimeout;
-      while (!stalled && timer.now() < limit) timer.afterDelay(kj::MILLISECONDS).wait(wait);
-      KJ_REQUIRE(stalled && !pending.poll(wait) && messages == 3 && used[0] > 0);
-      timer.timeoutAfter(completionTimeout, pending.getReceipt().abortRequest().send()).wait(wait);
-      KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(wait); }) != kj::none);
-      KJ_REQUIRE(used[0] == 0 && used[1] == 0);
-      hold.fulfiller->fulfill();
-      return;
-    }
     auto request = source.sendDataRequest();
     auto data = request.initData(binaryBytes);
     std::memset(data.begin(), 73, data.size());
@@ -895,8 +696,7 @@ void exerciseNativeWebSocket(size_t textBytes = 79'001, size_t binaryBytes = 95'
     while (!stalled && timer.now() < limit) timer.afterDelay(kj::MILLISECONDS).wait(wait);
     KJ_REQUIRE(stalled, "the complete binary message reached the slow consumer");
     const auto socketWindow = sending->writeCredits().window;
-    const auto window = binaryBytes <= native::BulkTransport::FRAGMENT_BYTES ? binaryBytes + 4096 :
-        socketWindow + socketWindow / 128 + 2 * (native::BulkTransport::FRAGMENT_BYTES + 512);
+    const auto window = socketWindow + socketWindow / 128 + 2 * (native::BulkTransport::FRAGMENT_BYTES + 512);
     KJ_REQUIRE(messages == 3 && !completed.poll(wait));
     KJ_REQUIRE(used[0] == 2 * binaryBytes + (16 << 10) && used[1] == binaryBytes + (16 << 10) + window);
     hold.fulfiller->fulfill();
@@ -933,265 +733,6 @@ private:
   size_t& received;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>>& acknowledge;
 };
-
-// The local HTTP adapter owns the only downstream writer. Test it through
-// the native callback, including cancellation while that writer is blocked.
-void exerciseInlineResponse() {
-  namespace native = coworkerd::native;
-  auto io = kj::setupAsyncIo();
-  auto& wait = io.waitScope;
-  kj::HttpHeaderTable::Builder builder;
-  capnp::HttpOverCapnpFactory::HeaderIdBundle ids(builder);
-  auto table = builder.build();
-  capnp::ByteStreamFactory streams;
-  capnp::HttpOverCapnpFactory factory(streams, kj::mv(ids), capnp::HttpOverCapnpFactory::LEVEL_2);
-  enum Mode { SUCCESS, FAIL, CANCEL, DROP, BAD_LENGTH, DEFAULT_STREAM };
-  struct Writer final: kj::AsyncOutputStream {
-    explicit Writer(kj::PromiseFulfillerPair<void>& pending): pending(pending) {}
-    kj::PromiseFulfillerPair<void>& pending;
-    kj::Promise<void> write(kj::ArrayPtr<const kj::byte> data) override {
-      KJ_REQUIRE(data.size() == 3 && memcmp(data.begin(), "abc", 3) == 0);
-      return kj::mv(pending.promise);
-    }
-    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>>) override {
-      KJ_FAIL_REQUIRE("expected one bounded write");
-    }
-    kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
-  };
-  struct Receiver final: kj::HttpService::Response {
-    kj::PromiseFulfillerPair<void> pending = kj::newPromiseAndFulfiller<void>();
-    uint writes = 0, completed = 0;
-    size_t charged = 0;
-    kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr, const kj::HttpHeaders&,
-        kj::Maybe<uint64_t> size) override {
-      ++writes;
-      KJ_REQUIRE(status == 201 && size.orDefault(0) == 3 && writes == 1);
-      return kj::heap<Writer>(pending);
-    }
-    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
-      KJ_FAIL_REQUIRE("unexpected upgrade");
-    }
-  };
-  struct Source final: capnp::HttpService::Server {
-    explicit Source(Mode mode): mode(mode) {}
-    Mode mode;
-    rpc::NativeHttpReply::Client reply = nullptr;
-    kj::Promise<void> request(RequestContext context) override {
-      if (mode == BAD_LENGTH || mode == DEFAULT_STREAM) {
-        auto start = context.getParams().getContext().startResponseRequest();
-        auto metadata = start.initResponse();
-        metadata.setStatusCode(201);
-        metadata.setStatusText("Created");
-        metadata.getBodySize().setFixed(3);
-        start.setInlineBody(kj::StringPtr("ab").asBytes());
-        return start.send().then([this](auto result) -> kj::Promise<void> {
-          // Without explicit opt-in even an invalid inline offer is ignored.
-          KJ_REQUIRE(mode == DEFAULT_STREAM && !result.getInlineAccepted() && result.hasBody());
-          auto body = result.getBody();
-          auto request = body.writeRequest();
-          request.setBytes(kj::StringPtr("abc").asBytes());
-          return request.send().then([body = kj::mv(body)]() mutable {
-            return body.endRequest().send().ignoreResult();
-          });
-        });
-      }
-      reply = context.getParams().getContext().castAs<rpc::NativeHttpReply>();
-      auto send = reply.deliverFixedRequest();
-      auto response = send.initResponse();
-      response.setStatusCode(201);
-      response.setStatusText("Created");
-      response.getBodySize().setFixed(3);
-      send.setBytes(kj::StringPtr("abc").asBytes());
-      return send.send().ignoreResult();
-    }
-  };
-  for (auto mode: {SUCCESS, FAIL, CANCEL, DROP, BAD_LENGTH, DEFAULT_STREAM}) {
-    const bool successful = mode == SUCCESS || mode == DEFAULT_STREAM;
-    Receiver response;
-    auto source = kj::heap<Source>(mode);
-    auto& ref = *source;
-    auto bulk = std::make_shared<native::BulkTransport>(kj::none,
-        [&](size_t amount, bool outgoing) -> kj::Own<void> {
-      KJ_REQUIRE(!outgoing && response.charged == 0);
-      response.charged += amount;
-      return kj::heap<size_t>(amount).attach(kj::defer([&, amount] { response.charged -= amount; }));
-    });
-    capnp::HttpService::Client upstream = kj::mv(source);
-    if (mode != BAD_LENGTH && mode != DEFAULT_STREAM) upstream = kj::heap<native::HttpBridge>(
-        kj::mv(upstream), bulk, native::HttpSide::DIALER);
-    auto service = factory.capnpToKj(kj::mv(upstream), {},
-        kj::Function<void()>([&] { ++response.completed; }), mode != DEFAULT_STREAM);
-    kj::NullStream body;
-    kj::HttpHeaders headers(*table);
-    auto request = service->request(kj::HttpMethod::GET, "http://local/", headers, body, response);
-    if (mode != BAD_LENGTH) {
-      KJ_REQUIRE(!request.poll(wait) && response.writes == 1 && response.completed == 0);
-      KJ_REQUIRE(response.charged == (mode == DEFAULT_STREAM ? 0u : 4102u));
-      KJ_REQUIRE(response.pending.fulfiller->isWaiting());
-      if (successful) response.pending.fulfiller->fulfill();
-      if (mode == FAIL) response.pending.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "client left"));
-      if (mode == CANCEL) ref.reply.cancelFixedRequest().send().wait(wait);
-      if (mode == DROP) request = nullptr;
-    }
-    if (mode != DROP) {
-      auto failure = kj::runCatchingExceptions([&] {
-        io.provider->getTimer().timeoutAfter(2 * kj::SECONDS, kj::mv(request)).wait(wait);
-      });
-      if (successful) {
-        KJ_REQUIRE(failure == kj::none);
-      } else {
-        auto& error = KJ_REQUIRE_NONNULL(failure);
-        KJ_REQUIRE(error.getType() != kj::Exception::Type::OVERLOADED);
-      }
-    }
-    wait.poll();
-    KJ_REQUIRE(response.charged == 0 && response.completed == (successful ? 1u : 0u));
-    KJ_REQUIRE(response.writes == (mode == BAD_LENGTH ? 0u : 1u));
-    if (mode != BAD_LENGTH) { KJ_REQUIRE(!response.pending.fulfiller->isWaiting()); }
-  }
-}
-
-
-void exerciseNativeFixedReply() {
-  namespace native = coworkerd::native;
-  auto io = kj::setupAsyncIo();
-  auto& wait = io.waitScope;
-  auto& timer = io.provider->getTimer();
-  struct State {
-    uint starts = 0;
-    uint ends = 0;
-    size_t charged = 0;
-    std::string received;
-    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pending;
-  };
-  struct Body final: capnp::ByteStream::Server {
-    explicit Body(State& state): state(state) {}
-    kj::Promise<void> write(WriteContext context) override {
-      auto bytes = context.getParams().getBytes();
-      state.received.append(reinterpret_cast<const char*>(bytes.begin()), bytes.size());
-      return pause();
-    }
-    kj::Promise<void> end(EndContext) override {
-      KJ_REQUIRE(state.pending == kj::none);
-      ++state.ends;
-      return pause();
-    }
-    kj::Promise<void> pause() {
-      auto pair = kj::newPromiseAndFulfiller<void>();
-      state.pending = kj::mv(pair.fulfiller);
-      return pair.promise.attach(kj::defer([&state = state] { state.pending = kj::none; }));
-    }
-    State& state;
-  };
-  struct Response final: capnp::HttpService::ClientRequestContext::Server {
-    explicit Response(State& state): state(state) {}
-    kj::Promise<void> startResponse(StartResponseContext context) override {
-      auto metadata = context.getParams().getResponse();
-      KJ_REQUIRE(metadata.getStatusCode() == 201 && metadata.getBodySize().getFixed() == 3);
-      ++state.starts;
-      context.getResults().setBody(kj::heap<Body>(state));
-      return kj::READY_NOW;
-    }
-    State& state;
-  };
-  enum class Outcome { COMPLETE, ABORT, DROP, DOWNSTREAM_ERROR };
-  for (bool single: {false, true}) for (auto outcome: {Outcome::COMPLETE, Outcome::ABORT, Outcome::DROP, Outcome::DOWNSTREAM_ERROR}) {
-    State state;
-    auto bulk = std::make_shared<native::BulkTransport>(kj::none,
-        [&state](size_t amount, bool outgoing) -> kj::Own<void> {
-      KJ_REQUIRE(!outgoing);
-      state.charged += amount;
-      return kj::heap<size_t>(amount).attach(kj::defer([&state, amount] { state.charged -= amount; }));
-    });
-    auto started = std::make_shared<native::HttpReplyStart>();
-    rpc::NativeHttpReply::Client reply = kj::heap<native::SocketContext>(
-        capnp::HttpService::ClientRequestContext::Client(kj::heap<Response>(state)),
-        bulk, native::HttpSide::DIALER, false, started);
-    auto expectFailure = [&](kj::Promise<void> result) {
-      auto failure = kj::runCatchingExceptions([&] {
-        timer.timeoutAfter(2 * kj::SECONDS, kj::mv(result)).wait(wait);
-      });
-      auto& error = KJ_REQUIRE_NONNULL(failure);
-      KJ_REQUIRE(error.getType() != kj::Exception::Type::OVERLOADED, error);
-    };
-    if (single) {
-      auto deliver = [&](kj::StringPtr text) {
-        auto request = reply.deliverFixedRequest();
-        auto metadata = request.initResponse();
-        metadata.setStatusCode(201);
-        metadata.getBodySize().setFixed(3);
-        request.setBytes(text.asBytes());
-        return request.send().ignoreResult();
-      };
-      expectFailure(deliver("xy"));
-      KJ_REQUIRE(!started->started && state.charged == 0);
-      auto writing = deliver("abc");
-      KJ_REQUIRE(!writing.poll(wait) && started->started && state.starts == 1);
-      KJ_REQUIRE(state.pending != kj::none && state.charged == 4102 && state.ends == 0);
-      expectFailure(deliver("abc"));
-      if (outcome == Outcome::ABORT) {
-        reply.cancelFixedRequest().send().wait(wait);
-        expectFailure(kj::mv(writing));
-      } else {
-        KJ_ASSERT_NONNULL(state.pending)->fulfill();
-        KJ_REQUIRE(!writing.poll(wait) && state.ends == 1 && state.charged == 4102);
-        if (outcome == Outcome::COMPLETE) {
-          KJ_ASSERT_NONNULL(state.pending)->fulfill();
-          timer.timeoutAfter(2 * kj::SECONDS, kj::mv(writing)).wait(wait);
-        } else {
-          if (outcome == Outcome::DROP) reply.cancelFixedRequest().send().wait(wait);
-          else KJ_ASSERT_NONNULL(state.pending)->reject(KJ_EXCEPTION(DISCONNECTED, "closed"));
-          expectFailure(kj::mv(writing));
-        }
-      }
-      reply.cancelFixedRequest().send().wait(wait);
-      KJ_REQUIRE(state.received == "abc" && state.starts == 1 && state.charged == 0);
-      KJ_REQUIRE(state.pending == kj::none && state.ends == (outcome == Outcome::ABORT ? 0u : 1u));
-      continue;
-    }
-    auto start = reply.startFixedRequest();
-    auto metadata = start.initResponse();
-    metadata.setStatusCode(201);
-    metadata.getBodySize().setFixed(3);
-    auto receipt = start.send().wait(wait).getReceipt();
-    KJ_REQUIRE(state.starts == 1 && started->started && state.received.empty());
-    auto write = [&](kj::StringPtr bytes) {
-      auto request = reply.writeFixedRequest();
-      request.setBytes(bytes.asBytes());
-      return request.send().ignoreResult();
-    };
-    for (auto part: {kj::StringPtr("a"), kj::StringPtr("bc")}) {
-      auto writing = write(part);
-      KJ_REQUIRE(!writing.poll(wait) && state.pending != kj::none && state.ends == 0);
-      KJ_REQUIRE(state.charged == 2 * part.size() + 4096);
-      if (outcome != Outcome::COMPLETE) {
-        if (outcome == Outcome::DROP) {
-          // No separate abort is possible if the RPC peer disappears.
-          writing = nullptr;
-          kj::Promise<void> idle = kj::NEVER_DONE;
-          KJ_REQUIRE(!idle.poll(wait));
-        } else {
-          if (outcome == Outcome::ABORT) receipt.abortRequest().send().wait(wait);
-          else KJ_ASSERT_NONNULL(state.pending)->reject(KJ_EXCEPTION(DISCONNECTED, "closed"));
-          expectFailure(kj::mv(writing));
-        }
-        KJ_REQUIRE(state.ends == 0 && state.charged == 0 && state.pending == kj::none &&
-            state.received == "a");
-        break;
-      }
-      KJ_ASSERT_NONNULL(state.pending)->fulfill();
-      if (part.size() == 2) {
-        KJ_REQUIRE(!writing.poll(wait) && state.ends == 1 && state.pending != kj::none);
-        KJ_REQUIRE(state.charged == 2 * part.size() + 4096);
-        KJ_ASSERT_NONNULL(state.pending)->fulfill();
-      }
-      timer.timeoutAfter(2 * kj::SECONDS, kj::mv(writing)).wait(wait);
-      KJ_REQUIRE(state.charged == 0 && state.ends == (part.size() == 2 ? 1u : 0u));
-    }
-    expectFailure(write("x"));
-    KJ_REQUIRE(state.starts == 1 && (outcome != Outcome::COMPLETE || state.received == "abc"));
-  }
-}
 
 void exerciseNativeBodyWindow() {
   namespace native = coworkerd::native;
@@ -1409,7 +950,6 @@ int main() {
         std::chrono::steady_clock::now() - start).count();
     std::fprintf(stderr, "PASS %s (%lld ms)\n", name, static_cast<long long>(elapsed));
   };
-  run("write observation", exerciseWriteObservation);
   run("session", exerciseSession);
   run("idle eviction", exerciseIdleEviction);
   run("execution receipts", exerciseExecutionReceipts);
@@ -1418,16 +958,7 @@ int main() {
   run("stale registration", rejectStaleRegistration);
   run("registration resource", reportRegistrationResource);
   run("registration unavailable", reportRegistrationUnavailable);
-  run("one-shot WebSocket offer", exerciseSocketOffer);
-  run("direct WebSocket across fragmentation boundary", [] {
-    exerciseNativeWebSocket(8193, 8192, 2 * kj::SECONDS, false, true);
-  });
-  run("direct WebSocket cancellation", [] {
-    exerciseNativeWebSocket(8192, 23, 2 * kj::SECONDS, true, true);
-  });
   run("native WebSocket", [] { exerciseNativeWebSocket(); });
-  run("native single fragment", [] { exerciseNativeWebSocket(8193, 8192); });
-  run("native complete cancellation", [] { exerciseNativeWebSocket(8192, 23, 2 * kj::SECONDS, true); });
   // The advertised logical-message maximum crosses the bounded native wire
   // window in fragments. Both payload kinds retain credit until delivery.
   // This is a byte/credit/ordering test, not a throughput bound. Its two
@@ -1436,8 +967,6 @@ int main() {
   run("maximum native WebSocket", [] {
     exerciseNativeWebSocket(32u << 20, 32u << 20, 30 * kj::SECONDS);
   });
-  run("native inline response", exerciseInlineResponse);
-  run("native fixed reply", exerciseNativeFixedReply);
   run("native body window", exerciseNativeBodyWindow);
   run("large native JS value", exerciseLargeNativeJsValue);
 }

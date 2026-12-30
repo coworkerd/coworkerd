@@ -37,7 +37,6 @@
 #include "node-cpu.h"
 #include "placement-contract-test.h"
 #include "json.h"
-#include "invocation-json.h"
 #include "process-culprit.h"
 
 #include <algorithm>
@@ -1218,19 +1217,7 @@ void executionCompletionReservations() {
   KJ_REQUIRE(queue.size() == 0 && !queue.publish(*unissued, {}));
   KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
   KJ_REQUIRE(!queue.reserve(78, 82, 10, UINT64_MAX));
-  KJ_REQUIRE(!queue.reserve(78, 82, 10, UINT64_MAX - Queue::RECORD_BYTES, "overflow"));
 
-  // CONTROL supplies the name at reservation. Publication needs only the ID,
-  // even if the producer runs after the original name has been freed.
-  const std::string expected = "a-long-invocation-outliving-the-grant";
-  auto first = queue.reserve(80, 82, 10, 0, std::string(expected));
-  auto second = queue.reserve(81, 83, 10, 0, "other");
-  KJ_REQUIRE(first.has_value() && second.has_value() && queue.publish(*second, {}) && queue.publish(*first, {}));
-  auto returned = queue.take();
-  KJ_REQUIRE(returned.has_value() && returned->id == *second && returned->invocation == "other");
-  returned = queue.take();
-  KJ_REQUIRE(returned.has_value() && returned->id == *first && returned->invocation == expected);
-  KJ_REQUIRE(queue.size() == 0 && memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::ATTEMPT)] == 0);
 }
 
 void executionBudgetReturnLifecycle() {
@@ -1241,8 +1228,7 @@ void executionBudgetReturnLifecycle() {
   const auto charge = ExecutionBudgetReturns::RECORD_BYTES + name.size() + 3;
   auto memory = std::make_shared<NativeExecutionByteBudget>(charge * count);
   ExecutionBudgetReturns returns(memory);
-  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
-  InvocationLeases leases(timer);
+  InvocationLeases leases;
   std::vector<ExecutionGrant> grants;
   std::vector<InvocationLeaseGeneration> generations;
   for (size_t i = 0; i < count; ++i) {
@@ -1282,7 +1268,6 @@ void executionBudgetReturnLifecycle() {
   while (auto returned = returns.take()) {
     KJ_REQUIRE(returned->id.processGeneration == 9);
     const auto index = returned->id.invocationSequence - 1;
-    KJ_REQUIRE(returned->invocation == name + (index < 10 ? "0" : "") + std::to_string(index));
     const auto expired = leases.releaseBudget(returned->invocation,
         InvocationLeaseGeneration(returned->id.leaseGeneration), 200);
     KJ_REQUIRE(expired == (index != 0));
@@ -1389,11 +1374,7 @@ void executionGrantHandoff() {
     auto receiver = Handoff::reserve(memory); KJ_REQUIRE(receiver.has_value());
     auto sender = receiver->sender();
     KJ_REQUIRE(!receiver->take(), "pending take must not consume a future delivery");
-    auto initial = grant();
-    std::get<OrdinaryLoad>(initial.load).definition = std::make_shared<const std::string>(32768, 'x');
-    auto before = memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)];
-    KJ_REQUIRE(sender.publish(std::move(initial)) == Handoff::Published::ACCEPTED);
-    KJ_REQUIRE(memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] >= before + 32768);
+    KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::ACCEPTED);
     KJ_REQUIRE(sender.publish(grant()) == Handoff::Published::ALREADY_SETTLED);
     settled(1, 1); // The accepted first grant is still waiting for its consumer.
     auto result = receiver->take(); KJ_REQUIRE(result.has_value() && result->grant.invocationSequence == 1);
@@ -1465,32 +1446,6 @@ void executionGrantHandoff() {
 }
 
 void executionGrantOwnership() {
-  {
-    OrdinaryDefinitions cache;
-    uint builds = 0;
-    auto original = [&] {
-      ++builds;
-      return std::string(R"(,"variables":[{"name":"STABLE","type":"text","value":"v1"}])");
-    };
-    auto plan = cache.get("tenant-A:revision-1", original);
-    KJ_REQUIRE(cache.get("tenant-A:revision-1", original) == plan && builds == 1);
-    KJ_REQUIRE(cache.get("tenant-B:revision-1", original) != plan);
-    KJ_REQUIRE(cache.get("tenant-A:revision-2", original) != plan);
-    const std::string prefix = R"({"invocationId":"first")";
-    const std::string dynamic = prefix + R"(,"rootPlan":{"versionFingerprint":"x"}})";
-    LoadFallback old{plan, R"(,"secrets":[{"name":"S","value":"old"}])", prefix.size()};
-    LoadFallback fresh{plan, R"(,"secrets":[{"name":"S","value":"new"}])", prefix.size()};
-    // Metadata is shared, while the two grants use their own deployment views.
-    KJ_REQUIRE(old.full(dynamic) == prefix + *plan + old.secrets + "}");
-    KJ_REQUIRE(fresh.full(dynamic) == prefix + *plan + fresh.secrets + "}");
-    KJ_REQUIRE(plan->find("secrets") == std::string::npos);
-    for (size_t i = 0; i <= OrdinaryDefinitions::MAX_BYTES / 32768; ++i) {
-      cache.get(std::to_string(i), [] { return std::string(32768, 'x'); });
-    }
-    KJ_REQUIRE(cache.get("tenant-A:revision-1", original) != plan);
-    KJ_REQUIRE(old.full(dynamic) == prefix + *plan + old.secrets + "}",
-        "eviction must not change a grant already in the mailbox");
-  }
   static_assert(!std::is_copy_constructible_v<ExecutionGrant>);
   static_assert(std::is_nothrow_move_constructible_v<ExecutionGrant>);
   auto produce = [] {
@@ -2392,7 +2347,7 @@ void invocationLeaseLifecycle() {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
   kj::TimerImpl timer(kj::origin<kj::TimePoint>());
-  InvocationLeases leases(timer);
+  InvocationLeases leases;
   const auto pins = std::make_shared<const VersionPins>();
   auto make = [&](std::shared_ptr<RequestLease> request = {}) {
     InvocationLeaseState lease{"tree", {4, 2}, 1, 100, pins, "ingress"};
@@ -2428,8 +2383,8 @@ void invocationLeaseLifecycle() {
   };
   const auto earlyReturn = upgrade();
   KJ_REQUIRE(!leases.releaseBudget("upgrade", earlyReturn, 110));
-  leases.holdSocket("upgrade", earlyReturn, 130);
-  auto accepted = leases.shareTaskLease(*leases.find("upgrade"));
+  auto accepted = std::make_shared<RequestLease>(timer);
+  leases.holdSocket("upgrade", earlyReturn, 130, accepted);
   auto* registered = leases.find("upgrade");
   KJ_REQUIRE(registered != nullptr && registered->held && !registered->budgetHeld &&
       registered->requestLease == accepted, "returning the event budget must not lose a pending upgrade");
@@ -2471,8 +2426,8 @@ void invocationLeaseLifecycle() {
   KJ_REQUIRE(leases.expire(100) == 1 && !leases.find("timed"));
 
   const auto heldFirst = upgrade();
-  leases.holdSocket("upgrade", heldFirst, 130);
-  auto draining = leases.shareTaskLease(*leases.find("upgrade"));
+  auto draining = std::make_shared<RequestLease>(timer);
+  leases.holdSocket("upgrade", heldFirst, 130, draining);
   leases.cancelUpgrade("upgrade", heldFirst);
   KJ_REQUIRE(leases.find("upgrade") != nullptr && leases.find("upgrade")->held);
   leases.releaseSocket("upgrade", heldFirst, timer.now(), 120);
@@ -2496,20 +2451,16 @@ void invocationLeaseLifecycle() {
   auto http = std::make_shared<RequestLease>(timer);
   const auto socket = leases.add("socket", make(http));
   leases.holdBudget("socket", socket);
-  leases.holdSocket("socket", socket, 130);
+  auto connection = std::make_shared<RequestLease>(timer);
+  leases.holdSocket("socket", socket, 130, connection);
   auto* held = leases.find("socket");
-  KJ_REQUIRE(held->held && !held->requestLease && held->presents(100) && !held->presents(130));
+  KJ_REQUIRE(held->held && held->requestLease == connection && held->presents(100) && !held->presents(130));
   http->beginDrain();
   timer.advanceTo(timer.now() + 40 * kj::SECONDS);
   KJ_REQUIRE(http->whenClosed().poll(waitScope) && held->live(40'100));
   KJ_REQUIRE(held->childDeadline(40'100, 30) == 40'130,
       "a quiet open socket gives each new child a fresh preparation bound");
-  KJ_REQUIRE(validBindingParent(held, "tree", 100, 40'100) && !held->requestLease,
-      "idle time and a parent check must not require a dependent task");
-  auto connection = leases.shareTaskLease(*held);
-  auto child = make(leases.shareTaskLease(*held));
-  KJ_REQUIRE(connection != nullptr && child.requestLease == connection && connection != http &&
-      !connection->isClosing(), "all socket children inherit one scope independent of HTTP");
+  auto child = make(connection);
   auto closed = connection->whenClosed();
   auto interrupted = connection->whenPendingCallInterrupted();
   KJ_REQUIRE(held->budget.debit(true) == BudgetDebit::charged);
@@ -2526,16 +2477,18 @@ void invocationLeaseLifecycle() {
       "closing the socket cancels inherited work and cannot grant a new preparation interval");
 
   {
-    auto generation = leases.add("revoked", make());
-    leases.holdSocket("revoked", generation, 130);
+    const auto generation = leases.add("revoked", make());
+    auto task = std::make_shared<RequestLease>(timer);
+    leases.holdSocket("revoked", generation, 130, task);
     auto* state = leases.find("revoked");
-    auto task = leases.shareTaskLease(*state);
-    KJ_REQUIRE(task != nullptr);
+    KJ_REQUIRE(validBindingParent(state, "tree", 100, 141));
+    KJ_REQUIRE(state->budget.debit(true) == BudgetDebit::charged);
     task->close();
-    KJ_REQUIRE(leases.shareTaskLease(*state) == task && !validBindingParent(state, "tree", 100, 141));
+    KJ_REQUIRE(state->requestLease == task && !validBindingParent(state, "tree", 100, 141));
     KJ_REQUIRE(leases.receiveSocketMessage("revoked", generation, 1, 160, [] {
       KJ_FAIL_REQUIRE("a late frame cannot resume a canceled task");
     }) == SocketMessage::STALE);
+    KJ_REQUIRE(state->budget.remaining == 3 && state->budget.d1Remaining == 1);
     leases.releaseSocket("revoked", generation, timer.now(), 141);
     KJ_REQUIRE(!leases.find("revoked"));
   }
@@ -2543,8 +2496,8 @@ void invocationLeaseLifecycle() {
   for (const bool abandoned: {false, true}) {
     const auto generation = leases.add("draining-socket", make());
     leases.holdBudget("draining-socket", generation);
-    leases.holdSocket("draining-socket", generation, 130);
-    auto drain = leases.shareTaskLease(*leases.find("draining-socket"));
+    auto drain = std::make_shared<RequestLease>(timer);
+    leases.holdSocket("draining-socket", generation, 130, drain);
     auto* state = leases.find("draining-socket");
     KJ_REQUIRE(state->budget.debit(true) == BudgetDebit::charged);
     auto pending = drain->whenPendingCallInterrupted();
@@ -2573,82 +2526,14 @@ void invocationLeaseLifecycle() {
 
     const auto finished = leases.add("finished-socket", make());
     leases.holdBudget("finished-socket", finished);
-    leases.holdSocket("finished-socket", finished, 130);
-    auto event = leases.shareTaskLease(*leases.find("finished-socket"));
+    auto event = std::make_shared<RequestLease>(timer);
+    leases.holdSocket("finished-socket", finished, 130, event);
     leases.releaseSocket("finished-socket", finished, timer.now(), 2000, abandoned);
-    KJ_REQUIRE(!event->isClosed() && leases.expiryCount() == 1);
+    KJ_REQUIRE(!event->isClosed());
     KJ_REQUIRE(!leases.releaseBudget("finished-socket", finished, 2001) &&
-        event->isClosed() && !leases.find("finished-socket") && leases.expiryCount() == 0,
-        "native event completion retires the drain and its deadline immediately");
-  }
-
-  // A burst of closes shares one deadline. Only the unfinished waitUntil
-  // retains a record, even when a later connection reuses an invocation ID.
-  {
-    auto startDrain = [&](const std::string& id) {
-      auto lease = make(std::make_shared<RequestLease>(timer));
-      lease.webSocketUpgrade = true;
-      const auto generation = leases.add(id, std::move(lease));
-      leases.holdBudget(id, generation);
-      leases.holdSocket(id, generation, 130);
-      leases.releaseSocket(id, generation, timer.now(), 2000);
-      return generation;
-    };
-    startDrain("still-running");
-    auto pending = leases.find("still-running")->requestLease;
-    const std::string key = "reused-socket-invocation";
-    const auto discarded = startDrain(key);
-    leases.discard(key, discarded);
-    for (unsigned i = 0; i < 256; ++i) {
-      const auto generation = startDrain(key);
-      KJ_REQUIRE(!leases.releaseBudget(key, discarded, 2001) && leases.expiryCount() == 2);
-      KJ_REQUIRE(!leases.releaseBudget(key, generation, 2001) && !leases.find(key) && leases.expiryCount() == 1);
-    }
-    KJ_REQUIRE(leases.expire(31'999) == 0 && !pending->isClosed());
-    timer.advanceTo(timer.now() + REQUEST_DRAIN_LIMIT);
-    KJ_REQUIRE(leases.expire(32'000) == 1 && pending->isClosed() && leases.expiryCount() == 0);
-  }
-
-  // A local endpoint publishes without a per-frame CONTROL callback.
-  // A later snapshot must neither grant the budget twice nor advance
-  // logging twice. A new invocation must not inherit the old source.
-  {
-    const auto generation = leases.add("local-publication", make());
-    leases.holdBudget("local-publication", generation);
-    leases.holdSocket("local-publication", generation, 130);
-    auto& lease = *leases.find("local-publication");
-    auto reports = WebSocketPolicyReports::reserve(std::make_shared<NativeExecutionByteBudget>(4096));
-    KJ_REQUIRE(reports != nullptr && !reports->sharedProgress());
-    reports->bindAccount(lease.budget, "tree", 100, true);
-    lease.socketReports = reports;
-    KJ_REQUIRE(reports->sharedProgress());
-    for (uint64_t i = 1; i <= 3; ++i) {
-      KJ_REQUIRE(reports->publish({i, timer.now()}));
-      KJ_REQUIRE(lease.budget.debit(true) == BudgetDebit::charged);
-      KJ_REQUIRE(lease.budget.balance().subrequests == 3);
-    }
-    auto frame = reports->publishedFrame();
-    KJ_REQUIRE(frame.sequence == 3 && frame.observedAt == timer.now() && lease.socketMessageSequence == 0);
-    KJ_REQUIRE(reports->advanceLog(3));
-    KJ_REQUIRE(leases.receiveSocketProgress("local-publication", generation, frame.sequence, 200, [&] {
-      KJ_REQUIRE(!reports->advanceLog(3) && !reports->advanceLog(2));
-    }) == SocketMessage::RENEWED);
-    KJ_REQUIRE(lease.budget.balance().subrequests == 3 && lease.expiresAtMonotonicMs == 200);
-    KJ_REQUIRE(reports->close({timer.now(), false, 1000, 3}));
-    reports->retireProgress();
-    KJ_REQUIRE(!reports->sharedProgress());
-    KJ_REQUIRE(leases.applyPublishedSocketEnd("local-publication", generation, *reports, 200, [](uint64_t) {
-      KJ_FAIL_REQUIRE("duplicate observation at close");
-    }));
-    KJ_REQUIRE(!lease.held && lease.socketReports.expired());
-    leases.releaseBudget("local-publication", generation, 201);
-    const auto replacement = leases.add("local-publication", make());
-    leases.holdSocket("local-publication", replacement, 300);
-    KJ_REQUIRE(leases.receiveSocketProgress("local-publication", generation, 4, 400, [] {
-      KJ_FAIL_REQUIRE("late frame applied to a replacement invocation");
-    }) == SocketMessage::STALE);
-    KJ_REQUIRE(leases.find("local-publication")->socketReports.expired());
-    leases.releaseSocket("local-publication", replacement, timer.now(), 301);
+        event->isClosed() && !leases.find("finished-socket"),
+        "native event completion closes its connection drain immediately");
+    leases.expire(32'000);
   }
 
   // CONTROL first sees the last message and the clean close together when
@@ -2656,7 +2541,7 @@ void invocationLeaseLifecycle() {
   {
     const auto generation = leases.add("last-frame", make());
     leases.holdBudget("last-frame", generation);
-    leases.holdSocket("last-frame", generation, 130);
+    leases.holdSocket("last-frame", generation, 130, std::make_shared<RequestLease>(timer));
     auto& budget = leases.find("last-frame")->budget;
     for (int i = 0; i < 4; ++i) KJ_REQUIRE(budget.debit(false) == BudgetDebit::charged);
     auto reports = WebSocketPolicyReports::reserve(std::make_shared<NativeExecutionByteBudget>(4096));
@@ -2684,21 +2569,19 @@ void invocationLeaseLifecycle() {
   for (const auto delay: {20 * kj::SECONDS, 31 * kj::SECONDS}) {
     const auto generation = leases.add("delayed-socket", make());
     leases.holdBudget("delayed-socket", generation);
-    leases.holdSocket("delayed-socket", generation, 130);
+    auto connection = std::make_shared<RequestLease>(timer);
+    leases.holdSocket("delayed-socket", generation, 130, connection);
     const auto endedAt = timer.now();
     auto reports = WebSocketPolicyReports::reserve(std::make_shared<NativeExecutionByteBudget>(4096));
     KJ_REQUIRE(reports->publish({1, endedAt}));
     auto alreadyApplied = [](uint64_t) { KJ_FAIL_REQUIRE("a frame must not refill twice"); };
     KJ_REQUIRE(!leases.applyPublishedSocketEnd("delayed-socket", generation, *reports, 1000, alreadyApplied));
     KJ_REQUIRE(leases.receiveSocketProgress("delayed-socket", generation, 1, 130, [] {}) == SocketMessage::ACCEPTED);
-    KJ_REQUIRE(!leases.find("delayed-socket")->requestLease, "a message alone needs no task lease");
     KJ_REQUIRE(reports->close({endedAt, true, 1006, 1}));
     timer.advanceTo(endedAt + delay);
     const auto now = 1000.0 + delay / kj::MILLISECONDS;
     KJ_REQUIRE(leases.applyPublishedSocketEnd("delayed-socket", generation, *reports, now, alreadyApplied));
     auto* state = leases.find("delayed-socket");
-    auto connection = leases.shareTaskLease(*state);
-    KJ_REQUIRE(connection != nullptr, "a first child during close must inherit the original drain");
     KJ_REQUIRE(!state->held && state->socketDraining && state->live(now) == (delay < REQUEST_DRAIN_LIMIT));
     KJ_REQUIRE(leases.receiveSocketProgress("delayed-socket", generation, 1, now + 30000, [] {
       KJ_FAIL_REQUIRE("late progress must not refill after a published end");
@@ -2722,16 +2605,16 @@ void invocationLeaseGeneration(const std::string_view which) {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
   kj::TimerImpl timer(kj::origin<kj::TimePoint>());
-  InvocationLeases leases(timer);
+  InvocationLeases leases;
   AdmissionCredits credits;
   const std::string key = "node.invocation";
   auto oldRequest = std::make_shared<RequestLease>(timer);
   InvocationLeaseState previous{"old-tree", {4, 2}, 0, 100, nullptr, "ingress"};
   if (which == "expiry") {
-    // Discard removes the fixed expiry before reusing the invocation ID.
+    // A fixed lease queues an expiry. The replacement is live and has no
+    // queued expiry, even though it has the same presented deadline.
     const auto old = leases.add(key, std::move(previous));
     leases.discard(key, old);
-    KJ_REQUIRE(leases.expiryCount() == 0);
     auto replacement = std::make_shared<RequestLease>(timer);
     InvocationLeaseState next{"new-tree", {4, 2}, 0, 100, nullptr, "ingress"};
     next.requestLease = replacement;
@@ -2770,7 +2653,7 @@ void invocationLeaseGeneration(const std::string_view which) {
   const auto current = leases.add(key, std::move(next));
   KJ_REQUIRE(current != old);
   leases.holdBudget(key, current);
-  if (which == "socket") leases.holdSocket(key, current, 150);
+  if (which == "socket") leases.holdSocket(key, current, 150, std::make_shared<RequestLease>(timer));
   auto* lease = leases.find(key);
   KJ_REQUIRE(lease && lease->budget.debit(true) == BudgetDebit::charged);
   auto newCredit = credits.reserve(true);
@@ -2813,11 +2696,11 @@ void invocationLeaseSocketLogEvent() {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
   kj::TimerImpl timer(kj::origin<kj::TimePoint>());
-  InvocationLeases leases(timer);
+  InvocationLeases leases;
   const std::string key = "node.invocation";
   auto open = [&](const char* tree) {
     auto generation = leases.add(key, InvocationLeaseState{tree, {4, 2}, 0, 100, nullptr, "ingress"});
-    leases.holdSocket(key, generation, 100);
+    leases.holdSocket(key, generation, 100, std::make_shared<RequestLease>(timer));
     return generation;
   };
   // The log event under the invocation key currently belongs to whichever
@@ -2838,10 +2721,8 @@ void invocationLeaseSocketLogEvent() {
   const auto old = open("old-tree");
   KJ_REQUIRE(receive(old, 1, 100) == SocketMessage::ACCEPTED && log.bytes == 0 && !log.warned,
       "a current message starts a log event without advancing the deadline");
-  KJ_REQUIRE(leases.find(key)->expiresAtMonotonicMs == 100 && leases.expiryCount() == 0,
-      "holding a socket retires the preparation deadline");
+  KJ_REQUIRE(leases.find(key)->expiresAtMonotonicMs == 100 && leases.expiryCount() == 1);
 
-  KJ_REQUIRE(!leases.find(key)->requestLease, "a pure echo does not create a task lease");
   leases.releaseSocket(key, old, timer.now(), 100);
   KJ_REQUIRE(!leases.find(key) && leases.expire(100) == 0);
   const auto replacement = open("new-tree");
@@ -2851,7 +2732,7 @@ void invocationLeaseSocketLogEvent() {
   const auto stale = receive(old, 2, 200);
   KJ_REQUIRE(log.bytes == exhausted.bytes && log.warned, "a stale message must not reset the replacement's log event");
   KJ_REQUIRE(stale == SocketMessage::STALE && current->expiresAtMonotonicMs == 100 &&
-      current->budget.remaining == 3 && current->budget.d1Remaining == 1 && leases.expiryCount() == 0);
+      current->budget.remaining == 3 && current->budget.d1Remaining == 1 && leases.expiryCount() == 1);
   KJ_REQUIRE(receive(replacement, 2, 200) == SocketMessage::STALE &&
       current->budget.remaining == 3 && log.warned, "a gap cannot skip a frame's policy update");
   KJ_REQUIRE(receive(replacement, 1, 120) == SocketMessage::RENEWED && log.bytes == 0 && !log.warned);
@@ -3687,7 +3568,7 @@ void bindingParent() {
   kj::WaitScope waitScope(loop);
   kj::TimerImpl timer(kj::origin<kj::TimePoint>());
   for (unsigned mode: {0u, 1u, 2u, 3u, 4u}) {
-    InvocationLeases leases(timer);
+    InvocationLeases leases;
     auto connection = std::make_shared<RequestLease>(timer);
     InvocationLeaseState parent{"tree", {4, 2}, 1, 100,
         std::make_shared<const VersionPins>(), "ingress"};
@@ -4491,58 +4372,6 @@ void compactInvocationJson() {
   const auto expected = capnp::JsonCodec().encodeRaw(value);
   const auto actual = json::encodeCompact(value);
   KJ_REQUIRE(actual == std::string_view(expected.begin(), expected.size()));
-  // Exercise the public descriptor, including optional/default/null fields,
-  // numeric spelling, embedded NULs and non-ASCII text, against the old codec.
-  for (uint mask = 0; mask < 64; ++mask) {
-    capnp::MallocMessageBuilder storage;
-    auto call = storage.initRoot<v1::rpc::InvocationDescriptor>();
-    call.setOrderSequence(UINT64_MAX - mask);
-    call.setProcessGeneration((uint64_t(1) << 53) + mask);
-    call.setDepth(UINT16_MAX);
-    call.setCpuLimitMs(UINT32_MAX);
-    if (mask & 1) {
-      call.setVersionId("");
-      call.setWorkerId(label);
-      auto lease = call.initLease();
-      lease.setExpiresAtMonotonicMs(98765432.123456789 + mask);
-      lease.setRemainingSubrequests(mask);
-    }
-    if (mask & 2) {
-      auto target = call.initDurableObject();
-      target.setActorName(kj::StringPtr(text.c_str(), text.size()));
-      target.setNamespaceId(label);
-      target.setObjectId("x");
-      target.setDatabase("");
-    }
-    if (mask & 4) {
-      auto policy = call.initOutboundPolicy();
-      policy.setParamsJson("{\"ok\":true}");
-      policy.initSource().setVersion(label);
-    }
-    if (mask & 8) {
-      auto flags = call.initCompatibilityFlags(2);
-      flags.set(0, label);
-      flags.set(1, "nodejs_compat");
-      call.initVariables(1)[0].setValue(kj::StringPtr(text.c_str(), text.size()));
-      call.initSecrets(1)[0].setName("x");
-    }
-    if (mask & 16) {
-      call.setTrial(true);
-      call.setLoadCheck(true);
-      call.initDurableObjectClasses(0);
-      call.setSourceInvocationId("probe");
-    }
-    if (mask & 32) {
-      call.setColdLoaded(true);
-      call.setRequiresChildSequence(true);
-      call.setFormat("v2");
-      call.setEntrypoint("entry");
-    }
-    capnp::MallocMessageBuilder intermediate(128);
-    auto old = intermediate.initRoot<capnp::JsonValue>();
-    capnp::JsonCodec().encode(call.asReader(), old);
-    KJ_REQUIRE(encodeInvocation(call.asReader()) == json::encodeCompact(old.asReader()), mask);
-  }
 }
 
 void runtimeRootFormat() {
@@ -4701,8 +4530,7 @@ void requestCounters() {
 }
 
 void outboundInvocationIdentity() {
-  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
-  InvocationLeases leases(timer);
+  InvocationLeases leases;
   const auto pins = std::make_shared<const VersionPins>();
   const InvocationExecutionSource policySource{"platform/policy", "v1", "copy-1", 7};
   auto attachment = std::make_shared<const OutboundPolicyAttachment>(

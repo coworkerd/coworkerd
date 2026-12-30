@@ -671,10 +671,7 @@ test('settle competing proposals before control admission and serve only the sco
     assert.equal(record.memberId, member.slice('members/control-plane-'.length));
     assert.deepEqual(record.knownFeatures, []);
     assert.ok(!Object.hasOwn(record, 'format'));
-    // The tools have exited. Reuse their listener for the node so the live
-    // control plane's periodic tenant reads cannot enter the node's trace.
-    await coldRequests({ url, dir, env, admin, storage: { ...storage, endpoint: toolEndpoint },
-      keyFile, requests: toolRequests, proposal });
+    await coldRequests({ url, dir, env, admin, storage, keyFile, requests, proposal });
   } finally {
     child.kill('SIGTERM');
     const [code] = await stopped;

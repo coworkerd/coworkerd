@@ -12,6 +12,7 @@ namespace coworkerd {
 class ExecutionBudgetReturns {
   struct Report {};
   using Queue = ExecutionCompletions<Report>;
+  struct Pending { ExecutionReturnId id; std::string invocation; };
 public:
   class Token {
   public:
@@ -36,7 +37,10 @@ public:
     ExecutionReturnId id;
   };
   struct Returned { ExecutionReturnId id; std::string invocation; };
-  static constexpr uint64_t RECORD_BYTES = Queue::RECORD_BYTES;
+  // Pending's string, map node and allocator overhead are charged alongside the
+  // queue record. Only reserve()/take() touch this control-owned map.
+  static constexpr uint64_t OWNER_BYTES = sizeof(Pending) + 256;
+  static constexpr uint64_t RECORD_BYTES = Queue::RECORD_BYTES + OWNER_BYTES;
 
   explicit ExecutionBudgetReturns(std::shared_ptr<NativeExecutionByteBudget> memory)
       : queue(std::make_shared<Queue>(std::move(memory))) {}
@@ -45,19 +49,31 @@ public:
 
   std::optional<Token> reserve(const std::string& invocation, uint64_t sequence,
       uint64_t lease, uint64_t generation) {
-    auto id = queue->reserve(sequence, lease, generation, 0, invocation);
+    if (invocation.size() >= UINT64_MAX - OWNER_BYTES) return {};
+    auto id = queue->reserve(sequence, lease, generation, OWNER_BYTES + invocation.size() + 1);
     if (!id) return {};
+    try {
+      pending.emplace(id->ticket, Pending{*id, invocation});
+    } catch (...) {
+      queue->withdraw(*id);
+      throw;
+    }
     return Token(queue, *id);
   }
 
   std::optional<Returned> take() {
     auto report = queue->take();
     if (!report) return {};
-    return Returned{report->id, std::move(report->invocation)};
+    const auto found = pending.find(report->id.ticket);
+    KJ_ASSERT(found != pending.end() && found->second.id == report->id);
+    auto invocation = std::move(found->second.invocation);
+    pending.erase(found);
+    return Returned{report->id, std::move(invocation)};
   }
-  size_t size() const { return queue->size(); }
+  size_t size() const { return pending.size(); }
 private:
   const std::shared_ptr<Queue> queue;
+  std::map<uint64_t, Pending> pending;
 };
 
 }  // namespace coworkerd

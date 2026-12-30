@@ -1,81 +1,41 @@
-diff --git a/c++/src/kj/async-io-unix.c++ b/c++/src/kj/async-io-unix.c++
-index 2a15737..01aa92d 100644
---- a/c++/src/kj/async-io-unix.c++
-+++ b/c++/src/kj/async-io-unix.c++
-@@ -488,4 +488,12 @@ public:
-
-   Promise<void> whenWriteDisconnected() override {
-+#if KJ_USE_EPOLL
-+    return observer.whenStreamWriteDisconnected();
-+#else
-+    return forkWriteDisconnect();
-+#endif
-+  }
-+
-+  Promise<void> forkWriteDisconnect() {
-     KJ_IF_SOME(p, writeDisconnectedPromise) {
-       return p.addBranch();
-diff --git a/c++/src/kj/async-unix.c++ b/c++/src/kj/async-unix.c++
-index 61d125f..17f8ee0 100644
---- a/c++/src/kj/async-unix.c++
-+++ b/c++/src/kj/async-unix.c++
-@@ -480,4 +480,9 @@ UnixEventPort::FdObserver::FdObserver(UnixEventPort& eventPort, int fd, uint fla
-
- UnixEventPort::FdObserver::~FdObserver() noexcept(false) {
-+  // Destruction of this side used to drop the outstanding fulfiller. Reject
-+  // outstanding listeners explicitly before destroying their intrusive queue.
-+  while (!disconnectWaiters.empty()) {
-+    disconnectWaiters.reject(KJ_EXCEPTION(FAILED, "stream observer destroyed"));
-+  }
-   KJ_SYSCALL(epoll_ctl(eventPort.epollFd, EPOLL_CTL_DEL, fd, nullptr)) { break; }
- }
-@@ -510,4 +515,6 @@ void UnixEventPort::FdObserver::fire(short events) {
-
-   if (events & (EPOLLHUP | EPOLLERR)) {
-+    streamDisconnected = true;
-+    while (!disconnectWaiters.empty()) disconnectWaiters.fulfill(true);
-     KJ_IF_SOME(f, hupFulfiller) {
-       f->fulfill();
-@@ -549,4 +556,12 @@ Promise<void> UnixEventPort::FdObserver::whenUrgentDataAvailable() {
- }
-
-+Promise<void> UnixEventPort::FdObserver::whenStreamWriteDisconnected() {
-+  // epoll reports HUP/ERR independently of the read and write interests.
-+  // Cancellation unlinks just this subscriber. No poll task or fork is
-+  // left on the stream when HTTP hands the fd to a WebSocket.
-+  if (streamDisconnected) return kj::READY_NOW;
-+  return disconnectWaiters.wait().ignoreResult();
-+}
-+
- Promise<void> UnixEventPort::FdObserver::whenWriteDisconnected() {
-   auto paf = newPromiseAndFulfiller<void>();
 diff --git a/c++/src/kj/async-unix.h b/c++/src/kj/async-unix.h
-index c12e7e3..e2107f6 100644
 --- a/c++/src/kj/async-unix.h
 +++ b/c++/src/kj/async-unix.h
-@@ -27,4 +27,5 @@
-
- #include <kj/async.h>
-+#include <kj/async-queue.h>
- #include <kj/timer.h>
- #include <kj/io.h>
-@@ -398,4 +399,10 @@ public:
+@@ -398,4 +398,9 @@
    // has not yet resolved. If you do this, the previous promise may throw an exception.
 
 +#if KJ_USE_EPOLL
-+  // AsyncStreamFd allows concurrent subscriptions. Remember a disconnect
-+  // even if it preceded the first subscription or arrived between them.
-+  Promise<void> whenStreamWriteDisconnected();
++  // An AsyncStreamFd may subscribe after a terminal edge has already fired.
++  bool hasSeenStreamDisconnect() const { return streamDisconnected; }
 +#endif
 +
    Promise<void> whenUrgentDataAvailable();
    // Resolves the next time the file descriptor's read buffer contains "urgent" data.
-@@ -429,4 +436,8 @@ private:
+@@ -429,4 +434,7 @@
 
    Maybe<bool> atEnd;
 +#if KJ_USE_EPOLL
 +  bool streamDisconnected = false;
-+  WaiterQueue<bool> disconnectWaiters;
 +#endif
 
  #if KJ_USE_KQUEUE
+diff --git a/c++/src/kj/async-unix.c++ b/c++/src/kj/async-unix.c++
+--- a/c++/src/kj/async-unix.c++
++++ b/c++/src/kj/async-unix.c++
+@@ -510,4 +510,5 @@
+
+   if (events & (EPOLLHUP | EPOLLERR)) {
++    streamDisconnected = true;
+     KJ_IF_SOME(f, hupFulfiller) {
+       f->fulfill();
+diff --git a/c++/src/kj/async-io-unix.c++ b/c++/src/kj/async-io-unix.c++
+--- a/c++/src/kj/async-io-unix.c++
++++ b/c++/src/kj/async-io-unix.c++
+@@ -475,4 +475,7 @@
+
+   Promise<void> whenWriteDisconnected() override {
++#if KJ_USE_EPOLL
++    if (observer.hasSeenStreamDisconnect()) return kj::READY_NOW;
++#endif
+     KJ_IF_SOME(p, writeDisconnectedPromise) {
+       return p.addBranch();

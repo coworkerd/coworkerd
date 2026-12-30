@@ -2,12 +2,8 @@
 #include "asset-layer.h"
 #include "catalog/gateway-ingress.h"
 #include "log-cleaning.h"
-#include "ingress-execution-http.h"
-#include "native-web-socket.h"
 
 #include <capnp/compat/http-over-capnp.h>
-#include <capnp/compat/json.h>
-#include <capnp/serialize-async.h>
 #include <kj/compat/http.h>
 #include <openssl/rand.h>
 
@@ -167,23 +163,11 @@ void metadataOwnership() {
       KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});
     }
     KJ_REQUIRE(mailbox.reserveControlHeaders("/__coworkerd/drain", headers).isAcquired());
-    auto tiny = std::make_shared<NativeExecutionByteBudget>(sizeof(SelectedIngressRequest));
+    auto tiny = std::make_shared<NativeExecutionByteBudget>(4096);
     KJ_REQUIRE(!captureIngressRequest(&reader, tiny, kj::HttpMethod::POST, url, headers));
     KJ_REQUIRE(!captureIngressRequest(nullptr, tiny, kj::HttpMethod::POST, url, headers));
     KJ_REQUIRE(tiny->snapshot() == NativeExecutionByteBudget::Totals{});
-    {
-      auto large = kj::str(kj::repeat('b', 8192));
-      kj::HttpHeaders upgrade(*table);
-      upgrade.setPtr(fixture, large);
-      upgrade.setPtr(kj::HttpHeaderId::UPGRADE, "websocket");
-      upgrade.setPtr(kj::HttpHeaderId::CONNECTION, "Upgrade");
-      auto file = captureIngressRequest(&reader, memory, kj::HttpMethod::GET, url, upgrade);
-      KJ_REQUIRE(file != nullptr && file->http->webSocket && file->http->headers.empty());
-      KJ_REQUIRE(upgrade.get(fixture).orDefault("").size() == large.size());
-      auto small = std::make_shared<NativeExecutionByteBudget>(4096);
-      KJ_REQUIRE(!captureIngressRequest(&reader, small, kj::HttpMethod::GET, url, upgrade));
-    }
-    selected = captureIngressRequest(nullptr, memory, kj::HttpMethod::POST, url, headers);
+    selected = captureIngressRequest(&reader, memory, kj::HttpMethod::POST, url, headers);
     KJ_REQUIRE(selected != nullptr);
     host[0] = 'x'; value[0] = 'x'; url[0] = 'x';
   }
@@ -328,9 +312,7 @@ void preparationRpc() {
       const std::thread::id control = std::this_thread::get_id();
     } owner(produce, *table);
     auto mailbox = std::make_shared<SelectedIngressMailbox>();
-    // A reverse RPC can retain a handoff and its grant as well as a control.
-    auto policyMemory = std::make_shared<NativeExecutionByteBudget>(8 *
-        (INGRESS_CONTROL_BYTES + ExecutionGrantHandoff::RECORD_BYTES + sizeof(ExecutionGrantHandoff::Delivery)));
+    auto policyMemory = std::make_shared<NativeExecutionByteBudget>(8 * INGRESS_CONTROL_BYTES);
     capnp::TwoPartyServer server(newSelectedIngressGateway(owner, factory, mailbox, policyMemory));
     auto pipe = io.provider->newTwoWayPipe();
     server.accept(kj::mv(pipe.ends[0]));
@@ -817,11 +799,7 @@ void stalledControl(unsigned count, bool descriptors = false, AssetExercise exer
     for (unsigned i = 0; i < INGRESS_REFUSAL_DESCRIPTORS; ++i) sockets->close(InvocationSocket::INGRESS);
     KJ_REQUIRE(!sockets->pauseIngressAccept());
   }
-  // A queued public request owns a snapshot and an HTTP client reservation.
-  // There is no grant-return cell until an actual grant exists.
-  const auto selectedBytes = sizeof(SelectedIngressRequest) + IngressExecutionHttp::CLIENT_BYTES;
-  // Enough for one complete request including the test path and headers.
-  auto memory = std::make_shared<NativeExecutionByteBudget>(selectedBytes + 512);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(12288);
   class TestAssets final: public AssetReader {
   public:
     TestAssets(InvocationSocketBudget& sockets, bool reacquire, size_t bodySize)
@@ -1039,14 +1017,14 @@ void stalledControl(unsigned count, bool descriptors = false, AssetExercise exer
           const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
           const auto selectionWaiting = [&] {
             if (assetRouting && (assetReader.indexesRead.load() != 2 || sockets->waitingIngress() != 1)) return false;
-            return memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] >= selectedBytes;
+            return memory->snapshot()[static_cast<size_t>(NativeExecutionBytes::INGRESS)] >= 8192;
           };
           while (!selectionWaiting() && std::chrono::steady_clock::now() < until)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
           KJ_REQUIRE(selectionWaiting(), "a miss that reaches CONTROL must acquire one wait credit");
         }
       }
-      const unsigned expected = descriptors ? 8 : 7;  // One selection and its prepaid policy client fit.
+      const unsigned expected = descriptors ? 8 : 7;  // One selection and its prepaid policy client fit in the 12 KiB budget.
       std::vector<std::string> replies(waiting.size());
       unsigned count = 0;
       const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -1105,7 +1083,7 @@ void stalledControl(unsigned count, bool descriptors = false, AssetExercise exer
   KJ_REQUIRE(refusedCount == (descriptors ? 8 : 7));
   KJ_REQUIRE(owner.forwardingRefusals == 0, "only the control owner folds the counters");
   const auto peak = memory->peak()[static_cast<size_t>(NativeExecutionBytes::INGRESS)];
-  KJ_REQUIRE((descriptors ? peak == 0 : (peak >= sizeof(SelectedIngressRequest) && peak <= memory->limit)));
+  KJ_REQUIRE((descriptors ? peak == 0 : (peak >= 4096 && peak <= memory->limit)));
   // Check both periodic collection without a later request and the final drain flush.
   if (descriptors) {
     io.provider->getTimer().afterDelay(150 * kj::MILLISECONDS).wait(io.waitScope);
@@ -1119,144 +1097,6 @@ void stalledControl(unsigned count, bool descriptors = false, AssetExercise exer
   KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{},
       "cancellation and drain must return all pending selection credits");
 }
-
-// Deliberately keep placement accounting and the backend open after the
-// native receipt. A 204 must reach the client while both are still waiting.
-struct LocalReceipt {
-  capnp::HttpOverCapnpFactory& factory;
-  const kj::HttpHeaderTable& table;
-  kj::PromiseFulfillerPair<void> placement = kj::newPromiseAndFulfiller<void>();
-  kj::PromiseFulfillerPair<void> backend = kj::newPromiseAndFulfiller<void>();
-  unsigned opens = 0, accepted = 0, calls = 0, completions = 0, failures = 0, retired = 0;
-  uint64_t wall = 0;
-  std::shared_ptr<coworkerd::IngressAttemptMailbox> revoke;
-
-  using SocketOwner = coworkerd::v1::rpc::IngressExecutionControl::AcceptingWebSocket::Client;
-  struct Upgrade {
-    bool useRpc;
-    std::function<void(std::string)> close;
-    kj::Maybe<SocketOwner> owner;
-    std::shared_ptr<coworkerd::WebSocketPolicyReports> reports;
-    bool closed = false;
-    bool holdResult = false;
-  };
-  std::optional<Upgrade> upgrade;
-  std::shared_ptr<coworkerd::native::BulkTransport> bulk;
-
-  struct Policy final: coworkerd::IngressExecutionPolicy {
-    explicit Policy(LocalReceipt& state): state(state) {}
-    ~Policy() noexcept(false) override { ++state.retired; }
-    kj::Promise<void> watchExit() override { return kj::NEVER_DONE; }
-    kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure) override {
-      KJ_FAIL_REQUIRE("an accepted execution cannot be refused");
-    }
-    void responseDone(int64_t at, uint64_t wall) override {
-      KJ_REQUIRE(at >= 0 && wall > 0 && !state.completions);
-      ++state.completions;
-      state.wall = wall;
-    }
-    void lateFailure(coworkerd::IngressExecutionFailure value, uint64_t wall) override {
-      KJ_REQUIRE(state.completions == 1 && wall == state.wall && value.responseStatus == 204);
-      ++state.failures;
-    }
-    std::optional<coworkerd::OpenedAcceptingWebSocket> tryOpenOrdinary(
-        kj::StringPtr, std::function<void(std::string)> close) override {
-      KJ_REQUIRE(state.upgrade.has_value() && !state.upgrade->close);
-      if (state.upgrade->useRpc) return {};
-      state.upgrade->close = std::move(close);
-      return coworkerd::OpenedAcceptingWebSocket{"stop-fixture"};
-    }
-    coworkerd::OpenedAcceptingWebSocket openWebSocket(kj::StringPtr, SocketOwner owner, std::string_view) override {
-      KJ_REQUIRE(state.upgrade.has_value() && state.upgrade->useRpc && !state.upgrade->close);
-      state.upgrade->owner = kj::mv(owner);
-      return {"stop-fixture"};
-    }
-    void webSocketProgress(coworkerd::WebSocketPolicyReports::Progress progress) override {
-      if (progress.closed) state.upgrade->closed = true;
-    }
-    LocalReceipt& state;
-  };
-  struct Http final: kj::HttpService {
-    explicit Http(LocalReceipt& state): state(state) {}
-    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
-        kj::AsyncInputStream&, Response& response) override {
-      ++state.calls;
-      if (state.upgrade) {
-        auto socket = response.acceptWebSocket(kj::HttpHeaders(state.table));
-        auto message = co_await socket->receive();
-        KJ_REQUIRE(message.is<kj::String>());
-        co_await socket->send(message.get<kj::String>().asPtr());
-        auto stop = co_await socket->receive();
-        KJ_REQUIRE(stop.is<kj::WebSocket::Close>());
-        auto& close = stop.get<kj::WebSocket::Close>();
-        if (state.upgrade->holdResult) {
-          KJ_REQUIRE(close.code == 1000 && close.reason == "client finished");
-          // A half-open Worker can still send. Its reply and the final RPC result
-          // are independently gated so an ingress-generated echo cannot pass.
-          co_await socket->send(kj::StringPtr("last reply").asArray());
-          co_await state.placement.promise;
-          co_await socket->close(3001, "Worker accepted the final message");
-          co_await state.backend.promise;
-          co_return;
-        }
-        co_await socket->close(close.code, close.reason);
-        co_return;
-      }
-      response.send(204, "No Content", kj::HttpHeaders(state.table), uint64_t(0));
-      co_await state.backend.promise;
-      KJ_FAIL_REQUIRE("fixture late backend failure");
-    }
-    LocalReceipt& state;
-  };
-  struct Session final: coworkerd::v1::rpc::NativeExecutionSession::Server {
-    explicit Session(LocalReceipt& state): state(state) {}
-    kj::Promise<void> open(OpenContext context) override {
-      ++state.opens;
-      if (state.revoke) {
-        // CONTROL wins the cutoff just before this native receipt.
-        KJ_REQUIRE(state.revoke->endPlacement());
-      }
-      auto result = context.getResults().initResult();
-      result.setAttempt(context.getParams().getAttempt());
-      auto http = state.factory.kjToCapnp(kj::heap<Http>(state));
-      // A typed Upgrade uses the native message protocol on both socket legs.
-      if (state.upgrade) http = kj::heap<coworkerd::native::HttpBridge>(
-          kj::mv(http), state.bulk, coworkerd::native::HttpSide::EXECUTOR);
-      result.initPrepared().setHttp(kj::mv(http));
-      return kj::READY_NOW;
-    }
-    kj::Promise<void> observeDrain(ObserveDrainContext) override { return kj::NEVER_DONE; }
-    LocalReceipt& state;
-  };
-  kj::Promise<void> serve(kj::ConnectionReceiver& listener) {
-    namespace rpc = coworkerd::v1::rpc;
-    auto stream = co_await listener.accept();
-    kj::byte byte;
-    co_await stream->read(kj::arrayPtr(&byte, 1));
-    KJ_REQUIRE(byte == 'S');
-    std::string json;
-    for (;;) {
-      co_await stream->read(kj::arrayPtr(&byte, 1));
-      if (byte == '\n') break;
-      KJ_REQUIRE(json.size() < 4096);
-      json.push_back(byte);
-    }
-    capnp::MallocMessageBuilder preface, reply;
-    auto offer = preface.initRoot<rpc::NativeExecutionRegistration>();
-    capnp::JsonCodec().decode(kj::arrayPtr(json.data(), json.size()), offer);
-    reply.setRoot(offer.getEndpoint().asReader());
-    auto endpoint = reply.getRoot<rpc::NativeExecutionEndpoint>();
-    endpoint.setExecutionOwner(1);
-    endpoint.setExecutionIncarnation(2);
-    endpoint.setSessionIncarnation(3);
-    co_await stream->write(kj::StringPtr("A").asBytes());
-    co_await capnp::writeMessage(*stream, reply);
-    if (upgrade) bulk = std::make_shared<coworkerd::native::BulkTransport>(stream->getFd(),
-        [](size_t bytes, bool) -> kj::Own<void> { return kj::heap<size_t>(bytes); });
-    capnp::TwoPartyServer server(rpc::NativeExecutionSession::Client(kj::heap<Session>(*this)));
-    co_await server.accept(*stream);
-  }
-};
 
 void test(unsigned count) {
   auto io = kj::setupAsyncIo();
@@ -1317,7 +1157,7 @@ void test(unsigned count) {
     // Exercise the real listener's native branch without launching a kernel:
     // invalid local port syntax fails before a native connection/submission.
     // CONTROL must see the unused grant returns before classifying that error.
-    struct State { unsigned failures = 0, completions = 0, destroyed = 0, watched = 0, stopped = 0; } state;
+    struct State { unsigned failures = 0, completions = 0, destroyed = 0; } state;
     coworkerd::NativeStartReports starts(memory);
     coworkerd::ExecutionBudgetReturns budgets(memory);
     class Refusal final: public kj::HttpService {
@@ -1332,18 +1172,8 @@ void test(unsigned count) {
     public:
       Policy(State& state, coworkerd::NativeStartReports& starts, coworkerd::ExecutionBudgetReturns& budgets)
           : state(state), starts(starts), budgets(budgets), thread(std::this_thread::get_id()) {}
-      ~Policy() noexcept(false) {
-        KJ_REQUIRE(thread == std::this_thread::get_id() && state.stopped > state.destroyed);
-        ++state.destroyed;
-      }
-      kj::Promise<void> watchExit() override {
-        KJ_REQUIRE(thread == std::this_thread::get_id());
-        ++state.watched;
-        return kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([this] {
-          KJ_REQUIRE(thread == std::this_thread::get_id());
-          ++state.stopped;
-        }));
-      }
+      ~Policy() noexcept(false) { KJ_REQUIRE(thread == std::this_thread::get_id()); ++state.destroyed; }
+      kj::Promise<void> watchExit() override { return kj::NEVER_DONE; }
       kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure failure) override {
         KJ_REQUIRE(thread == std::this_thread::get_id() && failure.opening && failure.responseStatus == 0);
         auto start = starts.take(); auto budget = budgets.take();
@@ -1362,8 +1192,7 @@ void test(unsigned count) {
       std::thread::id thread;
     };
     owner.prepareNative = [&](auto selected) -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
-      KJ_REQUIRE(selected->http->url == "/native-refused" && !selected->grantReturn,
-          "the public handoff must not allocate a second grant receiver");
+      KJ_REQUIRE(selected->http->url == "/native-refused");
       coworkerd::ExecutionGrant grant("fixture", 1, 2, "fixture", 3, "hash", "{}", false);
       grant.nativeStart = starts.reserve(1, 2, 3); grant.budgetReturn = budgets.reserve("fixture", 1, 2, 3);
       grant.destination = std::make_shared<coworkerd::ExecutionDestination>("fixture", 3, "127.0.0.1:invalid");
@@ -1405,7 +1234,6 @@ void test(unsigned count) {
     while (state.destroyed < 3 && timer.now() < retriesEnd) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
     KJ_REQUIRE(attempts == 2 && state.destroyed == 3 && state.failures == 1 && state.completions == 1,
         "placement retries belong to CONTROL, not the per-attempt HTTP failure classifier");
-    KJ_REQUIRE(state.watched == 3 && state.stopped == 3, "one independently cancelled watch per attempt");
     unsigned placing = 0, placementCancelled = 0;
     owner.prepareAttempts = [&](auto selected, coworkerd::IngressAttemptOpener&)
         -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
@@ -1566,28 +1394,23 @@ void test(unsigned count) {
       "draining must close all public listeners");
   KJ_REQUIRE(!loopFailure.poll(io.waitScope), "the loops should stay available to drain until shutdown");
   {
-    // A native registration is still waiting for its peer. Exercise exit
-    // notification and loop teardown with the grant already in flight.
+    // A native registration is still awaiting its peer while the CONTROL RPC
+    // client exports the attempt. Loop shutdown must release those exports
+    // before the native registry and deferred-delete task set are destroyed.
     coworkerd::NativeStartReports starts(memory);
     coworkerd::ExecutionBudgetReturns budgets(memory);
     auto nativeListener = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
-    auto exit = kj::newPromiseAndFulfiller<void>();
-    unsigned stopped = 0;
     class PendingPolicy final: public coworkerd::IngressExecutionPolicy {
     public:
-      PendingPolicy(kj::Promise<void> exit, unsigned& stopped): exit(kj::mv(exit)), stopped(stopped) {}
-      kj::Promise<void> watchExit() override {
-        return exit.attach(kj::defer([this] { ++stopped; }));
-      }
-      kj::Promise<void> exit;
-      unsigned& stopped;
+      kj::Promise<void> watchExit() override { return kj::NEVER_DONE; }
       kj::Promise<coworkerd::IngressFailureResolution> failure(coworkerd::IngressExecutionFailure) override {
         return coworkerd::IngressFailureResolution{};
       }
       void responseDone(int64_t, uint64_t) override {}
       void lateFailure(coworkerd::IngressExecutionFailure, uint64_t) override {}
     };
-    auto grantFor = [&](uint port) {
+    owner.prepareAttempts = [&](auto, coworkerd::IngressAttemptOpener& opener)
+        -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
       const auto descriptor = kj::str("{\"workerId\":\"alpha/root\",\"versionId\":\"one\","
           "\"definitionHash\":\"hash\",\"invocationId\":\"stop-fixture\",\"rootSelection\":{},"
           "\"rootPlan\":{\"versionFingerprint\":\"revision\"},\"lease\":{\"expiresAtMonotonicMs\":",
@@ -1597,169 +1420,21 @@ void test(unsigned count) {
       grant.budgetReturn = budgets.reserve("stop-fixture", 1, 2, 3);
       grant.clientState = coworkerd::ExecutionClientState::reserve(memory, grant.nativeStart->identity());
       grant.destination = std::make_shared<coworkerd::ExecutionDestination>("fixture", 3,
-          "127.0.0.1:" + std::to_string(port));
+          "127.0.0.1:" + std::to_string(nativeListener->getPort()));
       auto epoch = std::make_shared<coworkerd::ExecutionIncarnationPublication>(); epoch->publish("fixture");
       grant.nodeIncarnation = epoch;
-      return grant;
+      co_await opener.open({std::move(grant), kj::heap<PendingPolicy>()});
+      co_return std::nullopt;
     };
     auto stopping = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, owner, factory,
         routing, std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0"),
         count, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory);
     auto endpoint = network.parseAddress("127.0.0.1", stopping->port()).wait(io.waitScope);
-    enum class Receipt { ACCEPT, REVOKE, THROW_AFTER_ACCEPT };
-    for (auto outcome: {Receipt::ACCEPT, Receipt::REVOKE, Receipt::THROW_AFTER_ACCEPT}) {
-      const bool revoke = outcome == Receipt::REVOKE;
-      const bool throwAfterReceipt = outcome == Receipt::THROW_AFTER_ACCEPT;
-      LocalReceipt state{factory, *table};
-      auto listener = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
-      auto serving = state.serve(*listener).eagerlyEvaluate(nullptr);
-      owner.prepareAttempts = [&](auto request, coworkerd::IngressAttemptOpener& opener)
-          -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
-        if (revoke) state.revoke = request->attempts;
-        try {
-          co_await opener.open({grantFor(listener->getPort()), kj::heap<LocalReceipt::Policy>(state)});
-        } catch (const kj::Exception& error) {
-          KJ_REQUIRE(revoke && error.getDescription().contains("after withdrawal"));
-          KJ_REQUIRE(!request->attempts->commitLocal(), "an expired offer cannot be revived");
-          co_return std::nullopt;
-        }
-        KJ_REQUIRE(!revoke && !request->attempts->endPlacement(), "a native receipt owns the response");
-        ++state.accepted;
-        co_await state.placement.promise;
-        if (throwAfterReceipt) { KJ_FAIL_REQUIRE("placement failed after delivery"); }
-        co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressOpened{});
-      };
-      auto socket = endpoint->connect().wait(io.waitScope);
-      auto client = kj::newHttpClient(*table, *socket);
-      auto result = client->request(kj::HttpMethod::GET, "/confirmed", headers).response;
-      auto response = timer.timeoutAfter(3 * kj::SECONDS, kj::mv(result)).wait(io.waitScope);
-      if (revoke) {
-        KJ_REQUIRE(response.statusCode == 200 && response.body->readAllText(64).wait(io.waitScope) == "ready");
-        waitForSettlement(state.retired);
-        KJ_REQUIRE(state.opens == 1 && !state.calls && !state.accepted && !state.completions && !state.failures);
-      } else {
-        KJ_REQUIRE(response.statusCode == 204);
-        waitForSettlement(state.accepted);
-        waitForSettlement(state.completions);
-        KJ_REQUIRE(state.opens == 1 && state.calls == 1 && state.accepted == 1 && state.completions == 1);
-        KJ_REQUIRE(state.placement.fulfiller->isWaiting() && state.backend.fulfiller->isWaiting() && !state.retired);
-        state.placement.fulfiller->fulfill();
-        state.backend.fulfiller->fulfill();
-        waitForSettlement(state.retired);
-        KJ_REQUIRE(state.failures == 1 && state.calls == 1);
-      }
-      KJ_REQUIRE(state.retired == 1);
-      owner.prepareAttempts = {};
-      while (starts.take()) {}
-      while (budgets.take()) {}
-    }
-    // The accepting loop either keeps the local route or imports the
-    // compatibility capability. Both must still honor an owner-initiated drain.
-    enum class SocketCase { LOCAL_DRAIN, RPC_DRAIN, HELD_RESULT };
-    for (auto scenario: {SocketCase::LOCAL_DRAIN, SocketCase::RPC_DRAIN, SocketCase::HELD_RESULT}) {
-      const bool useRpc = scenario == SocketCase::RPC_DRAIN;
-      LocalReceipt state{factory, *table};
-      auto& upgrade = state.upgrade.emplace(LocalReceipt::Upgrade{useRpc});
-      upgrade.holdResult = scenario == SocketCase::HELD_RESULT;
-      auto listener = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
-      auto serving = state.serve(*listener).eagerlyEvaluate(nullptr);
-      owner.prepareAttempts = [&](auto request, coworkerd::IngressAttemptOpener& opener)
-          -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
-        upgrade.reports = request->socketReports;
-        co_await opener.open({grantFor(listener->getPort()), kj::heap<LocalReceipt::Policy>(state)});
-        co_return coworkerd::PreparedIngressResult(coworkerd::PreparedIngressOpened{});
-      };
-      auto socket = endpoint->connect().wait(io.waitScope);
-      TestEntropy entropy;
-      auto client = kj::newHttpClient(*table, *socket, {.entropySource = entropy});
-      const auto wait = [&](auto promise) { return timer.timeoutAfter(3 * kj::SECONDS, kj::mv(promise)).wait(io.waitScope); };
-      auto response = wait(client->openWebSocket("/upgrade", headers));
-      KJ_REQUIRE(response.statusCode == 101 && bool(upgrade.close) == !useRpc && (upgrade.owner != kj::none) == useRpc);
-      auto& ws = *response.webSocketOrBody.get<kj::Own<kj::WebSocket>>();
-      wait(ws.send(kj::StringPtr("echo").asArray()));
-      auto echo = wait(ws.receive());
-      KJ_REQUIRE(echo.is<kj::String>() && echo.get<kj::String>() == "echo");
-      if (upgrade.holdResult) {
-        using End = coworkerd::WebSocketPolicyReports::WorkerEnd;
-        wait(ws.close(1000, "client finished"));
-        auto last = wait(ws.receive());
-        KJ_REQUIRE(last.is<kj::String>() && last.get<kj::String>() == "last reply");
-        auto terminal = ws.receive();
-        KJ_REQUIRE(!terminal.poll(io.waitScope) && !upgrade.reports->publishedEnd());
-        state.placement.fulfiller->fulfill();
-        auto reply = wait(kj::mv(terminal));
-        KJ_REQUIRE(reply.is<kj::WebSocket::Close>());
-        auto& close = reply.get<kj::WebSocket::Close>();
-        KJ_REQUIRE(close.code == 3001 && close.reason == "Worker accepted the final message");
-        // Read the actual socket after the complete reply. The HTTP result is
-        // held until EOF, so waiting for settlement here would deadlock.
-        char byte;
-        KJ_REQUIRE(wait(socket->tryRead(&byte, 1, 1)) == 0);
-        // Public FIN can precede receipt of the private close write.
-        const auto deadline = timer.now() + 1 * kj::SECONDS;
-        while (!upgrade.reports->publishedEnd() && timer.now() < deadline)
-          timer.afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
-        KJ_REQUIRE(upgrade.reports->workerEnd() == End::PENDING && state.backend.fulfiller->isWaiting());
-        auto end = upgrade.reports->publishedEnd();
-        KJ_REQUIRE(end && !end->abandoned && end->code == 1000 && end->toWorker == 1 && end->toClient == 2);
-        state.backend.fulfiller->fulfill();
-      } else {
-        if (useRpc) {
-          auto stop = KJ_ASSERT_NONNULL(upgrade.owner).goAwayRequest();
-          stop.setCause("drain");
-          wait(stop.send());
-        } else {
-          upgrade.close("drain");
-        }
-        auto terminal = wait(ws.receive());
-        KJ_REQUIRE(terminal.is<kj::WebSocket::Close>());
-        auto& close = terminal.get<kj::WebSocket::Close>();
-        KJ_REQUIRE(close.code == 1001 && close.reason == "the node is draining");
-        wait(ws.close(close.code, close.reason));
-      }
-      waitForSettlement(state.retired);
-      auto end = upgrade.reports->publishedEnd();
-      KJ_REQUIRE(state.calls == 1 && !state.completions && state.retired == 1 && upgrade.closed);
-      if (upgrade.holdResult) {
-        KJ_REQUIRE(upgrade.reports->workerEnd() == coworkerd::WebSocketPolicyReports::WorkerEnd::COMPLETED);
-      } else {
-        KJ_REQUIRE(end && end->code == 1001 && end->toWorker == 1 && end->toClient == 1);
-      }
-      owner.prepareAttempts = {};
-      while (starts.take()) {}
-      while (budgets.take()) {}
-    }
-    owner.prepareAttempts = [&](auto, coworkerd::IngressAttemptOpener& opener)
-        -> kj::Promise<std::optional<coworkerd::PreparedIngressResult>> {
-      auto grant = grantFor(nativeListener->getPort());
-      try {
-        co_await opener.open({std::move(grant), kj::heap<PendingPolicy>(kj::mv(exit.promise), stopped)});
-      } catch (const kj::Exception& e) {
-        KJ_REQUIRE(e.getType() == kj::Exception::Type::DISCONNECTED &&
-            e.getDescription().contains("fixture process exited"));
-        co_return std::nullopt;
-      }
-      KJ_FAIL_REQUIRE("unresponsive process accepted a grant");
-    };
-    {
-      auto socket = endpoint->connect().wait(io.waitScope);
-      auto client = kj::newHttpClient(*table, *socket);
-      auto waiting = client->request(kj::HttpMethod::GET, "/plain", headers).response;
-      auto peer = timer.timeoutAfter(3 * kj::SECONDS, nativeListener->accept()).wait(io.waitScope);
-      exit.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "fixture process exited"));
-      auto response = timer.timeoutAfter(3 * kj::SECONDS, kj::mv(waiting)).wait(io.waitScope);
-      KJ_REQUIRE(response.statusCode == 200 && stopped == 1);
-      KJ_REQUIRE(response.body->readAllText(64).wait(io.waitScope) == "ready");
-      auto report = starts.take();
-      KJ_REQUIRE(report.has_value() && report->terminal && budgets.take().has_value());
-    }
-    exit = kj::newPromiseAndFulfiller<void>();
     auto socket = endpoint->connect().wait(io.waitScope);
     auto client = kj::newHttpClient(*table, *socket);
     auto pending = client->request(kj::HttpMethod::GET, "/stop-opening", headers).response;
     auto peer = timer.timeoutAfter(3 * kj::SECONDS, nativeListener->accept()).wait(io.waitScope);
     stopping.reset();
-    KJ_REQUIRE(stopped == 2 && !exit.fulfiller->isWaiting());
     KJ_REQUIRE(kj::runCatchingExceptions([&] {
       timer.timeoutAfter(3 * kj::SECONDS, kj::mv(pending)).wait(io.waitScope);
     }) != kj::none);

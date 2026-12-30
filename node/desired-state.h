@@ -42,8 +42,6 @@ public:
   virtual std::shared_ptr<const VersionDefinition> byHash(const std::string& hash) const = 0;
   virtual kj::Promise<std::shared_ptr<const VersionDefinition>> resolve(
       VersionPin pin, double remainingMs, std::string& reason) = 0;
-  // True only when ensureCode() would succeed without fetching any bytes.
-  virtual bool hasResidentCode(const VersionDefinition&) const { return false; }
   virtual kj::Promise<std::string> ensureCode(const VersionDefinition& version, double remainingMs) = 0;
   virtual kj::Promise<std::string> source(const VersionDefinition& version) = 0;
   virtual std::string bundlesJson() const = 0;

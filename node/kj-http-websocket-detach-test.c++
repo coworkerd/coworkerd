@@ -1,7 +1,4 @@
 #include <kj/async-io.h>
-#if defined(__linux__)
-#include <kj/async-unix.h>
-#endif
 #include <kj/compat/http.h>
 #include <kj/debug.h>
 #include <string>
@@ -9,8 +6,6 @@
 namespace {
 enum class Mode { DETACH, KEEP_ALIVE, REJECT, NO_KEY, BAD_VERSION, ORIGINAL, BORROWED,
                   COMPRESSION, ERROR_HANDLER, BODY, PARTIAL, STALL, DROP_SOCKET, DROP_REQUEST };
-
-enum class ReadMode { WRAPPER, DIRECT, HEADER_EOF, BODY_EOF, DECLINE };
 
 struct State {
   explicit State(Mode mode): mode(mode) {}
@@ -21,11 +16,6 @@ struct State {
   unsigned streamsReleased = 0;
   size_t initial = 0;
   size_t refill = 0;
-  ReadMode readMode = ReadMode::WRAPPER;
-  unsigned waits = 0;
-  uint64_t parkAt = 0;
-  bool spurious = true;
-  kj::Maybe<kj::PromiseFulfiller<void>&> onWait;
   bool writeFailed = false;
   std::string written;
   kj::Own<kj::WebSocket> socket;
@@ -49,31 +39,6 @@ public:
       state.refill = high;
     }
     return inner->tryRead(p, low, high);
-  }
-
-  kj::Maybe<ReadOrWait> tryReadOrWait(kj::ArrayPtr<kj::byte> buffer) override {
-    if (state.readMode == ReadMode::WRAPPER) return kj::none;
-    KJ_REQUIRE(buffer.size() > 0 && buffer.size() <= 256);
-    if (state.spurious) {
-      state.spurious = false;
-      return ReadOrWait(kj::Promise<void>(kj::READY_NOW));
-    }
-    auto step = KJ_REQUIRE_NONNULL(inner->tryReadOrWait(buffer));
-    if (step.is<kj::Promise<void>>()) {
-      ++state.waits;
-      KJ_IF_SOME(f, state.onWait) {
-        if (state.socket->receivedByteCount() >= state.parkAt) {
-          f.fulfill();
-          state.onWait = kj::none;
-        }
-      }
-    }
-    return kj::mv(step);
-  }
-
-  kj::Maybe<ReadOrWait> tryReadOrPark(kj::ArrayPtr<kj::byte> buffer, kj::ReadReadyEvent& event) override {
-    if (state.readMode == ReadMode::DIRECT) return inner->tryReadOrPark(buffer, event);
-    return tryReadOrWait(buffer);
   }
 
   kj::Promise<void> write(kj::ArrayPtr<const kj::byte> bytes) override {
@@ -166,44 +131,8 @@ private:
   State& state;
 };
 
-struct Wake final: kj::ReadReadyEvent {
-  unsigned count = 0;
-  kj::Own<kj::PromiseFulfiller<void>> next;
-  void readable() override {
-    ++count;
-    if (next.get()) {
-      auto signal = kj::mv(next);
-      signal->fulfill();
-    }
-  }
-};
-
-void testQueuedReadCancellation(kj::WaitScope& wait) {
-  Wake wake;
-  {
-    kj::ReadReadyEvent::Slot slot;
-    KJ_REQUIRE(slot.trySubscribe(wake));
-    slot.notify();
-    wake.cancel();
-    KJ_REQUIRE(!slot.waiting());
-    KJ_REQUIRE(slot.trySubscribe(wake));
-    slot.notify();
-    // Dropping the source must withdraw an already queued callback too.
-  }
-  wait.poll();
-  KJ_REQUIRE(wake.count == 0);
-  kj::ReadReadyEvent::Slot live;
-  KJ_REQUIRE(live.trySubscribe(wake));
-  live.notify();
-  live.notify();
-  wait.poll();
-  KJ_REQUIRE(wake.count == 1 && !live.waiting());
-}
-
-void test(kj::AsyncIoContext& io, Mode mode, size_t split = 0, unsigned buffered = 0,
-    ReadMode readMode = ReadMode::WRAPPER) {
+void test(kj::AsyncIoContext& io, Mode mode, size_t split = 0, unsigned buffered = 0) {
   State state(mode);
-  state.readMode = readMode;
   auto& wait = io.waitScope;
   auto& network = io.provider->getNetwork();
   auto listener = network.parseAddress("127.0.0.1", 0).wait(wait)->listen();
@@ -294,10 +223,8 @@ void test(kj::AsyncIoContext& io, Mode mode, size_t split = 0, unsigned buffered
   if (detached) {
     KJ_REQUIRE(state.written.find("X-Worker: test") != std::string::npos);
     size_t largest = 0;
-    bool decline = false;
     KJ_REQUIRE(state.socket->setReceiveAllocator([&](size_t size) -> kj::Maybe<kj::Array<kj::byte>> {
       largest = kj::max(largest, size);
-      if (decline) return kj::none;
       return kj::heapArray<kj::byte>(size);
     }));
     auto rest = hi.substr(split) + hi;
@@ -306,14 +233,7 @@ void test(kj::AsyncIoContext& io, Mode mode, size_t split = 0, unsigned buffered
       auto msg = state.socket->receive().wait(wait);
       KJ_REQUIRE(msg.get<kj::String>() == "hi");
     }
-    if (readMode == ReadMode::WRAPPER) {
-      KJ_REQUIRE(state.refill <= 256 && state.refill > 0);
-    } else {
-      KJ_REQUIRE(state.refill == 0 && !state.spurious);
-      // Drop an idle receive, then re-arm. An edge for the next write must reach the new reader.
-      auto canceled = state.socket->receive();
-      KJ_REQUIRE(!canceled.poll(wait) && state.waits > 0);
-    }
+    KJ_REQUIRE(state.refill <= 256 && state.refill > 0);
     // Verify the normal receive budget still sees the entire 512-byte masked binary
     // payload. The staging buffer bounds a read, not the message.
     std::string frame("\x82\xfe\x02\x00\x01\x02\x03\x04", 8);
@@ -327,108 +247,6 @@ void test(kj::AsyncIoContext& io, Mode mode, size_t split = 0, unsigned buffered
     }
     state.socket->send("done"_kj).wait(wait);
     verify("\x81\x04" "done");
-    if (readMode != ReadMode::WRAPPER) {
-      auto write = [&](const std::string& bytes) {
-        client->write(kj::arrayPtr(bytes.data(), bytes.size()).asBytes()).wait(wait);
-      };
-#if KJ_USE_EPOLL
-      if (readMode == ReadMode::DIRECT) {
-        Wake wake;
-        auto park = [&] {
-          auto parked = state.socket->receiveOrPark(512, wake);
-          KJ_REQUIRE(parked.poll(wait));
-          KJ_REQUIRE(parked.wait(wait) == nullptr);
-        };
-        auto resume = [&](const std::string& data) {
-          auto signal = kj::newPromiseAndFulfiller<void>();
-          wake.next = kj::mv(signal.fulfiller);
-          write(data);
-          io.provider->getTimer().timeoutAfter(kj::SECONDS, kj::mv(signal.promise)).wait(wait);
-        };
-        park();
-        wake.cancel();
-        park();
-        // Ping is handled internally, with no application message, then parks again.
-        resume(std::string("\x89\x81\x01\x02\x03\x04\x71", 7));
-        park();
-        verify("\x8a\x01p");
-        // A busy consumer still receives control frames at the front of
-        // the stream. The next data header and all following frames stay put.
-        kj::WebSocket::ReadGate gate;
-        gate.hold();
-        auto ping = std::string("\x89\x81\x01\x02\x03\x04\x71", 7);
-        resume(ping + hi + ping);
-        auto paused = state.socket->receiveOrPark(512, wake, &gate);
-        KJ_REQUIRE(paused.wait(wait) == nullptr);
-        verify("\x8a\x01p");
-        auto resumed = kj::newPromiseAndFulfiller<void>();
-        wake.next = kj::mv(resumed.fulfiller);
-        KJ_REQUIRE(!resumed.promise.poll(wait));
-        gate.release();
-        io.provider->getTimer().timeoutAfter(kj::SECONDS, kj::mv(resumed.promise)).wait(wait);
-        auto held = state.socket->receiveOrPark(512, wake, &gate).wait(wait);
-        KJ_REQUIRE(held.get<kj::String>() == "hi");
-        park();
-        verify("\x8a\x01p");
-        // Cancel even a queued wake without consuming the held frame.
-        gate.hold();
-        resume(hi);
-        KJ_REQUIRE(state.socket->receiveOrPark(512, wake, &gate).wait(wait) == nullptr);
-        auto before = wake.count;
-        gate.release();
-        wake.cancel();
-        auto again = state.socket->receiveOrPark(512, wake, &gate).wait(wait);
-        KJ_REQUIRE(again.get<kj::String>() == "hi" && wake.count == before);
-        park();
-        // Preserve a partial mask across EAGAIN and coalesced input across receives.
-        resume(hi.substr(0, 4));
-        park();
-        resume(hi.substr(4) + std::string("\x81\x80\x01\x02\x03\x04", 6));
-        auto text = state.socket->receiveOrPark(512, wake).wait(wait);
-        KJ_REQUIRE(text.get<kj::String>() == "hi");
-        auto empty = state.socket->receiveOrPark(512, wake).wait(wait);
-        KJ_REQUIRE(empty.get<kj::String>().size() == 0);
-      }
-#endif
-      auto start = state.socket->receivedByteCount();
-      auto pending = state.socket->receive();
-      KJ_REQUIRE(!pending.poll(wait));
-      if (readMode == ReadMode::DIRECT) {
-        // Fragmented text, interleaved ping and a coalesced close. Force a real EAGAIN in the
-        // mask bytes of the first fragment and again after consuming the control frame.
-        auto writeThenPark = [&](const std::string& bytes) {
-          auto parked = kj::newPromiseAndFulfiller<void>();
-          state.parkAt = state.socket->receivedByteCount() + bytes.size();
-          state.onWait = *parked.fulfiller;
-          write(bytes);
-          parked.promise.wait(wait);
-        };
-        std::string frames("\x01\x81\x01\x02\x03\x04\x69" "\x89\x81\x01\x02\x03\x04\x71", 14);
-        writeThenPark(frames.substr(0, 4));
-        KJ_REQUIRE(state.socket->receivedByteCount() == start + 4);
-        writeThenPark(frames.substr(4));
-        verify("\x8a\x01p");
-        KJ_REQUIRE(!pending.poll(wait));
-        write(std::string("\x80\x81\x01\x02\x03\x04\x68" "\x88\x82\x01\x02\x03\x04\x02\xea", 15));
-        auto text = pending.wait(wait);
-        KJ_REQUIRE(text.get<kj::String>() == "hi");
-        auto close = state.socket->receive().wait(wait);
-        KJ_REQUIRE(close.get<kj::WebSocket::Close>().code == 1000);
-        KJ_REQUIRE(state.socket->receivedByteCount() == start + 29);
-      } else {
-        decline = readMode == ReadMode::DECLINE;
-        write(decline ? hi : hi.substr(0, readMode == ReadMode::BODY_EOF ? 7 : 3));
-        client->shutdownWrite();
-        auto error = KJ_REQUIRE_NONNULL(kj::runCatchingExceptions([&] { pending.wait(wait); }));
-        if (decline) {
-          KJ_REQUIRE(error.getType() == kj::Exception::Type::OVERLOADED);
-        } else {
-          KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED);
-          KJ_REQUIRE(error.getDescription().contains(
-              readMode == ReadMode::BODY_EOF ? "EOF in message" : "EOF in frame header"));
-        }
-      }
-    }
     state.socket = nullptr;
     KJ_REQUIRE(state.streamsReleased == 1);
   }
@@ -496,18 +314,11 @@ void testDisconnectSubscribers(kj::AsyncIoContext& io) {
 
 int main() {
   auto io = kj::setupAsyncIo();
-  testQueuedReadCancellation(io.waitScope);
 #if defined(__linux__)
   testDisconnectSubscribers(io);
 #endif
   for (size_t n = 0; n <= 8; ++n) test(io, Mode::DETACH, n);
   test(io, Mode::KEEP_ALIVE, 3, 48);
-#ifndef _WIN32
-  test(io, Mode::KEEP_ALIVE, 3, 48, ReadMode::DIRECT);
-  for (auto mode: {ReadMode::DIRECT, ReadMode::HEADER_EOF, ReadMode::BODY_EOF, ReadMode::DECLINE}) {
-    test(io, Mode::DETACH, 0, 0, mode);
-  }
-#endif
   for (auto mode: {Mode::REJECT, Mode::NO_KEY, Mode::BAD_VERSION, Mode::ORIGINAL, Mode::BORROWED,
                    Mode::COMPRESSION, Mode::ERROR_HANDLER, Mode::BODY, Mode::PARTIAL, Mode::STALL,
                    Mode::DROP_SOCKET, Mode::DROP_REQUEST}) test(io, mode);

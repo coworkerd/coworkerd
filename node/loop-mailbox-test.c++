@@ -277,64 +277,16 @@ void question() {
     see(side, "never");
     co_await kj::Promise<void>(kj::NEVER_DONE);
   };
-  unsigned cancelled = 0;
-  const auto sender = std::this_thread::get_id();
-  auto beforeStop = [&]() noexcept {
-    if (std::this_thread::get_id() != sender) ++misplaced;
-    ++cancelled;
-  };
-  // The offer is answered by the same loop that asked it. Keep CONTROL
-  // waiting past the caller's return. No Stop may interrupt its accounting.
-  using LocalReply = LoopEnd<Party>::LocalReply<int>;
-  static_assert(!crossesLoops<LocalReply>);
-  const auto delegated = [](Party& side) -> kj::Promise<std::optional<int>> {
-    auto gate = kj::newPromiseAndFulfiller<int>();
-    side.gates.push_back(kj::mv(gate.fulfiller));
-    if (const auto n = co_await gate.promise; n > 0) co_return n;
-    co_return std::nullopt;
-  };
-  {
-    LocalReply local;
-    auto original = here.end.askDelegated<int>(here.other, beforeStop, local, delegated);
-    seenThere(f);
-    KJ_REQUIRE(!original.poll(f.wait) && local.fulfill(9) && !local.fulfill(10));
-    KJ_REQUIRE(original.wait(f.wait) == 9 && cancelled == 0);
-    f.onThere([](Party& side) {
-      KJ_REQUIRE(side.gates.back()->isWaiting());
-      side.gates.back()->fulfill(0);
-    });
-    seenThere(f);
-    KJ_REQUIRE(!local.fulfill(11), "a late result cannot consume a new question");
-  }
-  {
-    LocalReply local;
-    auto refused = here.end.askDelegated<int>(here.other, beforeStop, local, delegated);
-    f.onThere([](Party& side) { side.gates.back()->fulfill(12); });
-    KJ_REQUIRE(refused.wait(f.wait) == 12 && !local.fulfill(13) && cancelled == 0);
-  }
-  {
-    LocalReply local;
-    unsigned stopped = 0;
-    auto pending = here.end.askDelegated<int>(here.other, [&]() noexcept { ++stopped; }, local, delegated);
-    seenThere(f);
-    pending = nullptr;
-    KJ_REQUIRE(stopped == 1 && !local.fulfill(14));
-    seenThere(f);
-    KJ_REQUIRE(f.onThere([](Party& side) { return !side.gates.back()->isWaiting(); }));
-  }
-  here.end.askWithCancel<void>(here.other, beforeStop, [](Party&) {}).wait(f.wait);
-  KJ_REQUIRE(cancelled == 0);
   for (const bool early : {false, true}) {
     here.seen.clear();
     const auto before = alive.load();
     {
-      auto gone = here.end.askWithCancel<void>(here.other, beforeStop, never, here.keep());
+      auto gone = here.ask<void>(never, here.keep());
       if (!early) {
         seenThere(f);
         KJ_REQUIRE(!gone.poll(f.wait) && here.kept.size() == 1 && alive == before + 2);
       }
     }
-    KJ_REQUIRE(cancelled == (early ? 2 : 1) && misplaced == 0);
     KJ_REQUIRE(seenThere(f).back() == "never");
     while (!here.kept.empty()) here.timer.afterDelay(1 * kj::MILLISECONDS).wait(f.wait);
     KJ_REQUIRE(here.seen == Strings({"back unused"}) && alive == before);
@@ -409,18 +361,9 @@ void refused(Fixture& f, kj::Promise<void>& promise, std::string_view reason) {
 void questionClosed() {
   Fixture f;
   auto waiting = f.here.ask<void>(never);
-  LoopEnd<Party>::LocalReply<int> committed, pending;
-  const auto hold = [](Party&) -> kj::Promise<std::optional<int>> { return kj::NEVER_DONE; };
-  auto answered = f.here.end.askDelegated<int>(f.toThere, []() noexcept {}, committed, hold);
-  auto openOffer = f.here.end.askDelegated<int>(f.toThere, []() noexcept {}, pending, hold).ignoreResult();
   seenThere(f);
-  KJ_REQUIRE(!waiting.poll(f.wait) && committed.fulfill(42));
+  KJ_REQUIRE(!waiting.poll(f.wait));
   f.stop();
-  // Shutting down the issuer returns "dropped" for both requests. Only
-  // the one still awaiting acceptance is allowed to observe that error.
-  KJ_REQUIRE(answered.wait(f.wait) == 42);
-  refused(f, openOffer, "dropped");
-  KJ_REQUIRE(!pending.fulfill(43) && !committed.fulfill(44));
   auto late = f.here.ask<void>(never);
   for (auto* promise : {&waiting, &late}) refused(f, *promise, "dropped");
 

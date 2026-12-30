@@ -41,7 +41,7 @@ Refusal Availability::refuse(LookupError error) const {
       return {503, "MISS_LIMIT", "Node lookup budget exhausted", true, seconds};
     }
     case LookupError::CACHE_FULL:
-      return {503, "CACHE_FULL", "Tenant lookup capacity unavailable", true, {}};
+      return {503, "CACHE_FULL", "No tenant slot available", true, {}};
     case LookupError::STORAGE_UNAVAILABLE:
       return {503, "STORAGE_UNAVAILABLE", "Cannot verify request state", true, {}};
   }

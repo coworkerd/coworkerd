@@ -31,7 +31,7 @@ public:
     uint64_t revision;
     bool terminal;
   };
-  static constexpr uint64_t RECORD_BYTES = sizeof(Entry) + sizeof(NativeExecutionByteCredit);
+  static constexpr uint64_t RECORD_BYTES = sizeof(Entry) + sizeof(NativeExecutionByteCredit) + 256;
 
   explicit ExecutionProgress(std::shared_ptr<NativeExecutionByteBudget> memory): memory(std::move(memory)) {}
   ExecutionProgress(const ExecutionProgress&) = delete;

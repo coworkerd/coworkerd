@@ -5,7 +5,6 @@
 #include "node-deployment.h"
 #include "state/tenant-ids.h"
 #include "worker-loads.h"
-#include "../ordinary-routing.h"
 #include "trial-input.h"
 
 #include <capnp/message.h>
@@ -4606,7 +4605,7 @@ void workerLoads(kj::WaitScope& wait) {
   Gateway gateway(n);
   check(gateway.send(wait, "/asset/to-worker").status == 204, "missing Worker load admission");
   auto& admitted = gateway.worker.value();
-  InvocationLeases leases(gateway.timer);
+  InvocationLeases leases;
   WorkerLoads loads(leases);
   auto refuse = [](auto action) {
     try { action(); } catch (const kj::Exception&) { return; }
@@ -4778,55 +4777,6 @@ void dispatchPlans() {
       !source.rootDispatch(7, 128, db, object, 12, 0, 0), "incorrect Durable Object dispatch");
   const std::string base = R"({"workerId":"a/site"})";
   auto wire = plain.descriptor(base);
-  PlainPlanCache cache;
-  auto reused = source.preparedDispatch(cache, 7, 128);
-  // A cached route must be identical to a full wire lookup, including
-  // namespace entries without active bindings and independent service pins.
-  auto checkRoute = [&](const WorkerSource& current, const PlainPlanCache::Prepared& prepared) {
-    const auto& version = current.version();
-    auto expected = ordinaryNamespaceList(version.declaredClasses,
-        [&](const auto& name) { return current.namespaceId(name); });
-    auto encoded = prepared->descriptor("{\"workerId\":" + json::quote(version.workerId) +
-        ",\"versionId\":" + json::quote(version.versionId) +
-        ",\"definitionHash\":" + json::quote(version.definitionHash) +
-        ",\"nativeNamespaces\":" + expected + '}');
-    capnp::MallocMessageBuilder storage;
-    capnp::JsonCodec codec;
-    auto raw = storage.initRoot<capnp::JsonValue>();
-    codec.decodeRaw(kj::arrayPtr(encoded.data(), encoded.size()), raw);
-    check(prepared->nativeNamespaces == expected &&
-        prepared->route == ordinaryRoutingKey(codec, raw.asReader()), "cached route changed identity");
-  };
-  checkRoute(source, reused);
-  auto next = std::make_shared<RuntimeClosure>(*bound);
-  auto durable = source.preparedRoot(cache, 7, 128);
-  auto event = selectRoot(durable, ns, object, 12, 44, 3);
-  const std::string other(64, 'f');
-  auto different = selectRoot(durable, sibling, other, 13, 0, 3);
-  check(WorkerSource(next, selected).preparedRoot(cache, 7, 128) == durable &&
-      durable->nativeNamespaces == reused->nativeNamespaces &&
-      event && event->durablePlan == durable && event->descriptor(base) == root->descriptor(base) &&
-      event->fingerprint == root->fingerprint && !durable->plan.contains(object) &&
-      !durable->plan.contains("first-sealed-value") && !durable->plan.contains("original") &&
-      different && different->durablePlan == durable &&
-      different->descriptor(base) == source.rootDispatch(7, 128, sibling, other, 13, 0, 3)->descriptor(base) &&
-      !different->selection.contains("alarmFacetId") && !selectRoot(durable, db, object, 12, 0, 0),
-      "Durable Object plan retained a previous event or selected an undeclared namespace");
-  check(source.preparedRoot(cache, 8, 128)->fingerprint != durable->fingerprint &&
-      source.preparedRoot(cache, 7, 256)->fingerprint != durable->fingerprint &&
-      source.preparedRoot(cache, 7, 128) == durable, "shared object plan across limits");
-  check(reused->descriptor(base) == wire && source.loadRevision(cache) == plainPlanFingerprint(plain.plan) &&
-      WorkerSource(next, selected).preparedDispatch(cache, 7, 128) == reused,
-      "separate admissions did not share an identical plan");
-  check(source.preparedDispatch(cache, 8, 128)->fingerprint != reused->fingerprint &&
-      source.preparedDispatch(cache, 7, 256)->fingerprint != reused->fingerprint &&
-      source.preparedDispatch(cache, 7, 128) == reused, "shared a plan across different resource limits");
-  next->workers.at("a/child").pin.versionId = "other-service-version";
-  auto alternate = WorkerSource(next, selected).preparedDispatch(cache, 7, 128);
-  check(alternate->route == reused->route &&
-      alternate->plan == reused->plan && alternate->selection.contains("other-service-version") &&
-      alternate->selection != reused->selection && source.preparedDispatch(cache, 7, 128)->descriptor(base) == wire,
-      "changed service pins crossed call trees");
   capnp::MallocMessageBuilder message;
   auto descriptor = message.initRoot<json::Json>();
   capnp::JsonCodec().decodeRaw(kj::arrayPtr(wire.data(), wire.size()), descriptor);
@@ -4842,29 +4792,15 @@ void dispatchPlans() {
 
   w.secrets.at("CONFIG").value.ciphertext = "second-sealed-value";
   WorkerSource updated(bind(), selected);
-  check(updated.preparedRoot(cache, 7, 128)->fingerprint != durable->fingerprint &&
-      updated.preparedRoot(cache, 7, 128)->plan == updated.rootDispatch(7, 128, ns, object, 12, 0, 0)->plan,
-      "same-time secret change reused a Durable Object plan");
-  check(source.loadRevision() != updated.loadRevision() && updated.loadRevision(cache) != reused->fingerprint &&
-      updated.loadRevision(cache) == updated.loadRevision() &&
+  check(source.loadRevision() != updated.loadRevision() &&
       plainPlanFingerprint(plain.plan) != plainPlanFingerprint(updated.plainDispatch(7, 128).plan) &&
       root->fingerprint != updated.rootDispatch(7, 128, ns, object, 12, 0, 0).value().fingerprint,
       "same-time secret change reused a running isolate");
   w.namespaces.at("Owner").status = "deleting";
   WorkerSource removed(bind(), selected);
   auto remaining = removed.plainDispatch(7, 128);
-  auto changed = removed.preparedDispatch(cache, 7, 128);
-  checkRoute(removed, changed);
-  check(changed->route != reused->route && !changed->nativeNamespaces.contains(ns),
-      "a deleted namespace still routes to the previous copy");
   auto siblingRoot = removed.rootDispatch(7, 128, sibling, object, 12, 0, 0);
-  auto removedPlan = removed.preparedRoot(cache, 7, 128);
-  check(!selectRoot(removedPlan, ns, object, 12, 0, 0) &&
-      removedPlan->nativeNamespaces == changed->nativeNamespaces && siblingRoot &&
-      removedPlan->plan == siblingRoot->plan && event->descriptor(base) == root->descriptor(base),
-      "namespace deletion reused an object plan or changed an already admitted event");
-  check(removed.preparedDispatch(cache, 7, 128)->descriptor(base) == remaining.descriptor(base) &&
-      removed.loadRevision() != updated.loadRevision() && !remaining.plan.contains("\"OBJECT\"") &&
+  check(removed.loadRevision() != updated.loadRevision() && !remaining.plan.contains("\"OBJECT\"") &&
       !remaining.selection.contains("\"OBJECT\"") && remaining.selection.contains(sibling) &&
       remaining.selection.contains(db) && siblingRoot && !siblingRoot->plan.contains("\"OBJECT\"") &&
       siblingRoot->plan.contains(sibling) && siblingRoot->plan.contains(db),
@@ -4872,21 +4808,12 @@ void dispatchPlans() {
   f.tenant.databases.at("orders").status = "restoring";
   WorkerSource closing(bind(), selected);
   auto stale = closing.plainDispatch(7, 128);
-  check(closing.preparedDispatch(cache, 7, 128)->descriptor(base) == stale.descriptor(base) &&
-      closing.namespaceId("Owner").empty() && !closing.rootDispatch(7, 128, ns, object, 12, 0, 0) &&
+  check(closing.namespaceId("Owner").empty() && !closing.rootDispatch(7, 128, ns, object, 12, 0, 0) &&
       !stale.plan.contains("\"DB\"") && !stale.selection.contains("\"DB\"") &&
       !stale.selection.contains(db) && !stale.selection.contains(ns), "inactive namespace still bound");
-  check(source.preparedDispatch(cache, 7, 128)->descriptor(base) == wire && reused->descriptor(base) == wire &&
+  check(source.plainDispatch(7, 128).descriptor(base) == wire &&
       source.rootDispatch(7, 128, ns, object, 12, 44, 3)->plan == root->plan,
       "an admitted request switched revisions");
-  std::weak_ptr<const RuntimeRevision> retired;
-  {
-    auto temporary = bind();
-    retired = temporary->revision;
-    WorkerSource(temporary, selected).preparedDispatch(cache, 7, 128);
-    WorkerSource(temporary, selected).preparedRoot(cache, 7, 128);
-  }
-  check(retired.expired(), "a cached dispatch retained a tenant revision");
   auto refuse = [](auto action) {
     try { action(); } catch (const kj::Exception&) { return; }
     throw std::runtime_error("incomplete dispatch accepted");
@@ -4897,10 +4824,6 @@ void dispatchPlans() {
     capnp::MallocMessageBuilder message;
     auto wire = message.initRoot<v1::rpc::InvocationDescriptor>();
     WorkerLoads::describe(wire, version, input, file);
-    check(wire.hasCompatibilityDate() && wire.hasMainModule(), "inline definition missing");
-    wire = message.initRoot<v1::rpc::InvocationDescriptor>();
-    WorkerLoads::describe(wire, version, input, file, WorkerLoads::Definition::REFERENCED);
-    check(!wire.hasCompatibilityDate() && !wire.hasMainModule(), "referenced definition sent inline");
     auto secrets = wire.getSecrets();
     check(secrets.size() == 1 && secrets[0].getName() == "CONFIG" && secrets[0].getValue() == expected.c_str() &&
         wire.getContentHash() == hash.c_str(), "descriptor crossed deployment views");
@@ -4913,52 +4836,26 @@ void dispatchPlans() {
   files.apply({{deploymentSecretKey(version.workerId, "CONFIG"), secretRecordJson("file", 19)}}, false, 1);
   // The old file catalog still invalidates a cached plan on either
   // counter. Neither counter is part of the dispatch selection.
-  auto legacy = [&] { return cache.prepare(files, version, {}, 7, 128); };
+  PlainPlanCache cache;
+  auto legacy = [&] { return preparePlainDispatch(files, version, {}, 7, 128, &cache); };
   auto original = legacy();
-  constexpr std::string_view marker = ",\"versionFingerprint\":";
-  const auto prefix = original->plan.substr(0, original->plan.rfind(marker) + marker.size());
-  auto firstRevision = cache.loadRevision(files, version);
-  check(legacy() == original && !original->selection.contains("catalogGeneration") &&
-      original->fingerprint == version.definitionHash + ":" + sha256Hex(prefix + plainEnvironmentRevision(files, version)) &&
-      original->fingerprint == plainPlanFingerprint(original->plan), "legacy selection or loader identity changed");
-  files.apply({{"generation", R"("1")"}}, false, 1);
-  auto generation = legacy();
-  check(generation != original && generation == legacy() && generation->plan == original->plan,
-      "legacy cache ignored generation");
-  VersionPins pins{{"a/child", bound->workers.at("a/child").pin}};
-  auto pinned = cache.prepare(files, version, pins, 7, 128);
-  check(pinned->selection.contains("a/child") && !legacy()->selection.contains("a/child"),
-      "legacy trial and admitted selection shared pins");
+  check(cache.plans.size() == 1 && !original.selection.contains("catalogGeneration"), "legacy selection");
+  for (auto counter: {&cache.generation, &cache.revision}) {
+    cache.plans.begin()->second = "stale";
+    check(legacy().plan == "stale", "legacy cache missed a matching catalog");
+    counter->reset();
+    check(legacy().plan == original.plan && cache.generation == files.generation() &&
+        cache.revision == files.revision(), "legacy cache retained stale plan");
+  }
   describe(version, nullptr, &files, "file", selected.contentHash);
-  files.apply({{deploymentSecretKey(version.workerId, "CONFIG"), secretRecordJson("replacement-file", 20)}}, false, 2);
-  check(legacy()->fingerprint != original->fingerprint && cache.loadRevision(files, version) != firstRevision &&
-      cache.loadRevision(files, version) == version.definitionHash + ":" + plainEnvironmentRevision(files, version),
-      "legacy cache retained stale secret revision");
-  auto beforeApply = legacy();
-  files.apply({{deploymentSecretKey(version.workerId, "CONFIG"), secretRecordJson("again", 21)}}, false, 2);
-  check(legacy()->fingerprint != beforeApply->fingerprint, "same-counter update retained a file plan");
-  auto fileRoot = [&] { return cache.prepareRoot(files, version, 7, 128); };
-  const auto key = deploymentNamespacesKey(version.workerId);
-  files.apply({{key, namespacesStateJson({{"Owner", {ns, "active"}}})}}, false, 2);
-  auto activeRoot = fileRoot();
-  auto admitted = selectRoot(activeRoot, ns, object, 12, 44, 3);
-  check(fileRoot() == activeRoot && admitted &&
-      admitted->descriptor(base) == prepareRootDispatch(files, version, 7, 128, ns, object, 12, 44, 3)->descriptor(base),
-      "file catalog did not share the object plan");
-  files.apply({{deploymentSecretKey(version.workerId, "CONFIG"), secretRecordJson("latest", 22)}}, false, 2);
-  check(fileRoot()->fingerprint != activeRoot->fingerprint, "object plan ignored a file secret change");
-  files.apply({{key, namespacesStateJson({{"Owner", {ns, "deleting"}}})}}, false, 2);
-  check(!selectRoot(fileRoot(), ns, object, 12, 0, 0) && selectRoot(activeRoot, ns, object, 12, 0, 0),
-      "same-counter namespace change retained a file object plan or broke an admitted event");
   describe(version, &source, nullptr, "original", source.loaderPin().contentHash);
   describe(updated.version(), &updated, nullptr, "replacement", source.loaderPin().contentHash);
   auto bad = std::make_shared<RuntimeClosure>(*bound);
-  source.preparedDispatch(cache, 7, 128);
   bad->workers.erase("a/child");
-  refuse([&] { WorkerSource(bad, selected).preparedDispatch(cache, 7, 128); });
+  refuse([&] { WorkerSource(bad, selected).plainDispatch(7, 128); });
   bad->workers = bound->workers;
   bad->workers.at("a/child").pin = selected;
-  refuse([&] { WorkerSource(bad, selected).preparedDispatch(cache, 7, 128); });
+  refuse([&] { WorkerSource(bad, selected).plainDispatch(7, 128); });
   auto detached = f.tenant;
   auto trial = preparePlainDispatch(detached, source.version(), {}, 7, 128);
   check(!trial.selection.contains("a/child") && trial.selection.contains(selected.contentHash), "trial pins");

@@ -99,9 +99,11 @@ public:
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       coworkerd::IngressAttemptOpener* opener) {
     KJ_REQUIRE(selected != nullptr && selected->http.has_value());
+    kj::HttpHeaders headers(headerTable);
+    for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
     // Decide compatibility before any admission side effects. The catalog
     // only knows whether it needs a placement callback after selection.
-    const bool needsSocketHandoff = selected->http->webSocket && !selected->socketReports;
+    const bool needsSocketHandoff = headers.isWebSocket() && !selected->socketReports;
     if (tenantIngress) {
       if (needsSocketHandoff || selected->path.starts_with("/__coworkerd/") ||
           (!opener && server.placementConfig().ingressPlacement))
@@ -120,17 +122,10 @@ public:
     selected->http->wait.finish();
     life->releasedAtNanos = selected->releasedAtNanos;
     try {
-      // Once the receiving loop has committed a native grant, its execution
-      // policy owns the cutoff. Never race that execution with a second HTTP
-      // response from the placement coroutine.
-      using Result = std::optional<coworkerd::PreparedIngressResult>;
-      auto cutoff = server.ingressCutoff().then([]() -> kj::Promise<Result> {
+      co_return co_await prepareLocalIngress(std::move(selected), life, opener, headers).exclusiveJoin(
+          server.ingressCutoff().then([]() -> std::optional<coworkerd::PreparedIngressResult> {
         KJ_FAIL_REQUIRE("drain cutoff resolved without rejection");
-      }, [attempts = selected->attempts](kj::Exception&& error) -> kj::Promise<Result> {
-        if (!attempts->endPlacement()) return kj::NEVER_DONE;
-        return kj::mv(error);
-      });
-      co_return co_await prepareLocalIngress(std::move(selected), life, opener).exclusiveJoin(kj::mv(cutoff));
+      }));
     } catch (const kj::Exception& error) {
       if (ServerCore::drainCut(error)) {
         server.countCutIngress();
@@ -341,7 +336,8 @@ private:
 
   kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareLocalIngress(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
-      std::shared_ptr<PreparedIngressLifetime> life, coworkerd::IngressAttemptOpener* opener) {
+      std::shared_ptr<PreparedIngressLifetime> life, coworkerd::IngressAttemptOpener* opener,
+      const kj::HttpHeaders& headers) {
     const auto deadline = selected->assetRouteDeadline.value_or(server.rootDeadline());
     const auto reject = [&](const InvocationRejection& failure) {
       server.observeLocalRefusal(failure, "localIngress");
@@ -363,8 +359,6 @@ private:
       co_return reject(server.nodeResourceRefusal("node descriptors", true));
     std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
     if (tenantIngress) {
-      kj::HttpHeaders headers(headerTable);
-      for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
       auto resolved = co_await tenantIngress->resolve(
           selected->http->method, selected->http->url.c_str(), headers, deadline);
       using Reply = kj::Own<coworkerd::PreparedHttpReply>;
@@ -770,9 +764,9 @@ private:
     }
     // A burst of cold headers must not run every preparation chain before an
     // established Worker's ready I/O. Admission remains per request.
-    uint64_t requestBytes = sizeof(kj::HttpHeaders) + url.size() + path.size() + host.size();
+    uint64_t requestBytes = 4096 + url.size() + path.size() + host.size();
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-      requestBytes += name.size() + value.size() + sizeof(std::pair<std::string, std::string>);
+      requestBytes += name.size() + value.size() + 64;
     });
     const bool descriptorPressure = server.requestDescriptorsOverBudget();
     auto requestMemory = (prepared || descriptorPressure) ? kj::Own<coworkerd::NativeExecutionByteCredit>()

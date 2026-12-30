@@ -126,10 +126,8 @@ void httpMetadataReservation() {
   auto table = kj::HttpHeaderTable::Builder().build();
   kj::HttpHeaders headers(*table);
   headers.add("X-Fixture", "owned-value");
-  const auto expected = sizeof(kj::HttpHeaders) + kj::StringPtr("https://binding.test/path").size() +
-      9 + 11 + sizeof(std::pair<std::string, std::string>);
-  auto memory = std::make_shared<NativeExecutionByteBudget>(expected);
-  auto denied = std::make_shared<NativeExecutionByteBudget>(expected - 1);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(8192);
+  auto denied = std::make_shared<NativeExecutionByteBudget>(4096);
   bool refused = false;
   try {
     reserveBindingHttpMetadata(denied, "https://binding.test/path", headers);
@@ -139,7 +137,8 @@ void httpMetadataReservation() {
   {
     auto credit = reserveBindingHttpMetadata(memory, "https://binding.test/path", headers);
     const auto totals = memory->snapshot();
-    KJ_REQUIRE(totals[static_cast<size_t>(NativeExecutionBytes::BINDING)] == expected);
+    KJ_REQUIRE(totals[static_cast<size_t>(NativeExecutionBytes::BINDING)] ==
+        4096 + kj::StringPtr("https://binding.test/path").size() + 9 + 11 + 256);
     KJ_REQUIRE(totals[static_cast<size_t>(NativeExecutionBytes::INGRESS)] == 0);
   }
   KJ_REQUIRE(memory->snapshot() == NativeExecutionByteBudget::Totals{});

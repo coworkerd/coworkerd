@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
-#include <string_view>
 
 namespace {
 struct State {
@@ -139,93 +138,7 @@ coworkerd::HttpRelayHooks hooks(State& state) {
     },
   };
 }
-void bodylessPipeline(kj::WaitScope& wait) {
-  // Keep the first backend alive across the next requests, server drain
-  // and connection destruction. It must see only its own headers and EOF.
-  struct Pipeline final: kj::HttpService {
-    struct Worker final: kj::HttpService {
-      explicit Worker(Pipeline& owner): owner(owner) {}
-      kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-          kj::AsyncInputStream& input, Response& response) override {
-        kj::HttpHeaders reply(owner.table);
-        if (url == "/pending") {
-          owner.started = true;
-          KJ_DEFER(owner.canceled = true);
-          co_await kj::Promise<void>(kj::NEVER_DONE);
-        }
-        if (url == "/held" || method == kj::HttpMethod::HEAD) {
-          KJ_REQUIRE(input.tryGetLength().orDefault(1) == 0);
-          KJ_REQUIRE(kj::dynamicDowncastIfAvailable<kj::NullStream>(input) != kj::none);
-          response.send(200, "OK", reply, uint64_t(0));
-          if (url == "/held") {
-            auto gate = kj::newPromiseAndFulfiller<void>();
-            owner.release = kj::mv(gate.fulfiller);
-            co_await gate.promise;
-            KJ_REQUIRE(url == "/held" && headers.get(kj::HttpHeaderId::HOST).orDefault(nullptr) == "one");
-          }
-          kj::byte byte;
-          auto count = co_await input.tryRead(&byte, 1, 1);
-          KJ_REQUIRE(count == 0);
-          ++owner.eof;
-        } else {
-          auto data = co_await input.readAllText();
-          owner.bytes.append(data.cStr(), data.size());
-          response.send(200, "OK", reply, uint64_t(0));
-        }
-      }
-      Pipeline& owner;
-    };
-    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-        kj::AsyncInputStream& input, Response& response) override {
-      return coworkerd::relayHttp(tasks, kj::heap<Worker>(*this), method, kj::str(url), headers.clone(),
-          input, response, {});
-    }
-    unsigned eof = 0;
-    bool started = false, canceled = false;
-    std::string bytes;
-    kj::Own<kj::PromiseFulfiller<void>> release;
-    kj::HttpHeaderTable table;
-    Errors errors;
-    kj::TaskSet tasks{errors};
-  } service;
-  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
-  kj::HttpServer server(timer, service.table, service);
-  {
-    auto pipe = kj::newTwoWayPipe();
-    auto serving = server.listenHttp(kj::mv(pipe.ends[0]));
-    auto requests = kj::StringPtr(
-        "GET /held HTTP/1.1\r\nHost: one\r\n\r\n"
-        "HEAD /empty HTTP/1.1\r\nHost: two\r\nContent-Length: 0\r\n\r\n"
-        "GET /fixed HTTP/1.1\r\nHost: two\r\nContent-Length: 3\r\n\r\nabc"
-        "GET /chunked HTTP/1.1\r\nHost: two\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ndef\r\n0\r\n\r\n");
-    pipe.ends[1]->write(requests.asBytes()).wait(wait);
-    pipe.ends[1]->shutdownWrite();
-    auto replies = pipe.ends[1]->readAllText().wait(wait);
-    serving.wait(wait);
-    std::string_view lines(replies.cStr(), replies.size());
-    for (unsigned i = 0; i < 4; ++i) {
-      KJ_REQUIRE(lines.starts_with("HTTP/1.1 200 OK\r\n") && lines.contains("\r\n\r\n"));
-      lines.remove_prefix(lines.find("\r\n\r\n") + 4);
-    }
-    KJ_REQUIRE(lines.empty() && service.bytes == "abcdef" && service.eof == 1);
-  }
-  {
-    auto pipe = kj::newTwoWayPipe();
-    auto serving = server.listenHttp(kj::mv(pipe.ends[0]));
-    pipe.ends[1]->write(kj::StringPtr("GET /pending HTTP/1.1\r\nHost: one\r\n\r\n").asBytes()).wait(wait);
-    KJ_REQUIRE(!serving.poll(wait) && service.started);
-    pipe.ends[1] = nullptr;
-    serving.wait(wait);
-    KJ_REQUIRE(service.canceled);
-  }
-  server.drain().wait(wait);
-  KJ_REQUIRE(service.release.get() != nullptr);
-  service.release->fulfill();
-  service.tasks.onEmpty().wait(wait);
-  KJ_REQUIRE(service.eof == 2);
-}
 void known(kj::WaitScope& wait) {
-  bodylessPipeline(wait);
   for (auto mode: {Backend::KNOWN, Backend::EMPTY}) for (auto method: {kj::HttpMethod::GET, kj::HttpMethod::HEAD}) {
     State state;
     Errors errors; kj::TaskSet tasks(errors);

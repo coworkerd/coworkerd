@@ -133,11 +133,8 @@ public:
       VersionPin pin, double, std::string& reason) override {
     return index.find(pin, reason);
   }
-  bool hasResidentCode(const VersionDefinition& version) const override {
-    return sources.contains(version.definitionHash);
-  }
   kj::Promise<std::string> ensureCode(const VersionDefinition& version, double) override {
-    return hasResidentCode(version) ? std::string() : std::string(coworkerd::reasons::detail(coworkerd::reasons::CODE_UNAVAILABLE, "missing"));
+    return sources.contains(version.definitionHash) ? std::string() : std::string(coworkerd::reasons::detail(coworkerd::reasons::CODE_UNAVAILABLE, "missing"));
   }
   kj::Promise<std::string> source(const VersionDefinition& version) override {
     return sources.at(version.definitionHash);

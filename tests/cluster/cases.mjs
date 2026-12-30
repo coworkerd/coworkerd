@@ -281,7 +281,7 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
             const key = `${row.processId}:${row.processGeneration}:${open.nodeOwner}`;
             const address = `unix:${join(current.configuration.stackDirectory, 'run', process.socket)}`;
             // NativeExecutionOwner::ENTRY_BYTES plus the exact parsed destination address.
-            entries.set(key, current.processes.nativeExecutionMemory.ownerEntryBytes + Buffer.byteLength(address));
+            entries.set(key, 4096 + Buffer.byteLength(address));
           }
         }
         const cacheBytes = [...entries.values()].reduce((sum, bytes) => sum + bytes, 0);
@@ -1843,7 +1843,7 @@ async function durableResponseCredit(cluster) {
     // as the durable process's private counter or hard-code C++ record sizes.
     const attemptBytes = processes.nativeExecutionMemory.attemptBytes;
     if (inFlight === 0) assert.equal(attemptBytes, 0, 'all attempt records returned');
-    else assert.ok(attemptBytes >= inFlight * processes.nativeExecutionMemory.durableAttemptRecordBytes, 'retained durable attempt records remain charged');
+    else assert.ok(attemptBytes >= inFlight * 4096, 'retained durable attempt records remain charged');
     assert.ok(attemptBytes <= processes.nativeExecutionMemory.limit, 'attempt records remain within the node budget');
     console.log('  response-credit ' + JSON.stringify({inFlight, admissionInFlight, attemptBytes,
       ordinaryInFlight: processes.entries.filter(entry => entry.processClass === 'ordinary')
@@ -1988,7 +1988,7 @@ async function durableProcessSelectionRefusal(cluster) {
     assertDurableResourceAdmission(snapshot);
     const { processes } = snapshot;
     const memory = processes.nativeExecutionMemory;
-    assert.ok(memory.durableAttemptRecordBytes > 0 && memory.durableAttemptRecordBytes < 4096);
+    assert.equal(memory.durableAttemptRecordBytes, 4096);
     assert.ok(Number.isSafeInteger(memory.mailboxAttemptRecordBytes) && memory.mailboxAttemptRecordBytes > 0);
     // A retained receiving HTTP service also keeps its prepaid native reports,
     // CONTROL report owner and synchronized client state. Count their declared
@@ -3143,7 +3143,7 @@ async function threadedSqlDeadline(cluster) {
         assert.ok(reader);
         assert.equal(reader.owner, writer.owner);
         assert.equal(reader.sequence, writer.sequence + 1);
-        assert.ok(reader.reservedOpenBytes > 0);
+        assert.ok(reader.reservedOpenBytes > 4096);
       }
       // The synchronous queries occupy both owner loops, ahead of the read RPCs.
       await activity(2, null);
@@ -6444,7 +6444,7 @@ async function threadedSocketRetirement(cluster) {
     const currentOpens = async () => opens(await cluster.state(owner.nodeId));
     const sessions = new Set(opens(beforeOpen).flatMap(row => (row.openAttempts ?? []).map(open => open.session)));
     const sessionBytes = baseline.nativeSocketReservedBytes / baseline.nativeSocketReservedDescriptors;
-    assert.equal(sessionBytes, 0);
+    assert.ok(Number.isSafeInteger(sessionBytes) && sessionBytes > 0);
     const textWireBytes = length => 8 * Math.ceil((length + 1) / 8);
     const canceledOpen = new AbortController();
     const canceledRequest = fetch(cluster.urls[ingress] + path + '/status', { signal: canceledOpen.signal });
@@ -6479,13 +6479,11 @@ async function threadedSocketRetirement(cluster) {
         assert.equal(state.nativeSocketReservedDescriptors, baseline.nativeSocketReservedDescriptors + newSessions);
         assert.equal(state.nativeSocketReservedBytes, baseline.nativeSocketReservedBytes + newSessionBytes);
         assert.equal(state.reservedDescriptors, baseline.reservedDescriptors + newSessions);
-        // No native props. Match the data and pointer sections of the generated
-        // OpenParams, NativeExecutionAttempt and NativeExecutionEndpoint structs.
-        const openWords = (3 + 6) + (1 + 2) + (6 + 1);
-        const descriptor = open.reservedOpenBytes - beforeOpen.processes.nativeExecutionMemory.openWriteRecordBytes;
-        assert.ok(descriptor > 0 && state.waitingOpenRecordBytes > 0);
-        const recordBytes = state.waitingOpenRecordBytes + 8 * openWords
-          + textWireBytes(descriptor)
+        // This fetch has no native props. The kernel charges 4096 bytes plus
+        // the Open parameters (7 words), attempt (3), endpoint (6), and texts.
+        // The node's Open credit includes the descriptor text without padding.
+        const recordBytes = 4096 + 8 * (7 + 3 + 6)
+          + textWireBytes(open.reservedOpenBytes - 4096)
           + textWireBytes(Buffer.byteLength(row.invocationId))
           + textWireBytes(Buffer.byteLength(beforeOpen.membership.epoch));
         assert.equal(state.reservedBytes, baseline.reservedBytes + newSessionBytes + recordBytes);

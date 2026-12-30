@@ -18,7 +18,7 @@ inline kj::WebSocket::ReceiveAllocator webSocketReceiveAllocator(std::shared_ptr
   return [budget = std::move(budget)](size_t size) -> kj::Maybe<kj::Array<kj::byte>> {
     // The frame owns the credit for its allocation, a transport copy, and
     // bookkeeping through assembly, handoff, or the downstream operation.
-    constexpr uint64_t overhead = sizeof(NativeExecutionByteCredit);
+    constexpr uint64_t overhead = sizeof(NativeExecutionByteCredit) + 128;
     KJ_REQUIRE(size <= (UINT64_MAX - overhead) / 2, "WebSocket allocation size overflow");
     auto credit = kj::heap<NativeExecutionByteCredit>(budget, NativeExecutionBytes::INGRESS, size * 2 + overhead);
     if (!credit->isAcquired()) return kj::none;

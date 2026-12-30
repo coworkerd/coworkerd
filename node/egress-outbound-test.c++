@@ -743,20 +743,21 @@ void heldSocket() {
     KJ_REQUIRE(account->balance().subrequests == 1 && other.budget.balance().subrequests == 1);
   }
   for (const bool abandoned: {false, true}) {
-    InvocationLeases leases(timer);
+    InvocationLeases leases;
     InvocationLeaseState original{"tree", {5, 1}, 2, 30'000, {}, "fixture"};
     original.executionSource = InvocationExecutionSource{"customer/api", "v2", "copy", 1};
     auto http = std::make_shared<RequestLease>(timer);
     original.requestLease = http;
     const auto generation = leases.add("socket", std::move(original));
     leases.holdBudget("socket", generation);
-    leases.holdSocket("socket", generation, 30'000);
+    auto connection = std::make_shared<RequestLease>(timer);
+    leases.holdSocket("socket", generation, 30'000, connection);
     auto* lease = leases.find("socket");
     const EgressInvocation event{*lease->executionSource, "socket", false, false};
     http->beginDrain();
     timer.advanceTo(timer.now() + 40 * kj::SECONDS);
     KJ_REQUIRE(http->whenClosed().poll(wait));
-    KJ_REQUIRE(lease->held && !lease->requestLease && lease->live(40'000));
+    KJ_REQUIRE(lease->held && lease->requestLease == connection && lease->live(40'000));
     for (bool attached : {false, true}) {
       KJ_REQUIRE(debitEgressEvent(event, lease, attached, false, 40'000) == EgressDebit::charged);
     }
@@ -780,8 +781,6 @@ void heldSocket() {
     const auto limits = outboundDeadlines(event, *lease, 40'000, 30'000, 100'000);
     KJ_REQUIRE(limits.preparation == 70'000 && limits.headers == 100'000);
 
-    KJ_REQUIRE(!lease->requestLease, "accounting alone does not own a socket task");
-    auto connection = leases.shareTaskLease(*lease);
     leases.releaseSocket("socket", generation, timer.now(), 40'000, abandoned);
     KJ_REQUIRE(!lease->held && lease->socketDraining && connection->wasAbandoned() == abandoned);
     for (bool attached : {false, true}) {

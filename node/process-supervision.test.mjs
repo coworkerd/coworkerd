@@ -250,14 +250,7 @@ exec "$COWORKERD_TRACE_PROGRAM" "$@"
       }
       assert.ok(call && call.cpuLimitMs > 0);
       const evidence = { ...call, event: 'culprit', cpuUsedNs: call.cpuLimitMs * 1e6 };
-      // Readiness may deliver only a prefix. Until the newline arrives there
-      // must be no rejected row, premature recovery or lost evidence.
-      const record = Buffer.from(JSON.stringify(evidence) + '\n');
-      const split = Math.floor(record.length / 2);
-      await writeFile(join(dir, 'events'), record.subarray(0, split));
-      await wait(p => p.processId !== 'p0' || (p.generation === 1 && p.state === 'ready' &&
-        p.limitEvents.pendingBytes === split && p.limitEvents.rejectedRows === 0));
-      await writeFile(join(dir, 'events'), record.subarray(split));
+      await writeFile(join(dir, 'events'), JSON.stringify(evidence) + '\n');
       await wait(p => p.state === 'ready' && (p.processId === 'p0'
         ? p.generation === 2 && p.lastReason === 'cpu-culprit'
         : p.pid === before.find(row => row.processId === p.processId).pid));
