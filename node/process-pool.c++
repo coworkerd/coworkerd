@@ -1468,6 +1468,11 @@ public:
   // immediate follow-up. Do not pin a parallel session per resident replica.
   std::shared_ptr<NativeSessionIdleBudget> idleProbe = std::make_shared<NativeSessionIdleBudget>(1);
   std::shared_ptr<NativeExecutionByteBudget> sharedMemory;
+  // Declared before the owners so this is destroyed last. Immediate shutdown
+  // skips closeConnections(): dropping a generation or a pending start may
+  // still enqueue the last RPC session's deletion. Ordinary tasks, including
+  // the probes using these generations, must still be cancelled before slots.
+  kj::TaskSet sessionDeletes{*this};
   std::shared_ptr<ControlNativeStarts> nativeStarts;
   std::string directory, runDirectory, bindingAddress, sourceAddress, bindingAddressesJson;
   std::string egressAddress;  // empty while tenant Workers have no network
@@ -2791,7 +2796,7 @@ public:
         r->executionIncarnation = executionIncarnation;
         r->durableBudgets = p->durableBudgets;
         r->durableControl = destination->durableControl;
-        r->deferredDeletes = &tasks;
+        r->deferredDeletes = &sessionDeletes;
         r->pendingAdmissions = &pendingAdmissions;
         // parseAddress yielded. A late completion cannot undo shutdown or recovery.
         if (p->pid == 0 || p->closing || p->state != "starting") co_return;
