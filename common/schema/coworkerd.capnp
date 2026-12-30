@@ -1114,6 +1114,11 @@ struct DesiredStateConfig {
   # objectStore: how often the tenant index's hint is read (one GET; a changed one reads the index and the manifests it
   # names anew).
   pollIntervalMs @10 :UInt32 = 5000;
+  # Independent RAM budgets for tenant views (including pins and default)
+  # and hot package directories. Zero disables only the latter.
+  tenantCacheMaxBytes @11 :UInt64 = 134217728;
+  packageCacheMaxBytes @12 :UInt64 = 33554432;
+  manifestCacheMaxBytes @13 :UInt64 = 536870912;
 }
 
 struct ObjectStoreConfig {

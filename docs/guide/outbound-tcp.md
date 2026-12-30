@@ -220,10 +220,10 @@ WebSockets are closed and its Durable Objects are reset, so nothing of it goes
 on calling out and nothing has to be restarted. Up to 0.7.17 that work could go
 on calling out with `fetch()`, to public addresses and, with the grant, to
 private ones, until it ended by itself; there, restart all nodes one after the
-other if you do not trust the tenant. Do the same in 0.7.18 on nodes that
-serve more than 256 tenants: such a node can miss the deletion of a tenant
-whose work is still running there
-([#1204](https://github.com/coworkerd/coworkerd/issues/1204)).
+other if you do not trust the tenant. Do the same in 0.7.18 on a node whose
+list of tenants was full (`tenantCacheEvictions` above zero in its state):
+it can have let the tenant go while its work ran on, and then does not see
+the deletion ([#1210](https://github.com/coworkerd/coworkerd/issues/1210)).
 
 **And when you attach an outbound Worker.** `fetch()` of what is already running
 goes past it until it ends.

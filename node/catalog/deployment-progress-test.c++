@@ -177,7 +177,8 @@ void reverify() {
       "identical verified claims invalidated a plan");
   auto alternate = std::make_shared<LoadedTenant>(*pending);
   alternate->verified.push_back({"alt.example.org", "a", number, 2});
-  check(node.install("a", alternate) && node.planVersion() != plan,
+  check(node.install("a", alternate) && node.planVersion() != plan && !node.hostname(host, 0) &&
+      node.hostname("alt.example.org", 0) == Lookup{node.current("a")},
       "changed hostname with unchanged claim count");
   plan = node.planVersion();
   check(node.install("a", pending) && node.planVersion() != plan &&
@@ -295,7 +296,10 @@ void delayedOwners() {
     b->manifest.hostnames[host] = {std::string(32, 'b'), 2};
     b->verified.push_back({host, "b", std::string(32, 'b'), 2});
     check(node.install("b", b), "publish new owner before poll");
-    if (order == EVICTED) node.drop("b");
+    if (order == EVICTED) {
+      node.drop("b");
+      check(!node.hostname(host, 0), "evicted owner stayed in the hostname index");
+    }
     if (order != IDLE) {
       check(node.finish(old, a) && node.current("a")->verified.size() == 1,
           "delayed reply restored superseded ownership");
@@ -306,6 +310,14 @@ void delayedOwners() {
         "two slots verify the same hostname before poll");
     check(node.install("a", a) && node.current("a")->verified.size() == 1 &&
         node.current("b")->verified.size() == 1, "older reply displaced newer resident");
+    check(node.hostname(host, 0) == Lookup{node.current("b")} &&
+        node.hostname(other, 0) == Lookup{node.current("a")}, "wrong indexed owner after transfer");
+    node.withdraw("a");
+    check(!node.hostname(other, 0) && node.hostname(host, 0) == Lookup{node.current("b")},
+        "withdrawal removed another tenant's proof");
+    auto released = node.stage("b", 3);
+    node.observe(released->manifest);
+    check(!node.hostname(host, 0), "removed hostname survived manifest observation");
   }
 }
 

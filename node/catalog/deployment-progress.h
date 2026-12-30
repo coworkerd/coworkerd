@@ -151,8 +151,14 @@ private:
     std::optional<uint64_t> previous;
   };
   std::map<std::string, Barrier> barriers;
+  std::map<uint64_t, size_t> gaps;  // live slots by first outstanding gap
+  void recovered(Entry&);
   void releaseRecovered();
-  void publishClaims(const LoadedTenant&);
+  // Keep verified proofs through a gap until their deadlines. Pending
+  // checks and absent hostnames never acquire a place in this index.
+  std::map<std::string, state::Claim> owners;
+  std::set<std::string> checkingHosts;  // tenants with in-flight hostname checks
+  void removeClaims(const Tenant&);
   std::map<std::string, Entry> loaded;
   state::Cursor positions;
   uint64_t lastTicket = 0, plan = 0, batch = 0;

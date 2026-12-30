@@ -115,9 +115,17 @@ const state::CodeObject* RuntimeClosure::content(const state::CodeKey& key) cons
   return it == fetched.end() ? revision->content(key) : &it->second;
 }
 
+const std::string* RuntimeRevision::loaderHash(const state::CodeKey& key) const {
+  if (key.kind != state::CodeKey::PACKAGE || key.tenantId != tenant->manifest.tenantId || !tenant->packages)
+    return nullptr;
+  auto it = tenant->packages->find(key.hash);
+  return it == tenant->packages->end() ? nullptr : &it->second;
+}
+
 SharedDirectory RuntimeRevision::directory(const state::CodeKey& key) const {
   auto object = key.kind == state::CodeKey::PACKAGE ? content(key) : nullptr;
   if (!object) return nullptr;
+  std::lock_guard lock(directoryMutex);
   auto& known = directories[key.hash];
   if (!known) known = decodeDirectory(*object);
   return known;
@@ -198,8 +206,8 @@ RuntimeClosure bindRuntime(Revision revision, std::string worker, WorkerLimits n
     }
     VersionPin selected{id, label, v->contentHash, v->definitionHash};
     KJ_REQUIRE(pin == pins.end() || pin->second == selected, "version pin mismatch");
-    KJ_REQUIRE(result.content({m.tenantId, state::CodeKey::PACKAGE, v->contentHash}) != nullptr,
-        "missing package");
+    state::CodeKey package{m.tenantId, state::CodeKey::PACKAGE, v->contentHash};
+    KJ_REQUIRE(revision->loaderHash(package) || result.content(package), "missing package");
 
     validateStoredWorkerSettings(*v);
     auto limits = m.defaultLimits;

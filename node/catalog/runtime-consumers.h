@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -78,15 +79,16 @@ public:
   const Tenant& view() const { return tenant; }
   const VersionDefinition* version(const std::string& worker, const std::string& label) const;
   const state::CodeObject* content(const state::CodeKey&) const;
-  // Decoded at the first request that needs it and kept as long as this
-  // revision. On CONTROL, where requests are bound. Null for a package that
-  // this revision does not hold.
+  // A published package has only its loader identity here. Trials and
+  // sources without a backing store can instead supply an inline directory.
+  const std::string* loaderHash(const state::CodeKey&) const;
   SharedDirectory directory(const state::CodeKey&) const;
 
 private:
   Tenant tenant;
   std::map<std::pair<state::CodeKey::Kind, std::string>, size_t> objects;
   std::map<std::pair<std::string, std::string>, VersionDefinition> versions;
+  mutable std::mutex directoryMutex;
   mutable std::map<std::string, SharedDirectory> directories;
 };
 

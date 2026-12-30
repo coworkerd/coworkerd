@@ -21,7 +21,7 @@ public:
     KJ_REQUIRE(budget > 0, "empty tenant read budget");
   }
 
-  kj::Promise<std::optional<state::Manifest>> read(std::string id) {
+  kj::Promise<std::optional<state::Manifest>> read(std::string id, std::string* original = nullptr) {
     KJ_REQUIRE(state::validTenantId(id), "invalid tenant id");
     uint64_t oversized;
     try {
@@ -44,7 +44,9 @@ public:
         if (co_await deleted(id) || !candidate) co_return std::nullopt;
         if (body) {
           try {
-            co_return state::decodeManifest(*body, id, candidate, budget);
+            auto manifest = state::decodeManifest(*body, id, candidate, budget);
+            if (original) *original = std::move(*body);
+            co_return std::move(manifest);
           } catch (const std::invalid_argument&) {
             failStorage("invalid tenant manifest");
           } catch (const kj::Exception&) {

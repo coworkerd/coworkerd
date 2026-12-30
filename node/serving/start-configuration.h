@@ -104,6 +104,8 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
       << "},\"desiredState\":{\"backend\":" << q(d.backend) << ",\"endpoint\":" << q(d.endpoint)
       << ",\"codeDirectory\":" << q(d.codeDirectory.string()) << ",\"requestTimeoutMs\":" << d.requestTimeoutMs
       << ",\"startupTimeoutMs\":" << d.startupTimeoutMs << ",\"retryMs\":" << d.retryMs
+      << ",\"tenantCacheMaxBytes\":" << d.tenantCacheMaxBytes << ",\"packageCacheMaxBytes\":" << d.packageCacheMaxBytes
+      << ",\"manifestCacheMaxBytes\":" << d.manifestCacheMaxBytes
       << "},\"storage\":{\"backend\":" << q(o.backend) << ",\"directory\":" << q(o.directory.string()) << ",\"endpoint\":" << q(o.endpoint)
       << ",\"bucket\":" << q(o.bucket) << ",\"region\":" << q(o.region) << ",\"timeoutMs\":" << o.timeoutMs
       << ",\"credentials\":" << q(credentials) << ",\"credentialsFile\":" << q(c.storageCredentialsFile)

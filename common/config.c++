@@ -333,6 +333,12 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   auto cache = desired.getCache();
   result.desiredState.cache = {cache.getDirectory().cStr(), cache.getMaxBytes(), cache.getPrefetchConcurrency()};
   result.desiredState.pollIntervalMs = desired.getPollIntervalMs();
+  result.desiredState.tenantCacheMaxBytes = desired.getTenantCacheMaxBytes();
+  result.desiredState.packageCacheMaxBytes = desired.getPackageCacheMaxBytes();
+  result.desiredState.manifestCacheMaxBytes = desired.getManifestCacheMaxBytes();
+  KJ_REQUIRE(!result.desiredState.manifestCacheMaxBytes || result.desiredState.manifestCacheMaxBytes >= 1048576,
+      "desiredState.manifestCacheMaxBytes must be zero or at least 1 MiB");
+  KJ_REQUIRE(result.desiredState.tenantCacheMaxBytes >= 4096, "desiredState.tenantCacheMaxBytes must be at least 4096");
   KJ_REQUIRE(result.initialPlacementHops > 0, "initialPlacementHops must be positive");
   KJ_REQUIRE(result.peerTimeoutMs > 0, "peerTimeoutMs must be positive");
   KJ_REQUIRE(

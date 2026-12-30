@@ -440,7 +440,8 @@ int run(Launch launch) {
     auto& tenantUsage = *usage;
     if (settings.backend == "objectStore") {
       fileCache.emplace(settings);
-      auto state = kj::heap<Deployment>(*binding, settings, timer, catalog::defaultCatalogLimits(60000),
+      auto state = kj::heap<Deployment>(*binding, settings, timer,
+          catalog::defaultCatalogLimits(60000, settings.tenantCacheMaxBytes),
           "*", *revocations, notices, tenantUsage, [&](std::vector<catalog::RuntimeTicket>) {
         // The consumers installed the new immutable inputs synchronously.
         // Queue a summary write without calling back into the catalog.

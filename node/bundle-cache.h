@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include "object-store.h"
+#include "state/keys.h"
 #include <kj/async.h>
 
 #include <atomic>
@@ -19,9 +20,9 @@ struct BundleCacheStats {
   std::string json(uint64_t maxBytes) const;
 };
 
-// The files of all tenants on the local disk, code modules and static files
-// alike. A file is looked up by its name, which is its tenant and the hash of
-// its bytes. What is not there is fetched, and stays until the directory
+// All immutable files on the local disk, including definitions and package
+// directories. A file's name identifies its tenant, kind and content hash.
+// What is not there is fetched, and stays until the directory
 // reaches its bound and the least recently used files go. Nothing is listed
 // in memory and nothing gets old. One tenant's request never reads another
 // tenant's file, even one with the same hash. One thread owns this object,
@@ -29,7 +30,11 @@ struct BundleCacheStats {
 class BundleCache final: private kj::TaskSet::ErrorHandler {
 public:
   BundleCache(ObjectStore& storage, BundleCacheConfig config, kj::Timer& timer, BundleCacheStats& stats);
-  struct File { std::string tenantId, hash; uint64_t length; };
+  struct File {
+    std::string tenantId, hash;
+    uint64_t length;
+    state::CodeKey::Kind kind = state::CodeKey::MODULE;
+  };
   // Bytes with this length that matched the hash when they came from the
   // bucket, or the reason why there are none. With `check` the bytes from
   // the disk are hashed again. A damaged copy is fetched again. A file that
@@ -39,8 +44,16 @@ public:
   // Fetches the file unless it is on the disk. The reason if that fails.
   kj::Promise<std::string> ensure(File file, double remainingMs);
 
+  // The exact bytes for validation by the catalog. Only a confirmed
+  // NoSuchKey is an absence. Never keep a bad reply on disk.
+  kj::Promise<std::optional<std::string>> metadata(state::CodeKey key, double remainingMs);
+
 private:
-  struct Fetched { std::shared_ptr<const std::string> bytes; std::string reason; };
+  struct Fetched {
+    std::shared_ptr<const std::string> bytes;
+    std::string reason;
+    bool absent = false;
+  };
   // Downloads at once. The others wait for their turn, and each request only
   // until its own deadline. A download goes on without its request.
   static constexpr unsigned DOWNLOADS = 32;
