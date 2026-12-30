@@ -1201,7 +1201,7 @@ void ServerCore::reapExpiredLeases() {
   if (const auto now = monotonicTimeMs(); now - secretDictionaryCollectedMs >= 1000) {
     secretDictionaryCollectedMs = now;
     syncSecretDictionary();
-    secretDictionary.collect(now, runtime.residentPlans());
+    secretDictionary.collectFrom(now, [this] { return runtime.residentPlans(); });
   }
   pruneLogEvents();
   counters.prune(monotonicTimeMs());

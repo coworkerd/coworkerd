@@ -282,6 +282,50 @@ void catalogReservations() {
   refused([&] { active.useCatalog(current); });
 }
 
+void collectResidentPlansOnDemand() {
+  SecretDictionary::Limits limits;
+  limits.graceMs = 10;
+  limits.compactEveryMs = 100;
+  limits.recoveryThresholdBytes = 1;
+  unsigned reads = 0, recoveries = 0;
+  SecretDictionary dictionary(limits, {
+    [](const auto&) { return true; }, [](const auto&) { return true; },
+    [&](const auto&, uint64_t, const auto&) { ++recoveries; }
+  });
+  std::vector<SecretDictionary::Residents> live{{"p0", 1, true, {"plan"}, true}};
+  auto collect = [&](double now) {
+    dictionary.collectFrom(now, [&] { ++reads; return live; });
+  };
+  const auto old = syntheticValue();
+  SecretDictionary::Current current{{"a", {old}}};
+  dictionary.useCatalog(current);
+  collect(0);
+  KJ_REQUIRE(!dictionary.admit("a", {old}, 1, 10));
+  current.clear();
+  collect(19);
+  KJ_REQUIRE(reads == 0 && dictionary.holds(old));
+  collect(20);
+  KJ_REQUIRE(reads == 0 && !dictionary.holds(old), "reservation expiry needs no process snapshot");
+
+  KJ_REQUIRE(dictionary.sent("a", {old}, "p0", 1, "plan", true, 21, 25));
+  collect(26);
+  collect(36);
+  KJ_REQUIRE(reads == 2 && dictionary.earlierBytes("a") > 0, "resident plan lost its earlier value");
+  live.front().known = false;
+  live.front().revisions.clear();
+  collect(37);
+  KJ_REQUIRE(reads == 3 && recoveries == 1, "an unreadable snapshot must retain the value and trigger recovery");
+  live.front().known = true;
+  collect(38);
+  collect(48);
+  KJ_REQUIRE(reads == 5 && dictionary.bytes() == 0 && dictionary.holds(old), "compaction should still be pending");
+  live.clear();
+  collect(49);
+  KJ_REQUIRE(reads == 6, "recovery still needs to see the generation exit");
+  collect(120);
+  KJ_REQUIRE(reads == 6 && !dictionary.holds(old), "deferred compaction needs no process snapshot");
+}
+
 // The two limits, with small values: a tenant past its earlier-value limit is
 // refused (and recovers once its isolates are gone), a call that does not fit
 // in the node's total is refused while the tenants already in keep running,
@@ -289,6 +333,7 @@ void catalogReservations() {
 // gone, and a descriptor the region cannot hold is never sent.
 void secretLimits() {
   catalogReservations();
+  collectResidentPlansOnDemand();
   SecretDictionary::Limits limits;
   limits.nodeBytes = 64 * 1024;
   limits.nodePatterns = 1000;

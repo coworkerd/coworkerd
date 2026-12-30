@@ -300,6 +300,12 @@ bool SecretDictionary::sent(const std::string& tenant, const std::set<std::strin
   return true;
 }
 
+void SecretDictionary::collectFrom(double nowMs, const std::function<std::vector<Residents>()>& readResidents) {
+  const bool needProcesses = !recovering.empty() || std::any_of(holders.begin(), holders.end(),
+      [](const auto& entry) { return !entry.second.processId.empty(); });
+  collect(nowMs, needProcesses ? readResidents() : std::vector<Residents>{});
+}
+
 void SecretDictionary::collect(double nowMs, const std::vector<Residents>& residents) {
   std::map<std::pair<std::string, uint64_t>, const Residents*> live;
   for (const auto& entry : residents) live[{entry.processId, entry.generation}] = &entry;
