@@ -12,6 +12,9 @@
 namespace coworkerd {
 namespace {
 namespace fs = std::filesystem;
+// There is no advertised length for a metadata object. Bound the allocation
+// made on a local hit. Larger objects can still be served from the store.
+constexpr uint64_t MAX_DISK_METADATA_BYTES = 128ull << 20;
 
 bool validHash(const std::string& hash) {
   return hash.size() == 64 && std::all_of(hash.begin(), hash.end(), [](char c) {
@@ -20,11 +23,14 @@ bool validHash(const std::string& hash) {
 }
 bool validName(const std::string& name) {
   const auto dot = name.find('.');
-  return dot != name.npos && state::validTenantId(name.substr(0, dot)) && validHash(name.substr(dot + 1));
+  if (dot == name.npos || !state::validTenantId(name.substr(0, dot))) return false;
+  const auto suffix = name.substr(dot + 1);
+  return validHash(suffix) || ((suffix.starts_with("p.") || suffix.starts_with("d.")) && validHash(suffix.substr(2)));
 }
 std::string fileName(const BundleCache::File& file) {
   KJ_REQUIRE(state::validTenantId(file.tenantId) && validHash(file.hash), "invalid file name");
-  return file.tenantId + "." + file.hash;
+  auto prefix = file.kind == state::CodeKey::DEFINITION ? ".d." : file.kind == state::CodeKey::PACKAGE ? ".p." : ".";
+  return file.tenantId + prefix + file.hash;
 }
 // Nothing unless the file has exactly this length.
 std::optional<std::string> readFile(const fs::path& path, uint64_t length) {
@@ -141,14 +147,22 @@ kj::Promise<BundleCache::Fetched> BundleCache::fetch(File file) {
   });
   ++stats.fetchStarted;
   try {
-    auto result = co_await storage.get(state::key(state::CodeKey{file.tenantId, state::CodeKey::MODULE, file.hash}));
-    if (result.status == 404) co_return Fetched{nullptr, "object not found"};
+    const bool module = file.kind == state::CodeKey::MODULE;
+    auto result = co_await storage.get(state::key(state::CodeKey{file.tenantId, file.kind, file.hash}));
+    if (result.status == 404)
+      co_return Fetched{nullptr, "object not found", !module && objectErrorCode(result.bytes) == "NoSuchKey"};
     if (result.status != 200) co_return Fetched{nullptr, "fetch failed HTTP " + std::to_string(result.status)};
-    if (objectSha256(result.bytes) != file.hash) co_return Fetched{nullptr, "content hash mismatch"};
-    if (result.bytes.size() != file.length) co_return Fetched{nullptr, "wrong length"};
+    if (objectSha256(result.bytes) != file.hash) {
+      // The catalog distinguishes a corrupt published object (withdraw
+      // dependents) from a transient failure to read it (keep serving).
+      if (!module) co_return Fetched{std::make_shared<const std::string>(std::move(result.bytes)), {}};
+      co_return Fetched{nullptr, "content hash mismatch"};
+    }
+    if (module && result.bytes.size() != file.length) co_return Fetched{nullptr, "wrong length"};
     ++stats.fetchSucceeded;
     stats.fetchedBytes += result.bytes.size();
-    keep(fileName(file), result.bytes);
+    if (module || result.bytes.size() <= MAX_DISK_METADATA_BYTES) keep(fileName(file), result.bytes);
+    else ++stats.notKept;
     co_return Fetched{std::make_shared<const std::string>(std::move(result.bytes)), {}};
   } catch (const kj::Exception& error) {
     co_return Fetched{nullptr, error.getType() == kj::Exception::Type::OVERLOADED ? "fetch timed out" : "fetch failed"};
@@ -173,6 +187,7 @@ kj::Promise<BundleCache::Fetched> BundleCache::download(File file, double remain
 }
 
 kj::Promise<BundleCache::Read> BundleCache::read(File file, bool check, double remainingMs) {
+  KJ_REQUIRE(file.kind == state::CodeKey::MODULE, "expected module or asset");
   const auto path = settings.directory / fileName(file);
   if (auto content = readFile(path, file.length); content && (!check || objectSha256(*content) == file.hash)) {
     noteUse(path);
@@ -185,6 +200,7 @@ kj::Promise<BundleCache::Read> BundleCache::read(File file, bool check, double r
 }
 
 kj::Promise<std::string> BundleCache::ensure(File file, double remainingMs) {
+  KJ_REQUIRE(file.kind == state::CodeKey::MODULE, "expected module or asset");
   const auto path = settings.directory / fileName(file);
   std::error_code absent;
   if (fs::file_size(path, absent) == file.length && !absent) {
@@ -192,5 +208,24 @@ kj::Promise<std::string> BundleCache::ensure(File file, double remainingMs) {
     co_return std::string();
   }
   co_return (co_await download(std::move(file), remainingMs)).reason;
+}
+
+kj::Promise<std::optional<std::string>> BundleCache::metadata(state::CodeKey key, double remainingMs) {
+  KJ_REQUIRE(key.kind == state::CodeKey::PACKAGE || key.kind == state::CodeKey::DEFINITION, "expected metadata");
+  File file{std::move(key.tenantId), std::move(key.hash), 0, key.kind};
+  const auto path = settings.directory / fileName(file);
+  std::error_code error;
+  const auto size = fs::file_size(path, error);
+  if (!error && size <= settings.maxBytes && size <= MAX_DISK_METADATA_BYTES) {
+    if (auto content = readFile(path, size); content && objectSha256(*content) == file.hash) {
+      noteUse(path);
+      ++stats.hits;
+      co_return content;
+    }
+  }
+  auto result = co_await download(std::move(file), remainingMs);
+  if (result.absent) co_return std::nullopt;
+  requireStorage(result.bytes != nullptr, "cannot fetch tenant content: " + result.reason);
+  co_return *result.bytes;
 }
 }  // namespace coworkerd

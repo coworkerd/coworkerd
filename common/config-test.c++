@@ -339,7 +339,17 @@ void livenessGraceConfiguration(Fixture& fixture) {
 }
 
 void storageRetriesConfiguration(Fixture& fixture) {
-  const auto defaults = fixture.load("{}").desiredState.objectStore;
+  const auto settings = fixture.load("{}").desiredState;
+  KJ_REQUIRE(settings.tenantCacheMaxBytes == 134217728 && settings.packageCacheMaxBytes == 33554432 &&
+      settings.manifestCacheMaxBytes == 536870912);
+  const auto sizes = fixture.load(
+      R"({"desiredState":{"tenantCacheMaxBytes":65536,"packageCacheMaxBytes":0,"manifestCacheMaxBytes":0}})").desiredState;
+  KJ_REQUIRE(sizes.tenantCacheMaxBytes == 65536 && sizes.packageCacheMaxBytes == 0 && sizes.manifestCacheMaxBytes == 0);
+  bool tooSmall = false;
+  try { fixture.load(R"({"desiredState":{"tenantCacheMaxBytes":4095}})"); }
+  catch (const kj::Exception&) { tooSmall = true; }
+  KJ_REQUIRE(tooSmall);
+  const auto& defaults = settings.objectStore;
   KJ_REQUIRE(defaults.operationTimeoutMs == 0 && defaults.max503Retries == 3 &&
       defaults.retryInitialBackoffMs == 100 && defaults.retryMaxBackoffMs == 400);
   const std::string options = R"({"endpoint":"http://127.0.0.1:9","operationTimeoutMs":32000,"max503Retries":0,)"

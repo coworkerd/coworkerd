@@ -4,6 +4,7 @@
 #include <kj/async.h>
 
 namespace coworkerd {
+namespace catalog { class PackageStore; }
 
 struct AssetIndexRead {
   SharedAssetIndex index;
@@ -27,6 +28,8 @@ struct StoredFile { std::string tenantId, hash; uint64_t bytes; };
 class StoredFiles {
 public:
   virtual ~StoredFiles() noexcept(false) = default;
+  // A bucket-backed cache can also supply verified package metadata.
+  virtual catalog::PackageStore* packages() { return nullptr; }
   // Code is checked against its hash at every read, a static file when it
   // comes from the bucket.
   enum class Use { STATIC, CODE };

@@ -1,4 +1,5 @@
 #include "dependencies.h"
+#include "catalog-test-limits.h"
 
 #include <kj/debug.h>
 
@@ -561,7 +562,7 @@ void withdrawnProvider(kj::WaitScope& wait) {
   for (bool recoverFirst : {false, true}) {
     Store store;
     ManifestContentGraph graph;
-    DelayedCatalog catalog(store, {4, 20, 100, 100, 1000, 100}, "base.test", graph);
+    DelayedCatalog catalog(store, fixtureLimits(4, 20, 100, 100, 1000, 100), "base.test", graph);
     catalog.start({}).wait(wait);
     Dependencies deps(catalog);
     auto get = [&](std::string id) { return std::get<Tenant>(catalog.byId(id).wait(wait)); };
@@ -675,7 +676,7 @@ struct LiveCatalog {
   Dependencies deps;
   Tenant a, b;
   LiveCatalog(kj::WaitScope& wait, uint64_t slots, uint64_t allowance = 100)
-      : wait(wait), catalog(store, {slots, 20, 100, allowance, 1000, 100}, "base.test", graph),
+      : wait(wait), catalog(store, fixtureLimits(slots, 20, 100, allowance, 1000, 100), "base.test", graph),
         deps(catalog) {
     store.views["b"] = caller("b", 1, "q/policy");
     store.views["q"] = policy("q");

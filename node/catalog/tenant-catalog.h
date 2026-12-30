@@ -8,6 +8,7 @@
 #include <kj/async.h>
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -26,12 +27,15 @@ namespace coworkerd::catalog {
 struct LoadedTenant {
   state::Manifest manifest;
   std::vector<state::Claim> verified;
-  // The definitions and package directories in use. Non-null in every
-  // published view, including an empty closure. A withdrawn hostname proof
-  // does not require copying them.
+  // Active definitions and any inline package directories. Non-null in
+  // every published view. With a package store the verified directories
+  // move out before publication, independently of this tenant's lifetime.
   std::shared_ptr<const std::vector<state::CodeObject>> content;
   // Where the bytes of modules and static files are read. Outlives every view.
   StoredFiles* files = nullptr;
+  // Package hash to v2 loader hash. Admission needs only these identities.
+  using Packages = std::map<std::string, std::string>;
+  std::shared_ptr<const Packages> packages = {};
 };
 using Tenant = std::shared_ptr<const LoadedTenant>;
 enum class LookupError { NOT_FOUND, MISS_LIMIT, CACHE_FULL, STORAGE_UNAVAILABLE };
@@ -39,8 +43,17 @@ using Lookup = std::variant<Tenant, LookupError>;
 struct CatalogLimits {
   // The age from which the use of a miss has it looked up again, beside the
   // request. Zero for this or the number of entries: no misses are kept.
-  uint64_t maxTenants, maxNegativeEntries, negativeTtlMs;
+  uint64_t maxResidentBytes, maxNegativeEntries, negativeTtlMs;
   uint64_t missesPerWindow, windowMs, recheckMs;
+  // Independent of residency. A large working set must not start as many
+  // store operations when a change gap requires a complete recheck.
+  uint64_t maxConcurrentLoads = 256, maxConcurrentHosts = 256, maxRefreshes = 16;
+  uint64_t minResidentBytes = 4096;  // minimum charge for the per-tenant indexes
+};
+
+struct CatalogUsage {
+  uint64_t residentBytes = 0, pinnedBytes = 0, evictions = 0, refusals = 0;
+  uint64_t residentCount = 0, pinnedCount = 0;
 };
 
 // Fake tenant-scoped reads, delayed revisions, absent objects, a clock and a
@@ -70,6 +83,9 @@ public:
   // read or a size error on a hint has no such detail.
   static constexpr kj::Exception::DetailTypeId OVERSIZED_HEAD_DETAIL = 0x636f776b2d6d737aull;
   virtual kj::Promise<std::optional<state::Manifest>> read(std::string tenantId) = 0;
+  // Only for an ordinary cold ID lookup. Ownership proofs, explicit
+  // revision floors and refreshes always use read().
+  virtual kj::Promise<std::optional<state::Manifest>> cold(std::string id) { return read(std::move(id)); }
   // For each active namespace check the live registration's tenant before
   // publication. Return nullopt for an absent or deleted registration.
   // Never open a term there or serve a restoring or deleting entry.
@@ -90,8 +106,9 @@ public:
   // are locked to them.
   virtual kj::Promise<std::vector<state::CodeObject>> contentAfter(const state::Manifest& next,
       const LoadedTenant& old) { return content(next); }
-  // Have the code of the packages that this edit activates on the disk.
-  virtual kj::Promise<void> fetchCode(const LoadedTenant& next, const LoadedTenant& old) { return kj::READY_NOW; }
+  // After verification, prefetch the code of newly activated packages
+  // and drop the directory bytes that can be recovered by hash.
+  virtual kj::Promise<void> prepareContent(LoadedTenant& next, const LoadedTenant* old) { return kj::READY_NOW; }
   virtual StoredFiles* files() const { return nullptr; }
   // Bind the decoded definition to its tenant, Worker and version label.
   // The storage adapter uses state::matchesDefinition for this check.
@@ -246,10 +263,14 @@ public:
   uint64_t missRetryAfterMs() const;
   // Synchronous admission without a load or a change to the eviction order.
   Tenant resident(const std::string& id) const;
+  // A hostname admitted from the progress index bypasses route().
+  void noteRequest(const std::string& id);
   bool isCurrent(const Tenant&) const override;
   std::optional<Identity> identity(const std::string&) const override;
-  // Pin per owned shard until the last release. If all slots are pinned,
-  // report CACHE_FULL rather than evicting a pinned tenant.
+  // Includes default and unavailable views that must keep ownership pins.
+  CatalogUsage usage() const;
+  // Pin per owned shard until the last release. Count a tenant's bytes
+  // once, regardless of how many shards or admissions hold it.
   void pin(const Tenant&) override;
   void unpin(std::string tenantId) override;
   void evict();

@@ -52,6 +52,46 @@ bool failed(const Lookup& result, LookupError error) {
   return failure && *failure == error;
 }
 
+// Estimate retained bytes once at publication. Fixed allowances include
+// the tenant's catalog, progress and runtime indexes and tree nodes.
+// Count versions even when inactive. Allow a second copy of definitions
+// for decoded state and of sealed bytes for opened secrets. Detached
+// snapshots, in-flight I/O and the directory cache have separate lifetimes.
+uint64_t residentBytes(const LoadedTenant& tenant) {
+  const auto& m = tenant.manifest;
+  uint64_t bytes = 2048 + 8 * m.tenantId.capacity() + m.writer.capacity() + m.deletion.capacity();
+  if (m.note) bytes += m.note->capacity();
+  if (m.outbound)
+    bytes += 256 + m.outbound->worker.capacity() + m.outbound->entrypoint.capacity() + m.outbound->params.capacity();
+  for (const auto& [host, pair]: m.hostnames)
+    bytes += 768 + 6 * host.capacity() + 4 * pair.number.capacity() + 3 * m.tenantId.capacity();
+  bytes += tenant.verified.capacity() * sizeof(Claim);
+  for (const auto& [name, worker]: m.workers) {
+    bytes += 512 + 4 * name.capacity();
+    if (worker.active)
+      bytes += 384 + worker.active->versionId.capacity() + worker.active->definitionHash.capacity();
+    for (const auto& [label, version]: worker.versions)
+      bytes += 160 + label.capacity() + version.definitionHash.capacity();
+    bytes += worker.routes.capacity() * sizeof(ManifestRoute);
+    for (const auto& route: worker.routes)
+      bytes += 96 + route.host.capacity() + route.pathPrefix.capacity();
+    for (const auto& [key, secret]: worker.secrets)
+      bytes += 384 + 2 * key.capacity() + name.capacity() + secret.keyFingerprint.capacity() +
+          secret.value.nonce.capacity() + 2 * secret.value.ciphertext.capacity();
+    for (const auto& [key, ns]: worker.namespaces)
+      bytes += 256 + key.capacity() + ns.id.capacity();
+  }
+  // Restore identifiers and image digests have bounded size.
+  for (const auto& [name, db]: m.databases)
+    bytes += 192 + sizeof(DatabaseEntry) + name.capacity() + db.id.capacity() +
+        (db.restore ? 512 : 0) + (db.restoreReceipt ? 512 : 0);
+  bytes += tenant.content->capacity() * sizeof(CodeObject);
+  for (const auto& object: *tenant.content)
+    bytes += 512 + object.key.tenantId.capacity() + object.key.hash.capacity() + 2 * object.bytes.capacity();
+  if (tenant.packages) bytes += 256 * tenant.packages->size();
+  return bytes;
+}
+
 // One FIFO for both kinds of miss. A miss ends with the change that names
 // it, with a gap in the changes or by its place in the FIFO. Its age ends
 // nothing: no request waits for a second look at a name nobody owns. A use
@@ -158,12 +198,17 @@ struct TenantCatalog::State {
   std::map<std::string, Progress> progress;
   Misses misses;
 
-  // maxTenants includes default and all ownership pins. The LRU contains
-  // only evictable entries. Request references own their immutable snapshots
-  // separately and never prevent removal from the catalog.
+  // The LRU contains only evictable entries. Count default and ownership
+  // pins in both the total and the non-evictable subset.
+  CatalogUsage usage;
+  LookupError full() {
+    ++usage.refusals;
+    return LookupError::CACHE_FULL;
+  }
+
   struct Resident {
     Tenant tenant;
-    uint64_t checked, pins;
+    uint64_t checked, pins, bytes;
     std::list<std::string>::iterator position;
     bool unavailable = false;
     bool gap = false;  // a notice was lost, and no full read has succeeded since
@@ -237,21 +282,33 @@ struct TenantCatalog::State {
     if (it == residents.end()) return;
     forgetClaims(it->second);
     catalog.notifyWithdrawal(it->first);
-    if (it->second.position != lru.end()) lru.erase(it->second.position);
+    auto& item = it->second;
+    usage.residentBytes -= item.bytes;
+    if (item.position == lru.end()) usage.pinnedBytes -= item.bytes;
+    else lru.erase(item.position);
     residents.erase(it);
   }
 
   bool evictOne() {
     if (lru.empty()) return false;
     remove(lru.front());
+    ++usage.evictions;
     return true;
   }
 
   Lookup publish(const std::string& id, Tenant tenant, bool requested, uint64_t serial) {
     auto it = residents.find(id);
     bool replacing = it != residents.end();
-    bool full = !replacing && residents.size() >= limits.maxTenants;
-    if (full && lru.empty()) return LookupError::CACHE_FULL;
+    const uint64_t oldBytes = replacing ? it->second.bytes : 0;
+    const uint64_t bytes = std::max(limits.minResidentBytes, residentBytes(*tenant));
+    const uint64_t pinned = usage.pinnedBytes -
+        (replacing && it->second.position == lru.end() ? oldBytes : 0);
+    if (bytes > limits.maxResidentBytes - pinned) {
+      // A verified replacement cannot fit even after evicting every other
+      // eligible tenant. Fail closed, retain ownership and retry later.
+      if (replacing) withdraw(it->second);
+      return full();
+    }
     // complete() verified the content addressed by the manifest. Hostname
     // proofs can change independently. Reuse a live view only when both
     // match, before accept() records it or filters out superseded proofs.
@@ -265,13 +322,24 @@ struct TenantCatalog::State {
       tenant = events->accept(serial, std::move(tenant), checkedAt);
       if (!tenant) return LookupError::STORAGE_UNAVAILABLE;
     }
+    // Reserve the replacement's own position. A background refresh must
+    // neither evict itself nor promote itself ahead of recent requests.
+    while (usage.residentBytes - oldBytes > limits.maxResidentBytes - bytes) {
+      auto victim = lru.begin();
+      if (replacing && victim == it->second.position) ++victim;
+      KJ_ASSERT(victim != lru.end());
+      remove(*victim);
+      ++usage.evictions;
+    }
     if (!replacing) {
-      if (full) evictOne();
       auto position = id == DEFAULT_TENANT ? lru.end() : lru.insert(lru.end(), id);
-      it = residents.emplace(id, Resident{nullptr, 0, 0, position}).first;
+      it = residents.emplace(id, Resident{nullptr, 0, 0, 0, position}).first;
     } else {
       forgetClaims(it->second);
     }
+    usage.residentBytes = usage.residentBytes - oldBytes + bytes;
+    if (it->second.position == lru.end()) usage.pinnedBytes = usage.pinnedBytes - oldBytes + bytes;
+    it->second.bytes = bytes;
     for (auto& claim : tenant->verified) {
       auto old = owners.find(claim.hostname);
       if (old != owners.end() && old->second.sequence > claim.sequence) continue;
@@ -293,7 +361,10 @@ struct TenantCatalog::State {
     uint64_t serial = 0;
     uint64_t minimum = 0, revision = 0, minimumSlot = 0;
     unsigned waiters = 0;
-    bool retry = false, refreshOnly = false;
+    bool retry = false, refreshOnly = false, cold = false;
+    bool background = false;  // the admission class survives foreground followers
+    kj::Own<kj::PromiseFulfiller<void>> ready;
+    std::list<Load*>::iterator position;
     bool routine = false;  // nothing says that this tenant has changed
     std::optional<Claim> claim;
     std::optional<Manifest> prefetched;
@@ -305,6 +376,7 @@ struct TenantCatalog::State {
     void invalidate(uint64_t revision) {
       minimum = std::max(minimum, revision);
       retry = true;
+      cold = false;
       routine = false;
       claim.reset();
       prefetched.reset();
@@ -312,11 +384,48 @@ struct TenantCatalog::State {
     }
   };
   std::map<Name, std::shared_ptr<Load>> pending;
-  size_t activeIds = 0;
+  // All refreshes have a fence in pending before we yield. Only the
+  // admitted reads can have claims in flight. Scanning the entire wait
+  // queue on every reply would make gap recovery quadratic.
+  std::map<Name, Load*> reading;
+  std::list<Load*> queued;
+  size_t activeIds = 0, activeHosts = 0, refreshing = 0;
+
+  kj::Promise<void> admit(const Name& name, Load& load) {
+    if (name.kind == Name::HOST) ++activeHosts;
+    else if (!load.background) ++activeIds;
+    else if (refreshing < limits.maxRefreshes) ++refreshing;
+    else {
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      load.ready = kj::mv(gate.fulfiller);
+      load.position = queued.insert(queued.end(), &load);
+      return kj::mv(gate.promise);
+    }
+    // A supplied claim can already be superseded before the first turn.
+    if (!load.background) reading.emplace(name, &load);
+    return kj::READY_NOW;
+  }
 
   void finish(const Name& name) {
-    if (name.kind == Name::ID) --activeIds;
+    auto& load = *pending.at(name);
+    reading.erase(name);
+    if (name.kind == Name::HOST) --activeHosts;
+    else if (!load.background) --activeIds;
+    else if (load.ready) queued.erase(load.position);
+    else if (queued.empty()) --refreshing;
+    else {
+      auto& next = *queued.front();
+      queued.pop_front();
+      auto start = kj::mv(next.ready);
+      start->fulfill();  // transfer this permit, including on cancellation
+    }
     pending.erase(name);
+  }
+
+  bool noCapacity(const Name& name) const {
+    if (name.kind == Name::HOST) return activeHosts >= limits.maxConcurrentHosts;
+    return activeIds >= limits.maxConcurrentLoads || (!residents.contains(name.value) &&
+        limits.maxResidentBytes - usage.pinnedBytes < limits.minResidentBytes);
   }
 
   // One reservation follows the request from its host lookup to the named
@@ -360,10 +469,7 @@ struct TenantCatalog::State {
       if (name.kind == Name::ID && !residents.contains(name.value) && events && !events->admitsLoad())
         co_return LookupError::STORAGE_UNAVAILABLE;
       if (!refresh) {
-        if (name.kind == Name::ID && !residents.contains(name.value) &&
-            residents.size() >= limits.maxTenants && lru.empty())
-          co_return LookupError::CACHE_FULL;
-        if (name.kind == Name::ID && activeIds >= limits.maxTenants) co_return LookupError::CACHE_FULL;
+        if (noCapacity(name)) co_return full();
         if (!demand || !demand->admitted) {
           if (!misses.admit(now, limits)) co_return LookupError::MISS_LIMIT;
           if (demand) demand->admitted = true;
@@ -371,17 +477,18 @@ struct TenantCatalog::State {
       }
       load = std::make_shared<Load>();
       load->minimum = minimum;
-      load->refreshOnly = refresh && residents.contains(name.value);
+      load->cold = !refresh && !minimum && !claim && name.kind == Name::ID && !residents.contains(name.value);
+      load->background = load->refreshOnly = refresh && name.kind == Name::ID && residents.contains(name.value);
       load->routine = routine;
       load->claim = std::move(claim);
       load->prefetched = std::move(prefetched);
       pending.emplace(name, load);
-      if (name.kind == Name::ID) {
-        ++activeIds;
-        if (events) load->serial = events->loading(name.value);
-      }
+      if (events && name.kind == Name::ID) load->serial = events->loading(name.value);
       // Install the fork before invoking even a synchronously replying source.
-      load->result = kj::evalLater([this, name, slot = load.get()] { return run(name, *slot); }).fork();
+      load->result = admit(name, *load).then([this, name, slot = load.get()] {
+        if (slot->background) reading.emplace(name, slot);
+        return run(name, *slot);
+      }).fork();
     }
     ++load->waiters;
     KJ_DEFER({
@@ -403,7 +510,7 @@ struct TenantCatalog::State {
   // next use after another negativeTtlMs tries again. What it finds takes the
   // place of the miss as in any other load, with the same fences.
   void recheckMiss(const Name& name, uint64_t now) {
-    if (pending.contains(name) || (name.kind == Name::ID && activeIds >= limits.maxTenants)) return;
+    if (pending.contains(name) || noCapacity(name)) return;
     if (!misses.due(name, now, limits) || !misses.admit(now, limits)) return;
     rechecks.add(lookup(name, true).ignoreResult());
   }
@@ -423,8 +530,8 @@ struct TenantCatalog::State {
       owners.erase(owner);
       changedHost(claim.hostname);
     }
-    for (auto& [name, load] : pending) {
-      if (load.get() == &observer) continue;
+    for (auto& [name, load] : reading) {
+      if (load == &observer) continue;
       if (name.kind == Name::HOST) {
         if (name.value != claim.hostname) continue;
         // While latest() is pending it may still return this very slot.
@@ -454,10 +561,13 @@ struct TenantCatalog::State {
     observer.revision = revision;
     misses.erase({Name::ID, id});
     withdrawReleased(manifest);
-    for (auto& [name, load] : pending) {
-      if (load.get() == &observer || load->revision >= revision) continue;
-      if (name.kind == Name::ID && name.value == id && load->minimum < revision)
-        load->invalidate(revision);
+    if (auto it = pending.find({Name::ID, id}); it != pending.end()) {
+      auto& other = *it->second;
+      if (&other != &observer && other.revision < revision && other.minimum < revision)
+        other.invalidate(revision);
+    }
+    for (auto& [name, load] : reading) {
+      if (load == &observer || load->revision >= revision) continue;
       if (name.kind == Name::HOST && load->claim && load->claim->tenantId == id) {
         // Keep a pending probe's failure semantics. Discard an older
         // snapshot on arrival, even if this observer is no longer cached.
@@ -468,9 +578,10 @@ struct TenantCatalog::State {
   }
 
   void invalidateReads(const std::string& id, uint64_t revision, const Load& observer) {
-    for (auto& [name, load] : pending) {
-      if (load.get() == &observer) continue;
-      if (name.kind == Name::ID && name.value == id) load->invalidate(revision);
+    if (auto it = pending.find({Name::ID, id}); it != pending.end() && it->second.get() != &observer)
+      it->second->invalidate(revision);
+    for (auto& [name, load] : reading) {
+      if (load == &observer) continue;
       if (name.kind == Name::HOST && load->claim && load->claim->tenantId == id)
         load->invalidate(0);
     }
@@ -496,6 +607,7 @@ struct TenantCatalog::State {
 
   kj::Promise<std::optional<Manifest>> readManifest(const std::string& id, Load& load) {
     try {
+      if (std::exchange(load.cold, false)) co_return co_await source.cold(id);
       co_return co_await source.read(id);
     } catch (const kj::Exception& failure) {
       KJ_IF_SOME(bytes, failure.getDetail(CatalogSource::OVERSIZED_HEAD_DETAIL)) {
@@ -748,12 +860,13 @@ struct TenantCatalog::State {
     const auto old = it == residents.end() ? nullptr : it->second.tenant;
     if (old && old->manifest == next->manifest) {
       next->content = old->content;
+      next->packages = old->packages;
       co_return Tenant(std::move(next));
     }
     auto objects = co_await (old ? source.contentAfter(next->manifest, *old) : source.content(next->manifest));
     next->content = std::make_shared<const std::vector<CodeObject>>(std::move(objects));
     if (!complete(*next)) co_return LookupError::STORAGE_UNAVAILABLE;
-    if (old) co_await source.fetchCode(*next, *old);
+    co_await source.prepareContent(*next, old.get());
     co_return Tenant(std::move(next));
   }
 
@@ -843,7 +956,7 @@ struct TenantCatalog::State {
     }
     auto watch = deciding.find(host);
     if (watch == deciding.end()) {
-      if (deciding.size() >= limits.maxTenants) co_return LookupError::CACHE_FULL;
+      if (deciding.size() >= limits.maxConcurrentHosts) co_return full();
       watch = deciding.try_emplace(host).first;
     }
     ++watch->second.waiters;
@@ -879,7 +992,7 @@ struct TenantCatalog::State {
     co_return select(host, path, candidates);
   }
 
-  // Start all affected reads before yielding. Each read is already fenced
+  // Register all affected reads before yielding. Each read is already fenced
   // when a different writer's batch arrives, including during a gap recheck.
   kj::Promise<void> reload(const Revisions& targets, bool routine = false) {
     std::vector<kj::Promise<Lookup>> reads;
@@ -897,6 +1010,15 @@ struct TenantCatalog::State {
   }
 
   kj::Promise<void> refresh(Changes changes) {
+    if (changes.retirement) {
+      KJ_REQUIRE(changes.observedHeads.has_value() && changes.through.empty() && changes.entries.empty());
+      std::erase_if(progress, [&](const auto& item) { return !changes.observedHeads->contains(item.first); });
+      co_return;
+    }
+    if (changes.recovered) {
+      KJ_REQUIRE(changes.through.empty() && changes.entryKeys.empty() && !changes.observedHeads);
+      co_return co_await apply(std::move(changes), ++delivery);
+    }
     const auto& keys = changes.entryKeys;
     bool single = changes.through.size() == 1 && keys.empty();
     KJ_REQUIRE(single || keys.size() == changes.entries.size(), "missing change writer");
@@ -1073,7 +1195,8 @@ struct TenantCatalog::State {
 TenantCatalog::TenantCatalog(CatalogSource& source, CatalogLimits limits, std::string defaultHost,
     const state::ContentGraph& graph, CatalogEvents* events)
     : state(std::make_unique<State>(*this, source, limits, std::move(defaultHost), graph, events)) {
-  KJ_REQUIRE(limits.maxTenants > 0 && limits.windowMs > 0, "invalid tenant catalog limits");
+  KJ_REQUIRE(limits.minResidentBytes && limits.maxResidentBytes >= limits.minResidentBytes && limits.windowMs &&
+      limits.maxConcurrentLoads && limits.maxConcurrentHosts && limits.maxRefreshes, "invalid tenant catalog limits");
 }
 
 TenantCatalog::~TenantCatalog() = default;
@@ -1152,6 +1275,11 @@ Tenant TenantCatalog::resident(const std::string& id) const {
   return it->second.tenant;
 }
 
+void TenantCatalog::noteRequest(const std::string& id) {
+  auto it = state->residents.find(id);
+  if (it != state->residents.end()) state->touch(it->second);
+}
+
 bool TenantCatalog::isCurrent(const Tenant& tenant) const {
   return tenant && resident(tenant->manifest.tenantId) == tenant;
 }
@@ -1164,11 +1292,19 @@ std::optional<TenantAccess::Identity> TenantCatalog::identity(const std::string&
   return Identity{manifest.revision, manifest.computation};
 }
 
+CatalogUsage TenantCatalog::usage() const {
+  auto result = state->usage;
+  result.residentCount = state->residents.size();
+  result.pinnedCount = result.residentCount - state->lru.size();
+  return result;
+}
+
 void TenantCatalog::pin(const Tenant& tenant) {
   auto it = state->residents.find(tenant->manifest.tenantId);
   KJ_REQUIRE(it != state->residents.end() && !it->second.unavailable, "tenant unavailable for pinning");
   auto& item = it->second;
   if (++item.pins == 1 && item.position != state->lru.end()) {
+    state->usage.pinnedBytes += item.bytes;
     state->lru.erase(item.position);
     item.position = state->lru.end();
   }
@@ -1179,7 +1315,10 @@ void TenantCatalog::unpin(std::string id) {
   if (it == state->residents.end()) return;  // deleted during ownership
   auto& item = it->second;
   KJ_REQUIRE(item.pins > 0, "unbalanced tenant unpin");
-  if (--item.pins == 0 && id != DEFAULT_TENANT) item.position = state->lru.insert(state->lru.end(), id);
+  if (--item.pins == 0 && id != DEFAULT_TENANT) {
+    state->usage.pinnedBytes -= item.bytes;
+    item.position = state->lru.insert(state->lru.end(), id);
+  }
 }
 
 void TenantCatalog::evict() { state->evictOne(); }

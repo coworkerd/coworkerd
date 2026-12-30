@@ -32,7 +32,9 @@ public:
     // deadline, miss window and recheck, including the first load.
     CatalogStartup progress{timer.now()};
     auto opened = co_await Live::open(node, state::ManifestLimits{}.encodedBytes, limits, defaultHost,
-        revoked, cache, ledger, std::move(updates), std::move(quotas), timer, &progress, files)
+        revoked, cache, ledger, std::move(updates), std::move(quotas), timer, &progress, files,
+        {settings.cache.directory, settings.manifestCacheMaxBytes, &timer,
+            std::min<uint32_t>(2000, settings.startupTimeoutMs / 2)})
         .exclusiveJoin(watchStartup(progress));
     node.checked();
     live = kj::mv(opened);
