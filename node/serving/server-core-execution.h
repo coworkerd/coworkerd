@@ -1029,7 +1029,9 @@ ServerCore::ExecutionPreparation ServerCore::prepareExecution(
             << " kind=" << executions.back()->kind
             << " tree=" << executions.back()->treeId
             << " invocation=" << invocationId << std::endl;
-  lastExecution[version->definitionHash] = monotonicTimeMs();
+  auto& last = lastExecution[version->definitionHash];
+  if (last.workerId.empty()) last.workerId = version->workerId;
+  last.when = monotonicTimeMs();
   std::cout << "[execution] {\"nodeId\":\"" << serverConfig.serverId
             << "\",\"processId\":\"" << process->processId << "\",\"processGeneration\":" << process->generation
             << ",\"sequence\":" << sequence << ",\"treeId\":\"" << executions.back()->treeId
@@ -1205,7 +1207,8 @@ void ServerCore::reapExpiredLeases() {
   }
   pruneLogEvents();
   counters.prune(monotonicTimeMs());
-  std::erase_if(lastExecution, [&](const auto& entry) { return monotonicTimeMs() - entry.second > serverConfig.idleMs; });
+  const auto heatNow = monotonicTimeMs();
+  std::erase_if(lastExecution, [&](const auto& entry) { return heatNow - entry.second.when > serverConfig.idleMs; });
   if (leaseReaperRuns % 50 == 0) {
     const auto stale = 2 * loadCheckFreshMs();
     std::erase_if(loadConfirmed, [&](const auto& entry) { return monotonicTimeMs() - entry.second > stale; });

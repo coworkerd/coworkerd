@@ -414,12 +414,6 @@ public:
     return runtime.hot(version.workerId, version.definitionHash, serverConfig.idleMs);
   }
 
-  // The placement report has only the hashes of previous executions.
-  bool hot(const std::string& hash) const {
-    auto found = desiredState.byHash(hash);
-    return found && hot(*found);
-  }
-
   std::vector<std::string> candidates(const std::string& workerId) const {
     // Draining peers take no new work. If we are draining or our epoch expired,
     // rank this node last so the trees and ingress it still serves can finish.
@@ -1365,7 +1359,13 @@ private:
     counters.observe(category, target, code, monotonicTimeMs());
   }
   std::string countersJson() const { return counters.json(monotonicTimeMs()); }
-  std::map<std::string, double> lastExecution;
+  // The hash identifies one Worker version. Keep only its Worker ID for
+  // selecting the correct process pool in reports, never the catalog revision.
+  struct LastExecution {
+    std::string workerId;
+    double when;
+  };
+  std::map<std::string, LastExecution> lastExecution;
   std::map<std::string, uint64_t> placementDecisions, placementReroutes, placementRejections, placementRejectionReasons;
   std::deque<double> decisionTimes;
   std::mt19937_64 random{std::random_device{}()};

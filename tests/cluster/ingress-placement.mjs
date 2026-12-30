@@ -79,9 +79,10 @@ async function checkIngressPlacement(cluster, enabled, { acceptingLoops = 0 } = 
   const warm = json(await request(url, '/' + caller.workerId), 200, 'local Binding primes the target');
   assert.equal(warm.nodeId, caller.home);
   const answer = json(await request(url, '/' + workerId), 200, 'ingress after local execution');
-  const { p, decisions } = (await cluster.state(caller.home)).placement;
+  const { p, decisions, hotVersions } = (await cluster.state(caller.home)).placement;
   assert.ok(p === 0 || p === 1, 'the fixture fixes the home choice');
   assert.equal(answer.nodeId, p === 0 ? caller.home : home);
+  assert.ok(hotVersions.length >= 2, 'report both the caller and the locally invoked target');
   assert.ok(decisions[p === 0 ? 'localHot' : 'probabilityHome'] > 0, 'placement saw the selected hot version');
 }
 

@@ -242,9 +242,13 @@ std::string ServerCore::placementJson() const {
       << ",\"p\":" << serverConfig.homeProbability
       << ",\"idleMs\":" << serverConfig.idleMs << ",\"hotVersions\":[";
   size_t n = 0;
-  for (const auto& [hash, when] : lastExecution) if (hot(hash)) {
+  for (const auto& [hash, last] : lastExecution) {
+    // File deployments filter out removed versions. Catalog deployments
+    // have no global version list. Report recent use in the eligible pool.
+    if (!catalogIngress() && !desiredState.byHash(hash)) continue;
+    if (!runtime.hot(last.workerId, hash, serverConfig.idleMs)) continue;
     if (n++) out << ',';
-    out << "{\"definitionHash\":\"" << hash << "\",\"lastExecutionMonotonicMs\":" << when << "}";
+    out << "{\"definitionHash\":\"" << hash << "\",\"lastExecutionMonotonicMs\":" << last.when << "}";
   }
   out << "],\"hotVersionCount\":" << n << ",\"lastExecutionSize\":" << lastExecution.size();
   auto counts = [&out](const char* key, const auto& values) {
