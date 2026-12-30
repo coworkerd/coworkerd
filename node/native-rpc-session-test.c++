@@ -91,7 +91,9 @@ void exerciseWriteObservation() {
     coworkerd::RpcMessageCounts counts;
     coworkerd::RpcWriteObservation writes;
     coworkerd::CountedRpcStream writer(*pipe.ends[0], nullptr, &writes);
-    coworkerd::CountedRpcStream reader(*pipe.ends[1], counted ? &counts : nullptr);
+    coworkerd::RpcWriteObservation reverse;
+    auto reader = counted ? kj::heap<coworkerd::CountedRpcStream>(*pipe.ends[1], &counts)
+                          : kj::heap<coworkerd::CountedRpcStream>(*pipe.ends[1], reverse);
     writes.whenActiveWriteFinishes().wait(wait);
     auto batch = writer.writeMessages(messages);
     KJ_REQUIRE(!batch.poll(wait) && writes.activeBytes != 0 && writes.waiters == kj::none);
@@ -100,23 +102,23 @@ void exerciseWriteObservation() {
       auto abandoned = writes.whenActiveWriteFinishes();
       KJ_REQUIRE(!abandoned.poll(wait));
     }
-    auto first = reader.readMessage().wait(wait);
+    auto first = reader->readMessage().wait(wait);
     kj::Promise<void> one = kj::READY_NOW, two = kj::READY_NOW;
     if (counted) {
       one = writes.whenActiveWriteFinishes();
       two = writes.whenActiveWriteFinishes();
       KJ_REQUIRE(!one.poll(wait) && !two.poll(wait));
     }
-    auto second = reader.readMessage().wait(wait);
+    auto second = reader->readMessage().wait(wait);
     KJ_REQUIRE(first->getRoot<capnp::rpc::Message>().getCall().getQuestionId() == 17);
     KJ_REQUIRE(second->getRoot<capnp::rpc::Message>().getReturn().getAnswerId() == 19);
-    if (!counted) KJ_REQUIRE(writes.waiters == kj::none);
+    if (!counted) { KJ_REQUIRE(writes.waiters == kj::none); }
     batch.wait(wait);
     one.wait(wait);
     two.wait(wait);
     KJ_REQUIRE(writes.activeBytes == 0 && writes.waiters == kj::none);
     writer.end().wait(wait);
-    KJ_REQUIRE(reader.tryReadMessage(nullptr, {}, nullptr).wait(wait) == kj::none);
+    KJ_REQUIRE(reader->tryReadMessage(nullptr, {}, nullptr).wait(wait) == kj::none);
     KJ_REQUIRE(counts.received == (counted ? 2 : 0));
   }
   for (bool cancel: {false, true}) {
