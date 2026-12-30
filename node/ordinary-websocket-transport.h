@@ -273,12 +273,17 @@ private:
     }
   }
 
-  // A local endpoint never pauses for handoff or ownership checks. Attach the
-  // next action to the decoder itself. Each task retires after scheduling its
-  // successor, so neither completed frames nor pending pump stacks accumulate.
+  // A local endpoint never pauses for handoff or ownership checks. Keep only
+  // the readable event between messages when the decoder can park its input.
+  struct ClientRead final: kj::ReadReadyEvent {
+    explicit ClientRead(OrdinaryWebSocketTransport& owner): owner(owner) {}
+    void readable() override { owner.readClient(); }
+    OrdinaryWebSocketTransport& owner;
+  } clientRead{*this};
   void readClient() {
-    auto read = kj::evalNow([this] { return outer->receive(MAX_MESSAGE_BYTES); });
+    auto read = kj::evalNow([this] { return outer->receiveOrPark(MAX_MESSAGE_BYTES, clientRead); });
     tasks.add(read.then([this](kj::WebSocket::Message message) {
+      if (message == nullptr) return;  // The fd will wake clientRead, no writer or credit yet.
       KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) {
         toWorker = endClient(closeFrom(true, close.code, std::string(close.reason.begin(), close.reason.size())));
         return;
@@ -311,6 +316,7 @@ private:
   }
   void stopPumps() {
     if (direct) {
+      clientRead.cancel();
       direct->detach();
       tasks.clear();
     }

@@ -1,4 +1,7 @@
 #include <kj/async-io.h>
+#if defined(__linux__)
+#include <kj/async-unix.h>
+#endif
 #include <kj/compat/http.h>
 #include <kj/debug.h>
 #include <string>
@@ -66,6 +69,11 @@ public:
       }
     }
     return kj::mv(step);
+  }
+
+  kj::Maybe<ReadOrWait> tryReadOrPark(kj::ArrayPtr<kj::byte> buffer, kj::ReadReadyEvent& event) override {
+    if (state.readMode == ReadMode::DIRECT) return inner->tryReadOrPark(buffer, event);
+    return tryReadOrWait(buffer);
   }
 
   kj::Promise<void> write(kj::ArrayPtr<const kj::byte> bytes) override {
@@ -157,6 +165,40 @@ public:
 private:
   State& state;
 };
+
+struct Wake final: kj::ReadReadyEvent {
+  unsigned count = 0;
+  kj::Own<kj::PromiseFulfiller<void>> next;
+  void readable() override {
+    ++count;
+    if (next.get()) {
+      auto signal = kj::mv(next);
+      signal->fulfill();
+    }
+  }
+};
+
+void testQueuedReadCancellation(kj::WaitScope& wait) {
+  Wake wake;
+  {
+    kj::ReadReadyEvent::Slot slot;
+    KJ_REQUIRE(slot.trySubscribe(wake));
+    slot.notify();
+    wake.cancel();
+    KJ_REQUIRE(!slot.waiting());
+    KJ_REQUIRE(slot.trySubscribe(wake));
+    slot.notify();
+    // Dropping the source must withdraw an already queued callback too.
+  }
+  wait.poll();
+  KJ_REQUIRE(wake.count == 0);
+  kj::ReadReadyEvent::Slot live;
+  KJ_REQUIRE(live.trySubscribe(wake));
+  live.notify();
+  live.notify();
+  wait.poll();
+  KJ_REQUIRE(wake.count == 1 && !live.waiting());
+}
 
 void test(kj::AsyncIoContext& io, Mode mode, size_t split = 0, unsigned buffered = 0,
     ReadMode readMode = ReadMode::WRAPPER) {
@@ -289,6 +331,37 @@ void test(kj::AsyncIoContext& io, Mode mode, size_t split = 0, unsigned buffered
       auto write = [&](const std::string& bytes) {
         client->write(kj::arrayPtr(bytes.data(), bytes.size()).asBytes()).wait(wait);
       };
+#if KJ_USE_EPOLL
+      if (readMode == ReadMode::DIRECT) {
+        Wake wake;
+        auto park = [&] {
+          auto parked = state.socket->receiveOrPark(512, wake);
+          KJ_REQUIRE(parked.poll(wait));
+          KJ_REQUIRE(parked.wait(wait) == nullptr);
+        };
+        auto resume = [&](const std::string& data) {
+          auto signal = kj::newPromiseAndFulfiller<void>();
+          wake.next = kj::mv(signal.fulfiller);
+          write(data);
+          io.provider->getTimer().timeoutAfter(kj::SECONDS, kj::mv(signal.promise)).wait(wait);
+        };
+        park();
+        wake.cancel();
+        park();
+        // Ping is handled internally, with no application message, then parks again.
+        resume(std::string("\x89\x81\x01\x02\x03\x04\x71", 7));
+        park();
+        verify("\x8a\x01p");
+        // Preserve a partial mask across EAGAIN and coalesced input across receives.
+        resume(hi.substr(0, 4));
+        park();
+        resume(hi.substr(4) + std::string("\x81\x80\x01\x02\x03\x04", 6));
+        auto text = state.socket->receiveOrPark(512, wake).wait(wait);
+        KJ_REQUIRE(text.get<kj::String>() == "hi");
+        auto empty = state.socket->receiveOrPark(512, wake).wait(wait);
+        KJ_REQUIRE(empty.get<kj::String>().size() == 0);
+      }
+#endif
       auto start = state.socket->receivedByteCount();
       auto pending = state.socket->receive();
       KJ_REQUIRE(!pending.poll(wait));
@@ -395,6 +468,7 @@ void testDisconnectSubscribers(kj::AsyncIoContext& io) {
 
 int main() {
   auto io = kj::setupAsyncIo();
+  testQueuedReadCancellation(io.waitScope);
 #if defined(__linux__)
   testDisconnectSubscribers(io);
 #endif
