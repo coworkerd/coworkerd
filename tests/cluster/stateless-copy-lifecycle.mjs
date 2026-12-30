@@ -189,12 +189,15 @@ export async function statelessColdCancel(cluster) {
     await eventually('first call is bootstrapping a cold ordinary owner', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.ok(lifecycle.copyOwners.some(owner => !owner.ready && owner.inFlight === 1));
+      assert.ok(lifecycle.resourceBudget.copyThreadChargeBytes > 0);
+      assert.equal(lifecycle.resourceBudget.copyThreadReservedBytes, lifecycle.resourceBudget.copyThreadChargeBytes);
     }, { timeout: 3500, interval: 25 });
     client.abort();
     await assert.rejects(cancelled, { name: 'AbortError' });
-    await eventually('the cancelled bootstrap released its call and owner descriptors', async () => {
+    await eventually('the cancelled bootstrap released its call and owner charge', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.equal(lifecycle.copyThreads, 0);
+      assert.equal(lifecycle.resourceBudget.copyThreadReservedBytes, 0);
       assert.equal(lifecycle.resourceBudget.descriptors, 0);
     }, { timeout: 4000, interval: 50 });
     await rm(gate);
@@ -450,12 +453,12 @@ export async function statelessCopyGrowth(cluster) {
       assert.equal(lifecycle.copyThreadStarts, before.copyThreadStarts + 1);
       assert.equal(lifecycle.copyThreads, 2);
       assert.equal(lifecycle.residentWorkers.filter(copy => copy.workerId === workerId).length, 2);
-      assert.equal(lifecycle.resourceBudget.copyThreadChargeBytes, 0);
-      assert.equal(lifecycle.resourceBudget.copyThreadReservedBytes, 0);
-      assert.ok(lifecycle.resourceBudget.processRssBytes > 0);
+      assert.ok(lifecycle.resourceBudget.copyThreadChargeBytes > 0);
+      assert.equal(lifecycle.resourceBudget.copyThreadReservedBytes,
+        2 * lifecycle.resourceBudget.copyThreadChargeBytes);
     }, { timeout: 5000, interval: 50 });
     assert.equal((await busy).status, 200);
-    const quiet = await eventually('both quiet owners return their descriptors', async () => {
+    const quiet = await eventually('both quiet owners return their descriptors and stack reserves', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.equal(lifecycle.copyThreads, 0);
       assert.equal(lifecycle.resourceBudget.descriptors, 0);
