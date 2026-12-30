@@ -25,12 +25,8 @@ constexpr auto FIRST_POLL = 1 * kj::MILLISECONDS, LAST_POLL = 50 * kj::MILLISECO
 constexpr auto QUIET = 10 * kj::MILLISECONDS;
 }  // namespace
 
-Tunnel::Tunnel(kj::Own<kj::AsyncIoStream> target, kj::Array<kj::byte> buffer, kj::Timer& timer, Times times,
-    std::function<void(bool, size_t)> moved)
-    : target(kj::mv(target)), buffer(kj::mv(buffer)), timer(timer), times(times), moved(std::move(moved)),
-      lastMoved(timer.now()) {
-  KJ_REQUIRE(this->buffer.size() == MAX_RECORD_BYTES);
-}
+Tunnel::Tunnel(kj::Own<kj::AsyncIoStream> target, kj::Timer& timer, Times times, std::function<void(bool, size_t)> moved)
+    : target(kj::mv(target)), timer(timer), times(times), moved(std::move(moved)), lastMoved(timer.now()) {}
 
 Tunnel::~Tunnel() noexcept(false) {
   if (target.get() != nullptr && scriptEnded) endOnClose(*target);
@@ -100,6 +96,7 @@ kj::Promise<Tunnel::Side> Tunnel::toTarget(RecordReader& reader) {
 }
 
 kj::Promise<Tunnel::Side> Tunnel::toKernel(RecordWriter& writer) {
+  auto buffer = kj::heapArray<kj::byte>(MAX_RECORD_BYTES);
   while (true) {
     size_t size = 0;
     bool failed = false;
@@ -158,8 +155,8 @@ kj::Promise<void> Tunnel::watchTarget() {
   bound(times.timeout);
 }
 
-kj::Promise<void> Tunnel::relay(kj::AsyncIoStream& kernel, kj::Array<kj::byte> scriptBuffer) {
-  RecordReader reader(kernel, kj::mv(scriptBuffer));
+kj::Promise<void> Tunnel::relay(kj::AsyncIoStream& kernel) {
+  RecordReader reader(kernel);
   RecordWriter writer(kernel);
   lastMoved = timer.now();
   auto fromScript = toTarget(reader).then([this](Side side) { script = side; wake(); }).eagerlyEvaluate(nullptr);
@@ -272,6 +269,7 @@ kj::Promise<void> Tunnel::untilDeadline() {
 // never acknowledges the rest. Unread data would also turn an ordinary close into a reset. Returns when the target's
 // connection fails, and never at its end: the target still acknowledges then.
 kj::Promise<void> Tunnel::discard() {
+  auto buffer = kj::heapArray<kj::byte>(MAX_RECORD_BYTES);
   while (!targetGone) {
     size_t size = 0;
     try {

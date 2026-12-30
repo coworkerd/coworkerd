@@ -35,14 +35,13 @@ public:
 
   // `target`: resets its connection when it is closed (resetOnClose()). `moved`: content as it passes, in either
   // direction.
-  Tunnel(kj::Own<kj::AsyncIoStream> target, kj::Array<kj::byte> buffer, kj::Timer& timer, Times times,
-      std::function<void(bool toTarget, size_t)> moved);
+  Tunnel(kj::Own<kj::AsyncIoStream> target, kj::Timer& timer, Times times, std::function<void(bool toTarget, size_t)> moved);
   ~Tunnel() noexcept(false);  // resets the target's connection unless the script's side has ended
   KJ_DISALLOW_COPY_AND_MOVE(Tunnel);
 
   // Relays until the kernel's connection has nothing more to give or to get. The caller then closes that at once, and
   // lets settle() finish with the target.
-  kj::Promise<void> relay(kj::AsyncIoStream& kernel, kj::Array<kj::byte> scriptBuffer);
+  kj::Promise<void> relay(kj::AsyncIoStream& kernel);
   kj::Promise<void> settle();
 
   // The node ends the tunnel, at any time: both directions, within NODE_END_LIMIT.
@@ -69,7 +68,6 @@ private:
   void wake();
 
   kj::Own<kj::AsyncIoStream> target;
-  kj::Array<kj::byte> buffer;  // toKernel() and then discard(), never simultaneous reads
   kj::Timer& timer;
   const Times times;
   std::function<void(bool, size_t)> moved;

@@ -1620,10 +1620,10 @@ public:
       : config(std::move(config)),
         ordinaryBudget(std::make_shared<InvocationSocketBudget>(this->config.ordinaryNodeDescriptors,
             OTHER_ACCEPTED_STREAM_DESCRIPTORS, OTHER_PEER_SESSION_DESCRIPTORS)),
-        // Bound in-flight data by the daemon share. Admission also checks
-        // the actual allocator watermark before accepting new work.
+        // The daemon's memory plan is one fifth of node memory. Leave half
+        // of that share for its other allocations during the session transition.
         sharedMemory(std::make_shared<NativeExecutionByteBudget>(
-            MemoryWatermark::nodeMemory(configuredNodeMemory).first / 5)),
+            MemoryWatermark::nodeMemory(configuredNodeMemory).first / 10)),
         nativeStarts(std::make_shared<ControlNativeStarts>(sharedMemory)),
         directory(std::move(directory)), runDirectory(this->directory + "/run"), bindingAddress(std::move(bindingAddress)),
         sourceAddress(std::move(sourceAddress)), provider(provider), eventPort(eventPort), headers(headers), suspects(suspects) {

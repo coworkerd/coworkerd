@@ -1,6 +1,5 @@
 // Tenant Workers' outbound requests: see egress.h.
 #include "egress.h"
-#include "egress-buffer.h"
 #include "egress-connection.h"
 #include "egress-destination.h"
 #include "egress-tcp.h"
@@ -280,21 +279,13 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
     return kj::defer([to = &to] { to->abortWrite(KJ_EXCEPTION(DISCONNECTED, "the relayed body ended early")); });
   }
 
-  // A known short body needs only its own length. Allocate before committing
-  // the request or response so a capacity failure can still return a 502.
-  kj::Maybe<kj::Array<kj::byte>> tryBodyBuffer(kj::Maybe<uint64_t> length) const {
-    return tryEgressBuffer(memory, std::min<uint64_t>(PUMP_BUFFER_BYTES, length.orDefault(PUMP_BUFFER_BYTES)));
-  }
-
-  // Copies until the end, counting what was written; each read waits at most timeoutMs.
+  // Copies `size` bytes or until the end, counting what was written; each read waits at most timeoutMs.
   // `upload`: the target's connection under `to`. HTTP/1.1 has no mark for a cut body, so when the source fails the
   // target learns of it from the end of that direction, and may still answer. Otherwise it could wait for the rest
   // of the body, and the exchange for the end of its answer, without a limit.
-  kj::Promise<void> pump(kj::Array<kj::byte> storage, kj::AsyncInputStream& from, kj::AsyncOutputStream& to,
-      uint64_t& counted, Counts& counts, bool request, const std::string& tenant, kj::AsyncIoStream* upload = nullptr) {
-    // Release on exit, even if the upload promise is still held for the response.
-    auto buffer = kj::mv(storage);
-    if (buffer.size() == 0) co_return;
+  kj::Promise<void> pump(kj::AsyncInputStream& from, kj::AsyncOutputStream& to, uint64_t& counted, Counts& counts, bool request,
+      const std::string& tenant, kj::AsyncIoStream* upload = nullptr) {
+    auto buffer = kj::heapArray<kj::byte>(PUMP_BUFFER_BYTES);
     auto cut = abortUnlessWhole(to);
     while (true) {
       size_t read = 0;
@@ -319,14 +310,6 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> pumpMessages(kj::WebSocket& from, kj::WebSocket& to, uint64_t& counted, Counts& counts, bool request,
       const std::string& tenant) {
-    // A successful upgrade has no HTTP body pumps. Charge incoming payloads
-    // in the decoder, before it allocates, until the matching send finishes.
-    if (memory) {
-      KJ_REQUIRE(from.setReceiveAllocator([memory = memory](size_t size) {
-        // Even a zero-length fragment holds an array entry and its credit.
-        return tryEgressBuffer(memory, size, sizeof(kj::Array<kj::byte>) + sizeof(NativeExecutionByteCredit));
-      }), "egress WebSocket lacks a budgeted decoder");
-    }
     while (true) {
       auto message = co_await from.receive();
       KJ_SWITCH_ONEOF(message) {
@@ -370,21 +353,12 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
         : owner(owner), inner(inner), exchange(exchange), counts(counts), method(method) {}
     kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
         kj::Maybe<uint64_t> length) override {
-      const bool noBody = method == kj::HttpMethod::HEAD || status == 204 || status == 304;
-      auto bodyLength = noBody ? kj::Maybe<uint64_t>(uint64_t{0}) : length;
-      auto buffer = owner.tryBodyBuffer(bodyLength);
-      if (buffer == kj::none) {
-        memoryRefused = true;
-        auto error = KJ_EXCEPTION(OVERLOADED, "node egress memory");
-        // A policy may catch the write error. The waiting response must still finish.
-        completion.fulfiller->reject(error.clone());
-        kj::throwFatalException(kj::mv(error));
-      }
       mark(status);
       auto clean = filtered(headers);
       auto output = inner.send(status, text, clean, length);
-      auto pipe = kj::newOneWayPipe(bodyLength);
-      transfer = copy(kj::mv(KJ_ASSERT_NONNULL(buffer)), kj::mv(pipe.in), kj::mv(output))
+      const bool noBody = method == kj::HttpMethod::HEAD || status == 204 || status == 304;
+      auto pipe = kj::newOneWayPipe(noBody ? kj::Maybe<uint64_t>(uint64_t{0}) : length);
+      transfer = copy(kj::mv(pipe.in), kj::mv(output))
           .then([this] { completion.fulfiller->fulfill(); }, [this](kj::Exception&& error) {
             completion.fulfiller->reject(kj::mv(error));
           }).eagerlyEvaluate(nullptr);
@@ -401,7 +375,6 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
     // The policy's call returned without an error, so the end of its body is a real one.
     void callReturned() { returned.fulfiller->fulfill(); }
     bool started = false;
-    bool memoryRefused = false;
   private:
     void mark(uint status) {
       KJ_REQUIRE(!started);
@@ -418,21 +391,22 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
       });
       return clean;
     }
-    kj::Promise<void> copy(kj::Array<kj::byte> buffer, kj::Own<kj::AsyncInputStream> input,
-        kj::Own<kj::AsyncOutputStream> output) {
+    kj::Promise<void> copy(kj::Own<kj::AsyncInputStream> input, kj::Own<kj::AsyncOutputStream> output) {
+      auto buffer = kj::heapArray<kj::byte>(PUMP_BUFFER_BYTES);
       auto cut = abortUnlessWhole(*output);
       const auto limit = owner.config.timeoutMs * kj::MILLISECONDS;
-      while (buffer.size() != 0) {
+      while (true) {
         auto size = co_await owner.timer.timeoutAfter(limit, input->tryRead(buffer.begin(), 1, buffer.size()));
-        if (size == 0) break;
+        if (size == 0) {
+          // A failing call drops its stream first, which also reads as an end here; its error then cancels this
+          // copy. A call reports its failure at once: one that still runs after the limit has only background work
+          // left and does not hold back the end of a whole body.
+          co_await returned.promise.exclusiveJoin(owner.timer.afterDelay(limit));
+          cut.cancel();
+          co_return;
+        }
         co_await output->write(buffer.first(size));
       }
-      buffer = nullptr;
-      // A failing call drops its stream first, which also reads as an end here; its error then cancels this
-      // copy. A call reports its failure at once: one that still runs after the limit has only background work
-      // left and does not hold back the end of a whole body.
-      co_await returned.promise.exclusiveJoin(owner.timer.afterDelay(limit));
-      cut.cancel();
     }
     Impl& owner;
     kj::HttpService::Response& inner;
@@ -551,6 +525,18 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
     }
     if (sockets && sockets->acceptedOverBudget())
       co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node descriptors", 502);
+    kj::Own<NativeExecutionByteCredit> memoryCredit;
+    if (memory) {
+      // Each direction can be stalled while it owns its pump buffer. Also
+      // retain the request and cloned upstream header storage.
+      uint64_t bytes = 2 * PUMP_BUFFER_BYTES + 4096 + 2 * url.size();
+      headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+        bytes += 2 * (name.size() + value.size() + 64);
+      });
+      memoryCredit = kj::heap<NativeExecutionByteCredit>(memory, NativeExecutionBytes::EGRESS, bytes);
+      if (!memoryCredit->isAcquired())
+        co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node egress memory", 502);
+    }
     const auto charged = plan.charge(invocation);
     plan.charge = {};
     switch (charged.result) {
@@ -605,8 +591,7 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
         }
         const auto code = rpcFailureCode(error);
         const bool untagged = error.getDetail(COWORKERD_CODE_DETAIL_ID) == kj::none;
-        failed = tracked.memoryRefused ? "node egress memory" :
-            code == "BINDING_HOP_LIMIT" ? "depth" : code == "OUTBOUND_LIMIT" ? "outbound-limit" :
+        failed = code == "BINDING_HOP_LIMIT" ? "depth" : code == "OUTBOUND_LIMIT" ? "outbound-limit" :
             code == "OUTBOUND_TIMEOUT" || (untagged && error.getType() == kj::Exception::Type::OVERLOADED) ? "timeout" :
             code == "OUTBOUND_UNAVAILABLE" ? "outbound-unavailable" : "outbound-error";
         status = failed == "depth" ? 508 : failed == "outbound-limit" ? 429 : failed == "outbound-unavailable" ? 503 : 502;
@@ -677,32 +662,25 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
           ++counts.allowed;
           ++totalAllowed;
           auto downstream = response.acceptWebSocket(downstreamHeaders);
-          // The handshakes have consumed both sets of cloned headers.
-          upstreamHeaders.clear();
-          downstreamHeaders.clear();
-          d = {};
           ex.result = "allowed";
           try {
             co_await kj::joinPromisesFailFast(kj::arr(
                 pumpMessages(*downstream, *upstream, ex.requestBytes, counts, true, ex.tenant),
                 pumpMessages(*upstream, *downstream, ex.responseBytes, counts, false, ex.tenant)));
-          } catch (const kj::Exception& error) {
-            ex.rule = error.getType() == kj::Exception::Type::OVERLOADED ? "node egress memory" : "closed";
+          } catch (const kj::Exception&) {
+            ex.result = "allowed";
+            ex.rule = "closed";
           }
           log(ex, &counts);
           co_return;
         }
         KJ_CASE_ONEOF(body, kj::Own<kj::AsyncInputStream>) {
-          auto length = body->tryGetLength();
-          auto buffer = tryBodyBuffer(length);
-          if (buffer == kj::none)
-            co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node egress memory", 502);
           ++counts.allowed;
           ++totalAllowed;
           ex.result = "allowed";
-          auto out = response.send(opened.statusCode, opened.statusText, downstreamHeaders, length);
+          auto out = response.send(opened.statusCode, opened.statusText, downstreamHeaders, body->tryGetLength());
           try {
-            co_await pump(kj::mv(KJ_ASSERT_NONNULL(buffer)), *body, *out, ex.responseBytes, counts, false, ex.tenant);
+            co_await pump(*body, *out, ex.responseBytes, counts, false, ex.tenant);
           } catch (const kj::Exception&) {
             ex.rule = "closed";
           }
@@ -713,13 +691,9 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
       KJ_UNREACHABLE;
     }
     auto expected = requestBody.tryGetLength();
-    auto upload = tryBodyBuffer(expected);
-    if (upload == kj::none)
-      co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node egress memory", 502);
     auto call = client->request(method, d.target.c_str(), upstreamHeaders, expected);
     // The request body goes out while the response is awaited (a destination may answer before it read it all).
-    auto sent = pump(kj::mv(KJ_ASSERT_NONNULL(upload)), requestBody, *call.body, ex.requestBytes, counts, true,
-        ex.tenant, stream.get())
+    auto sent = pump(requestBody, *call.body, ex.requestBytes, counts, true, ex.tenant, stream.get())
         .then([body = kj::mv(call.body)]() mutable { body = nullptr; }).fork();
     kj::HttpClient::Response upstream;
     std::string failed;
@@ -729,10 +703,6 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
       failed = error.getType() == kj::Exception::Type::OVERLOADED ? "timeout" : "protocol";
     }
     if (!failed.empty()) co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", failed, 502);
-    auto length = upstream.body->tryGetLength();
-    auto download = tryBodyBuffer(method == kj::HttpMethod::HEAD ? kj::Maybe<uint64_t>(uint64_t{0}) : length);
-    if (download == kj::none)
-      co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node egress memory", 502);
     ex.status = upstream.statusCode;
     ex.result = "allowed";
     ++counts.allowed;
@@ -743,6 +713,7 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
       downstreamHeaders.add(kj::str(name), kj::str(value));
     });
     // A HEAD response keeps the length the destination announced (KJ sends it, and no body).
+    kj::Maybe<uint64_t> length = upstream.body->tryGetLength();
     if (method == kj::HttpMethod::HEAD) {
       length = uint64_t(0);
       KJ_IF_SOME(announced, upstream.headers->get(kj::HttpHeaderId::CONTENT_LENGTH)) {
@@ -751,7 +722,7 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
     }
     auto out = response.send(upstream.statusCode, upstream.statusText, downstreamHeaders, length);
     try {
-      co_await pump(kj::mv(KJ_ASSERT_NONNULL(download)), *upstream.body, *out, ex.responseBytes, counts, false, ex.tenant);
+      co_await pump(*upstream.body, *out, ex.responseBytes, counts, false, ex.tenant);
       co_await sent.addBranch();
     } catch (const kj::Exception&) {
       ex.rule = "closed";

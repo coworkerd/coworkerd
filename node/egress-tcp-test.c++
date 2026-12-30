@@ -1196,41 +1196,47 @@ void tenants() {
     f.ended(2);
     KJ_REQUIRE(f.connect("1.1.1.1:5432").status == 200);
   }
-  // A failed dial never reaches the record buffers.
-  {
+  constexpr auto kind = static_cast<size_t>(NativeExecutionBytes::EGRESS);
+  constexpr uint64_t tunnelBytes = 2 * (16384 + 4) + 4096;
+  // Refuse before resolving or dialing. A failed dial must release both credits.
+  for (const bool refuse : {true, false}) {
     Options options;
-    options.memory = std::make_shared<NativeExecutionByteBudget>(0);
+    options.sockets = std::make_shared<InvocationSocketBudget>(16);
+    options.memory = std::make_shared<NativeExecutionByteBudget>(refuse ? 0 : 4 * tunnelBytes);
     Fixture f(options);
-    KJ_REQUIRE(f.refusal("1.1.1.1:5432") == DIALLED);
+    if (refuse) {
+      KJ_REQUIRE(f.refusal("tenant.test:5432") ==
+          "502 EGRESS_FAILED: node egress memory | coworkerd; error=connection_limit_reached");
+      KJ_REQUIRE(f.names.asked.count("tenant.test") == 0 && f.network.dialled.empty());
+    } else {
+      KJ_REQUIRE(f.refusal("tenant.test:5432") == DIALLED && f.network.dialled.size() == 1);
+    }
+    KJ_REQUIRE(options.memory->snapshot()[kind] == 0);
+    KJ_REQUIRE(options.sockets->snapshot().owned(InvocationSocket::EGRESS_UPSTREAM) == 0);
   }
-  // This fixture bypasses the listener, so only target sockets consume
-  // descriptor credits. Leave one spare buffer to force partial allocation
-  // on the third dial and verify rollback along with descriptor release.
+  // The node's share: a quarter of the descriptors, a quarter of the memory.
   for (const bool descriptors : {true, false}) {
-    constexpr size_t kind = static_cast<size_t>(NativeExecutionBytes::EGRESS);
-    constexpr uint64_t record = 16384;
     Options options;
-    options.sockets = std::make_shared<InvocationSocketBudget>(descriptors ? 2 : 3);
-    options.memory = std::make_shared<NativeExecutionByteBudget>(5 * record);
+    options.sockets = std::make_shared<InvocationSocketBudget>(descriptors ? 16 : 32);
+    options.memory = std::make_shared<NativeExecutionByteBudget>(4 * (descriptors ? 16 : 2) * tunnelBytes);
     Fixture f(options);
     auto target = f.listen();
     f.network.targets = {{"1.1.1.1 5432", target.address}};
     auto one = f.connect("1.1.1.1:5432"), two = f.connect("1.1.1.1:5432", "neighbour/api");
     KJ_REQUIRE(one.status == 200 && two.status == 200);
-    KJ_REQUIRE(options.memory->snapshot()[kind] == 4 * record);
     KJ_REQUIRE(f.refusal("1.1.1.1:5432", "third/api") == std::string("502 EGRESS_FAILED: ") +
         (descriptors ? "node descriptors" : "node egress memory") + " | coworkerd; error=connection_limit_reached");
-    KJ_REQUIRE(options.memory->snapshot()[kind] == 4 * record);
+    KJ_REQUIRE(f.network.dialled.size() == 2);
+    KJ_REQUIRE(options.memory->snapshot()[kind] == 2 * tunnelBytes);
     KJ_REQUIRE(options.sockets->snapshot().owned(InvocationSocket::EGRESS_UPSTREAM) == 2);
-    KJ_REQUIRE(options.memory->peak()[kind] == (descriptors ? 4 : 5) * record);
     std::string error;
     fetchStatus(f, "third/api", error);
-    KJ_REQUIRE(error == (descriptors ? "EGRESS_FAILED: node descriptors" : "EGRESS_FAILED: connect"), error.c_str());
+    KJ_REQUIRE(error == "EGRESS_FAILED: connect", "three quarters are left for fetch()", error.c_str());
     one.stream = nullptr;
     f.ended();
-    KJ_REQUIRE(options.memory->snapshot()[kind] == 2 * record);
-    auto three = f.connect("1.1.1.1:5432", "third/api");
-    KJ_REQUIRE(three.status == 200);
+    KJ_REQUIRE(options.memory->snapshot()[kind] == tunnelBytes);
+    auto third = f.connect("1.1.1.1:5432", "third/api");
+    KJ_REQUIRE(third.status == 200);
     f.stop();
     KJ_REQUIRE(options.memory->snapshot()[kind] == 0);
     KJ_REQUIRE(options.sockets->snapshot().owned(InvocationSocket::EGRESS_UPSTREAM) == 0);

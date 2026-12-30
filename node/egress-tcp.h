@@ -16,8 +16,8 @@
 
 // Raw TCP for tenant code: the CONNECT requests on the node's egress socket (egress.h), one tunnel each.
 //
-// WHERE A DESTINATION IS DECIDED. connect() refuses before it resolves anything: an unknown source, mode off, an exceeded
-// socket limit, the invocation's subrequests, an attached outbound Worker, the tenant's limits, a destination without a valid
+// WHERE A DESTINATION IS DECIDED. connect() refuses before it resolves anything: an unknown source, mode off, the node's
+// share, the invocation's subrequests, an attached outbound Worker, the tenant's limits, a destination without a valid
 // port, and a port that neither list has (port 25 is in none). What is left goes to EgressDestinations::open(), the only
 // way to a connection: it resolves once, checks every address and dials only those. The unconditional refusals (the
 // cluster's own addresses, metadata, loopback, link-local, unspecified, reserved, and any of them inside an IPv6 form)
