@@ -6479,11 +6479,12 @@ async function threadedSocketRetirement(cluster) {
         assert.equal(state.nativeSocketReservedDescriptors, baseline.nativeSocketReservedDescriptors + newSessions);
         assert.equal(state.nativeSocketReservedBytes, baseline.nativeSocketReservedBytes + newSessionBytes);
         assert.equal(state.reservedDescriptors, baseline.reservedDescriptors + newSessions);
-        // No native props. Open parameters (7 words), attempt (3), endpoint (6)
-        // and wire text are retained alongside the kernel's waiting record.
+        // No native props. Match the data and pointer sections of the generated
+        // OpenParams, NativeExecutionAttempt and NativeExecutionEndpoint structs.
+        const openWords = (3 + 6) + (1 + 2) + (6 + 1);
         const descriptor = open.reservedOpenBytes - beforeOpen.processes.nativeExecutionMemory.openWriteRecordBytes;
         assert.ok(descriptor > 0 && state.waitingOpenRecordBytes > 0);
-        const recordBytes = state.waitingOpenRecordBytes + 8 * (7 + 3 + 6)
+        const recordBytes = state.waitingOpenRecordBytes + 8 * openWords
           + textWireBytes(descriptor)
           + textWireBytes(Buffer.byteLength(row.invocationId))
           + textWireBytes(Buffer.byteLength(beforeOpen.membership.epoch));
