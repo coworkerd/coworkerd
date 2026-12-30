@@ -156,8 +156,12 @@ export async function deletedTenantRunningWork(cluster) {
     await eventually('the deleted tenant has no copy left in any ordinary process', async () => {
       assert.deepEqual(await copies(gone), []);
     }, { timeout: 30000 });
-    for (const node of cluster.nodes)
-      assert.equal((await request(cluster.urls[node], path(gone) + '?here')).status, 404, node);
+    // The work ends as soon as the node that runs it has seen the deletion. Another node can be one poll behind:
+    // until then it still routes a new request, finds no package and answers 503.
+    await eventually('every node answers that the tenant does not exist', async () => {
+      for (const node of cluster.nodes)
+        assert.equal((await request(cluster.urls[node], path(gone) + '?here')).status, 404, node);
+    }, { timeout: 30000 });
 
     // The neighbor went on in the same processes, in the same copies.
     const linesThen = streams.filter(work => !mine(work)).map(work => work.lines);
@@ -168,7 +172,9 @@ export async function deletedTenantRunningWork(cluster) {
       assert.match(await answers(work), /^(worker|object) 2$/, work.name);
     assert.deepEqual(await copies(stays), neighborCopies, 'the neighbor keeps its copies and its processes');
     const neighborParked = parked.filter(work => !mine(work));
-    assert.equal(await parkedOnNodes(), parkedBefore + neighborParked.length, 'the neighbor\'s sockets stay parked');
+    await eventually('the nodes hold the neighbor\'s hibernating sockets and no others', async () => {
+      assert.equal(await parkedOnNodes(), parkedBefore + neighborParked.length);
+    }, { timeout: 30000 });
     for (const work of neighborParked) assert.equal(await answers(work), 'parked', work.name);
   } finally {
     for (const work of streams) work.stop.abort();
