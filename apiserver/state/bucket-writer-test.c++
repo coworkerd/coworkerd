@@ -625,8 +625,12 @@ void pruneChanges(kj::WaitScope& wait) {
   auto tail = key(ChangeKey{writer, 3});
   auto retired = key(ChangeKey{notices, 1});
   for (auto name: {old, young, tail, retired}) o.data[name] = o.data.at(key(live));
+  auto committed = pendingPrefix() + key(ManifestKey{"a", 2});
+  auto unresolved = pendingPrefix() + key(ManifestKey{"a", 3});
+  check(!o.data.contains(committed), "confirmed intent left behind");
+  o.data[committed] = o.data[unresolved] = "1";
   o.listing = [&](std::string p, uint32_t, std::string) -> std::optional<ObjectListingPage> {
-    if (p != changesPrefix()) return std::nullopt;
+    if (p != changesPrefix() && p != pendingPrefix()) return std::nullopt;
     ObjectListingPage page;
     page.dateUnixMs = 3601000;
     for (const auto& [k, value]: o.data) if (k.starts_with(p)) {
@@ -640,6 +644,15 @@ void pruneChanges(kj::WaitScope& wait) {
   check(o.data.contains(old) && o.data.contains(retired), "inactive writer pruned changes");
   o.writerAllowed = true;
   api.pruneChanges().wait(wait);
+  check(!o.data.contains(committed) && o.data.contains(unresolved), "removed an unsettled intent");
+  size_t repairs = 0;
+  for (const auto& [k, v]: o.data) {
+    if (!k.starts_with(changesPrefix()) || pendingChange(k) || k == young || k == tail || k == key(live)) continue;
+    auto repair = decodeChange(v);
+    check(repair && repair->revisions == Cursor{{"a", 2}}, "incorrect recovery notice");
+    ++repairs;
+  }
+  check(repairs == 1, "confirmed fact did not receive one recovery notice");
   check(!o.data.contains(old) && !o.data.contains(retired) && o.data.contains(young) &&
       o.data.contains(tail) && o.data.contains(key(live)), "wrong expired change prefix");
 }
@@ -817,7 +830,9 @@ void systemSetup(kj::WaitScope& wait) {
     if (mode == "registration-refused" || mode == "manifest-refused") {
       check(isStorageFailure(error) && !isWriteOutcomeUnknown(error) && !tenantWriteAttempt(error),
           "known setup refusal became an uncertain write");
-      check(o.data == before && o.count("write " + id) == (mode == "registration-refused") &&
+      auto expected = before;
+      if (mode == "manifest-refused") expected[pendingPrefix() + first] = "1";
+      check(o.data == expected && o.count("write " + id) == (mode == "registration-refused") &&
           o.count("write " + first) == (mode == "manifest-refused"), "refused setup wrote or retried");
     }
     if (mode == "interrupt") {

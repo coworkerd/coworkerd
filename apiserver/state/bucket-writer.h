@@ -76,9 +76,28 @@ public:
     requireReady();
     KJ_REQUIRE(servesApi(), "only the control plane prunes change entries");
     co_await storage.checkWriter();
-    // Changes are disposable hints (§7.1). Keep an hour of history for
-    // lagging readers. Each DELETE checks writer admission again.
-    co_await reader.changes.prune(60 * 60 * 1000);
+    // The restart window is shorter than this retention period.
+    // Each DELETE checks writer admission again.
+    co_await reader.changes.prune(state::CHANGE_RETENTION_MS);
+    // Close the commit-to-notice window left by a dead writer. No TTL
+    // can prove a PUT will never land. An absent fact stays pending.
+    state::PagedChangeStore repairs(listing, 1000);
+    repairs.published = options.published;
+    state::ChangeWriter repair(repairs);
+    ListingProgress pages;
+    std::string token;
+    do {
+      auto page = co_await state::pendingPage(transport.objects, std::move(token));
+      pages.advance(page.nextToken);
+      for (auto& item: page.objects) {
+        if (item.lastModifiedUnixMs + 60000 > page.dateUnixMs) continue;
+        auto fact = item.key.substr(state::pendingPrefix().size());
+        if (!(co_await state::confirmedChange(transport.objects, fact))) continue;
+        co_await repair.append(*state::pendingChange(item.key));
+        co_await storage.settled(std::move(fact));
+      }
+      token = std::move(page.nextToken);
+    } while (!token.empty());
   }
 
   bool isStopped() const { return stopped; }
