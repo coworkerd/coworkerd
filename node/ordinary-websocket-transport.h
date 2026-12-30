@@ -278,17 +278,30 @@ private:
 
   // A local endpoint never pauses for handoff or ownership checks. Keep only
   // the readable event between messages when the decoder can park its input.
+  enum class ReadState: uint8_t { READING, SENDING, READ_FAILED, CAPACITY, ENDED };
   struct ClientRead final: kj::ReadReadyEvent {
     explicit ClientRead(OrdinaryWebSocketTransport& owner): owner(owner) {}
-    void readable() override { if (!ended) owner.readClient(); }
+    void readable() override {
+      if (state == ReadState::READING || state == ReadState::SENDING) owner.readClient();
+    }
     kj::WebSocket::ReadGate gate;
-    bool ended = false;
+    ReadState state = ReadState::READING;
     OrdinaryWebSocketTransport& owner;
   } clientRead{*this};
+  void failClientRead(ReadState failure) {
+    if (failure == ReadState::CAPACITY) {
+      nodeClose(1013, FRAME_CAPACITY_REASON, "frame-capacity");
+      toWorker = endClient(kj::READY_NOW);
+    } else {
+      KJ_ASSERT(failure == ReadState::READ_FAILED);
+      toWorker = endClient(sideFailed(false));
+    }
+  }
   void readClient() {
     auto read = kj::evalNow([this] { return outer->receiveOrPark(MAX_MESSAGE_BYTES, clientRead, &clientRead.gate); });
     tasks.add(read.then([this](kj::WebSocket::Message message) {
-      if (clientRead.ended || message == nullptr) return;  // The fd or the gate will wake us.
+      if (clientRead.state == ReadState::ENDED || message == nullptr) return;  // The fd or the gate will wake us.
+      KJ_ASSERT(clientRead.state == ReadState::READING);
       KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) {
         toWorker = endClient(closeFrom(true, close.code, std::string(close.reason.begin(), close.reason.size())));
         return;
@@ -301,23 +314,33 @@ private:
       // The writer owns the frame until the Worker accepts it. Keep the
       // single decoder live for Ping/Pong. The next data or Close header
       // parks on this gate instead of starting a second delivery.
+      clientRead.state = ReadState::SENDING;
       clientRead.gate.hold();
       tasks.add(send.attach(kj::mv(written)).then([this] {
-        if (!clientRead.ended) clientRead.gate.release();
+        if (clientRead.state == ReadState::SENDING) {
+          clientRead.state = ReadState::READING;
+          clientRead.gate.release();
+        } else if (clientRead.state != ReadState::ENDED) {
+          failClientRead(clientRead.state);
+        }
       }, [this](kj::Exception&&) {
-        if (!clientRead.ended) toWorker = endClient(sideFailed(true));
+        if (clientRead.state != ReadState::ENDED) toWorker = endClient(sideFailed(true));
       }));
       readClient();
     }, [this](kj::Exception&& error) {
-      if (clientRead.ended) return;
-      if (hooks.clientReceiveBudgeted && webSocketFrameCapacityExceeded(error)) {
-        nodeClose(1013, FRAME_CAPACITY_REASON, "frame-capacity");
-        toWorker = endClient(kj::READY_NOW);
+      if (clientRead.state == ReadState::ENDED) return;
+      auto failure = hooks.clientReceiveBudgeted && webSocketFrameCapacityExceeded(error)
+          ? ReadState::CAPACITY : ReadState::READ_FAILED;
+      // Reading controls can expose EOF ahead of the preceding delivery.
+      // Settle that write first, as for a Close header. A failed write wins.
+      if (clientRead.state == ReadState::SENDING) {
+        clientRead.state = failure;
+        clientRead.cancel();
       } else {
-        toWorker = endClient(sideFailed(false));
+        failClientRead(failure);
       }
     }).catch_([this](kj::Exception&& error) {
-      if (clientRead.ended) return;
+      if (clientRead.state == ReadState::ENDED) return;
       // Preserve a throwing observation hook for the same two-sided join
       // as the transferable relay. It isn't a read or write failure.
       toWorker = endClient(kj::mv(error));
@@ -325,14 +348,15 @@ private:
   }
   kj::Promise<void> endClient(kj::Promise<void> terminal) {
     // An EOF and an outstanding write failure may now arrive together.
-    KJ_ASSERT(!clientRead.ended);
-    clientRead.ended = true;
+    KJ_ASSERT(clientRead.state != ReadState::ENDED);
+    clientRead.state = ReadState::ENDED;
     clientRead.cancel();
     KJ_DEFER(if (--activePumps == 0) finish());
     co_await terminal;
   }
   void stopPumps() {
     if (direct) {
+      clientRead.state = ReadState::ENDED;
       clientRead.cancel();
       direct->detach();
       tasks.clear();

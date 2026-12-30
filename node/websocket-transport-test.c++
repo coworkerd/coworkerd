@@ -1142,6 +1142,37 @@ void nativeIngressReads(kj::WaitScope& wait, bool owned, bool paired) {
   };
   enum Case { DUPLEX, HELD_CLIENT_FIRST, HELD_WORKER_FIRST, DRAIN, CANCEL_READ, CANCEL_WRITE, READ_FAILED, WRITE_FAILED, POLICY_FAILED, CAPACITY };
   kj::HttpHeaderTable table;
+  if (owned) {
+    // Use the real decoder. A WebSocket pipe parks the next read on the gate
+    // and cannot expose a transport EOF while a delivery is still pending.
+    auto wire = kj::newTwoWayPipe();
+    auto client = kj::newWebSocket(kj::mv(wire.ends[1]), kj::none);
+    auto budget = std::make_shared<NativeExecutionByteBudget>(4096);
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    std::vector<std::string> frames;
+    auto endpoint = localPair(table, kj::heap<Up>(frames, kj::mv(gate.promise), kj::READY_NOW), paired);
+    auto& worker = KJ_ASSERT_NONNULL(kj::dynamicDowncastIfAvailable<IngressWorkerSocket>(*endpoint.socket));
+    LocalEnd end;
+    OrdinaryWebSocketTransport relay(timer, *client, worker, true, false,
+        {.propagateAbruptClose = true, .receiveBudget = budget, .budgetWorkerReceive = true});
+    relay.startOwned(worker, end);
+    auto stop = kj::defer([&] { relay.stopOwned(); });
+    const kj::byte frame[] = {0x81, 0x81, 0x11, 0x22, 0x33, 0x44, 'A' ^ 0x11};
+    wire.ends[0]->write(kj::arrayPtr(frame, sizeof(frame))).wait(wait);
+    KJ_REQUIRE(!end.signal.promise.poll(wait) && frames.size() == 1 && frames[0] == "A");
+    wire.ends[0]->shutdownWrite();  // No WebSocket Close.
+    KJ_REQUIRE(!end.signal.promise.poll(wait) && !relay.state().outerBroken && gate.fulfiller->isWaiting(),
+        "transport EOF overtook a pending Worker delivery");
+    KJ_REQUIRE(budget->snapshot()[size_t(NativeExecutionBytes::INGRESS)] > 0);
+    gate.fulfiller->fulfill();
+    KJ_REQUIRE(end.signal.promise.poll(wait), "deferred EOF lost after successful delivery");
+    end.signal.promise.wait(wait);
+    relay.drainOwned().wait(wait);
+    KJ_REQUIRE(end.calls == 1 && frames.size() == 1 && relay.state().toWorker == 1);
+    KJ_REQUIRE(relay.state().outerBroken && !relay.state().innerBroken && relay.state().cause == "ingress-lost");
+    KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+  }
   for (auto scenario: {DUPLEX, HELD_CLIENT_FIRST, HELD_WORKER_FIRST, DRAIN, CANCEL_READ, CANCEL_WRITE, READ_FAILED, WRITE_FAILED, POLICY_FAILED, CAPACITY}) {
     kj::TimerImpl timer(kj::origin<kj::TimePoint>());
     auto client = kj::newWebSocketPipe();
