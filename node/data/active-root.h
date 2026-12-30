@@ -98,20 +98,22 @@ inline bool bindsDatabase(const catalog::WorkerSource& source,
 
 // A tenant's record is one file. Another Worker's deployment, a secret or
 // a new database makes a new revision of it too. What a Worker's objects
-// are made of is less: the limits, its active version, its namespaces, the
-// secrets that version declares and the databases it binds. While these are
-// as a call was admitted with, the objects' definition has the same
-// fingerprint in both revisions.
+// are made of is less: the CPU and memory limits it runs with, its active
+// version, its namespaces, the secrets that version declares and the
+// databases it binds. While these are as a call was admitted with, the
+// objects' definition has the same fingerprint in both revisions. A
+// tenant's default limit counts only where the Worker sets none itself.
 inline bool sameObjectDefinition(const state::Manifest& admitted, const state::Manifest& current,
     const VersionDefinition& version) {
-  if (admitted.defaultLimits.cpuMs != current.defaultLimits.cpuMs ||
-      admitted.defaultLimits.memoryMiB != current.defaultLimits.memoryMiB) return false;
   const auto name = workerNameOf(version.workerId);
   auto before = admitted.workers.find(name);
   auto after = current.workers.find(name);
   if (before == admitted.workers.end() || after == current.workers.end() ||
       before->second.active != after->second.active ||
       before->second.namespaces != after->second.namespaces) return false;
+  const auto own = before->second.active ? before->second.active->limits : WorkerLimits{};
+  if ((!own.cpuMs && admitted.defaultLimits.cpuMs != current.defaultLimits.cpuMs) ||
+      (!own.memoryMiB && admitted.defaultLimits.memoryMiB != current.defaultLimits.memoryMiB)) return false;
   for (const auto& secret: version.secrets) {
     auto was = before->second.secrets.find(secret);
     auto is = after->second.secrets.find(secret);
@@ -127,6 +129,21 @@ inline bool sameObjectDefinition(const state::Manifest& admitted, const state::M
         static_cast<const ManifestNamespace&>(is->second)) return false;
   }
   return true;
+}
+
+// What an event may spend is no part of what its objects are made of. A
+// call that is already running can be older than the tenant's last change
+// of these defaults, so each new event reads them from the record as it
+// is now, by the rule a call admitted now is bound with.
+inline void currentAllowance(const catalog::RuntimeConsumers& runtime, const catalog::WorkerSource& source,
+    uint32_t nodeSubrequests, WorkerLimits& limits) {
+  const auto& admitted = source.tenant()->manifest;
+  auto ticket = runtime.current(admitted.tenantId);
+  if (!ticket) return;
+  const auto& current = ticket->revision->view()->manifest;
+  if (current.tenantId != admitted.tenantId || current.revision < admitted.revision ||
+      (current.revision == admitted.revision && current.computation == admitted.computation)) return;
+  catalog::eventAllowance(limits, current.defaultLimits, source.version(), nodeSubrequests);
 }
 
 // A local namespace binding names the caller's own class. A pinned

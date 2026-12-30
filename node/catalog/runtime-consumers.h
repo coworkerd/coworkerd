@@ -120,6 +120,15 @@ struct RuntimeClosure {
   const VersionDefinition& definition(const std::string& workerId) const;
 };
 
+// What one event of a version may spend: its own subrequest limit, else
+// the tenant's default, else the node's, and the tenant's D1 default.
+inline void eventAllowance(WorkerLimits& limits, const WorkerLimits& tenantDefaults,
+    const VersionDefinition& version, uint32_t nodeSubrequests) {
+  limits.subrequests = version.subrequestLimit.value_or(
+      tenantDefaults.subrequests ? tenantDefaults.subrequests : nodeSubrequests);
+  limits.d1Queries = tenantDefaults.d1Queries ? tenantDefaults.d1Queries : DEFAULT_D1_QUERY_LIMIT;
+}
+
 // Forwarded calls can supply exact pins for the service binding closure.
 // Activation trials use the proposed active pointer, just like activation.
 RuntimeClosure bindRuntime(Revision, std::string worker, WorkerLimits node,

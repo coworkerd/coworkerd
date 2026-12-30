@@ -3265,8 +3265,18 @@ static void activeRootTest() {
       m.workers.at("work").routes.push_back({"*", "/blue/other"});
       m.databases["side"].id = std::string(64, 'd');
     }));
-    KJ_REQUIRE(changes(before, plain, [](auto& m) { m.defaultLimits.cpuMs = 7; }));
-    KJ_REQUIRE(changes(before, plain, [](auto& m) { m.defaultLimits.memoryMiB = 7; }));
+    // A tenant's default CPU or memory limit counts only where the Worker sets none itself.
+    auto inherits = before;
+    inherits.workers.at("work").active->limits = {};
+    KJ_REQUIRE(changes(inherits, plain, [](auto& m) { m.defaultLimits.cpuMs = 7; }));
+    KJ_REQUIRE(changes(inherits, plain, [](auto& m) { m.defaultLimits.memoryMiB = 7; }));
+    KJ_REQUIRE(!changes(inherits, plain, [](auto& m) { m.defaultLimits.d1Queries = 7; }));
+    auto sets = inherits;
+    sets.workers.at("work").active->limits.cpuMs = 9;
+    KJ_REQUIRE(!changes(sets, plain, [](auto& m) { m.defaultLimits.cpuMs = 7; }));
+    KJ_REQUIRE(changes(sets, plain, [](auto& m) { m.defaultLimits.memoryMiB = 7; }));
+    sets.workers.at("work").active->limits.memoryMiB = 9;
+    KJ_REQUIRE(!changes(sets, plain, [](auto& m) { m.defaultLimits.cpuMs = 7; m.defaultLimits.memoryMiB = 7; }));
     KJ_REQUIRE(changes(before, plain, [](auto& m) { m.workers.at("work").active->limits.cpuMs = 7; }));
     KJ_REQUIRE(changes(before, plain, [](auto& m) { m.workers.at("work").active->versionId += "x"; }));
     KJ_REQUIRE(changes(before, plain, [](auto& m) { m.workers.at("work").active.reset(); }));
@@ -3300,6 +3310,56 @@ static void activeRootTest() {
   auto kept = activeRootOwner(runtime, source, stored.workerId, "Count", scope.namespaceId);
   KJ_REQUIRE(kept.has_value() && kept->workerId == stored.workerId && kept->className == "Count" && kept->shards == 1024);
   KJ_REQUIRE(!activeRootOwner(runtime, source, stored.workerId, "Count", otherScope.namespaceId));
+  {
+    // What a new event may spend is read from the record as it is now, by the rule a call is
+    // bound with: down and up again, and never over the version's own subrequest limit.
+    using Allowance = std::pair<uint32_t, uint32_t>;
+    catalog::RuntimeConsumers records;
+    auto allowance = [&] {
+      auto limits = source.bound().limits;
+      currentAllowance(records, source, 9, limits);
+      return Allowance{limits.subrequests, limits.d1Queries};
+    };
+    const Allowance admitted{source.bound().limits.subrequests, source.bound().limits.d1Queries};
+    KJ_REQUIRE(allowance() == admitted);  // no record of the tenant here
+    auto record = std::make_shared<catalog::LoadedTenant>(*source.tenant());
+    records.publish(record, {});
+    KJ_REQUIRE(allowance() == admitted);  // the revision the call was admitted with
+    auto publish = [&](uint32_t subrequests, uint32_t queries) {
+      record = std::make_shared<catalog::LoadedTenant>(*record);
+      ++record->manifest.revision;
+      record->manifest.defaultLimits.subrequests = subrequests;
+      record->manifest.defaultLimits.d1Queries = queries;
+      records.publish(record, {});
+    };
+    const auto own = source.version().subrequestLimit;
+    publish(1, 2);
+    KJ_REQUIRE(allowance() == Allowance(own.value_or(1), 2));
+    publish(5, 6);
+    KJ_REQUIRE(allowance() == Allowance(own.value_or(5), 6));
+    publish(0, 0);  // the tenant sets none: the node's and the product's
+    KJ_REQUIRE(allowance() == Allowance(own.value_or(9), DEFAULT_D1_QUERY_LIMIT));
+    auto limited = source.version();
+    limited.subrequestLimit = 4;
+    WorkerLimits limits;
+    catalog::eventAllowance(limits, {0, 0, 1, 2}, limited, 9);
+    KJ_REQUIRE(limits.subrequests == 4 && limits.d1Queries == 2);
+    limited.subrequestLimit.reset();
+    catalog::eventAllowance(limits, {0, 0, 1, 2}, limited, 9);
+    KJ_REQUIRE(limits.subrequests == 1 && limits.d1Queries == 2);
+    // A record older than the call's own is never read back.
+    if (source.tenant()->manifest.revision > 0) {
+      catalog::RuntimeConsumers stale;
+      auto older = std::make_shared<catalog::LoadedTenant>(*source.tenant());
+      --older->manifest.revision;
+      older->manifest.defaultLimits.subrequests = 1;
+      older->manifest.defaultLimits.d1Queries = 2;
+      stale.publish(older, {});
+      auto kept = source.bound().limits;
+      currentAllowance(stale, source, 9, kept);
+      KJ_REQUIRE(Allowance(kept.subrequests, kept.d1Queries) == admitted);
+    }
+  }
   auto newer = std::make_shared<catalog::LoadedTenant>(*quiet);
   ++newer->manifest.revision;
   auto objects = std::make_shared<std::vector<state::CodeObject>>(*newer->content);

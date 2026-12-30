@@ -104,3 +104,114 @@ export async function runningCalls(cluster) {
     for (const { socket } of running) socket.terminate();
   }
 }
+
+// What a new event of an object may spend is the tenant's as it is now, through every ingress,
+// also when the call that makes the event is older than the tenant's last change of its
+// defaults: lowered, raised and restored. A limit the Worker sets itself stays as it is.
+const spender = `
+  import { DurableObject } from 'cloudflare:workers';
+  export class Counter extends DurableObject {
+    async fetch(request) {
+      const mode = new URL(request.url).pathname;
+      if (mode === '/leaf') return new Response('ok');
+      let done = 0;
+      while (done < 3) {
+        if (mode === '/query') {
+          try {
+            if (await this.env.DB.prepare('SELECT 1 AS n').first('n') !== 1) throw new Error('unexpected SQL result');
+          } catch (error) {
+            if (!String(error.message).includes('D1_QUERY_BUDGET_EXHAUSTED')) throw error;
+            return new Response(done + ' D1_QUERY_BUDGET_EXHAUSTED');
+          }
+        } else {
+          const reply = await this.env.COUNTERS.getByName('leaf').fetch('https://object.test/leaf');
+          if (!reply.ok) return new Response(done + ' ' + reply.status + ' ' + (await reply.json()).code);
+          await reply.text();
+        }
+        ++done;
+      }
+      return new Response(done + ' ok');
+    }
+  }
+  export default {
+    async fetch(request, env) {
+      const run = async mode => {
+        const reply = await env.COUNTERS.getByName('root').fetch('https://object.test/' + mode);
+        return reply.ok ? reply.text() : 'outer ' + reply.status + ' ' + (await reply.json()).code;
+      };
+      if (request.headers.get('upgrade') !== 'websocket')
+        return new Response(await run(new URL(request.url).searchParams.get('mode')));
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      server.addEventListener('message', async event => {
+        try { server.send(await run(event.data)); } catch (error) { server.send('threw: ' + String(error?.message ?? error)); }
+      });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+  };
+`;
+
+export async function runningCallsBudget(cluster) {
+  const spent = n => `${n} 429 SUBREQUEST_BUDGET_EXHAUSTED`, queried = n => `${n} D1_QUERY_BUDGET_EXHAUSTED`;
+  const check = async (name, own, steps) => {
+    const tenant = await cluster.tenant(name);
+    const path = `/${tenant.name}/worker`;
+    const limits = async (subrequests, d1Queries) => {
+      const { change } = await cluster.api(tenant.path, { method: 'PATCH', body: { defaultLimits: { subrequests, d1Queries } } });
+      await cluster.waitForChange(tenant.path, change);
+    };
+    await limits(5, 5);
+    await cluster.waitForChange(tenant.path,
+      (await cluster.api(`${tenant.path}/databases/orders`, { method: 'POST', token: tenant.token })).change);
+    await cluster.deploy(tenant, 'worker', spender, { wrangler: {
+      ...(own ? { limits: { subrequests: own } } : {}),
+      migrations: [{ tag: 'v1', new_sqlite_classes: ['Counter'] }],
+      durable_objects: { bindings: [{ name: 'COUNTERS', class_name: 'Counter' }] },
+      d1_databases: [{ binding: 'DB', database_name: 'orders' }],
+    } });
+    await eventually(`${name}: new requests are served through every ingress`, async () => {
+      for (const node of cluster.nodes)
+        assert.equal((await request(cluster.urls[node], `${path}?mode=leaf`)).status, 200, node);
+    });
+    const sockets = new Map();
+    // One event at a time, so that two never share the object's turn.
+    const sample = async (stage, mode, expected) => {
+      for (const [node, socket] of sockets) {
+        const reply = once(socket, 'message', { signal: AbortSignal.timeout(15000) });
+        socket.send(mode);
+        assert.equal(String((await reply)[0]), expected, `${name}, ${stage}: ${mode} from the socket that was open, through ${node}`);
+        assert.deepEqual(await request(cluster.urls[node], `${path}?mode=${mode}`, { timeout: 15000 }),
+          { status: 200, text: expected }, `${name}, ${stage}: ${mode} from a new request, through ${node}`);
+      }
+    };
+    try {
+      for (const node of cluster.nodes) {
+        const url = new URL(path, cluster.urls[node]);
+        url.protocol = 'ws:';
+        const socket = new WebSocket(url);
+        sockets.set(node, socket);
+        await once(socket, 'open', { signal: AbortSignal.timeout(12000) });
+      }
+      for (const [stage, change, expected] of steps) {
+        if (change) await limits(...change);
+        for (let round = 0; round < (change ? 2 : 1); ++round)
+          for (const [mode, text] of Object.entries(expected)) await sample(stage, mode, text);
+      }
+    } finally {
+      for (const socket of sockets.values()) socket.terminate();
+    }
+  };
+  await check('event-budget', 0, [
+    ['as deployed', null, { child: '3 ok', query: '3 ok' }],
+    ['subrequests lowered', [1, 5], { child: spent(1) }],
+    ['subrequests raised, D1 queries lowered', [5, 1], { child: '3 ok', query: queried(1) }],
+    ['restored', [5, 5], { child: '3 ok', query: '3 ok' }],
+  ]);
+  // The Worker's own limit of two stays, whatever the tenant's default becomes. The D1 default has
+  // no such override: its second query ends on the D1 allowance while one subrequest is left.
+  await check('event-budget-own', 2, [
+    ['as deployed', null, { child: spent(2) }],
+    ['the default lowered', [1, 5], { child: spent(2) }],
+    ['the default raised, D1 queries lowered', [9, 1], { child: spent(2), query: queried(1) }],
+  ]);
+}

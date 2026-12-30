@@ -84,7 +84,12 @@ std::optional<coworkerd::DeploymentState::NamespaceOwner> ServerCore::catalogCla
 
 coworkerd::InvocationBudget ServerCore::invocationBudget(const VersionDefinition& version,
     const WorkerSource* source) const {
-  if (source) return {source->bound().limits.subrequests, source->bound().limits.d1Queries};
+  if (source) {
+    auto limits = source->bound().limits;
+    if (tenantCatalog)
+      coworkerd::data::currentAllowance(tenantCatalog->installedRuntime(), *source, leaseConfig.defaultSubrequests, limits);
+    return {limits.subrequests, limits.d1Queries};
+  }
   const auto* tenant = tenants ? tenants->tenant(coworkerd::tenantOf(version.workerId)) : nullptr;
   return {
     version.subrequestLimit.value_or(tenant && tenant->defaultLimits.subrequests

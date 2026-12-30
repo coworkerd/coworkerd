@@ -209,8 +209,7 @@ RuntimeClosure bindRuntime(Revision revision, std::string worker, WorkerLimits n
     }
     if (!limits.cpuMs) limits.cpuMs = node.cpuMs;
     if (!limits.memoryMiB) limits.memoryMiB = node.memoryMiB;
-    limits.subrequests = v->subrequestLimit.value_or(limits.subrequests ? limits.subrequests : node.subrequests);
-    if (!limits.d1Queries) limits.d1Queries = DEFAULT_D1_QUERY_LIMIT;
+    eventAllowance(limits, m.defaultLimits, *v, node.subrequests);
     BoundWorker bound{std::move(selected), limits, {}};
     for (const auto& key : v->secrets) {
       auto sealed = w.secrets.find(key);
