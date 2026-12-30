@@ -14,6 +14,7 @@ const binary = resolve(process.argv[2]);
 const threaded = resolve(process.argv[3]);
 const strict = process.argv.includes('--require-pins');
 const admissionOnly = process.argv.includes('--admission');
+const drainOnly = process.argv.includes('--drain');
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 assert.equal(process.platform, 'linux');
 assert.equal(typeof WebSocket, 'function');
@@ -35,6 +36,10 @@ export class Echo extends DurableObject {
 export default {async fetch(req,env) {
   const [,op,name]=new URL(req.url).pathname.split('/').slice(-3);
   if(op==='probe')return new Response('ok');
+  if(op==='binding'){
+    if(req.method==='POST')await req.text();
+    return env.SERVICE.fetch('https://echo.test/read');
+  }
   if(op==='ws'){
     const [client,ws]=Object.values(new WebSocketPair());
     const original=crypto.randomUUID();
@@ -262,6 +267,48 @@ async function run(name) {
     assert.equal(r.status, 200, op + ' returned ' + r.status + ' ' + text.slice(0, 180));
     return text;
   }
+  async function checkDrain() {
+    assert.equal(await request('binding'), 'ok');
+    const warm = await state();
+    assert.ok(warm.processes.configuration.executionPoolBytes > 0);
+    const previous = new Set(warm.executions.map(row => row.invocationId));
+    let upload;
+    const response = fetch(base + path + 'binding/' + object, {
+      method: 'POST', duplex: 'half', signal: AbortSignal.timeout(12000),
+      body: new ReadableStream({
+        start(controller) {
+          upload = controller;
+          controller.enqueue(new Uint8Array([1]));
+        },
+      }),
+    });
+    void response.catch(() => {}); // The state checks can fail before we await the response.
+    try {
+      // Only the second caller is still waiting for its request body. Its
+      // service call cannot begin until the client finishes the upload.
+      const until = performance.now() + 5000;
+      while (true) {
+        const current = await state();
+        if (current.placement.inFlight.roots === 1 &&
+            current.executions.some(row => row.dispatched && !previous.has(row.invocationId))) break;
+        assert.ok(performance.now() < until, 'the second caller did not start');
+        await delay(20);
+      }
+      assert.ok(proc.kill('SIGTERM'));
+      const announceBy = performance.now() + 3000;
+      while (!tail.includes('"event":"announce","phase":"draining"')) {
+        assert.ok(performance.now() < announceBy, 'the node did not enter drain');
+        await delay(20);
+      }
+      // Even a sample taken just before the transition has expired after 1.5 s.
+      await delay(2200);
+    } finally {
+      upload.close();
+    }
+    const result = await response;
+    assert.deepEqual([result.status, await result.text()], [200, 'ok']);
+    assert.deepEqual(await stopped, { code: 0, signal: null });
+  }
   async function checkAdmissionAfterLoad() {
     const before = await state();
     assert.equal(before.ingressPlacement, true);
@@ -390,6 +437,11 @@ async function run(name) {
         migrations: [{ new_sqlite_classes: ['Echo'] }],
       },
     });
+    if (drainOnly) {
+      await checkDrain();
+      console.log('PASS an admitted caller can reach its service during drain');
+      return;
+    }
     if (admissionOnly) {
       await checkAdmissionAfterLoad();
       console.log('PASS admission rechecked after cold load and reused on warm dispatch');

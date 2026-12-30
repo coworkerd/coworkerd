@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 KERNEL_CASES = {
     'node-log-redaction', 'node-child-memory',
     'node-ordinary-websocket-endpoint', 'node-ordinary-admission-after-load',
+    'node-ordinary-binding-during-drain',
     'node-threaded-durable-storage-lifecycle',
     'node-threaded-durable-process-memory', 'node-threaded-durable-process-heap',
     'node-threaded-durable-reset-progress',

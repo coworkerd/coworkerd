@@ -3282,10 +3282,12 @@ public:
     const auto processBudget = config.threadedMemoryBytes;
     const auto ordinaryLine = ordinaryProcessRssAdmissionLine(processBudget);
     auto& timer = provider.getTimer();
-    while (!shuttingDown) {
+    // During graceful drain, admitted calls can still invoke local services.
+    // Their pooled admission needs fresh peer RSS until we close the children.
+    while (!closingAll) {
       const bool pooled = config.executionPoolBytes > 0;
       co_await timer.afterDelay((pooled ? (executionSampleNs ? 500 : 10) : 1000) * kj::MILLISECONDS);
-      if (shuttingDown) break;
+      if (closingAll) break;
       std::vector<std::shared_ptr<ProcessGeneration>> processes;
       std::vector<int> pids;
       for (const auto& slot : slots) {
@@ -3302,7 +3304,7 @@ public:
         for (int pid : pids) rss.push_back(MemoryWatermark::residentBytes(pid));
         return rss;
       });
-      if (shuttingDown) break;
+      if (closingAll) break;
       const auto now = mono();
       if (pooled) {
         uint64_t total = 0;
