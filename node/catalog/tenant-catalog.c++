@@ -201,6 +201,7 @@ struct TenantCatalog::State {
   // The LRU contains only evictable entries. Count default and ownership
   // pins in both the total and the non-evictable subset.
   CatalogUsage usage;
+  std::set<std::string> withdrawn;
   LookupError full() {
     ++usage.refusals;
     return LookupError::CACHE_FULL;
@@ -210,6 +211,9 @@ struct TenantCatalog::State {
     Tenant tenant;
     uint64_t checked, pins, bytes;
     std::list<std::string>::iterator position;
+    // Preserve the last failed read's floor for targeted retries and
+    // handoff on eviction. A full recheck may retire a writer's retries.
+    uint64_t retryFloor = 0;
     bool unavailable = false;
     bool gap = false;  // a notice was lost, and no full read has succeeded since
   };
@@ -255,6 +259,7 @@ struct TenantCatalog::State {
   void withdraw(Resident& item) {
     forgetClaims(item);
     item.unavailable = true;
+    withdrawn.insert(item.tenant->manifest.tenantId);
     if (events) events->withdrawn(item.tenant->manifest.tenantId);
     catalog.notifyWithdrawal(item.tenant->manifest.tenantId);
   }
@@ -278,8 +283,19 @@ struct TenantCatalog::State {
 
   void remove(const std::string& id, bool deleted = false) {
     if (events) events->retired(id, deleted);
+    withdrawn.erase(id);
     auto it = residents.find(id);
     if (it == residents.end()) return;
+    // A hostname lookup may have joined an ID refresh before eviction.
+    // Reissue its now-retired ticket even if no further caller arrives.
+    if (!deleted) {
+      if (auto read = pending.find({Name::ID, id}); read != pending.end()) {
+        auto& load = *read->second;
+        load.retired = true;
+        load.minimum = std::max(load.minimum, it->second.retryFloor);
+        if (load.foreground) load.invalidate(0);
+      }
+    }
     forgetClaims(it->second);
     catalog.notifyWithdrawal(it->first);
     auto& item = it->second;
@@ -345,7 +361,9 @@ struct TenantCatalog::State {
       if (old != owners.end() && old->second.sequence > claim.sequence) continue;
       owners[claim.hostname] = claim;
     }
+    withdrawn.erase(id);
     it->second.unavailable = it->second.gap = false;
+    it->second.retryFloor = 0;
     it->second.tenant = std::move(tenant);
     it->second.checked = checkedAt;
     if (replacing) catalog.notifyReplacement(it->second.tenant->manifest);
@@ -360,9 +378,11 @@ struct TenantCatalog::State {
   struct Load {
     uint64_t serial = 0;
     uint64_t minimum = 0, revision = 0, minimumSlot = 0;
-    unsigned waiters = 0;
-    bool retry = false, refreshOnly = false, cold = false;
-    bool background = false;  // the admission class survives foreground followers
+    unsigned waiters = 0, foreground = 0;
+    bool retry = false, cold = false, retired = false;
+    // Admission determines which permit to return. Publication depends on
+    // current demand, regardless of which waiter started the resident read.
+    bool background = false, residentRead = false;
     kj::Own<kj::PromiseFulfiller<void>> ready;
     std::list<Load*>::iterator position;
     bool routine = false;  // nothing says that this tenant has changed
@@ -373,8 +393,10 @@ struct TenantCatalog::State {
     kj::Own<kj::PromiseFulfiller<void>> changed;
     kj::ForkedPromise<Lookup> result = nullptr;
 
-    void invalidate(uint64_t revision) {
-      minimum = std::max(minimum, revision);
+    void invalidate(uint64_t floor) {
+      // A retry must preserve the highest revision this read has seen.
+      // A hostname probe resets its floor when choosing its next owner.
+      minimum = std::max({minimum, floor, revision});
       retry = true;
       cold = false;
       routine = false;
@@ -464,15 +486,11 @@ struct TenantCatalog::State {
     if (auto it = pending.find(name); it != pending.end()) {
       load = it->second;
       if (refresh) load->invalidate(minimum);
-      else if (load->refreshOnly) {
-        if (!residents.contains(name.value)) {
-          // Eviction retired this refresh's publication ticket. The first
-          // foreground waiter needs a new one, even if the read is still
-          // queued. Preserve any revision the old attempt already saw.
-          if (events && !events->admitsLoad()) co_return LookupError::STORAGE_UNAVAILABLE;
-          load->invalidate(std::max(minimum, load->revision));
-        }
-        load->refreshOnly = false;
+      else if (load->residentRead && !load->foreground && !residents.contains(name.value)) {
+        // A previous waiter may have cancelled after renewing the ticket.
+        // Join that read without restarting it.
+        if (events && !events->admitsLoad()) co_return LookupError::STORAGE_UNAVAILABLE;
+        if (load->retired) load->invalidate(minimum);
       }
     } else {
       if (name.kind == Name::ID && !residents.contains(name.value) && events && !events->admitsLoad())
@@ -487,7 +505,8 @@ struct TenantCatalog::State {
       load = std::make_shared<Load>();
       load->minimum = minimum;
       load->cold = !refresh && !minimum && !claim && name.kind == Name::ID && !residents.contains(name.value);
-      load->background = load->refreshOnly = refresh && name.kind == Name::ID && residents.contains(name.value);
+      load->residentRead = name.kind == Name::ID && residents.contains(name.value);
+      load->background = refresh && load->residentRead;
       load->routine = routine;
       load->claim = std::move(claim);
       load->prefetched = std::move(prefetched);
@@ -500,7 +519,9 @@ struct TenantCatalog::State {
       }).fork();
     }
     ++load->waiters;
+    if (!refresh) ++load->foreground;
     KJ_DEFER({
+      if (!refresh) --load->foreground;
       if (--load->waiters == 0) {
         auto it = pending.find(name);
         if (it != pending.end() && it->second == load) {
@@ -510,6 +531,10 @@ struct TenantCatalog::State {
       }
     });
     auto result = co_await load->result.addBranch();
+    // A trial joining an ordinary load can require a higher revision
+    // than that load. Refuse only the waiter with the stronger floor.
+    if (minimum && std::holds_alternative<Tenant>(result) &&
+        std::get<Tenant>(result)->manifest.revision < minimum) co_return LookupError::STORAGE_UNAVAILABLE;
     if (demand && name.kind == Name::HOST) demand->checkedSlot = load->minimumSlot;
     co_return result;
   }
@@ -568,6 +593,8 @@ struct TenantCatalog::State {
     auto& id = manifest.tenantId;
     auto revision = manifest.revision;
     observer.revision = revision;
+    if (auto it = residents.find(id); it != residents.end())
+      it->second.retryFloor = std::max(it->second.retryFloor, revision);
     misses.erase({Name::ID, id});
     withdrawReleased(manifest);
     if (auto it = pending.find({Name::ID, id}); it != pending.end()) {
@@ -634,7 +661,10 @@ struct TenantCatalog::State {
   kj::Promise<Lookup> run(Name name, Load& load) {
     Lookup result;
     do {
-      if (events && name.kind == Name::ID && load.retry) load.serial = events->loading(name.value);
+      if (name.kind == Name::ID && load.retry) {
+        if (events) load.serial = events->loading(name.value);
+        load.retired = false;
+      }
       load.retry = false;
       load.revision = 0;
       load.checking.clear();
@@ -663,7 +693,8 @@ struct TenantCatalog::State {
 
     // No suspension between checking the fence and installing the result.
     finish(name);
-    bool evicted = load.refreshOnly && !residents.contains(name.value);
+    bool refreshOnly = load.residentRead && !load.foreground;
+    bool evicted = refreshOnly && !residents.contains(name.value);
     // A change can restart this shared read after eviction. Close its
     // replacement ticket without making the slot resident.
     if (evicted && events) events->retired(name.value, false);
@@ -672,7 +703,7 @@ struct TenantCatalog::State {
       if (!evicted) misses.remember(name, load.minimumSlot, source.monotonicMs(), limits);
     } else if (!evicted && name.kind == Name::ID && std::holds_alternative<Tenant>(result)) {
       misses.erase(name);
-      result = publish(name.value, std::get<Tenant>(result), !load.refreshOnly, load.serial);
+      result = publish(name.value, std::get<Tenant>(result), !refreshOnly, load.serial);
     }
     if (events && name.kind == Name::ID && !failed(result, LookupError::NOT_FOUND) &&
         !std::holds_alternative<Tenant>(result)) events->failedRead(load.serial, name.value);
@@ -845,6 +876,7 @@ struct TenantCatalog::State {
       if (latest->revision == manifest->revision && latest->computation == manifest->computation) break;
       manifest = std::move(latest);
       if (events) load.serial = events->loading(id);
+      load.retired = false;
     }
     next->manifest = std::move(*manifest);
     // The namespaces of a loaded tenant were verified with this manifest, and
@@ -1006,8 +1038,10 @@ struct TenantCatalog::State {
   kj::Promise<void> reload(const Revisions& targets, bool routine = false) {
     std::vector<kj::Promise<Lookup>> reads;
     for (auto [id, revision] : targets) {
-      if (auto it = residents.find(id); it != residents.end())
+      if (auto it = residents.find(id); it != residents.end()) {
+        it->second.retryFloor = std::max(it->second.retryFloor, revision);
         revision = std::max(revision, it->second.tenant->manifest.revision);
+      }
       reads.push_back(lookup({Name::ID, id}, true, revision, {}, nullptr, {}, routine));
     }
     bool ok = true;
@@ -1253,7 +1287,7 @@ kj::Promise<void> TenantCatalog::refresh(state::Changes changes) {
 }
 
 bool TenantCatalog::unavailable() const {
-  return std::ranges::any_of(state->residents, [](const auto& entry) { return entry.second.unavailable; });
+  return !state->withdrawn.empty();
 }
 
 kj::Promise<void> TenantCatalog::recheckDue() {
@@ -1269,9 +1303,13 @@ kj::Promise<void> TenantCatalog::recheckDue() {
 
 kj::Promise<void> TenantCatalog::retryFailed(const std::set<std::string>& ids) {
   std::map<std::string, uint64_t> targets;
-  for (const auto& id: ids) {
-    if (state->residents.contains(id) && !state->pending.contains({Name::ID, id})) targets.emplace(id, 0);
-  }
+  auto include = [&](const std::string& id) {
+    auto it = state->residents.find(id);
+    if (it != state->residents.end() && !state->pending.contains({Name::ID, id}))
+      targets.emplace(id, it->second.retryFloor);
+  };
+  for (const auto& id: ids) include(id);
+  for (const auto& id: state->withdrawn) include(id);
   co_await state->reload(targets);
 }
 

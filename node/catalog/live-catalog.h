@@ -720,11 +720,11 @@ private:
       // A protected writer leaves enough evidence for targeted repair,
       // even when its entire lifetime fell between two member listings.
       bool legacy = !journal || !journal->reliable();
-      bool due = now - last >= limits.recheckMs &&
-          ((legacy && (verifyResidents || !counted)) || catalog.unavailable());
+      bool due = legacy && now - last >= limits.recheckMs && (verifyResidents || !counted);
       // Delivery fences the resident before the asynchronous refresh.
       // Its notice may already be consumed when that read fails.
-      if (!due && !availability.failedRefreshes().empty() && now - lastRetry >= limits.recheckMs) {
+      if (!due && now - lastRetry >= limits.recheckMs &&
+          (!availability.failedRefreshes().empty() || catalog.unavailable())) {
         lastRetry = now;
         tasks.add(catalog.retryFailed(availability.failedRefreshes()));
       }

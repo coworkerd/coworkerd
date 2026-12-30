@@ -695,8 +695,9 @@ void packageResidency(kj::WaitScope& wait) {
     check(list && head.wait(wait).index == list, "concurrent requests replaced a live directory");
     held = list;
     std::filesystem::remove(firstCopy);
-    check(shared.readAssetIndex(first.key.hash, deadline).wait(wait).index == list &&
-        shared.readAssetBytes(f.asset.key.hash, deadline).wait(wait).bytes == f.asset.bytes,
+    check(shared.readAssetBytes(f.asset.key.hash, deadline).wait(wait).bytes == f.asset.bytes,
+        "GET lost its directory when HEAD finished");
+    check(shared.readAssetIndex(first.key.hash, deadline).wait(wait).index == list,
         "overlapping requests reread an evicted directory");
   }
   check(held.expired(), "reader retained a directory after the last request");
@@ -2594,6 +2595,10 @@ void shortLivedWriter(kj::WaitScope& wait) {
       encodeFeature({RECOVERY_FEATURE, Feature::MAY_IGNORE, integration::FORMAT});
   store.publish(active("default"));
   auto a = active("a");
+  const auto ns = sha256Hex("retry-db");
+  a.databases["db"] = {{ns, 1, "active", 1024}, {}};
+  store.data[key(NamespaceKey{ns, false})] =
+      encodeRegistration(NamespaceRegistration{ns, "a", NamespaceRegistration::DATABASE, 1024, 1});
   store.publish(a);
   node.bind(timer, 10, 100).wait(wait);
   auto live = LiveCatalog<Store>::open(node, ManifestLimits{}.encodedBytes, defaultCatalogLimits(60000),
@@ -2649,6 +2654,21 @@ void shortLivedWriter(kj::WaitScope& wait) {
   check(revision() == 3 && live->health().failedRefreshes().empty() &&
       live->deployment().trialReady("a", 3) && store.reads[second] == 1 &&
       !store.reads[key(TenantIdKey{"default", false})], "failed refresh required another notice or a full scan");
+
+  // A namespace deletion withdraws a resident immediately, even if the
+  // replacement read fails. Retry only that tenant in this case too.
+  a.revision = a.computation.front() = 4;
+  a.databases.clear();
+  store.publish(a);
+  store.data[key(ChangeKey{std::string(16, 'b'), 3})] = encodeChange({{{"a", 4}}, {ns}, {}});
+  store.errors[registration] = {503, ""};
+  advance(15);
+  check(std::get<LookupError>(live->tenants().byId("a").wait(wait)) == LookupError::STORAGE_UNAVAILABLE,
+      "failed read did not withdraw an obsolete binding");
+  store.errors.erase(registration);
+  advance(60);
+  check(revision() == 4 && live->health().failedRefreshes().empty() && !store.reads[key(TenantIdKey{"default", false})],
+      "recovering a withdrawn tenant refreshed healthy residents");
 }
 
 void recoverChanges(kj::WaitScope& wait) {

@@ -1022,6 +1022,29 @@ void boundedRefresh(kj::WaitScope& wait) {
   check(f.catalog.applied().at(writer) == 4, "cancellation stranded a queued reader");
 }
 
+void retryFloorAfterEviction(kj::WaitScope& wait) {
+  Fixture f(wait);
+  f.start();
+  f.store.put("b");
+  expect(f.get("b"), "b");
+  f.store.errors.insert("read:b");
+  rejects(f.catalog.refresh(changed("b", 5)), wait);
+  f.store.errors.clear();
+  // No later notice. Eviction retires the progress ticket during the
+  // targeted retry, but the promoted read still owes b@5.
+  f.store.put("b", 2);
+  auto gate = f.store.delay("read:b");
+  const std::set<std::string> failed{"b"};
+  auto retry = f.catalog.retryFailed(failed);
+  check(!retry.poll(wait) && !f.store.stalls.contains("read:b"), "failed read did not retry");
+  f.catalog.evict();
+  auto fresh = f.catalog.byId("b");
+  gate->fulfill();
+  error(fresh.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+  rejects(kj::mv(retry), wait);
+  check(!f.catalog.resident("b"), "retry published below the original notice");
+}
+
 void evictedRefresh(kj::WaitScope& wait) {
   // Publication requires a live ticket. Evicting a resident retires
   // even its outstanding refresh ticket, as in LiveCatalog.
@@ -1042,11 +1065,50 @@ void evictedRefresh(kj::WaitScope& wait) {
     void installed(uint64_t, const Tenant&) override {}
     void failedRead(uint64_t, const std::string&) override {}
   };
-  enum Stage { QUEUED, READING, REGRESSED };
-  for (auto stage: {QUEUED, READING, REGRESSED}) {
+
+  // Opposite join order. The host starts an ID read for a new proof
+  // on b@2. After cancellation only the change for b@3 still waits.
+  for (bool request: {false, true}) {
     Fake store;
     Tickets events;
-    CatalogLimits limits{3 * 4096, 8, 100, 100, 1000, 200};
+    TenantCatalog catalog(store, standard, "base.test", store, &events);
+    catalog.start({}).wait(wait);
+    store.put("b");
+    expect(catalog.byId("b").wait(wait), "b");
+    auto& next = store.put("b", 2);
+    next.hostnames["site.test"] = {"new", 1};
+    store.claim("b", "site.test");
+    auto initial = store.delay("code:b");
+    std::optional<kj::Promise<Lookup>> host(catalog.route("site.test", "/"));
+    check(!host->poll(wait) && !store.stalls.contains("code:b"), "host did not start an ID read");
+    const auto first = events.active.at("b");
+    store.put("b", 3);
+    auto blocked = store.delay("code:b");
+    auto refresh = catalog.refresh(changed("b", 3));
+    host.reset();
+    check(!refresh.poll(wait) && !initial->isWaiting() && !store.stalls.contains("code:b") &&
+        events.active.at("b") != first, "refresh did not restart the shared ID read");
+    const auto old = events.active.at("b");
+    catalog.evict();
+    check(!events.active.contains("b"), "eviction kept the replacement ticket");
+    std::optional<kj::Promise<Lookup>> fresh;
+    if (request) fresh.emplace(catalog.byId("b"));
+    blocked->fulfill();
+    if (fresh) {
+      expect(fresh->wait(wait), "b", 3);
+      check(events.active.at("b") != old, "ID request reused the retired ticket");
+    }
+    refresh.wait(wait);
+    check(bool(catalog.resident("b")) == request && events.active.contains("b") == request,
+        "canceled host retained demand across eviction");
+  }
+
+  enum Stage { QUEUED, READING, REGRESSED, RETRIED, HOST, CANCELED_HOST, TRIAL, REJOINED };
+  for (auto stage: {QUEUED, READING, REGRESSED, RETRIED, HOST, CANCELED_HOST, TRIAL, REJOINED}) {
+    Fake store;
+    Tickets events;
+    CatalogLimits limits{3 * 65536, 8, 100, 100, 1000, 200};
+    limits.minResidentBytes = 65536;  // room for three tenants even with the hostname
     limits.maxRefreshes = 1;
     TenantCatalog catalog(store, limits, "base.test", store, &events);
     catalog.start({}).wait(wait);
@@ -1054,30 +1116,73 @@ void evictedRefresh(kj::WaitScope& wait) {
       store.put(id);
       expect(catalog.byId(id).wait(wait), id);
     }
-    store.put("b", 2);
+    const bool host = stage == HOST || stage == CANCELED_HOST;
+    auto& next = store.put("b", 2);
+    if (host) {
+      next.hostnames["site.test"] = {"new", 1};
+      next.workers["site"].routes.push_back({"site.test", "/"});
+      store.claim("b", "site.test");
+    }
+    if (stage == RETRIED) store.put("b", 5);
     auto blocked = store.delay(stage == QUEUED ? "read:a" : "code:b");
     auto gap = catalog.refresh({{{writer, 2}}, {}, true});
-    check(!gap.poll(wait) && store.calls["read:b"] == (stage == QUEUED ? 1u : 2u),
+    check(!gap.poll(wait) && (stage == QUEUED ? store.calls["read:b"] == 1 : store.calls["code:b"] == 2),
         "refresh did not wait at the intended stage");
+
+    // This proof is absent from b@1. A foreground request can therefore
+    // join the refresh even before eviction retires the ticket.
+    std::optional<kj::Promise<Lookup>> earlier;
+    if (host) {
+      earlier.emplace(catalog.route("site.test", "/"));
+      check(!earlier->poll(wait) && store.calls["read:b"] == 4, "host did not join the refresh");
+      if (stage == CANCELED_HOST) earlier.reset();
+    }
+    // An older notice can restart the read between observing b@5 and
+    // eviction. The next attempt still owes at least that revision.
+    kj::Own<kj::PromiseFulfiller<void>> retryGate;
+    std::optional<kj::Promise<void>> retry;
+    if (stage == RETRIED) {
+      store.tenants.at("b").erase(5);
+      retryGate = store.delay("read:b");
+      retry.emplace(catalog.refresh(changed("b", 2, 3)));
+      check(!retry->poll(wait) && !store.stalls.contains("read:b"), "retry did not start");
+    }
+    if (stage == REGRESSED) store.tenants.at("b").erase(2);
+    if (stage == QUEUED || stage == READING) store.put("b", 3);
+    const auto old = events.active.at("b");
+    auto gate = store.delay("read:b");
     store.put("c");
     expect(catalog.byId("c").wait(wait), "c");
-    check(!events.active.contains("b"), "eviction kept the refresh ticket");
-    if (stage == REGRESSED) store.tenants.at("b").erase(2);
-    else store.put("b", 3);
-    auto gate = store.delay("read:b");
-    auto first = catalog.byId("b");
+    check(!events.active.contains("b") || events.active.at("b") != old, "eviction kept the refresh ticket");
+    std::optional<kj::Promise<Lookup>> first(catalog.byId("b"));
     if (stage == QUEUED) blocked->fulfill();
-    check(!first.poll(wait) && !store.stalls.contains("read:b"), "no fresh attempt after eviction");
+    check(!first->poll(wait) && !store.stalls.contains("read:b"), "no fresh attempt after eviction");
+    if (stage == REJOINED) {
+      // The gap still awaits the new ticket after the only request cancels.
+      const auto promoted = events.active.at("b");
+      first.reset();
+      first.emplace(catalog.byId("b"));
+      check(!first->poll(wait) && gate->isWaiting() && events.active.at("b") == promoted,
+          "rejoining after cancellation restarted a live ticket");
+    }
     auto second = catalog.byId("b");
+    std::optional<kj::Promise<Lookup>> trial;
+    // A trial requesting b@4 cannot use b@2 or raise the floor for
+    // ordinary requests already sharing a healthy replacement read.
+    if (stage == TRIAL) trial.emplace(catalog.trialBase("b", 4));
     check(!second.poll(wait) && gate->isWaiting(), "a follower restarted the promoted read");
     gate->fulfill();
-    if (stage == REGRESSED) {
-      error(first.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    if (stage == REGRESSED || stage == RETRIED) {
+      error(first->wait(wait), LookupError::STORAGE_UNAVAILABLE);
       error(second.wait(wait), LookupError::STORAGE_UNAVAILABLE);
       rejects(kj::mv(gap), wait);
+      if (retry) rejects(kj::mv(*retry), wait);
     } else {
-      expect(first.wait(wait), "b", 3);
-      expect(second.wait(wait), "b", 3);
+      const auto expected = store.tenants.at("b").rbegin()->first;
+      expect(first->wait(wait), "b", expected);
+      expect(second.wait(wait), "b", expected);
+      if (earlier) expect(earlier->wait(wait), "b", 2);
+      if (trial) error(trial->wait(wait), LookupError::STORAGE_UNAVAILABLE);
       gap.wait(wait);
     }
   }
@@ -3213,6 +3318,7 @@ int main() {
   byteCapacity(wait);
   boundedRefresh(wait);
   evictedRefresh(wait);
+  retryFloorAfterEviction(wait);
   publication(wait);
   missingVersion(wait);
   registrations(wait);
