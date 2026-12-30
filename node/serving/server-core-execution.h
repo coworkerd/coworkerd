@@ -546,8 +546,8 @@ ServerCore::RootPreparation ServerCore::prepareDurableExecution(std::shared_ptr<
   auto id = invocationId(sequence);
   // The request is the object's next event for its log lines.
   startObjectLogEvent(id, target.key());
-  // Charge the object event against the same admitted limits as its root
-  // descriptor, including the tenant's D1 allowance.
+  // The object event has its own allowance, the tenant's D1 allowance
+  // included: by the record as it is now, not as its caller was admitted.
   const auto budget = invocationBudget(*version, slot->workerSource.get());
   if (allocation) {
     if (slot) slot->timing = allocation->timing;
