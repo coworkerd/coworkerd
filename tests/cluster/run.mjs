@@ -859,7 +859,12 @@ function defaultSuites() {
       configureNode: node => ({ ingressPlacement: false,
         durableObjects: { processes: node === 'node-2' ? 1 : 0, peers: 0 } }),
     } },
-    { selected: [['database-tenant-takeover', databaseTenantTakeover]], weight: 3, options: { twoNodes: true } },
+    { selected: [['database-tenant-takeover', databaseTenantTakeover]], weight: 3, options: {
+      twoNodes: true,
+      // Recycle idle database homes before their execution sockets exhaust
+      // registration memory. The owned shards still pin all their tenants.
+      configureNode: () => ({ durableObjects: { maxHomes: 32 } }),
+    } },
     { selected: [['first-smoke', runFirstSmoke]], options: firstSmokeOptions },
     { selected: [['partition-quorum', runPartition]], weight: 2, options: partitionOptions() },
     { selected: [['outbound-worker-headers', outboundWorkerHeaders]], options: {

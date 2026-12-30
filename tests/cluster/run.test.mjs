@@ -367,13 +367,14 @@ test('the quorum partition leaves the third node and the bucket available', asyn
   assert.equal(files[3], cluster.override);
 });
 
-test('database tenant takeover starts only the two participating nodes in a fresh project', async () => {
+test('database tenant takeover bounds execution homes on both nodes in a fresh project', async () => {
   const name = 'database-tenant-takeover';
   for (const starts of [await projects(), await projects(name)]) {
     const selected = starts.filter(p => p.names.includes(name));
     assert.deepEqual(selected.map(p => p.names), [[name]]);
     const cluster = new Cluster(tmpdir(), 'kernel', new AbortController().signal, selected[0].options);
     assert.deepEqual(cluster.nodes, ['node-1', 'node-2']);
+    for (const node of cluster.nodes) assert.equal(cluster.configureNode(node).durableObjects.maxHomes, 32);
   }
 });
 

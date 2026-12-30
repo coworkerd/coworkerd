@@ -166,6 +166,10 @@ tenants, writes a distinct value into each and verifies every value and shard ow
 the second node and waiting for membership to converge, it reads all 300 values again without
 retrying any query. The surviving node must own every database and retain the corresponding tenants.
 
+The case limits each durable process to 32 database execution threads (`durableObjects.maxHomes`).
+This lets it recycle idle threads and their sockets before it runs out of registration memory.
+Retiring an idle thread leaves ownership of its shard and the corresponding tenant pin intact.
+
 ```sh
 node tests/cluster/run.mjs "$kernel" database-tenant-takeover
 ```
