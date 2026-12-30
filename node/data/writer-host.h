@@ -106,7 +106,8 @@ public:
   kj::Own<void> holdConnection(const DurableLog::ObjectIdentity&, const std::string& processId, uint64_t generation);
   std::optional<DurableLog::SocketOpenAuthority> authorizeSocketOpen(
       const DurableLog::ObjectIdentity&, uint64_t generation, uint64_t openId);
-  std::vector<std::string> closeNamespaces(const std::vector<std::string>&);
+  // reset: do not wait for the objects' work, end it (as a version change does at its limit).
+  std::vector<std::string> closeNamespaces(const std::vector<std::string>&, bool reset = false);
   kj::Promise<void> attached(Opening);
   kj::Promise<void> quiesce(std::shared_ptr<const TermRecord>, std::string partner);
   kj::Promise<void> answerWaiting(std::shared_ptr<const TermRecord>);

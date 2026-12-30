@@ -3,6 +3,7 @@
 #include "json.h"
 #include "object-state.h"
 #include "state/fresh-bucket.h"
+#include "state/change-recovery.h"
 
 #include <kj/debug.h>
 
@@ -35,16 +36,15 @@ template <typename Objects>
 kj::Promise<void> countToolNotice(Objects& objects, std::string clusterId, uint64_t nowUnixMs) {
   static uint64_t last = 0;
   last = std::max(last + 1, nowUnixMs * 1000 + ::getpid() % 1000);
-  state::MemberFeatures member{"tool", std::move(clusterId), {}, state::MemberFeatures::CONTROL_PLANE};
+  state::MemberFeatures member{"tool", std::move(clusterId), {state::RECOVERY_FEATURE}, state::MemberFeatures::CONTROL_PLANE};
   auto bytes = controlRegistration({"tool", {}, ChangeCount{last}}, member);
   auto response = co_await objects.put(state::key(state::ControlPlaneKey{member.memberId}), std::move(bytes));
   requireStorage(response.status == 200, "tool registration failed");
 }
 
 // One control process, a fresh random member id per start and one fixed
-// object client. No 0.7 command can register a feature, including while a
-// cancelled publication settles. Adding such a command requires an
-// exclusion shared with admission through settlement (§11).
+// object client. Feature setup is offline. Live feature registration
+// would require exclusion shared with admission through settlement (§11).
 template <typename Objects>
 class ControlAdmission final: private state::MemberAdmission {
 public:

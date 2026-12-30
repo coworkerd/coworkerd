@@ -367,6 +367,17 @@ test('the quorum partition leaves the third node and the bucket available', asyn
   assert.equal(files[3], cluster.override);
 });
 
+test('database tenant takeover bounds execution homes on both nodes in a fresh project', async () => {
+  const name = 'database-tenant-takeover';
+  for (const starts of [await projects(), await projects(name)]) {
+    const selected = starts.filter(p => p.names.includes(name));
+    assert.deepEqual(selected.map(p => p.names), [[name]]);
+    const cluster = new Cluster(tmpdir(), 'kernel', new AbortController().signal, selected[0].options);
+    assert.deepEqual(cluster.nodes, ['node-1', 'node-2']);
+    for (const node of cluster.nodes) assert.equal(cluster.configureNode(node).durableObjects.maxHomes, 32);
+  }
+});
+
 test('first-smoke uses a single-node project with observed trial and storage', async () => {
   const selected = (await projects()).find(p => p.names.includes('first-smoke'));
   assert.deepEqual(selected.names, ['first-smoke']);
@@ -378,6 +389,19 @@ test('first-smoke uses a single-node project with observed trial and storage', a
   const config = options.configureNode('node-1');
   assert.equal(config.advertisedAddress, 'smoke-relay:8934');
   assert.equal(config.storage.endpoint, 'http://smoke-relay:8335');
+});
+
+test('the cold tenant projects restart with an empty cache', async () => {
+  for (const name of ['first-smoke', 'tenant-availability']) {
+    const [{ options }] = await projects(name);
+    const { storage } = options.configureNode('node-1');
+    assert.ok(options.nodeComposeResources.tmpfs.some(mount => mount.startsWith(storage.cacheDirectory + ':')));
+  }
+  for (const name of ['combined-preview', 'restart-foreign-cluster']) {
+    const [{ options }] = await projects(name);
+    assert.equal(options.nodeComposeResources.tmpfs, undefined);
+    assert.equal(options.configureNode('node-1').storage.cacheDirectory, undefined);
+  }
 });
 
 test('the regular project checks the database release before other SQL work and kills the owner last', async () => {
@@ -991,6 +1015,19 @@ test('the census checks temporary keys, keeps every writer and only reports gaps
   });
 });
 
+test('the census covers the recovery feature and all three intents even after cleanup', () => {
+  const patterns = [...layouts().keys()].filter(pattern =>
+    pattern === 'cluster/features/<feature>' || pattern.startsWith('cluster/changes/pending/'));
+  assert.equal(patterns.length, 4);
+  const census = bucketCensus(patterns);
+  const feature = 'cluster/features/change-recovery';
+  const intents = ['tenants/acme/manifest/0000000001', 'hostnames/site.test/0000000002',
+    'namespaces/' + 'd'.repeat(64) + '.deleted'].map(fact => 'cluster/changes/pending/' + fact);
+  const writes = [feature, ...intents].map(key => [key, { apiserver: ['setup'] }]);
+  census.record({ writes, final: [feature] }, ['setup']);
+  assert.deepEqual(census.report(), []);
+});
+
 test('the control layouts exclude retired names, zero counters and the old counter width', () => {
   const census = bucketCensus();
   const old = [
@@ -998,6 +1035,10 @@ test('the control layouts exclude retired names, zero counters and the old count
     'members/node-1/0000000001.restarting-00000000000000000042',
     'members/node-1/0000000000', 'tenants/acme/manifest/0000000000', 'hostnames/a.test/0000000000',
     'tenants/acme/current', 'tenants/acme/manifest/00000000000000000001',
+    'cluster/changes/pending/tenants/acme/manifest/0000000000',
+    'cluster/changes/pending/hostnames/site.test/0000000000',
+    'cluster/changes/pending/hostnames/site.test/1',
+    'cluster/changes/pending/namespaces/extra/' + 'd'.repeat(64) + '.deleted',
     'nodes/node-1/usage/2026-01-02T03', 'nodes/node-1/usage-proof/acme/2026-01-02T03',
   ];
   census.record({ writes: old.map(key => [key, { node: ['setup'] }]), final: [] }, ['setup']);

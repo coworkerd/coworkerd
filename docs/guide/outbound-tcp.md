@@ -214,11 +214,16 @@ keeps the grant for `fetch()` until it ends. So do open WebSockets and Durable
 Objects at work, for 90 seconds and longer in our test. Restarting one node ends
 only what runs there, and up to about 30 seconds after the restart begins.
 
-**The same holds when you delete a tenant.** New requests are refused within
-seconds, but requests, open WebSockets and Durable Objects that are still running can
-go on calling out with `fetch()`, to public addresses and, with the grant, to
-private ones. Restart all nodes one after the other if you do not trust the
-tenant.
+**Deleting a tenant ends what it runs (from 0.7.18).** New requests are refused
+within seconds, and at the same time the tenant's requests in progress and open
+WebSockets are closed and its Durable Objects are reset, so nothing of it goes
+on calling out and nothing has to be restarted. Up to 0.7.17 that work could go
+on calling out with `fetch()`, to public addresses and, with the grant, to
+private ones, until it ended by itself; there, restart all nodes one after the
+other if you do not trust the tenant. Do the same in 0.7.18 on a node whose
+list of tenants was full (`tenantCacheEvictions` above zero in its state):
+it can have let the tenant go while its work ran on, and then does not see
+the deletion ([#1210](https://github.com/coworkerd/coworkerd/issues/1210)).
 
 **And when you attach an outbound Worker.** `fetch()` of what is already running
 goes past it until it ends.

@@ -161,6 +161,9 @@ struct DesiredStateConfig {
   uint32_t pollIntervalMs = 5000;
   // The secrets key's file (ServerConfig::secretsKeyFile, after COWORKERD_SECRETS_KEY_FILE).
   std::string secretsKeyFile;
+  uint64_t tenantCacheMaxBytes = 128ull << 20;
+  uint64_t packageCacheMaxBytes = 32ull << 20;
+  uint64_t manifestCacheMaxBytes = 512ull << 20;
 };
 
 // Node defaults for tenant Workers' outbound requests. Tenant attachments and

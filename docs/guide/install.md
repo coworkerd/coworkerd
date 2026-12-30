@@ -718,11 +718,17 @@ before setup when both `cluster/` and `do/` are empty. On an initialized bucket 
 checks the marker and feature registry before writing probe objects and again before
 reporting success.
 
-No command registers features in 0.7.17. For a future upgrade, first install readers
-on every member, then register the feature. Each writer must observe the registration
-in a complete check, wait **longer than one full check interval** on its monotonic
-clock and recheck the marker and registration before its first incompatible write.
-See the [first-write rule](../bucket-format.md#11-the-marker-the-cluster-id-features).
+**Upgrading an existing bucket.** New buckets enable `change-recovery` at setup.
+An ordinary restart of an older bucket leaves its feature registry unchanged.
+Upgraded writers already record intents, and nodes keep the existing resident
+checks while older writers can participate. To enable disk reuse, stop all nodes,
+control planes and tools, wait for outstanding writes to settle, and upgrade the
+writers including the deployment tool. Under the same exclusive setup conditions,
+repeat the original `tool init` command with its original `--setup-file` and add
+`--enable-change-recovery`. Restart only after success. This is a permanent writer
+requirement. Older writers will refuse edits. Never remove the feature to roll back,
+or apply an external expiration rule to `cluster/changes/`. See the
+[recovery protocol](../bucket-format.md#71-the-change-list).
 
 Move a node's directory with its id only after stopping that node. Never clone or roll back
 the directory or reuse a retired id. See the [marker and node identity rules](../bucket-format.md#11-the-marker-the-cluster-id-features).
@@ -817,7 +823,10 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `storage.retryInitialBackoffMs` / `storage.retryMaxBackoffMs` | `100` / `400` | The upper end of the initial randomized delay and its cap, both positive and at most 60000 ms. The upper end doubles at each retry up to the cap, and the lower end is half that value |
 | `storage.timeoutMs` | `30000` | How long a prefetch waits for one object |
 | `secrets.keyFile` | required | The cluster's secrets key `{"key":"<64 lowercase hexadecimal characters>"}` (that field only), readable by its owner only; the same file on the control plane and every node. The environment variable `COWORKERD_SECRETS_KEY_FILE` overrides it |
-| `storage.cacheDirectory` / `storage.cacheMaxBytes` | `<stack directory>/cache` / 5 GiB | The code and the static files kept on the node's disk, fetched when they are first needed. One bound for the whole node, the least recently used files go first |
+| `storage.cacheDirectory` / `storage.cacheMaxBytes` | `<stack directory>/cache` / 5 GiB | Definitions, package directories, code and static files share this disk budget across all tenants. The node reuses verified files after a restart and evicts the least recently used files first |
+| `desiredState.tenantCacheMaxBytes` | `134217728` (128 MiB) | Node RAM budget for resident tenant views, including `default` and pinned tenants. Minimum 4096 bytes. Allow enough room for `default` to load at startup |
+| `desiredState.manifestCacheMaxBytes` | `536870912` (512 MiB) | Separate disk budget for `manifests.sqlite` under `storage.cacheDirectory`. Allow temporary space for its SQLite journal. Minimum 1 MiB, or `0` to disable |
+| `desiredState.packageCacheMaxBytes` | `33554432` (32 MiB) | Independent RAM budget for hot decoded package directories. Set to `0` to bypass this memory cache |
 | `stackDirectory` | `/var/lib/coworkerd` | The stack directory: `logs/`, `run/` (the Unix sockets shared with workerd, mode 0700; a stack directory whose path is too long for those sockets stops the start), `cache/`, and on Linux with the sandbox not `off` `sandbox/` (0700) |
 | `listenAddress` | `0.0.0.0:8930` | The ingress (also the management endpoints) |
 | `peerListenAddress` | `0.0.0.0:8934` | The peer listener (calls from other nodes, trial loads during deployment) |
@@ -867,7 +876,7 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `membership.ttlSeconds` / `membership.heartbeatIntervalMs` / `membership.listIntervalMs` / `membership.livenessGraceMs` | `15` / `5000` / `5000` / `10000` | Membership on the object store: a heartbeat every interval (less than half the TTL), a listing of the members every interval, which also tells the node of deployments, and a member whose heartbeat is older than the TTL plus the grace is dropped; the grace must be more than the heartbeat interval plus 2,150 ms (a node refuses to start otherwise and names the values); a node that wrote none for the TTL considers its epoch expired and confirms no Durable Object write of it from then on (cluster-state section 3); after this node could not list the store for longer than the TTL, the members whose heartbeat objects still exist are kept for the TTL plus the grace from its first listing again. **Every node must use the same TTL, interval and grace**: nothing checks this across nodes |
 | `membership.clockSkewToleranceMs` / `membership.createSettleMs` | `2000` / `1000` | How far this machine's clock may be from the store's `Date` (more refuses the start, and is only warned of while running); how long a new epoch's registration settles before it is read back |
 | `membership.backend` / `desiredState.backend` | `objectStore` with the `storage` block | Where the members and the desired state are kept: a node started with `--config` requires `objectStore` for both, and `file` is only the command line's test form (a 0.3 `etcd` backend is refused, section 9) |
-| `desiredState.pollIntervalMs` | `5000` | How often a node looks for changes, in milliseconds (50 to 3600000), after a look that failed and while a control plane of 0.7.11 or before is registered. Otherwise the listing of the members tells it. |
+| `desiredState.pollIntervalMs` | `5000` | Poll timer in milliseconds (50 to 3600000). Membership counts can wake it sooner. Independent discovery runs on the first tick after 15 seconds, with the timer capped at 15 seconds. |
 | `desiredState.startupTimeoutMs` | `15000` | The node loads the `default` tenant before it becomes ready. Each completed metadata or code object read during this load renews the timeout. The node logs both counts about every five seconds. Individual storage requests can time out sooner. |
 | `control.pathRouting` | `true` | Controls submission of ordinary tenants' default-host routes. Turning it off leaves stored routes in service. See [tenant routes](#tenant-state-and-routes-in-07). |
 | `placement.subcalls` | `local` | Stateless Service Binding fetch / method placement: `local` tries the caller's node first and falls back to the normal warm/home policy on refusal. Select `home` to use that policy directly for memory-first deployments or large caller fan-out. Object calls follow their shard owner |
@@ -1310,7 +1319,7 @@ For threaded platform database tests, allow `durableObjects.processes ×` the ef
 committed WAL, database images, logs, and recovery. Each threaded platform database opens its
 SQLite temporary files under the durable storage directory in either launch mode.
 
-The stack directory holds `cache/` for code and static files, `do/` for database files,
+The stack directory holds `cache/` for local manifests, package metadata, code and static files, `do/` for database files,
 `owner-records/` and `partner-records/` for the two journals, `run/` for sockets and
 `logs/` for logs. Keep the volume writable
 and leave room for the WAL, recovery and uploads. Never remove files that could hold the
@@ -1347,9 +1356,15 @@ a tenant's routes may use only the hostnames registered to it, or paths starting
 **Deleting a tenant** (`cowctl tenant delete T`, which asks for confirmation, or without a terminal needs `--yes`): the tenant stops serving, its namespaces and credentials are removed, and the permanent deletion mark keeps its id from being used again. Export its usage first ([usage retention and export](#usage-retention-and-export-in-07)). An interrupted deletion is finished by running `cowctl tenant delete T` again;
 [control plane API](https://github.com/coworkerd/coworkerd/blob/main/docs/control-plane-api.md), section 6, describes each step and what a failure answers.
 
-**What is still running of a deleted tenant can go on calling out with `fetch()`:** requests, open WebSockets and Durable
-Objects at work, until they end. If you do not trust the tenant, [restart all nodes one after the
-other](outbound-tcp.md#take-the-grant-back) after you delete it.
+**What is still running of a deleted tenant is ended (from 0.7.18).** When a node learns of the deletion, a few seconds
+after it, the tenant's requests in progress and open WebSockets are closed, its Durable Objects are reset, and its code
+leaves the node's processes. A client of such a request sees its connection close. Other tenants in the same processes
+are not touched, and nothing has to be restarted. Up to 0.7.17 that work went on until it ended by itself, and could go
+on calling out with `fetch()`; there, [restart all nodes one after the other](outbound-tcp.md#take-the-grant-back) after
+deleting a tenant you do not trust. One case is still open in 0.7.18: a node whose list of tenants was full
+(`tenantCacheEvictions` above zero in [its state](#8-management-endpoints-and-the-token)) can have let a tenant go while
+that tenant's work ran on. It does not see the deletion of such a tenant, and the work goes on as before
+([#1210](https://github.com/coworkerd/coworkerd/issues/1210)).
 
 **Deploying with `cowctl`**: in the directory of a wrangler project, `cowctl init --tenant T` and `cowctl deploy`, then `logs`, `versions`, `rollback`, `secret put` and `usage` --
 see the [quickstart](quickstart.md). It talks only to the control plane and needs neither the address nor the credentials of object storage, only the tenant credential; which wrangler features work is in the [compatibility scope](compat.md).
@@ -1498,8 +1513,8 @@ Use the tenant's writer and sequence to check publication across nodes.
   `writersCut` still permits using a position that is present.
 - A pending first read or refresh for this tenant blocks confirmation. With `pendingCut: true`
   the 256 KiB summary omitted part of the list, so that node cannot confirm any tenant.
-  A missing or stale summary also leaves the node unconfirmed. For example, if all 256 default
-  catalog slots wait for refresh, 255 ids of 63 bytes plus `default` fit with 245,206 other
+  A missing or stale summary also leaves the node unconfirmed. For example, when 256 tenants
+  await refresh, 255 ids of 63 bytes plus `default` fit with 245,206 other
   summary bytes. One more byte cuts the list.
 
 **Inspect one node** with the management token. `GET /__coworkerd/deployment` reports poll
@@ -1514,7 +1529,30 @@ absent from those maps even though it is active.
 Nodes start with `default` resident and load ordinary tenants on demand. If storage fails,
 a verified resident can still serve while a cold tenant, hostname or required policy lookup
 gets `503 STORAGE_UNAVAILABLE` before dispatch. For `MISS_LIMIT` respect `Retry-After`.
-For `CACHE_FULL` wait for capacity or try another node. See
+For `CACHE_FULL`, inspect the following fields in the state endpoint’s `deployment` object.
+
+- `tenantCacheBytes` and `tenantCacheResidentCount` include `default`, installed tenants and
+  withdrawn views awaiting a successful refresh. The charge estimates retained manifest data,
+  definitions, hostname proofs and indexes, with a 4096-byte floor per tenant. A Worker with
+  many static files uses the separate package directory cache. In-flight reads, snapshots held
+  by requests after eviction and Worker isolates require additional memory.
+- `tenantCachePinnedBytes` and `tenantCachePinnedCount` show the subset protected from eviction,
+  including `default` and tenants with active shard ownership or placement pins. A tenant with
+  several pins counts once. Leave room above this subset for cold reads and growing revisions.
+  If `tenantCacheMaxBytes` is too small to fit even one required revision alongside other pins,
+  increase `desiredState.tenantCacheMaxBytes` within the node’s memory budget or redistribute load.
+- `tenantCacheEvictions` counts removals in least-recently-used order. `tenantCacheRefusals`
+  counts capacity refusals, including concurrent lookup limits. Increasing the resident budget
+  leaves the per-window miss allowance and concurrency limits unchanged. A gap recheck
+  reads at most 16 resident tenants concurrently, separately from foreground loads.
+- `manifestCache` shows `enabled`, `hits`, `misses`, notices `replayed` at startup
+  and `resets`. On a short restart the node invalidates only changed manifests before
+  reusing other rows. After 50 minutes without coverage or a gap in the log, the
+  node discards the rows and fills them on demand. The replay limit is 4,096 notices
+  and the timeout is the lesser of two seconds and half the startup timeout.
+  A cache failure leaves the object store as the source for cold reads.
+
+See
 [tenant admission errors](errors.md#1a-tenant-catalog-admission-in-07) and
 [deployment confirmation](../control-plane-api.md#deployment-confirmation-in-07).
 

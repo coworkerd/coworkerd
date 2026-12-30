@@ -123,7 +123,7 @@ the error codes in [docs/guide/errors.md](docs/guide/errors.md).
 ## Building from source
 
 - **The daemons**: `scripts/build.sh` builds `coworkerd` and `coworkerd-apiserver` for the host with CMake and Ninja
-  and requires OpenSSL. CMake fetches Cap'n Proto and applies
+  and requires OpenSSL and SQLite 3.31 or newer (the static archive on Linux). CMake fetches Cap'n Proto and applies
   [kj-http-abort.diff](patches/kj-http-abort.diff) and [capnp-http-upload.diff](patches/capnp-http-upload.diff).
 - **The Linux kernel binaries**: `python3 scripts/fetch-kernel.py` fetches and verifies the patched `workerd`
   and `coworkerd-threaded` for the checkout. To build them from source, see

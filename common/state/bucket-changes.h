@@ -35,6 +35,10 @@ public:
     co_return std::move(response.bytes);
   }
 
+  // A discovery step can span several pages. A later Date must not
+  // hide an expiry or a clock reversal on an earlier page.
+  std::function<void(uint64_t)> onListing;
+
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit,
       std::string token, std::string startAfter) override {
     KJ_REQUIRE(prefix == changesPrefix() || parseWriterPrefix(prefix).has_value(), "invalid change prefix");
@@ -46,6 +50,7 @@ public:
       requireStorage(object.key.starts_with(prefix) && object.key > previous, "unexpected change key");
       previous = object.key;
     }
+    if (onListing) onListing(page.dateUnixMs);
     co_return page;
   }
 

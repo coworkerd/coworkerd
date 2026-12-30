@@ -1,5 +1,7 @@
 #include "bucket-accounting.h"
+#include "catalog-test-limits.h"
 #include "bucket-source.h"
+#include "file-cache.h"
 #include "http-ingress.h"
 #include "live-catalog.h"
 #include "node-deployment.h"
@@ -36,6 +38,7 @@ void check(bool ok, const char* reason) {
 }
 
 struct Store {
+  uint64_t date = 0;
   std::map<std::string, std::string> data;
   std::map<std::string, unsigned> reads;
   std::map<std::string, ObjectResponse> errors;
@@ -59,7 +62,7 @@ struct Store {
     if (name == delay && gate) co_await *std::exchange(gate, nullptr);
     if (errors.contains(name)) co_return errors.at(name);
     if (!data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
-    co_return ObjectResponse{200, data.at(name)};
+    co_return ObjectResponse{200, data.at(name), date};
   }
   kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
     check(name == key(Marker::BUCKET), "unexpected node fixture write");
@@ -77,6 +80,7 @@ struct Store {
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token,
       std::string delimiter = {}, std::string after = {}) {
+    if (errors.contains(prefix)) failStorage("listing unavailable");
     if (changePage && prefix == changesPrefix()) co_return changePage(std::move(token));
     if (claims) {
       check(prefix == hostnamePrefix("site.test") && limit == 1000 && delimiter.empty(), "wrong hostname page");
@@ -85,6 +89,7 @@ struct Store {
     check(token.empty() && delimiter.empty(), "unexpected listing");
     directories.push_back(prefix);
     ObjectListingPage result;
+    result.dateUnixMs = date;
     for (const auto& [name, body]: data)
       if (name.starts_with(prefix) && name > after) result.objects.push_back({name});
     co_return result;
@@ -360,7 +365,7 @@ void claimedRoute(kj::WaitScope& wait) {
     };
     f.store.data[key(HostnameKey{host, {}})] = encodeCurrentHint(2);
     put(2, "01");
-    TenantCatalog catalog(f.source, {4, 8, 1000, 100, 1000, 200}, "entry.test", f.source.contentGraph());
+    TenantCatalog catalog(f.source, fixtureLimits(4, 8, 1000, 100, 1000, 200), "entry.test", f.source.contentGraph());
     catalog.start({}).wait(wait);
     if (resident) check(std::holds_alternative<Tenant>(catalog.byId("a").wait(wait)), "initial resident");
     auto route = [&] { return catalog.route("SITE.TEST.:443", "/").wait(wait); };
@@ -390,7 +395,7 @@ void claimedRoute(kj::WaitScope& wait) {
 void namespaceReads(kj::WaitScope& wait) {
   Store store;
   BucketSource source("entry.test", store, ManifestLimits{}.encodedBytes);
-  TenantCatalog catalog(source, {4, 8, 100, 100, 1000, 200}, "entry.test", source.contentGraph());
+  TenantCatalog catalog(source, fixtureLimits(4, 8, 100, 100, 1000, 200), "entry.test", source.contentGraph());
   data::NamespaceRevocations revoked;
   const std::string id(64, 'a'), other(64, 'b');
   auto watching = revoked.watch(id), watchingOther = revoked.watch(other);
@@ -459,7 +464,7 @@ void namespacePins(kj::WaitScope& wait) {
   f.store.publish(f.tenant);
   f.store.publish(active("b"));
   f.store.data[reg] = encodeRegistration(NamespaceRegistration{id, "a", NamespaceRegistration::CLASS, 1024, 1});
-  TenantCatalog catalog(f.source, {2, 8, 100, 100, 1000, 200}, "entry.test", f.source.contentGraph());
+  TenantCatalog catalog(f.source, fixtureLimits(2, 8, 100, 100, 1000, 200), "entry.test", f.source.contentGraph());
   data::NamespaceRevocations revoked;
   BucketSource<Store>::NamespaceBinding binding(f.source, catalog, revoked);
   auto& dispatch = binding.dispatch;
@@ -543,7 +548,7 @@ struct Stack {
   Meter meter;
   TenantAccounting ledger{meter, "node", 0, 744, 1};
   Bucket proposal = newBucket(integration::FORMAT);
-  MemberFeatures local{"node", proposal.clusterId, {}};
+  MemberFeatures local{"node", proposal.clusterId, {RECOVERY_FEATURE}};
 
   Stack(Store& store, kj::WaitScope& wait): meter(store) {
     struct Exclusive final: integration::SetupExclusion<Store> {
@@ -569,6 +574,135 @@ struct Stack {
   KJ_DISALLOW_COPY_AND_MOVE(Stack);
 };
 
+// Use the real disk owner for immutable content. A tenant with two sites
+// can stay resident while its hot file list changes. Both directories
+// remain usable when their bucket copies are unavailable.
+void packageResidency(kj::WaitScope& wait) {
+  Fixture f;
+  Stack stack(f.store, wait);
+  DesiredStateConfig config;
+  config.objectStore.backend = "directory";
+  config.objectStore.directory = stack.directory / "bucket";
+  config.cache.directory = stack.directory / "disk";
+  auto save = [&](const CodeObject& object) {
+    auto path = config.objectStore.directory / key(object.key);
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary) << object.bytes;
+  };
+
+  f.withAssets();
+  const auto first = package("a", f.contents);
+  const auto site = f.add("site", "one", first, true);
+  f.contents.assets.front().path = "/other";
+  const auto second = package("a", f.contents);
+  const auto other = f.add("other", "one", second, true);
+  f.store.publish(active("default"));
+  f.store.publish(f.tenant);
+  auto future = f.add("site", "two", first, true);
+  for (auto& object: {first, second, site, other, future, f.script, f.asset}) save(object);
+  config.packageCacheMaxBytes = std::max(DirectoryCache::weight(*decodeDirectory(first)),
+      DirectoryCache::weight(*decodeDirectory(second)));
+
+  {
+    auto small = config;
+    small.cache.directory = stack.directory / "small";
+    small.cache.maxBytes = 8000;  // only one 4KiB block plus directory entry
+    FileCache files(small);
+    check(files.metadata(first.key).wait(wait) && files.metadata(site.key).wait(wait) &&
+        std::filesystem::exists(small.cache.directory / "files" / ("a.d." + site.key.hash)) &&
+        !std::filesystem::exists(small.cache.directory / "files" / ("a.p." + first.key.hash)),
+        "metadata kinds did not share the disk bound");
+  }
+  auto firstCopy = config.cache.directory / "files" / ("a.p." + first.key.hash);
+  auto siteCopy = config.cache.directory / "files" / ("a.d." + site.key.hash);
+  {
+    FileCache files(config);
+    check(files.metadata(site.key).wait(wait) == site.bytes &&
+        files.metadata(first.key).wait(wait) == first.bytes, "metadata missed the bucket");
+    // A local file of the right length is still untrusted.
+    std::ofstream(firstCopy) << std::string(first.bytes.size(), 'X');
+    std::ofstream(siteCopy) << std::string(site.bytes.size(), 'X');
+    check(files.metadata(site.key).wait(wait) == site.bytes &&
+        files.metadata(first.key).wait(wait) == first.bytes, "damaged metadata survived validation");
+    for (auto& object: {second, other, future}) check(files.metadata(object.key).wait(wait) == object.bytes,
+        "missing metadata");
+  }
+  for (auto& object: {first, second, site, other, future})
+    std::filesystem::remove(config.objectStore.directory / key(object.key));
+
+  FileCache files(config);
+  BucketSource source("entry.test", f.store, ManifestLimits{}.encodedBytes, kj::systemPreciseMonotonicClock(), &files);
+  TenantCatalog catalog(source, {1 << 20, 8, 100, 100, 1000, 200}, "entry.test", source.contentGraph());
+  catalog.start({}).wait(wait);
+  auto tenant = std::get<Tenant>(catalog.byId("a").wait(wait));
+  auto revision = std::make_shared<RuntimeRevision>(tenant);
+  check(tenant->packages && tenant->packages->size() == 2 && tenant->content->size() == 2 &&
+      revision->content(first.key) == nullptr && revision->content(second.key) == nullptr &&
+      !revision->loaderHash({"b", CodeKey::PACKAGE, first.key.hash}) &&
+      !revision->loaderHash({"a", CodeKey::DEFINITION, first.key.hash}) &&
+      files.json().contains("\"entries\":0") && files.json().contains("\"fetchStarted\":0"),
+      "publication retained file lists, reused foreign metadata or fetched a cached object");
+  const auto deadline = monotonicTimeMs() + 10000;
+  auto closure = std::make_shared<RuntimeClosure>(bindRuntime(revision, "site", {7, 128}, {}));
+  WorkerSource worker(closure, versionPin(readDefinition(site)));
+  PackageAssets reader(*closure, worker.version());
+  std::weak_ptr<const AssetIndex> held;
+  {
+    auto list = reader.readAssetIndex(first.key.hash, deadline).wait(wait).index;
+    check(list && list->find("/asset") && reader.answers(worker.version(), "/asset", false) &&
+        list == reader.readAssetIndex(first.key.hash, deadline).wait(wait).index, "hot index not shared");
+    held = list;
+    auto next = files.directory(second.key, deadline).wait(wait);
+    check(next->assets.find("/other") && !next->assets.find("/asset") &&
+        reader.readAssetBytes(f.asset.key.hash, deadline).wait(wait).bytes == f.asset.bytes &&
+        !reader.readAssetBytes(f.script.key.hash, deadline).wait(wait).reason.empty(),
+        "an eviction broke the admitted file list or lent an unlisted file");
+  }
+  check(held.expired() && !reader.answers(worker.version(), "/asset", false) &&
+      files.json().contains("\"evictions\":1"), "tenant, runtime or asset shortcut pinned a cold directory");
+  check(worker.sourceJson(worker.loaderPin(), deadline).wait(wait).contains(worker.loaderPin().contentHash) &&
+      reader.readAssetIndex(first.key.hash, deadline).wait(wait).index->find("/asset"),
+      "cold Worker or asset request lost its immutable package");
+
+  // A private lock can share the same stored package with a published
+  // version. The definition must remain private to the forwarded call.
+  auto pin = versionPin(readDefinition(future));
+  auto pins = std::make_shared<VersionPins>(VersionPins{{pin.workerId, pin}});
+  auto prefetched = source.prefetch(revision, pin.workerId, pins, [] { return true; }).wait(wait);
+  auto locked = bindRuntime(revision, "site", {7, 128}, {}, *pins, prefetched);
+  check(locked.definition(pin.workerId).versionId == "two" && !revision->version("site", "two") &&
+      locked.directory(first.key) != nullptr, "forwarded pin lost or installed private content");
+  for (const auto& key: {CodeKey{"b", CodeKey::PACKAGE, first.key.hash},
+      CodeKey{"a", CodeKey::DEFINITION, first.key.hash}}) {
+    try { check(!files.metadata(key).wait(wait), "cross-tenant or cross-kind cache hit"); }
+    catch (const kj::Exception& e) { check(isStorageFailure(e), "unexpected metadata failure"); }
+  }
+  config.packageCacheMaxBytes = 0;
+  FileCache bypass(config);
+  std::weak_ptr<const PackageDirectory> transient = bypass.directory(first.key, deadline).wait(wait);
+  check(transient.expired(), "zero memory budget retained a directory");
+
+  // Two overlapping requests can complete separate disk reads. A short
+  // HEAD must not replace the directory held by a GET still reading its body.
+  auto view = std::make_shared<LoadedTenant>(*tenant);
+  view->files = &bypass;
+  auto bound = bindRuntime(std::make_shared<RuntimeRevision>(view), "site", {7, 128}, {});
+  PackageAssets shared(bound, worker.version());
+  {
+    auto get = shared.readAssetIndex(first.key.hash, deadline);
+    auto head = shared.readAssetIndex(first.key.hash, deadline);
+    auto list = get.wait(wait).index;
+    check(list && head.wait(wait).index == list, "concurrent requests replaced a live directory");
+    held = list;
+    std::filesystem::remove(firstCopy);
+    check(shared.readAssetBytes(f.asset.key.hash, deadline).wait(wait).bytes == f.asset.bytes,
+        "GET lost its directory when HEAD finished");
+    check(shared.readAssetIndex(first.key.hash, deadline).wait(wait).index == list,
+        "overlapping requests reread an evicted directory");
+  }
+  check(held.expired(), "reader retained a directory after the last request");
+}
+
 struct Node: Fixture {
   Feed feed;
   Stack stack;
@@ -580,7 +714,7 @@ struct Node: Fixture {
   std::vector<Quota> quotas;
   LiveCatalog<Store> live;
   const std::string host = "site.test", hint = key(HostnameKey{host, {}});
-  explicit Node(kj::WaitScope& wait, CatalogLimits limits = {4, 8, 100, 100, 2500, 10})
+  explicit Node(kj::WaitScope& wait, CatalogLimits limits = fixtureLimits(4, 8, 100, 100, 2500, 10))
       : stack(store, wait),
         live(bucket, source, limits, "entry.test", feed, LiveCatalog<Store>::checkedHeads(bucket, feed).wait(wait),
             revoked, feed, stack.ledger,
@@ -1089,7 +1223,7 @@ void foreignNotices(kj::WaitScope& wait) {
 // lost notice nothing about names and namespaces is known.
 void routineRecheck(kj::WaitScope& wait) {
   for (bool lost: {false, true}) {
-    Node n(wait, {4, 8, 1000, 100, 2500, 10});
+    Node n(wait, fixtureLimits(4, 8, 1000, 100, 2500, 10));
     const std::string space(64, 'c');
     const auto registration = key(NamespaceKey{space, false}), mark = key(NamespaceKey{space, true});
     const auto nobody = key(HostnameKey{"nobody.test", {}});
@@ -1398,7 +1532,7 @@ void delayedRefresh(kj::WaitScope& wait) {
 }
 
 void liveAdmission(kj::WaitScope& wait) {
-  Node n(wait, {2, 8, 100, 1, 2500, 10});
+  Node n(wait, fixtureLimits(2, 8, 100, 1, 2500, 10));
   auto& live = n.live;
   auto held = std::get<RuntimeRequest>(n.route(wait));
   auto before = n.store.reads;
@@ -1481,7 +1615,7 @@ void requiredPolicy(kj::WaitScope& wait) {
 }
 
 void replies(kj::WaitScope& wait) {
-  Node n(wait, {3, 4, 100, 0, 2500, 10});
+  Node n(wait, fixtureLimits(3, 4, 100, 0, 2500, 10));
   kj::HttpHeaderTable table;
   auto answer = [&](const Refusal& error) {
     kj::HttpHeaders headers(table);
@@ -1507,18 +1641,37 @@ void replies(kj::WaitScope& wait) {
   check(miss.status == 404 && answer(miss).empty(), "miss inherited retry delay");
 
   auto limits = defaultCatalogLimits(100);
-  check(limits.maxTenants == 256 && limits.missesPerWindow == limits.maxTenants &&
+  check(limits.maxResidentBytes == (128ull << 20) && limits.missesPerWindow == 256 &&
+      limits.maxConcurrentLoads == 256 && limits.maxConcurrentHosts == 256 &&
       limits.windowMs == 1000, "wrong cold-start defaults");
   Node cold(wait, limits);
   for (unsigned i = 0; i < limits.missesPerWindow; ++i) {
     auto id = "tenant" + std::to_string(i);
-    cold.store.publish(active(id));
-    check(std::holds_alternative<Tenant>(cold.live.tenants().byId(id).wait(wait)), "cold burst denied early");
+    auto m = active(id);
+    auto ns = sha256Hex(id);
+    m.databases["db"] = {{ns, 1, "active", 1024}, {}};
+    cold.store.data[key(NamespaceKey{ns, false})] = encodeRegistration(
+        NamespaceRegistration{ns, id, NamespaceRegistration::DATABASE, 1024, 1});
+    cold.store.publish(m);
+    auto loaded = cold.live.tenants().byId(id).wait(wait);
+    check(std::holds_alternative<Tenant>(loaded), "cold burst denied early");
+    cold.live.tenants().pin(std::get<Tenant>(loaded));
   }
   auto before = cold.store.reads;
   check(std::get<LookupError>(cold.live.tenants().byId("next").wait(wait)) == LookupError::MISS_LIMIT &&
       std::holds_alternative<Tenant>(cold.live.tenants().byId("tenant255").wait(wait)) &&
       cold.store.reads == before, "node budget affected a hit or allowed another read");
+  cold.source.now += limits.windowMs;
+  cold.store.publish(active("next"));
+  check(std::holds_alternative<Tenant>(cold.live.tenants().byId("next").wait(wait)),
+      "256 pinned database tenants prevented a new load");
+  auto fields = cold.live.statusFields();
+  check(fields.contains("\"tenantCacheMaxBytes\":134217728") &&
+      fields.contains("\"tenantCacheResidentCount\":258") && fields.contains("\"tenantCachePinnedCount\":257") &&
+      fields.contains("\"tenantCacheEvictions\":0") && fields.contains("\"tenantCacheRefusals\":0"),
+      "wrong default byte budget or pin status");
+  for (unsigned i = 0; i < limits.missesPerWindow; ++i)
+    cold.live.tenants().unpin("tenant" + std::to_string(i));
 }
 
 void contraryEvidence(kj::WaitScope& wait) {
@@ -1640,7 +1793,7 @@ void deletingTenant(kj::WaitScope& wait) {
 void stalledDelivery(kj::WaitScope& wait) {
   // The same slot announced twice invalidates both outstanding probes.
   // The last probe transfers its fence to the ID load without a fourth read.
-  Node cold(wait, {2, 8, 100, 1, 2500, 10});
+  Node cold(wait, fixtureLimits(2, 8, 100, 1, 2500, 10));
   cold.store.delay = key(TenantIdKey{"a", false});
   auto first = kj::newPromiseAndFulfiller<void>();
   auto second = kj::newPromiseAndFulfiller<void>();
@@ -1704,7 +1857,7 @@ void superseded(kj::WaitScope& wait) {
       held.views().source->manifest.revision == 1 && n.installed == std::vector<std::string>{"default", "a", "a"},
       "superseded load installed or reported an old result");
 
-  Node evicted(wait, {2, 8, 100, 100, 2500, 10});
+  Node evicted(wait, fixtureLimits(2, 8, 100, 100, 2500, 10));
   auto retained = std::get<RuntimeRequest>(evicted.route(wait));
   auto delayed = kj::newPromiseAndFulfiller<void>();
   evicted.store.delay = evicted.hint;
@@ -1722,6 +1875,25 @@ void superseded(kj::WaitScope& wait) {
   check(!delayed.fulfiller->isWaiting() && evicted.report().pending.empty() &&
       !evicted.live.consumers().current("a") && !evicted.live.deployment().hostname(evicted.host, 10) &&
       retained.worker() == "site", "late recheck left progress or revived an evicted slot");
+}
+
+// A deleted tenant is reported once, when this node had it installed. Never
+// for an id the node did not serve.
+void deletedTenantReported(kj::WaitScope& wait) {
+  Node n(wait);
+  std::vector<std::string> told;
+  n.live.onTenantDeleted([&](const std::string& id) { told.push_back(id); });
+  check(std::holds_alternative<RuntimeRequest>(n.route(wait)), "fixture route did not load");
+  check(std::holds_alternative<LookupError>(n.live.tenants().byId("nobody").wait(wait)) && told.empty(),
+      "reported an id this node never served");
+  auto gone = n.tenant;
+  gone.status = "deleting";
+  gone.revision = 2;
+  n.store.publish(gone);
+  n.feed.records[key(ChangeKey{n.feed.b, 2})].revisions = {{"a", 2}};
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  check(told == std::vector<std::string>{"a"}, "deletion of an installed tenant was not reported once");
 }
 
 
@@ -2427,6 +2599,344 @@ void deploymentStartup(kj::WaitScope& wait) {
       "drain lost a pin or kept admitting work");
 }
 
+// A writer can disappear between member samples, even before it publishes
+// the ordinary notice. Only a verified fact can refresh a resident. A
+// short restart replays the unseen tail and leaves unrelated rows local.
+void shortLivedWriter(kj::WaitScope& wait) {
+  Store store;
+  Stack stack(store, wait);
+  Feed cache;
+  data::NamespaceRevocations revoked;
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  NodeBinding node(store, "node", stack.directory);
+  store.date = 100000;
+  store.data[key(FeatureKey{RECOVERY_FEATURE})] =
+      encodeFeature({RECOVERY_FEATURE, Feature::MAY_IGNORE, integration::FORMAT});
+  store.publish(active("default"));
+  auto a = active("a");
+  const auto ns = sha256Hex("retry-db");
+  a.databases["db"] = {{ns, 1, "active", 1024}, {}};
+  store.data[key(NamespaceKey{ns, false})] =
+      encodeRegistration(NamespaceRegistration{ns, "a", NamespaceRegistration::DATABASE, 1024, 1});
+  store.publish(a);
+  node.bind(timer, 10, 100).wait(wait);
+  auto live = LiveCatalog<Store>::open(node, ManifestLimits{}.encodedBytes, defaultCatalogLimits(60000),
+      "*", revoked, cache, stack.ledger, [](auto) {}, {1 << 20, [](auto, auto, auto) {}}, timer).wait(wait);
+  auto revision = [&] {
+    return std::get<Tenant>(live->tenants().byId("a").wait(wait))->manifest.revision;
+  };
+  check(revision() == 1, "first revision not visible");
+  double now = 1000;
+  auto rounds = std::make_shared<ControlRounds>([&] { return now; });
+  live->noteRounds(rounds);
+  auto driver = live->run(timer, 5000, 1000);
+  auto listed = [&] {
+    rounds->announced(rounds->begin(ControlRounds::CHANGES), ChangeCounts{{"cp-a", {1}}});
+    check(!driver.poll(wait), "change driver stopped");
+  };
+  listed();
+  store.reads.clear();
+  a.revision = a.computation.front() = 2;
+  store.publish(a);
+  auto change = key(ChangeKey{std::string(16, 'b'), 1});
+  store.data[change] = encodeChange({{{"a", 2}}, {}, {}});
+  // The short-lived B writer never appears in a registration sample.
+  for (unsigned i = 0; i < 3; ++i) {
+    store.date += 5000;
+    now += 5000;
+    timer.advanceTo(timer.now() + 5 * kj::SECONDS);
+    listed();
+  }
+  live->drain().wait(wait);
+  check(store.reads[change] == 1 && revision() == 2 && !store.reads[key(TenantIdKey{"default", false})],
+      "unchanged member counts hid a new writer or caused an unrelated refresh");
+
+  // The notice can be consumed before its asynchronous refresh fails.
+  // Recover that tenant without another publication or a full scan.
+  a.revision = a.computation.front() = 3;
+  store.publish(a);
+  auto second = key(ChangeKey{std::string(16, 'b'), 2});
+  store.data[second] = encodeChange({{{"a", 3}}, {}, {}});
+  auto registration = key(TenantIdKey{"a", false});
+  store.errors[registration] = {503, ""};
+  auto advance = [&](unsigned seconds) {
+    store.date += seconds * 1000;
+    now += seconds * 1000;
+    timer.advanceTo(timer.now() + seconds * kj::SECONDS);
+    listed();
+    live->drain().wait(wait);
+  };
+  advance(15);
+  check(revision() == 2 && live->health().failedRefreshes().contains("a"), "missing refresh failure");
+  store.errors.erase(registration);
+  advance(60);
+  check(revision() == 3 && live->health().failedRefreshes().empty() &&
+      live->deployment().trialReady("a", 3) && store.reads[second] == 1 &&
+      !store.reads[key(TenantIdKey{"default", false})], "failed refresh required another notice or a full scan");
+
+  // A namespace deletion withdraws a resident immediately, even if the
+  // replacement read fails. Retry only that tenant in this case too.
+  a.revision = a.computation.front() = 4;
+  a.databases.clear();
+  store.publish(a);
+  store.data[key(ChangeKey{std::string(16, 'b'), 3})] = encodeChange({{{"a", 4}}, {ns}, {}});
+  store.errors[registration] = {503, ""};
+  advance(15);
+  check(std::get<LookupError>(live->tenants().byId("a").wait(wait)) == LookupError::STORAGE_UNAVAILABLE,
+      "failed read did not withdraw an obsolete binding");
+  store.errors.erase(registration);
+  advance(60);
+  check(revision() == 4 && live->health().failedRefreshes().empty() && !store.reads[key(TenantIdKey{"default", false})],
+      "recovering a withdrawn tenant refreshed healthy residents");
+}
+
+void recoverChanges(kj::WaitScope& wait) {
+  Store store;
+  Stack stack(store, wait);
+  Feed cache;
+  data::NamespaceRevocations revoked;
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  NodeBinding node(store, "node", stack.directory);
+  store.date = 100000;
+  auto feature = key(FeatureKey{RECOVERY_FEATURE});
+  store.data[feature] = encodeFeature({RECOVERY_FEATURE, Feature::MAY_IGNORE, integration::FORMAT});
+  node.bind(timer, 10, 100).wait(wait);
+  auto open = [&] {
+    return LiveCatalog<Store>::open(node, ManifestLimits{}.encodedBytes, defaultCatalogLimits(60000),
+        "*", revoked, cache, stack.ledger, [](auto) {}, {1 << 20, [](auto, auto, auto) {}},
+        timer, nullptr, nullptr, {stack.directory / "cache"}).wait(wait);
+  };
+  auto tick = [&] {
+    store.date += 15000;
+    timer.advanceTo(timer.now() + 15 * kj::SECONDS);
+  };
+  auto publish = [&](const std::string& id, unsigned revision) {
+    auto m = active(id);
+    m.revision = m.computation.front() = revision;
+    store.publish(m);
+  };
+  auto revision = [&](auto& live, std::string id) {
+    return std::get<Tenant>(live->tenants().byId(std::move(id)).wait(wait))->manifest.revision;
+  };
+  for (auto id: {"default", "a", "b", "c"}) publish(id, 1);
+  const auto reg = key(TenantIdKey{"b", false});
+  const auto writer = std::string(16, 'c');
+  auto notice = [&](unsigned sequence, unsigned revision) {
+    store.data[key(ChangeKey{writer, sequence})] = encodeChange({{{"a", revision}}, {}, {}});
+  };
+  auto intent = [&](std::string id, unsigned revision) {
+    return pendingPrefix() + key(ManifestKey{std::move(id), revision});
+  };
+  {
+    auto live = open();
+    for (auto id: {"a", "b", "c"}) check(revision(live, id) == 1, "initial tenant load");
+    store.data[intent("a", 2)] = "1";
+    auto deletion = key(TenantIdKey{"a", true});
+    store.errors[deletion] = {503, ""};
+    auto healthy = key(ChangeKey{std::string(16, 'e'), 1});
+    // Verify the two independent paths even when the first intent's
+    // deletion check fails. Neither path should wait for its retry.
+    store.data[intent("b", 1)] = "1";
+    store.data[healthy] = encodeChange({{{"c", 1}}, {}, {}});
+    store.reads.clear();
+    tick();
+    bool failed = false;
+    try { live->poll(16, true, false).wait(wait); }
+    catch (const kj::Exception& error) { failed = isStorageFailure(error); }
+    live->drain().wait(wait);
+    check(failed && !live->watchConnected() && store.reads[reg] && store.reads[key(TenantIdKey{"c", false})] &&
+        store.reads[healthy] == 1, "one failed intent blocked a later intent or a normal notice");
+    store.errors.erase(deletion);
+    store.data.erase(intent("a", 2));
+    store.data.erase(intent("b", 1));
+  }
+  {
+    auto live = open();
+    auto healthy = key(ChangeKey{std::string(16, 'e'), 1});
+    check(store.reads[healthy] == 2, "checkpoint advanced past a failed intent walk");
+    store.data.erase(healthy);
+  }
+  // A writer can disappear entirely before discovery ends. The two
+  // clocks need not advance together (e.g. while a VM is suspended).
+  enum Stall { BOTH, STORE_ONLY, LOCAL_ONLY, SPLIT, EARLY, LIST_FAILED, FACT_FAILED, SPLIT_FAILED,
+    REVERSED, PARTIAL, DISCOVERY_FAILED };
+  for (auto mode: {BOTH, STORE_ONLY, LOCAL_ONLY, SPLIT, EARLY, LIST_FAILED, FACT_FAILED, SPLIT_FAILED,
+      REVERSED, PARTIAL, DISCOVERY_FAILED}) {
+    const bool split = mode == SPLIT || mode == SPLIT_FAILED;
+    const bool badFact = mode == FACT_FAILED || mode == SPLIT_FAILED;
+    const auto id = "slow-" + std::to_string(mode);
+    const auto idle = "idle-" + std::to_string(mode);
+    publish(id, 1);
+    publish(idle, 1);
+    auto live = open();
+    check(revision(live, id) == 1 && live->restoreSource().read(idle).wait(wait)->revision == 1,
+        "missing pre-stall tenant");
+    publish(id, 2);
+    publish(idle, 2);
+    check(live->restoreSource().cold(idle).wait(wait)->revision == 1, "expected an old disk row");
+    if (mode != EARLY && mode != REVERSED) {
+      store.date += 49 * 60000;
+      // In the split case most of the first interval passes in suspend.
+      timer.advanceTo(timer.now() + (split ? 1 : 49) * kj::MINUTES);
+    }
+    const auto missing = key(TenantIdKey{"missing", true});
+    if (mode == LIST_FAILED) store.errors[pendingPrefix()] = {503, ""};
+    if (badFact) {
+      store.data[intent("missing", 1)] = "1";
+      store.errors[missing] = {503, ""};
+    }
+    unsigned pages = 0;
+    store.changePage = [&](std::string token) {
+      ObjectListingPage page;
+      ++pages;
+      if (mode == REVERSED) {
+        // The last page alone would look like ten minutes of coverage.
+        page.dateUnixMs = store.date + (token.empty() ? 61 : 10) * 60000;
+        if (token.empty()) page.nextToken = "next";
+        else store.date = page.dateUnixMs;
+        return page;
+      }
+      if (token.empty()) {
+        const auto minutes = mode == EARLY ? 61 : 12;
+        if (mode != LOCAL_ONLY && !split) store.date += minutes * 60000;
+        if (mode != STORE_ONLY) timer.advanceTo(timer.now() + minutes * kj::MINUTES);
+      }
+      if (mode == DISCOVERY_FAILED) failStorage("slow discovery failed");
+      if (mode == PARTIAL && pages <= 8) page.nextToken = std::to_string(pages);
+      page.dateUnixMs = store.date;
+      return page;
+    };
+    auto poll = [&] {
+      bool failed = false;
+      try { live->poll(16, true, false).wait(wait); }
+      catch (const kj::Exception& error) {
+        if (!isStorageFailure(error)) throw;
+        failed = true;
+      }
+      live->drain().wait(wait);
+      check(failed == (mode == LIST_FAILED || badFact || mode == DISCOVERY_FAILED), "unexpected inspection outcome");
+    };
+    poll();
+    store.changePage = {};
+    check(revision(live, id) == 2 && live->restoreSource().cold(idle).wait(wait)->revision == 2,
+        "slow discovery certified expired memory or disk coverage");
+    const bool resume = badFact || mode == LIST_FAILED;
+    if (resume) {
+      store.reads.clear();
+      tick();
+      poll();
+      check(!store.reads[key(TenantIdKey{"default", false})], "same gap interrupted healthy reloads");
+      store.errors.erase(pendingPrefix());
+      store.data.erase(intent("missing", 1));
+      store.errors.erase(missing);
+      tick();
+      live->poll(16, true, false).wait(wait);
+      live->drain().wait(wait);
+      check(live->watchConnected() && !store.reads[key(TenantIdKey{"default", false})],
+          "healthy inspection failed to resume after an expired walk");
+    }
+    live = nullptr;
+    ManifestCache disk(stack.directory / "cache", stack.savedId());
+    check(disk.checkpoint().wait(wait).dateUnixMs == (resume ? store.date : 0),
+        "disk checkpoint did not follow the last complete, covered walk");
+  }
+  notice(1, 1);
+  {
+    auto live = open();
+    check(revision(live, "a") == 1 && revision(live, "b") == 1 && revision(live, "c") == 1, "first fills");
+    auto before = store.reads;
+    store.data[intent("a", 2)] = "1";
+    tick();
+    live->poll(16, true, false).wait(wait);
+    live->drain().wait(wait);
+    check(revision(live, "a") == 1 && store.reads[reg] == before[reg], "intent alone displaced a tenant");
+    publish("a", 2);
+    tick();
+    live->poll(16, true, false).wait(wait);
+    live->drain().wait(wait);
+    check(revision(live, "a") == 2 && store.reads[reg] == before[reg] && live->watchConnected(),
+        "lost commit before announcement or checked unrelated tenant");
+    notice(2, 2);
+    store.data.erase(intent("a", 2));
+    tick();
+    live->poll(16, true, false).wait(wait);
+    live->drain().wait(wait);
+  }
+  publish("a", 3);
+  notice(3, 3);
+  store.data[intent("c", 2)] = "1";
+  publish("c", 2);
+  tick();
+  store.reads.clear();
+  {
+    auto live = open();
+    check(!store.reads[reg] && !store.reads[key(TenantIdKey{"a", false})] &&
+        !store.reads[key(ChangeKey{writer, 2})] && store.reads[key(ChangeKey{writer, 3})] == 1,
+        "restart fetched idle tenants or replayed an old notice");
+    check(revision(live, "a") == 3 && revision(live, "c") == 2 && revision(live, "b") == 1 &&
+        !store.reads[reg], "restart lost a change or reread the untouched manifest");
+    check(live->statusFields().find("\"manifestCache\":{\"enabled\":true,\"hits\":1") != std::string::npos,
+        "missing disk hit counter");
+  }
+  {
+    // The previous writer can age out without any missing work. An
+    // idle poll lists streams but never probes the next absent sequence.
+    auto old = std::string(16, 'd');
+    auto k = key(ChangeKey{old, 1});
+    store.data[k] = encodeChange({{{"a", 3}}, {}, {}});
+    auto live = open();
+    check(revision(live, "b") == 1, "missing idle tenant");
+    store.reads.clear();
+    store.data.erase(k);
+    tick();
+    live->poll(16, true, false).wait(wait);
+    live->drain().wait(wait);
+    check(!live->deployment().through().contains(old) && !store.reads[reg] &&
+        !store.reads[key(ChangeKey{writer, 4})], "consumed writer expiry refreshed unaffected tenants");
+  }
+  publish("a", 4);
+  notice(5, 4);  // lost interior entry
+  {
+    auto live = open();
+    check(revision(live, "a") == 4 && revision(live, "b") == 1 && store.reads[reg], "gap trusted a row");
+  }
+  store.date += CHANGE_RETENTION_MS;
+  publish("b", 2);
+  {
+    auto live = open();
+    check(revision(live, "b") == 2, "retention overrun trusted an expired row");
+  }
+  {
+    auto live = open();
+    check(revision(live, "b") == 2, "missing pre-delete state");
+    // The deleting writer died before announcing. Its successor purged
+    // the manifest directory before the next periodic discovery.
+    store.data[intent("b", 3)] = "1";
+    store.data[key(TenantIdKey{"b", true})] = encodeDeletion(TenantDeletion{"b", 45});
+    store.data.erase(key(ManifestKey{"b", 2}));
+    tick();
+    live->poll(16, true, false).wait(wait);
+    live->drain().wait(wait);
+    check(std::get<LookupError>(live->tenants().byId("b").wait(wait)) == LookupError::NOT_FOUND,
+        "purged deletion missed by recovery");
+    store.data[key(TenantIdKey{"a", true})] = encodeDeletion(TenantDeletion{"a", 45});
+    check(!live->restoreSource().read("a").wait(wait) && !live->restoreSource().cold("a").wait(wait),
+        "authoritative deletion resurrected a disk row");
+  }
+  {
+    store.errors[pendingPrefix()] = {503, ""};
+    publish("c", 3);
+    auto cold = open();
+    check(revision(cold, "c") == 3 && cold->statusFields().contains("\"manifestCache\":{\"enabled\":false}"),
+        "unavailable intent listing stopped a cold start or trusted disk");
+    store.errors.erase(pendingPrefix());
+  }
+  store.data.erase(feature);
+  publish("c", 4);
+  auto legacy = open();
+  check(revision(legacy, "c") == 4, "mixed writer bucket trusted disk");
+}
+
 void openCatalog(kj::WaitScope& wait) {
   Fixture f;
   auto& store = f.store;
@@ -2615,9 +3125,9 @@ void catalogErrors(kj::WaitScope& wait, const char* guide) {
   unavailable.store.errors[unavailable.hint] = {503, {}};
   record(unavailable, "/asset");
   record(miss, "/missing");
-  Node limited(wait, {3, 4, 100, 0, 2500, 10});
+  Node limited(wait, fixtureLimits(3, 4, 100, 0, 2500, 10));
   record(limited, "/asset");
-  Node pinned(wait, {1, 4, 100, 2, 2500, 10});
+  Node pinned(wait, fixtureLimits(1, 4, 100, 2, 2500, 10));
   record(pinned, "/asset");
   invalid.tenant.outbound = TenantOutbound{"b/missing"};
   invalid.store.publish(invalid.tenant);
@@ -2691,7 +3201,7 @@ struct RestartGateway final: kj::HttpService {
     auto client = kj::newHttpClient(*this);
     kj::HttpHeaders headers(table);
     // default is always resident. Include a cold hostname lookup for
-    // it so this burst spends exactly maxTenants reservations.
+    // it so this burst spends exactly the configured reservations.
     headers.setPtr(kj::HttpHeaderId::HOST, id == "default" ? "new.test" : "entry.test");
     auto path = kj::str("/", id.c_str());
     auto request = client->request(kj::HttpMethod::GET, path, headers, uint64_t{0});
@@ -2722,7 +3232,8 @@ void restartBurst(int argc, char** argv) {
     store.publish(f.tenant);
   }
   check(ids.size() == 4 && ports.size() == ids.size() && ids.front() == "default", "wrong restart fixture");
-  auto limits = defaultCatalogLimits(100, ids.size());
+  auto limits = defaultCatalogLimits(100);
+  limits.missesPerWindow = ids.size();
   const auto config = deploymentConfig(stack);
   // Each boot starts with the same bucket, proposal and identity file
   // but no catalog. A fixed clock keeps slow replies in the same window.
@@ -2774,7 +3285,7 @@ void restartBurst(int argc, char** argv) {
 }
 
 void interruptedFallback(kj::WaitScope& wait) {
-  Node n(wait, {4, 0, 0, 2, 2500, 10});
+  Node n(wait, fixtureLimits(4, 0, 0, 2, 2500, 10));
   Fixture blue("blue");
   blue.add("fallback", "one", package("blue", blue.contents));
   blue.tenant.workers.at("fallback").routes = {{"*", "/blue"}};
@@ -2815,7 +3326,7 @@ void interruptedFallback(kj::WaitScope& wait) {
 }
 
 void gatewayHandoff(kj::WaitScope& wait) {
-  Node n(wait, {2, 8, 100, 32, 2500, 10});
+  Node n(wait, fixtureLimits(2, 8, 100, 32, 2500, 10));
   Gateway owner(n);
   auto memory = std::make_shared<NativeExecutionByteBudget>(64 * 1024);
   kj::HttpHeaders headers(owner.table);
@@ -2990,8 +3501,8 @@ void checkDuringRefresh(kj::WaitScope& wait) {
   }
 }
 
-// A long file list is decoded once for an installed revision, whatever the
-// number of requests, and goes with that revision.
+// An inline source without a package store decodes the file list once per
+// installed revision and releases it with that revision.
 void directoryOnce(kj::WaitScope& wait) {
   Node n(wait);
   Gateway gateway(n);
@@ -3054,7 +3565,7 @@ void residentAssetAdmission(kj::WaitScope& wait) {
 }
 
 void httpAdmission(kj::WaitScope& wait) {
-  Node n(wait, {2, 8, 100, 32, 2500, 10});
+  Node n(wait, fixtureLimits(2, 8, 100, 32, 2500, 10));
   n.add("child", "child-v1", package("a", {{{"main.js", "esm", n.script.key.hash, n.script.bytes.size()}}, {}}));
   n.add("site", "two", package("a", n.contents), true, "main.js", "a/child");
   n.store.publish(n.tenant);
@@ -3094,7 +3605,7 @@ void httpAdmission(kj::WaitScope& wait) {
       reader.readAssetBytes(n.asset.key.hash, 0).wait(wait).bytes == n.asset.bytes,
       "asset access escaped its selected package or was lost on eviction");
 
-  Node empty(wait, {3, 4, 100, 0, 2500, 10});
+  Node empty(wait, fixtureLimits(3, 4, 100, 0, 2500, 10));
   Gateway limited(empty);
   auto denied = limited.send(wait, "/asset");
   check(denied.status == 503 && denied.delay == "3" && denied.bytes.contains("MISS_LIMIT") &&
@@ -3116,7 +3627,7 @@ void httpAdmission(kj::WaitScope& wait) {
         "invalid binding or required policy reached asset service");
   }
 
-  Node pair(wait, {3, 8, 100, 32, 2500, 10});
+  Node pair(wait, fixtureLimits(3, 8, 100, 32, 2500, 10));
   pair.tenant.outbound = TenantOutbound{"b/policy"};
   pair.store.publish(pair.tenant);
   Fixture provider("b");
@@ -3140,7 +3651,7 @@ void httpAdmission(kj::WaitScope& wait) {
 }
 
 void workerSources(kj::WaitScope& wait) {
-  Node n(wait, {2, 8, 100, 32, 2500, 10});
+  Node n(wait, fixtureLimits(2, 8, 100, 32, 2500, 10));
   Gateway gateway(n);
   check(gateway.send(wait, "/asset/to-worker").status == 204, "missing source admission");
   auto& admission = gateway.worker.value();
@@ -3369,7 +3880,7 @@ void bindingSources(kj::WaitScope& wait) {
 }
 
 void consoleQuotas(kj::WaitScope& wait) {
-  Node n(wait, {2, 8, 100, 32, 2500, 10});
+  Node n(wait, fixtureLimits(2, 8, 100, 32, 2500, 10));
   std::vector<Node::Quota> expected{{"default", 100, 1 << 20}};
   check(n.quotas == expected, "quotas before cold load");
   auto load = [&](std::string id) {
@@ -3408,8 +3919,7 @@ void consoleQuotas(kj::WaitScope& wait) {
 void pendingBudget() {
   // A poll after a wave of deployments can leave every resident pending.
   // Charge the actual id lengths, including quotes and separators.
-  auto slots = defaultCatalogLimits(1000).maxTenants;
-  check(slots == 256, "revisit the documented pending refresh example");
+  constexpr size_t slots = 256;  // documented example, independent of the tenant cache budget
   DeploymentProgress progress({{std::string(16, 'a'), 9}});
   progress.begin("default");
   for (size_t i = 1; i < slots; ++i) {
@@ -3429,8 +3939,25 @@ void pendingBudget() {
       "incorrect capacity with long ids");
 }
 
+void hostnameRecency(kj::WaitScope& wait) {
+  Node n(wait, fixtureLimits(3, 8, 100, 100, 2500, 10));
+  auto hit = [&] {
+    check(std::holds_alternative<RuntimeRequest>(n.route(wait)), "hostname not served");
+  };
+  auto cold = [&](std::string id) {
+    n.store.publish(active(id));
+    check(std::holds_alternative<Tenant>(n.live.tenants().byId(id).wait(wait)), "cold load failed");
+  };
+  hit();
+  cold("b");
+  hit();
+  cold("c");
+  check(n.live.deployment().resident("a") && !n.live.deployment().resident("b"),
+      "indexed hostname hit did not promote its tenant");
+}
+
 void deploymentReport(kj::WaitScope& wait) {
-  Node n(wait, {2, 8, 100, 100, 2500, 10});
+  Node n(wait, fixtureLimits(2, 8, 100, 100, 2500, 10));
   auto inspect = [&](uint64_t count, const std::string& revisions) {
     const auto reads = n.store.reads;
     const auto lists = n.store.directories.size();
@@ -3698,7 +4225,7 @@ void trialPlacement(kj::WaitScope& wait) {
 }
 
 void poolLimits(kj::WaitScope& wait) {
-  Node n(wait, {2, 8, 100, 32, 2500, 10});
+  Node n(wait, fixtureLimits(2, 8, 100, 32, 2500, 10));
   n.tenant.defaultLimits = {13, 192, 23, 41};
   auto& limits = n.tenant.workers.at("site").active->limits;
   limits = {31, 0};
@@ -3782,7 +4309,7 @@ void residentSecrets(kj::WaitScope& wait) {
   check(secrets.revision() == 7 && secrets.current() == ResidentSecrets::Values{{"aa", {"shared"}}},
       "retirement crossed tenant boundaries");
 
-  Node n(wait, {2, 8, 100, 32, 2500, 10});
+  Node n(wait, fixtureLimits(2, 8, 100, 32, 2500, 10));
   auto code = n.add("site", "one", package("a", n.contents), true, "main.js", {}, {"CONFIG"});
   auto& site = n.tenant.workers.at("site");
   site.secrets["CONFIG"] = seal;
@@ -3935,7 +4462,7 @@ void trialRecords(kj::WaitScope& wait) {
 }
 
 void trialSources(kj::WaitScope& wait) {
-  Node n(wait, {3, 8, 100, 32, 2500, 10});
+  Node n(wait, fixtureLimits(3, 8, 100, 32, 2500, 10));
   n.tenant.defaultLimits = {11, 128, 31, 53};
   n.tenant.outbound = TenantOutbound{"b/guard", "allow"};
   n.store.publish(n.tenant);
@@ -4408,7 +4935,7 @@ void policySources(kj::WaitScope& wait) {
 }
 
 void peerSources(kj::WaitScope& wait) {
-  Node n(wait, {3, 8, 100, 32, 2500, 10});
+  Node n(wait, fixtureLimits(3, 8, 100, 32, 2500, 10));
   n.tenant.defaultLimits = {8, 128, 17, 20};
   n.tenant.outbound = TenantOutbound{"b/policy"};
   n.store.publish(n.tenant);
@@ -4884,7 +5411,7 @@ void residentContent(kj::WaitScope& wait) {
   f.add("site", "one", package("a", f.contents), true);
   f.tenant.workers.at("site").routes = {{"*", "/a"}};
   f.store.publish(f.tenant);
-  TenantCatalog catalog(f.source, {4, 8, 100, 100, 1000, 200}, "entry.test", f.source.contentGraph());
+  TenantCatalog catalog(f.source, fixtureLimits(4, 8, 100, 100, 1000, 200), "entry.test", f.source.contentGraph());
   catalog.start({}).wait(wait);
   check(f.store.directories == std::vector<std::string>(2, manifestsPrefix("default")), "eager tenant load");
   auto held = std::get<Tenant>(catalog.route("entry.test", "/a?q").wait(wait));
@@ -4937,6 +5464,7 @@ int main(int argc, char** argv) {
   }
   claimDirectory(wait);
   inventory(wait);
+  packageResidency(wait);
   invalid(wait);
   claimedRoute(wait);
   namespaceReads(wait);
@@ -4947,6 +5475,8 @@ int main(int argc, char** argv) {
   markerChecks(wait);
   stoppedLookups(wait);
   discoveryWatch(wait);
+  shortLivedWriter(wait);
+  recoverChanges(wait);
   countedNotices(wait);
   controlRounds(wait);
   foreignNotices(wait);
@@ -4981,6 +5511,7 @@ int main(int argc, char** argv) {
   policySources(wait);
   consoleQuotas(wait);
   pendingBudget();
+  hostnameRecency(wait);
   deploymentReport(wait);
   deploymentStatus(wait);
   restoreBeforePoll(wait);
@@ -4995,4 +5526,5 @@ int main(int argc, char** argv) {
   dispatchPlans();
   outageStatus(wait);
   residentContent(wait);
+  deletedTenantReported(wait);
 }

@@ -162,7 +162,7 @@ async function exercise(t, fault) {
   const { relay, snapshot } = observer(fault === 'overflow' ? 2 : undefined);
   const objects = new Map();
   const position = keys.position(writer, sequence);
-  const lostWrites = new Set(fault === 'lost-writes' ? [keys.marker, keys.system, keys.manifest('1', 'default'),
+  const lostWrites = new Set(fault === 'lost-writes' ? [keys.marker, keys.feature, keys.system, keys.manifest('1', 'default'),
     keys.registration, keys.manifest('1'), keys.credential(keyId), position] : []);
   let dropped = false;
   const store = await listen(t, createServer(async (req, res) => {
@@ -229,6 +229,7 @@ async function exercise(t, fault) {
     await confirm(read, revision);
   }
   await create(init, keys.marker, JSON.stringify({ format: 2, clusterId: 'a'.repeat(32) }));
+  await create(init, keys.feature, JSON.stringify({ format: 2, name: 'change-recovery', kind: 'may-ignore' }));
   await create(init, keys.system, registration('default'));
   await create(init, keys.manifest('1', 'default'), manifest('1', 'default'));
   const port = await listen(t, createServer(async (req, res) => {
@@ -412,6 +413,9 @@ test('the cold trace requires all reads inside the first ingress request and its
   }
   assert.throws(() => check(events.map(e => e === reads.at(-1) ? { ...e, end: ingress.end + 1 } : e)),
     /missing node GET tenants\/smoke\/modules/);
+  const module = reads.find(e => e.key === code[2]);
+  assert.throws(() => check(events.map(e => e === module ? { ...e, start: 1, end: 2 } : e)),
+    /missing node GET tenants\/smoke\/modules/);
   const extra = (key, method = 'GET', client = 'node') => [
     ...events, { key, method, client, status: 404, start: ingress.end + 1, end: ingress.end + 2 },
   ];
@@ -454,6 +458,8 @@ test('registration, authentication, trial and publication must complete in order
     assert.throws(() => check(events.filter(e => e !== read)), /missing api (GET|LIST)/, read.key);
   }
   assert.throws(() => check(edit(verification.find(e => e.active), { active: false })), /registered active/);
+  assert.throws(() => check(edit(write(keys.feature), { digest: hash('wrong') })), /unexpected change recovery feature/);
+  assert.throws(() => check(events.filter(e => e.key !== keys.feature)), /missing init PUT/);
   const first = write(keys.manifest('1'));
   assert.throws(() => check(edit(write(keys.registration), { start: first.end + 1, end: first.end + 2 })),
     /out-of-order create/);
@@ -567,7 +573,7 @@ test('a lost setup or change reply requires a matching read-back before success'
   const { events } = snapshot();
   const check = trace => checkPublication(trace, keyId, receipt);
   const attempts = events.filter(e => e.method === 'PUT' && e.status === 0);
-  assert.equal(attempts.length, 7);
+  assert.equal(attempts.length, 8);
   for (const put of attempts) {
     const read = events.find(e => e.client === put.client && e.key === put.key && e.method === 'GET');
     assert.equal(read.digest, put.digest);

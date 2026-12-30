@@ -440,7 +440,8 @@ int run(Launch launch) {
     auto& tenantUsage = *usage;
     if (settings.backend == "objectStore") {
       fileCache.emplace(settings);
-      auto state = kj::heap<Deployment>(*binding, settings, timer, catalog::defaultCatalogLimits(60000),
+      auto state = kj::heap<Deployment>(*binding, settings, timer,
+          catalog::defaultCatalogLimits(60000, settings.tenantCacheMaxBytes),
           "*", *revocations, notices, tenantUsage, [&](std::vector<catalog::RuntimeTicket>) {
         // The consumers installed the new immutable inputs synchronously.
         // Queue a summary write without calling back into the catalog.
@@ -823,6 +824,12 @@ int run(Launch launch) {
     if (summaryPublisher) summaryPublisher->notify();
   });
   KJ_DEFER(if (!deployment) desiredState->onApplied({}));
+  // A deleted tenant's copies leave the ordinary processes at once. Its
+  // objects are closed by the log (WriterHost::releaseDeleted).
+  if (deployment) deployment->catalog().onTenantDeleted([&runtime](const std::string& tenant) {
+    runtime.tenantGone(tenant);
+  });
+  KJ_DEFER(if (deployment) deployment->catalog().onTenantDeleted({}));
   // Follow membership on CONTROL before publishing to the log loop.
   // Keep the subscription inside both the log and the catalog lifetime.
   kj::Own<void> subscription;

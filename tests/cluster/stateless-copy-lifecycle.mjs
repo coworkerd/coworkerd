@@ -399,7 +399,10 @@ export async function statelessRecovery(cluster) {
       assert.equal(child.lifecycle.copyThreads, 0);
     });
     assert.deepEqual(await request(url, path), { status: 200, text: 'ready' });
-    if ((await ordinary(cluster)).child.generation !== initial.generation) break;
+    // The request that raises the flag is the last one this generation is
+    // sure to take: the supervisor's next check stops its dispatch at once.
+    const { child } = await eventually('the ordinary process is listed', () => ordinary(cluster));
+    if (child.generation !== initial.generation || child.lifecycle.rotateForThreadStarts) break;
   }
   await eventually('the supervisor recovers the slot at the thread start limit', async () => {
     const { child } = await ordinary(cluster);

@@ -15,7 +15,7 @@ mkdir -p "$raw/allowlist"
 install -m 0755 workerd/bazel-bin/src/workerd/server/workerd "$raw/workerd"
 install -m 0755 workerd/bazel-bin/src/workerd/threaded/coworkerd-threaded "$raw/coworkerd-threaded"
 touch "$raw/allowlist/coworkerd-syscalls-"{startup,steady}.txt
-sudo apt-get install -y --no-install-recommends clang-19 libstdc++-14-dev cmake ninja-build libssl-dev
+sudo apt-get install -y --no-install-recommends clang-19 libstdc++-14-dev cmake ninja-build libssl-dev libsqlite3-dev
 npm ci --prefix cli --registry=https://registry.npmjs.org
 bash scripts/build.sh -DCOWORKERD_TEST_WORKERD=
 
