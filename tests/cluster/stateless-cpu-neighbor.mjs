@@ -150,6 +150,7 @@ export async function statelessCpuNeighbor(cluster) {
   const socket = new WebSocket(url);
   socket.on('error', () => {});
   const resting = [];
+  const reportsEndpoints = Object.hasOwn(burner, 'retainedEndpoints');
   const event = name => once(socket, name, { signal: AbortSignal.timeout(5000) });
   const read = async () => {
     const echoed = event('message');
@@ -165,7 +166,7 @@ export async function statelessCpuNeighbor(cluster) {
       resting.push(idle);
       await once(idle, 'open', { signal: AbortSignal.timeout(5000) });
     }
-    await eventually('six idle WebSockets share one owner', async () => {
+    const held = await eventually('six idle WebSockets share one owner', async () => {
       const state = await cluster.state(node);
       const ordinary = state.processes.entries.find(child => child.processClass === 'ordinary');
       const copies = ordinary.lifecycle.residentWorkers.filter(copy =>
@@ -174,8 +175,18 @@ export async function statelessCpuNeighbor(cluster) {
       assert.equal(copies[0].active, 6);
       const owners = ordinary.lifecycle.copyOwners.filter(owner => owner.instance === copies[0].instance);
       assert.equal(owners.length, 1);
-      assert.equal(owners[0].inFlight, 6);
+      const [owner] = owners;
+      // Registration transfers each foreground claim to an endpoint pin on
+      // the same owner. Older kernels keep the call until the socket closes.
+      if (reportsEndpoints) {
+        assert.equal(owner.inFlight, 0);
+        assert.equal(owner.retainedEndpoints, 6);
+      } else {
+        assert.equal(owner.inFlight, 6);
+      }
+      return owner;
     }, { timeout: 4000, interval: 50 });
+    console.log(JSON.stringify({ event: 'stateless-socket-owner', held }));
     const compute = request(ingress, path + '?compute');
     await neighbor();
     const limited = await compute;
@@ -190,4 +201,16 @@ export async function statelessCpuNeighbor(cluster) {
     for (const idle of resting) idle.terminate();
     socket.terminate();
   }
+  await eventually('all six socket claims returned', async () => {
+    const child = await ordinary();
+    assert.equal(child.pid, before.pid);
+    assert.equal(child.generation, before.generation);
+    for (const copy of child.lifecycle.residentWorkers) {
+      if (copy.workerId === tenant.name + '/worker') assert.equal(copy.active, 0);
+    }
+    for (const owner of child.lifecycle.copyOwners) {
+      assert.equal(owner.inFlight, 0);
+      if (reportsEndpoints) assert.equal(owner.retainedEndpoints, 0);
+    }
+  }, { timeout: 4000, interval: 50 });
 }
