@@ -27,11 +27,18 @@ public:
 
   kj::Promise<AssetIndexRead> readAssetIndex(std::string hash, double deadline) override {
     if (hash != key.hash) co_return AssetIndexRead{nullptr, "unselected package"};
-    auto directory = inlineDirectory;
-    if (store) {
-      directory = co_await store->directory(key, deadline);
+    auto directory = current();
+    if (store && directory) store->touch(key);
+    if (store && !directory) {
+      auto fetched = co_await store->directory(key, deadline);
       std::lock_guard lock(mutex);
-      selected = directory;
+      // Another request can finish its read first. Share its live lease
+      // even when the directory is too large for the cache.
+      directory = selected.lock();
+      if (!directory) {
+        directory = std::move(fetched);
+        selected = directory;
+      }
     }
     if (!directory) co_return AssetIndexRead{nullptr, "missing selected package"};
     co_return AssetIndexRead{SharedAssetIndex(directory, &directory->assets), {}};

@@ -711,6 +711,12 @@ delayed PUT. Its age cannot prove that a write failed.
   exit between listings. Discovery reads pending keys and writer positions,
   then reads new notices by exact name. An idle protected cluster needs no
   tenant reads. A failed or partial walk cannot advance the disk checkpoint.
+  If a fact cannot be read, leave its intent pending and continue processing
+  other facts and ordinary notices. Report the failure until a later walk succeeds.
+- If a resident refresh fails after a notice was consumed, the node retries
+  that tenant on the one-minute recheck timer, even without a new notice.
+  Evicting the tenant ends that obligation. A request joining its outstanding
+  refresh after eviction starts a fresh read with the known revision floor.
 - In a bucket without `change-recovery`, a change to the set of control planes
   or an abandoned edit still schedules a resident recheck. Such a bucket may
   have writers that create no intent. Nodes leave persistent manifests disabled.
@@ -759,7 +765,8 @@ writer requirement. Neither routing proofs nor grants survive restart.
    an expired checkpoint, a hole, an unsupported notice or a replay above 4,096 entries
    discards cached rows. If the clock, disk or replay is unavailable, bypass the cache.
    A node loads only `default` eagerly and reads other tenants on demand. An online
-   reader that loses coverage fences the disk cache and rechecks its resident set.
+   reader includes the time it spends discovering changes in this window.
+   If it loses coverage, it fences the disk cache and rechecks its resident set.
 4. The first ordinary ID lookup may read an active manifest from disk. A refresh,
    an explicit minimum revision or an ownership check reads current bucket facts.
    The node still verifies hostname claims, namespace ownership and content before

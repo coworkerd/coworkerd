@@ -9,6 +9,7 @@
 #include <kj/timer.h>
 
 #include <chrono>
+#include <exception>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -84,6 +85,7 @@ public:
     state::PagedChangeStore repairs(listing, 1000);
     repairs.published = options.published;
     state::ChangeWriter repair(repairs);
+    std::exception_ptr failure;
     ListingProgress pages;
     std::string token;
     do {
@@ -92,12 +94,21 @@ public:
       for (auto& item: page.objects) {
         if (item.lastModifiedUnixMs + 60000 > page.dateUnixMs) continue;
         auto fact = item.key.substr(state::pendingPrefix().size());
-        if (!(co_await state::confirmedChange(transport.objects, fact))) continue;
+        try {
+          if (!(co_await state::confirmedChange(transport.objects, fact))) continue;
+        } catch (const kj::Exception& error) {
+          // An unreadable fact cannot prevent repairs of later intents.
+          // Writer admission and notice publication still fail the pass.
+          if (!isStorageFailure(error)) throw;
+          if (!failure) failure = std::current_exception();
+          continue;
+        }
         co_await repair.append(*state::pendingChange(item.key));
         co_await storage.settled(std::move(fact));
       }
       token = std::move(page.nextToken);
     } while (!token.empty());
+    if (failure) std::rethrow_exception(failure);
   }
 
   bool isStopped() const { return stopped; }

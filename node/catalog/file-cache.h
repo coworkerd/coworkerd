@@ -29,6 +29,8 @@ public:
     }, []() -> std::optional<std::string> { failStorage(PackageIo<Backend>::CAPACITY_REASON); });
   }
 
+  void touch(const state::CodeKey& key) override { hot.find(key); }
+
   kj::Promise<SharedDirectory> directory(state::CodeKey key, double deadline, Use use = Use::STATIC) override {
     if (auto hit = hot.find(key)) return hit;
     const auto kind = use == Use::CODE ? PackageRequest::CODE : PackageRequest::ASSET;

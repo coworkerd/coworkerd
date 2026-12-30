@@ -643,7 +643,13 @@ void pruneChanges(kj::WaitScope& wait) {
   failed(wait, api.pruneChanges());
   check(o.data.contains(old) && o.data.contains(retired), "inactive writer pruned changes");
   o.writerAllowed = true;
-  api.pruneChanges().wait(wait);
+  const auto first = key(ManifestKey{"a", 1});
+  o.data[pendingPrefix() + first] = "1";
+  o.beforeHead = [&](const auto& name) {
+    if (name == first) failStorage("unreadable first fact");
+  };
+  check(isStorageFailure(failed(wait, api.pruneChanges())) && o.data.contains(pendingPrefix() + first),
+      "lost a failed fact or hid its read failure");
   check(!o.data.contains(committed) && o.data.contains(unresolved), "removed an unsettled intent");
   size_t repairs = 0;
   for (const auto& [k, v]: o.data) {
@@ -655,6 +661,10 @@ void pruneChanges(kj::WaitScope& wait) {
   check(repairs == 1, "confirmed fact did not receive one recovery notice");
   check(!o.data.contains(old) && !o.data.contains(retired) && o.data.contains(young) &&
       o.data.contains(tail) && o.data.contains(key(live)), "wrong expired change prefix");
+  o.beforeHead = {};
+  api.pruneChanges().wait(wait);
+  check(!o.data.contains(pendingPrefix() + first) && o.data.contains(unresolved),
+      "failed fact was not retried independently");
 }
 
 void fencing(kj::WaitScope& wait) {

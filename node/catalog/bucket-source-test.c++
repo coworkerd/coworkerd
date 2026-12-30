@@ -80,6 +80,7 @@ struct Store {
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token,
       std::string delimiter = {}, std::string after = {}) {
+    if (errors.contains(prefix)) failStorage("listing unavailable");
     if (changePage && prefix == changesPrefix()) co_return changePage(std::move(token));
     if (claims) {
       check(prefix == hostnamePrefix("site.test") && limit == 1000 && delimiter.empty(), "wrong hostname page");
@@ -680,6 +681,25 @@ void packageResidency(kj::WaitScope& wait) {
   FileCache bypass(config);
   std::weak_ptr<const PackageDirectory> transient = bypass.directory(first.key, deadline).wait(wait);
   check(transient.expired(), "zero memory budget retained a directory");
+
+  // Two overlapping requests can complete separate disk reads. A short
+  // HEAD must not replace the directory held by a GET still reading its body.
+  auto view = std::make_shared<LoadedTenant>(*tenant);
+  view->files = &bypass;
+  auto bound = bindRuntime(std::make_shared<RuntimeRevision>(view), "site", {7, 128}, {});
+  PackageAssets shared(bound, worker.version());
+  {
+    auto get = shared.readAssetIndex(first.key.hash, deadline);
+    auto head = shared.readAssetIndex(first.key.hash, deadline);
+    auto list = get.wait(wait).index;
+    check(list && head.wait(wait).index == list, "concurrent requests replaced a live directory");
+    held = list;
+    std::filesystem::remove(firstCopy);
+    check(shared.readAssetIndex(first.key.hash, deadline).wait(wait).index == list &&
+        shared.readAssetBytes(f.asset.key.hash, deadline).wait(wait).bytes == f.asset.bytes,
+        "overlapping requests reread an evicted directory");
+  }
+  check(held.expired(), "reader retained a directory after the last request");
 }
 
 struct Node: Fixture {
@@ -2606,6 +2626,29 @@ void shortLivedWriter(kj::WaitScope& wait) {
   live->drain().wait(wait);
   check(store.reads[change] == 1 && revision() == 2 && !store.reads[key(TenantIdKey{"default", false})],
       "unchanged member counts hid a new writer or caused an unrelated refresh");
+
+  // The notice can be consumed before its asynchronous refresh fails.
+  // Recover that tenant without another publication or a full scan.
+  a.revision = a.computation.front() = 3;
+  store.publish(a);
+  auto second = key(ChangeKey{std::string(16, 'b'), 2});
+  store.data[second] = encodeChange({{{"a", 3}}, {}, {}});
+  auto registration = key(TenantIdKey{"a", false});
+  store.errors[registration] = {503, ""};
+  auto advance = [&](unsigned seconds) {
+    store.date += seconds * 1000;
+    now += seconds * 1000;
+    timer.advanceTo(timer.now() + seconds * kj::SECONDS);
+    listed();
+    live->drain().wait(wait);
+  };
+  advance(15);
+  check(revision() == 2 && live->health().failedRefreshes().contains("a"), "missing refresh failure");
+  store.errors.erase(registration);
+  advance(60);
+  check(revision() == 3 && live->health().failedRefreshes().empty() &&
+      live->deployment().trialReady("a", 3) && store.reads[second] == 1 &&
+      !store.reads[key(TenantIdKey{"default", false})], "failed refresh required another notice or a full scan");
 }
 
 void recoverChanges(kj::WaitScope& wait) {
@@ -2645,6 +2688,54 @@ void recoverChanges(kj::WaitScope& wait) {
   auto intent = [&](std::string id, unsigned revision) {
     return pendingPrefix() + key(ManifestKey{std::move(id), revision});
   };
+  {
+    auto live = open();
+    for (auto id: {"a", "b", "c"}) check(revision(live, id) == 1, "initial tenant load");
+    store.data[intent("a", 2)] = "1";
+    auto deletion = key(TenantIdKey{"a", true});
+    store.errors[deletion] = {503, ""};
+    auto healthy = key(ChangeKey{std::string(16, 'e'), 1});
+    // Verify the two independent paths even when the first intent's
+    // deletion check fails. Neither path should wait for its retry.
+    store.data[intent("b", 1)] = "1";
+    store.data[healthy] = encodeChange({{{"c", 1}}, {}, {}});
+    store.reads.clear();
+    tick();
+    bool failed = false;
+    try { live->poll(16, true, false).wait(wait); }
+    catch (const kj::Exception& error) { failed = isStorageFailure(error); }
+    live->drain().wait(wait);
+    check(failed && !live->watchConnected() && store.reads[reg] && store.reads[key(TenantIdKey{"c", false})] &&
+        store.reads[healthy] == 1, "one failed intent blocked a later intent or a normal notice");
+    store.errors.erase(deletion);
+    store.data.erase(intent("a", 2));
+    store.data.erase(intent("b", 1));
+  }
+  {
+    auto live = open();
+    auto healthy = key(ChangeKey{std::string(16, 'e'), 1});
+    check(store.reads[healthy] == 2, "checkpoint advanced past a failed intent walk");
+    store.data.erase(healthy);
+  }
+  {
+    // A notice from a writer that appeared and disappeared since the
+    // previous walk can expire while this walk is still in progress.
+    publish("slow", 1);
+    auto live = open();
+    check(revision(live, "slow") == 1, "missing initial slow tenant");
+    publish("slow", 2);
+    store.date += 49 * 60000;
+    timer.advanceTo(timer.now() + 49 * kj::MINUTES);
+    store.changePage = [&](std::string) {
+      store.date += 12 * 60000;
+      timer.advanceTo(timer.now() + 12 * kj::MINUTES);
+      return ObjectListingPage{};
+    };
+    live->poll(16, true, false).wait(wait);
+    store.changePage = {};
+    live->drain().wait(wait);
+    check(revision(live, "slow") == 2, "slow discovery certified expired coverage");
+  }
   notice(1, 1);
   {
     auto live = open();
@@ -2728,10 +2819,18 @@ void recoverChanges(kj::WaitScope& wait) {
     check(!live->restoreSource().read("a").wait(wait) && !live->restoreSource().cold("a").wait(wait),
         "authoritative deletion resurrected a disk row");
   }
+  {
+    store.errors[pendingPrefix()] = {503, ""};
+    publish("c", 3);
+    auto cold = open();
+    check(revision(cold, "c") == 3 && cold->statusFields().contains("\"manifestCache\":{\"enabled\":false}"),
+        "unavailable intent listing stopped a cold start or trusted disk");
+    store.errors.erase(pendingPrefix());
+  }
   store.data.erase(feature);
-  publish("c", 3);
+  publish("c", 4);
   auto legacy = open();
-  check(revision(legacy, "c") == 3, "mixed writer bucket trusted disk");
+  check(revision(legacy, "c") == 4, "mixed writer bucket trusted disk");
 }
 
 void openCatalog(kj::WaitScope& wait) {

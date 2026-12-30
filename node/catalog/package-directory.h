@@ -47,6 +47,8 @@ inline SharedDirectory decodeDirectory(const state::CodeObject& object) {
 class PackageStore {
 public:
   virtual kj::Promise<std::optional<std::string>> metadata(state::CodeKey) = 0;
+  // A reader holding a live directory can update recency without a fetch.
+  virtual void touch(const state::CodeKey& key) = 0;
   virtual kj::Promise<SharedDirectory> directory(state::CodeKey, double deadline,
       StoredFiles::Use use = StoredFiles::Use::STATIC) = 0;
 };

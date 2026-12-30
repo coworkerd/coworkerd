@@ -1022,6 +1022,67 @@ void boundedRefresh(kj::WaitScope& wait) {
   check(f.catalog.applied().at(writer) == 4, "cancellation stranded a queued reader");
 }
 
+void evictedRefresh(kj::WaitScope& wait) {
+  // Publication requires a live ticket. Evicting a resident retires
+  // even its outstanding refresh ticket, as in LiveCatalog.
+  struct Tickets final: CatalogEvents {
+    std::map<std::string, uint64_t> active;
+    uint64_t next = 0;
+    bool admitsLoad() const override { return true; }
+    uint64_t loading(const std::string& id) override { return active[id] = ++next; }
+    bool checking(uint64_t serial, const Manifest& m) override { return active[m.tenantId] == serial; }
+    void retired(const std::string& id, bool) override { active.erase(id); }
+    Tenant accept(uint64_t serial, Tenant t, uint64_t) override {
+      return checking(serial, t->manifest) ? t : nullptr;
+    }
+    void observed(const Claim&) override {}
+    void observed(const Manifest&) override {}
+    void forgotten(const std::string&) override {}
+    void withdrawn(const std::string&) override {}
+    void installed(uint64_t, const Tenant&) override {}
+    void failedRead(uint64_t, const std::string&) override {}
+  };
+  enum Stage { QUEUED, READING, REGRESSED };
+  for (auto stage: {QUEUED, READING, REGRESSED}) {
+    Fake store;
+    Tickets events;
+    CatalogLimits limits{3 * 4096, 8, 100, 100, 1000, 200};
+    limits.maxRefreshes = 1;
+    TenantCatalog catalog(store, limits, "base.test", store, &events);
+    catalog.start({}).wait(wait);
+    for (auto id: {"b", "a"}) {
+      store.put(id);
+      expect(catalog.byId(id).wait(wait), id);
+    }
+    store.put("b", 2);
+    auto blocked = store.delay(stage == QUEUED ? "read:a" : "code:b");
+    auto gap = catalog.refresh({{{writer, 2}}, {}, true});
+    check(!gap.poll(wait) && store.calls["read:b"] == (stage == QUEUED ? 1u : 2u),
+        "refresh did not wait at the intended stage");
+    store.put("c");
+    expect(catalog.byId("c").wait(wait), "c");
+    check(!events.active.contains("b"), "eviction kept the refresh ticket");
+    if (stage == REGRESSED) store.tenants.at("b").erase(2);
+    else store.put("b", 3);
+    auto gate = store.delay("read:b");
+    auto first = catalog.byId("b");
+    if (stage == QUEUED) blocked->fulfill();
+    check(!first.poll(wait) && !store.stalls.contains("read:b"), "no fresh attempt after eviction");
+    auto second = catalog.byId("b");
+    check(!second.poll(wait) && gate->isWaiting(), "a follower restarted the promoted read");
+    gate->fulfill();
+    if (stage == REGRESSED) {
+      error(first.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+      error(second.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+      rejects(kj::mv(gap), wait);
+    } else {
+      expect(first.wait(wait), "b", 3);
+      expect(second.wait(wait), "b", 3);
+      gap.wait(wait);
+    }
+  }
+}
+
 struct Errors final: kj::ExceptionCallback {
   std::string messages;
   void logMessage(kj::LogSeverity severity, const char*, int, int, kj::String&& text) override {
@@ -3151,6 +3212,7 @@ int main() {
   capacity(wait);
   byteCapacity(wait);
   boundedRefresh(wait);
+  evictedRefresh(wait);
   publication(wait);
   missingVersion(wait);
   registrations(wait);

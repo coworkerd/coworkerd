@@ -464,7 +464,16 @@ struct TenantCatalog::State {
     if (auto it = pending.find(name); it != pending.end()) {
       load = it->second;
       if (refresh) load->invalidate(minimum);
-      else load->refreshOnly = false;
+      else if (load->refreshOnly) {
+        if (!residents.contains(name.value)) {
+          // Eviction retired this refresh's publication ticket. The first
+          // foreground waiter needs a new one, even if the read is still
+          // queued. Preserve any revision the old attempt already saw.
+          if (events && !events->admitsLoad()) co_return LookupError::STORAGE_UNAVAILABLE;
+          load->invalidate(std::max(minimum, load->revision));
+        }
+        load->refreshOnly = false;
+      }
     } else {
       if (name.kind == Name::ID && !residents.contains(name.value) && events && !events->admitsLoad())
         co_return LookupError::STORAGE_UNAVAILABLE;
@@ -1254,6 +1263,14 @@ kj::Promise<void> TenantCatalog::recheckDue() {
     if ((item.unavailable || now - item.checked >= state->limits.recheckMs) &&
         !state->pending.contains({Name::ID, id}))
       targets.emplace(id, item.tenant->manifest.revision);
+  }
+  co_await state->reload(targets);
+}
+
+kj::Promise<void> TenantCatalog::retryFailed(const std::set<std::string>& ids) {
+  std::map<std::string, uint64_t> targets;
+  for (const auto& id: ids) {
+    if (state->residents.contains(id) && !state->pending.contains({Name::ID, id})) targets.emplace(id, 0);
   }
   co_await state->reload(targets);
 }

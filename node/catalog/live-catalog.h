@@ -19,6 +19,7 @@
 
 #include <kj/debug.h>
 #include <kj/timer.h>
+#include <exception>
 
 namespace coworkerd::catalog {
 
@@ -357,14 +358,25 @@ public:
     });
     try {
       auto now = source.monotonicMs();
+      auto recovered = [this](state::Changes part) { return deliver(std::move(part), true); };
       if (journal && discover && journal->due(now) && !continuing) {
-        co_await journal->inspect(now, [this](state::Changes part) {
-          return deliver(std::move(part), true);
-        });
+        try {
+          co_await journal->inspect(now, recovered);
+          inspectionFailure = {};
+        } catch (const kj::Exception& error) {
+          // Keep consuming ordinary notices on independent streams.
+          // The failed inspection cannot certify a round or a checkpoint.
+          if (!isStorageFailure(error)) throw;
+          inspectionFailure = std::current_exception();
+        }
       }
-      co_await reader.poll(maxEntries, discover, recheck, journal && journal->reliable() && !journal->due(now));
-      if (discover) continuing = !reader.reach().ended;
-      if (journal && reader.reach().complete) co_await journal->completed(reader.applied());
+      {
+        KJ_DEFER(if (discover) continuing = !reader.reach().ended);
+        co_await reader.poll(maxEntries, discover, recheck, journal && journal->reliable() && !journal->due(now));
+      }
+      if (inspectionFailure) std::rethrow_exception(inspectionFailure);
+      if (journal && reader.reach().complete)
+        co_await journal->completed(reader.applied(), source.monotonicMs(), recovered);
       if (running()) {
         watchLastError.clear();
         availability.pollFinished(PollOutcome::OK);
@@ -665,6 +677,8 @@ private:
   RuntimeConsumers runtime;
   ResidentSecrets secrets;
   std::unique_ptr<ChangeRecovery<Objects>> journal;
+  // Keep the failure across partial discovery pages until the next inspection.
+  std::exception_ptr inspectionFailure;
   bool continuing = false;
   state::ChangeReader reader;
   AdmittedNodes nodes;
@@ -690,6 +704,7 @@ private:
     kj::TaskSet background(*this);
     if (journal) intervalMs = std::min<uint64_t>(intervalMs, ChangeRecovery<Objects>::INTERVAL_MS);
     auto last = source.monotonicMs();
+    auto lastRetry = last;
     while (running()) {
       auto news = kj::newPromiseAndFulfiller<void>();
       wake = std::make_shared<kj::Own<kj::PromiseFulfiller<void>>>(kj::mv(news.fulfiller));
@@ -701,10 +716,16 @@ private:
       bool legacy = !journal || !journal->reliable();
       bool due = now - last >= limits.recheckMs &&
           ((legacy && (verifyResidents || !counted)) || catalog.unavailable());
+      // Delivery fences the resident before the asynchronous refresh.
+      // Its notice may already be consumed when that read fails.
+      if (!due && !availability.failedRefreshes().empty() && now - lastRetry >= limits.recheckMs) {
+        lastRetry = now;
+        tasks.add(catalog.retryFailed(availability.failedRefreshes()));
+      }
       if (due) verifyResidents = false;
       if (!unread() && !due && !(journal && journal->due(now))) continue;
       if (!polling) {
-        if (due) last = now;
+        if (due) lastRetry = last = now;
         background.add(poll(maxEntries, true, due));
       } else if (due && !checkingResidents) {
         background.add(checkResidents());
