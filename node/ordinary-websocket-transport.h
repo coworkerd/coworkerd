@@ -84,6 +84,20 @@ public:
   OrdinaryWebSocketTransport(const OrdinaryWebSocketTransport&) = delete;
   OrdinaryWebSocketTransport& operator=(const OrdinaryWebSocketTransport&) = delete;
 
+  // After the 101 flush the HTTP listener no longer watches the public
+  // stream. A blocked send stops the pump before its next receive, so only
+  // the socket can tell us that the peer also stopped accepting writes.
+  kj::Promise<void> runOwned() {
+    KJ_REQUIRE(execution && !forwarded && !handoff && !resumedReads);
+    auto aborted = outer->whenAborted().then([this]() -> kj::Promise<void> {
+      // A Close or node shutdown already has its own bounded drain. A read
+      // half-close alone leaves the last delivery in progress until EOF.
+      if (progress.closing) return kj::NEVER_DONE;
+      return sideFailed(false);
+    });
+    return run().exclusiveJoin(kj::mv(aborted));
+  }
+
   kj::Promise<void> run() {
     KJ_REQUIRE(!started, "WebSocket transport already started"); started = true;
     KJ_DEFER(stopPumps(); fenceHandoff());

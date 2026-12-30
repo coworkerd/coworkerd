@@ -29,7 +29,9 @@ public:
     return kj::Promise<Message>(kj::NEVER_DONE).attach(kj::defer([this] { reading = false; }));
   }
   void disconnect() override {}
-  void abort() override {}
+  void abort() override { ++aborts; }
+  unsigned aborts = 0;
+  bool writing() { return gate.get() != nullptr && gate->isWaiting(); }
   kj::Promise<void> whenAborted() override { return kj::NEVER_DONE; }
   kj::Maybe<kj::String> getPreferredExtensions(ExtensionsContext) override { return kj::none; }
   uint64_t sentByteCount() override { return 0; }
@@ -425,11 +427,12 @@ void relayClose(kj::WaitScope& wait) {
     kj::evalLater([] {}).wait(wait);
     KJ_REQUIRE(worker.finished.size() == 2 && worker.finished[1] == "the node is draining");
   }
-  for (bool drain: {false, true}) {
+  for (bool owned: {false, true}) for (bool drain: {false, true}) {
     kj::TimerImpl timer(kj::origin<kj::TimePoint>());
     auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
     OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], true, false, {});
-    auto running = transport.run(); KJ_REQUIRE(!running.poll(wait));
+    auto running = owned ? transport.runOwned() : transport.run();
+    KJ_REQUIRE(!running.poll(wait));
     if (drain) {
       auto buffered = client.ends[0]->send(kj::StringPtr("before drain")); buffered.wait(wait);
       KJ_REQUIRE(!running.poll(wait) && transport.state().toWorker == 1);
@@ -876,6 +879,87 @@ void relayReceiveBudget(kj::AsyncIoContext& io) {
       firstWorker.finished[0] == std::string(payload.size(), '%'));
 }
 
+// Finish the real 101 and destroy the HTTP server before blocking the Worker.
+kj::Own<kj::WebSocket> detachClient(kj::AsyncIoContext& io, kj::TwoWayPipe& wire) {
+  struct Service final: kj::HttpService {
+    kj::Own<kj::WebSocket> socket;
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+        kj::AsyncInputStream&, Response& response) override {
+      kj::HttpHeaderTable table;
+      auto handoff = KJ_REQUIRE_NONNULL(response.tryDetachWebSocket(kj::HttpHeaders(table)));
+      socket = co_await handoff;
+    }
+  } service;
+  kj::HttpHeaderTable table;
+  kj::HttpServerSettings settings;
+  settings.cancelHttpOnClientDisconnect = true;
+  kj::HttpServer server(io.provider->getTimer(), table, service, settings);
+  auto listening = server.listenHttp(kj::mv(wire.ends[1]));
+  auto request = "GET /socket HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"_kj;
+  auto& peer = *wire.ends[0];
+  peer.write(request.asBytes()).wait(io.waitScope);
+  std::string reply;
+  while (!reply.ends_with("\r\n\r\n")) {
+    kj::byte data[512];
+    auto size = peer.tryRead(data, 1, sizeof(data)).wait(io.waitScope);
+    KJ_REQUIRE(size > 0 && reply.size() + size <= sizeof(data));
+    reply.append(reinterpret_cast<const char*>(data), size);
+  }
+  listening.wait(io.waitScope);
+  KJ_REQUIRE(reply.starts_with("HTTP/1.1 101 ") && service.socket.get() != nullptr);
+  return kj::mv(service.socket);
+}
+
+void relayDetachedDisconnect(kj::AsyncIoContext& io) {
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  for (bool native: {false, true}) {
+    for (bool full: {false, true}) {
+      auto wire = native ? io.provider->newTwoWayPipe() : kj::newTwoWayPipe();
+      auto client = detachClient(io, wire);
+      GatedSocket worker;
+      auto budget = std::make_shared<NativeExecutionByteBudget>(4096);
+      unsigned observed = 0, ended = 0;
+      {
+        OrdinaryWebSocketTransport relay(timer, *client, worker, true, false,
+            {.message = [&](WebSocketFrameObservation) { ++observed; },
+              .propagateAbruptClose = true, .receiveBudget = budget});
+        auto running = relay.runOwned().then([&] { ++ended; });
+        // A has reached the Worker. On full abort B is queued behind A in
+        // the same input buffer and has never been offered to the Worker.
+        const kj::byte frames[] = {0x81, 0x81, 1, 2, 3, 4, 'A' ^ 1, 0x81, 0x81, 5, 6, 7, 8, 'B' ^ 5};
+        wire.ends[0]->write(kj::arrayPtr(frames, full ? sizeof(frames) : sizeof(frames) / 2)).wait(wait);
+        timer.timeoutAfter(kj::SECONDS, worker.waitForWrite()).wait(wait);
+        KJ_REQUIRE(worker.writing() && observed == 1 && !running.poll(wait));
+        KJ_REQUIRE(budget->snapshot()[size_t(NativeExecutionBytes::INGRESS)] > 0);
+        if (full) {
+          wire.ends[0] = nullptr;
+          timer.timeoutAfter(kj::SECONDS, client->whenAborted()).wait(wait);
+        } else {
+          wire.ends[0]->shutdownWrite();
+          KJ_REQUIRE(!running.poll(wait) && worker.writing() && !relay.state().outerBroken,
+              "read EOF overtook the final Worker delivery");
+          worker.release();
+        }
+        timer.timeoutAfter(kj::SECONDS, kj::mv(running)).wait(wait);
+        KJ_REQUIRE(relay.state().toWorker == 1 && relay.state().outerBroken && relay.closeCode() == 1006);
+        KJ_REQUIRE(relay.state().cause == "ingress-lost" && !relay.state().innerBroken);
+      }
+      KJ_REQUIRE(!worker.writing() && !worker.reading);
+      if (full) {
+        worker.release();  // A late acknowledgement must not admit B.
+        kj::evalLater([] {}).wait(wait);
+        KJ_REQUIRE(worker.finished.empty());
+      } else {
+        KJ_REQUIRE(worker.finished.size() == 1 && worker.finished[0] == "A");
+      }
+      KJ_REQUIRE(worker.aborts == 1 && ended == 1 && observed == 1 && worker.started.size() == 1);
+      KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+    }
+  }
+}
+
 void relayFragmentBudget(kj::AsyncIoContext& io) {
   auto wire = io.provider->newTwoWayPipe();
   auto connection = kj::newWebSocket(kj::mv(wire.ends[1]), kj::none);
@@ -1075,6 +1159,7 @@ int main(int argc, char** argv) {
   else if (mode == "relay-receive-budget") {
     relayReceiveBudget(io);
     relayFragmentBudget(io);
+    relayDetachedDisconnect(io);
   }
   else if (mode == "relay-native-pipe-budget") relayNativePipeBudget(io.waitScope);
   else if (mode == "relay-failure") relayFailure(io.waitScope);

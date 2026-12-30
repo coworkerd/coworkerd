@@ -3030,7 +3030,7 @@ private:
       if (!self->settledOrdinary) self->settle();
     });
     startTransport(gateway, upstream, true);
-    auto lifetime = runTransport();
+    auto lifetime = runTransport(true);
     KJ_IF_SOME(deadline, closeDeadline) {
       lifetime = kj::mv(lifetime).exclusiveJoin(timer.atTime(deadline));
     }
@@ -3052,8 +3052,8 @@ private:
     }
     if (closeCause) transport->goAway(*closeCause);
   }
-  kj::Promise<void> runTransport() {
-    auto running = transport->run();
+  kj::Promise<void> runTransport(bool detached = false) {
+    auto running = detached ? transport->runOwned() : transport->run();
     return running.then([this] { return finishTransport(); });
   }
   // Only closing sockets need a settlement wait or a grace period.
