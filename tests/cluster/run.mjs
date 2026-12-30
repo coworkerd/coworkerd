@@ -47,6 +47,7 @@ import { localWebSocketClose } from './local-websocket-close.mjs';
 import {heldSocketBindings} from './held-socket-bindings.mjs';
 import {heldSocketClose} from './held-socket-close.mjs';
 import {heldSocketDrain} from './held-socket-drain.mjs';
+import {heldSocketTenantDeletion, socketLingerMs} from './held-socket-tenant-deletion.mjs';
 import { webSocketMaximumMessage } from './websocket-maximum-message.mjs';
 import { cpuLimitOptimizedLoops, memoryLimitObject, memoryLimitResizable, memoryLimitWorker }
   from './memory-limit.mjs';
@@ -501,6 +502,11 @@ function defaultSuites() {
     })),
     // Both egress probes create egress-quotas with different tracing settings.
     { selected: [['egress-limits', egressLimits]], options: { configureNode: configureEgressLimits } },
+    { selected: [['held-socket-tenant-deletion', heldSocketTenantDeletion]], options: {
+      singleNode: true,
+      configureNode: () => ({ ingressPlacement: true, quarantineProcesses: 1, durableObjects: { processes: 0 },
+        processPool: { count: 1, ordinaryCopyLingerMs: socketLingerMs } }),
+    }},
     {selected: [['held-socket-bindings', heldSocketBindings], ['held-socket-close', heldSocketClose],
       ['held-socket-drain-normal', cluster => heldSocketDrain(cluster, false)],
       ['held-socket-drain-lost', cluster => heldSocketDrain(cluster, true)]], options: {
