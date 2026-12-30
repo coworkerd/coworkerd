@@ -9,6 +9,7 @@
 #include <kj/timer.h>
 
 #include <chrono>
+#include <exception>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -35,6 +36,9 @@ public:
     std::function<bool()> canWrite;
     Stop stopNamespace;
     kj::Timer* timer = nullptr;
+    // After each change notice, and after an edit that ended without its own.
+    std::function<kj::Promise<void>()> published = {};
+    std::function<void()> abandoned = {};
   };
 
   BucketWriter(Objects& objects, state::Bucket expected, state::MemberFeatures local, Options options)
@@ -73,9 +77,41 @@ public:
     requireReady();
     KJ_REQUIRE(servesApi(), "only the control plane prunes change entries");
     co_await storage.checkWriter();
-    // Changes are disposable hints (§7.1). Keep an hour of history for
-    // lagging readers. Each DELETE checks writer admission again.
-    co_await reader.changes.prune(60 * 60 * 1000);
+    // The restart window is shorter than this retention period.
+    // Each DELETE checks writer admission again.
+    co_await reader.changes.prune(state::CHANGE_RETENTION_MS);
+    // Close the commit-to-notice window left by a dead writer. No TTL
+    // can prove a PUT will never land. An absent fact stays pending.
+    state::PagedChangeStore repairs(listing, 1000);
+    repairs.published = options.published;
+    state::ChangeWriter repair(repairs);
+    std::exception_ptr failure;
+    ListingProgress pages;
+    std::string token;
+    do {
+      auto page = co_await state::pendingPage(transport.objects, std::move(token));
+      pages.advance(page.nextToken);
+      for (auto& item: page.objects) {
+        if (item.lastModifiedUnixMs + 60000 > page.dateUnixMs) continue;
+        std::string fact;
+        state::Change change;
+        try {
+          change = state::checkedPendingChange(item.key);
+          fact = item.key.substr(state::pendingPrefix().size());
+          if (!(co_await state::confirmedChange(transport.objects, fact))) continue;
+        } catch (const kj::Exception& error) {
+          // An unreadable fact cannot prevent repairs of later intents.
+          // Writer admission and notice publication still fail the pass.
+          if (!isStorageFailure(error)) throw;
+          if (!failure) failure = std::current_exception();
+          continue;
+        }
+        co_await repair.append(std::move(change));
+        co_await storage.settled(std::move(fact));
+      }
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+    if (failure) std::rethrow_exception(failure);
   }
 
   bool isStopped() const { return stopped; }
@@ -297,12 +333,14 @@ private:
           names(owner.transport, claims, changes, state::newChangeWriter(), state::newChangeWriter(),
               owner.options.limits, owner.graph, owner.options.stopNamespace) {
       claims.bind(names.tenants);
+      changes.published = owner.options.published;
     }
     ~Stream() noexcept(false) {
       if (pool) {
         if (removing) --pool->removing;
         --pool->allocated;
         pool->notifyAvailable();
+        if (!pool->stopped && pool->options.abandoned) pool->options.abandoned();
       }
     }
     BucketWriter* pool = nullptr;

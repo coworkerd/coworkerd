@@ -221,10 +221,23 @@ bool TenantAccounting::logs(std::string tenant, std::string hour, LogCursor& cur
   return true;
 }
 
-std::vector<UsageId> TenantAccounting::flushBatch(size_t limit) {
+bool TenantAccounting::waits(const UsageId& id, const Pending& entry, const std::string& openHour) {
+  if (openHour.empty() || id.hour < openHour || entry.sending) return false;
+  auto rest = entry.delta;
+  rest.isolateMs = 0;
+  return empty(rest);
+}
+
+size_t TenantAccounting::dueCount(const std::string& openHour) const {
+  return std::ranges::count_if(pending, [&](const auto& entry) { return !waits(entry.first, entry.second, openHour); });
+}
+
+std::vector<UsageId> TenantAccounting::flushBatch(size_t limit, const std::string& openHour) {
   std::vector<UsageId> rows;
   if (!limit || pending.empty()) return rows;
-  auto member = [&](const auto& entry) { return entry.second.arrival <= passStart; };
+  auto member = [&](const auto& entry) {
+    return entry.second.arrival <= passStart && !waits(entry.first, entry.second, openHour);
+  };
   auto it = passCursor ? pending.upper_bound(*passCursor) : pending.end();
   it = std::find_if(it, pending.end(), member);
   if (it == pending.end()) {
@@ -236,7 +249,7 @@ std::vector<UsageId> TenantAccounting::flushBatch(size_t limit) {
   for (; it != pending.end() && rows.size() < limit; ++it) {
     if (member(*it)) rows.push_back(it->first);
   }
-  passCursor = rows.back();
+  if (!rows.empty()) passCursor = rows.back();
   return rows;
 }
 

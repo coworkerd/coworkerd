@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { eventually } from '../cluster.mjs';
 import { fixtureStore } from '../fixture-store.mjs';
-import { firstSmokeOptions } from './first-smoke.mjs';
+import { smokeRelayOptions } from './first-smoke.mjs';
 import { checkForeign } from './restart-evidence.mjs';
 
 async function run(cluster, barriers) {
@@ -65,5 +65,5 @@ async function run(cluster, barriers) {
 }
 
 export default {
-  name: 'restart-foreign-cluster', run, options: firstSmokeOptions, timeoutMs: 120_000,
+  name: 'restart-foreign-cluster', run, options: smokeRelayOptions, timeoutMs: 120_000,
 };

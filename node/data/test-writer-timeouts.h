@@ -655,7 +655,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         a.disk.admitting = false;
         KJ_REQUIRE(channel.canContinue(r));
         channel.preserve(r, {std::make_shared<int>(1), sum, "definition-1"});
-        auto kept = channel.preserved(r);
+        auto kept = channel.preserved(r, false);
         KJ_REQUIRE(kept && kept->definition == "definition-1" &&
             !channel.attached(r, a.id));
         unsigned parked = 0;

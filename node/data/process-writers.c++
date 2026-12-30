@@ -218,6 +218,7 @@ struct ProcessWriters::Slot {
       proposedAlarm = offer.alarmDueUnixMs;
       auto result = gate.propose(std::move(offer), image.writerCurrent());
       if (result == admission::Answer::QUOTA && reports.quotaRefused) reports.quotaRefused();
+      if (gate.refused() == Refusal::NODE_UNUPLOADED_BYTES && reports.uploadsBehind) reports.uploadsBehind();
       if (result != admission::Answer::ACCEPT) return status(result);
       // SQLite is at the final publication check. Reserve and check in
       // the same log-loop turn, before emitting the only grant.
@@ -410,7 +411,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       // Permission can expire behind a different open's socket write.
       // Never upgrade a timeout to success or fail the shared channel.
       if (authority->closed) authority->unconfirmed = true;
-      else if (!authority->image.writerCurrent()) process.lose(*authority);
+      else if (!authority->image.answers()) process.lose(*authority);
       if (authority->unconfirmed) frame.bytes.back() = char(ACK_TIMEOUT);
     } else {
       KJ_REQUIRE(!authority || (!authority->closed && authority->image.writerCurrent()),
@@ -586,7 +587,13 @@ kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<u
   Channel channel(*this, socket, std::move(deadline), std::move(selectLimit), std::move(channelLost));
   running = &channel;
   KJ_DEFER(running = nullptr);
-  co_await channel.read().exclusiveJoin(kj::mv(channel.failure.promise));
+  try {
+    co_await channel.read().exclusiveJoin(kj::mv(channel.failure.promise));
+  } catch (const kj::Exception&) {
+    // A protocol error can end the reader without an EOF.
+    channel.failed("reader failed");
+    throw;
+  }
 }
 
 struct ProcessWriters::Reader {
@@ -913,10 +920,12 @@ bool ProcessWriters::canContinue(const WriterRoute& route) const {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   if (it == routes.end()) return false;
   auto& slot = *it->second;
-  if (slot.route != route || slot.closed || !slot.open || !slot.receiver.get() ||
-      slot.image.writerCurrent() || slot.unconfirmed || slot.activity.use_count() != 1 || slot.attached.get() ||
+  if (slot.route != route || !slot.open || !slot.receiver.get() ||
+      slot.image.writerCurrent() || slot.unconfirmed || slot.activity.use_count() != 1 ||
       slot.clear || slot.openingFacet || slot.reopening || slot.retirement ||
       slot.gate.pending() || !slot.writes.empty() || running->asked.contains(slot.open)) return false;
+  if (slot.closed) return reusable(slot);
+  if (slot.attached.get()) return false;
   auto lane = running->deliveries.find(slot.open);
   return lane != running->deliveries.end() && !lane->second.closing && !lane->second.recording &&
       !lane->second.queued;
@@ -930,10 +939,18 @@ void ProcessWriters::preserve(const WriterRoute& route, Continuation state) {
 }
 
 bool ProcessWriters::closePreserved(const std::function<bool(const TermRecord&)>& matches) {
-  bool closed = true;
+  std::vector<WriterRoute> kept;
   for (auto& [_, slot]: routes) {
-    if (slot->preserved && !slot->closed && matches(slot->image.winner) && !close(slot->route))
-      closed = false;
+    if (slot->preserved && matches(slot->image.winner)) kept.push_back(slot->route);
+  }
+  bool closed = true;
+  for (auto& route: kept) {
+    auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+    if (it == routes.end()) continue;  // It went with its object.
+    auto& slot = *it->second;
+    if (!slot.retirement) slot.retirement.emplace(Slot::Retirement{});
+    if (slot.closed) detachClosed(route);
+    else if (!close(route)) closed = false;
   }
   return closed;
 }
@@ -948,11 +965,20 @@ void ProcessWriters::cancelInstall(const WriterRoute& route, Continuation state)
   slot.preserved = std::move(state);
 }
 
-const ProcessWriters::Continuation* ProcessWriters::preserved(const WriterRoute& route) {
+std::shared_ptr<void> ProcessWriters::keptLedger(const std::string& objectName, const Database& db) const {
+  const auto prefix = objectName + "/";
+  for (auto it = routes.lower_bound(prefix); it != routes.end() && it->first.starts_with(prefix); ++it) {
+    auto& slot = *it->second;
+    if (slot.preserved && slot.database() == db && canContinue(slot.route)) return slot.preserved->ledger;
+  }
+  return nullptr;
+}
+
+const ProcessWriters::Continuation* ProcessWriters::preserved(const WriterRoute& route, bool file) {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   if (it == routes.end() || !it->second->preserved) return nullptr;
   if (it->second->closed) {
-    KJ_REQUIRE(detachClosed(route), "continued writer still in use");
+    if (!file) KJ_REQUIRE(detachClosed(route), "continued writer still in use");
     return nullptr;
   }
   KJ_REQUIRE(canContinue(route), "previous attachment is still in use");
@@ -985,7 +1011,7 @@ void ProcessWriters::registerWriter(WriterRoute route, NodeImage image, OwnerWri
       (b.number > a.number || (old.rebound && b == a)) &&
       old.image.expected == next->image.expected && old.image.cut == next->image.cut &&
       old.preserved->checksum == next->image.image->history.checksum() &&
-      bindings.at(old.binding) == &old && opens.at(old.open) == &old,
+      (old.closed || (bindings.at(old.binding) == &old && opens.at(old.open) == &old)),
       "unrelated partner continuation");
   next->binding = old.binding;
   next->open = old.open;
@@ -993,6 +1019,14 @@ void ProcessWriters::registerWriter(WriterRoute route, NodeImage image, OwnerWri
   next->verified = true;
   next->rebound = true;
   next->receiver = WriterFrames::continueOpen(*old.receiver, next->image, writes, history, sizes, owner);
+  if (old.closed) {
+    // The next SELECT opens the file again, as in one term.
+    next->closed = true;
+    next->closedAt = old.closedAt;
+    next->gate.disconnect();
+    it->second = std::move(next);
+    return;
+  }
   bindings.at(old.binding) = next.get();
   opens.at(old.open) = next.get();
   it->second = std::move(next);
@@ -1120,8 +1154,7 @@ kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string&
   next->delivered = old.image.delivered;
   running->deliveries.erase(old.open);
   found->second = std::make_unique<Slot>(old.route, std::move(*next), old.writes, old.history,
-      old.sizes, old.owner, std::move(old.beforeProposal), kj::Own<kj::PromiseFulfiller<void>>{},
-      std::move(old.reports));
+      old.sizes, old.owner, std::move(old.beforeProposal), kj::mv(old.attached), std::move(old.reports));
   co_return found->second->image.writerBound;
 }
 
@@ -1172,7 +1205,8 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       in.end();
       auto key = route.objectName + "/" + std::to_string(route.facet);
       auto found = routes.find(key);
-      if (found == routes.end() && route.facet) {
+      // Kept from an earlier term, a facet is opened in this one like any other.
+      if (route.facet && (found == routes.end() || found->second->preserved)) {
         auto it = routes.find(route.objectName + "/" + std::to_string(route.parent));
         KJ_REQUIRE(it != routes.end() && route.parent != route.facet && !bindings.contains(binding),
             "unregistered facet parent");
@@ -1377,7 +1411,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     auto before = slot.receiver->position();
     auto started = kj::systemPreciseMonotonicClock().now();
     auto [request, result] = co_await slot.receiver->deliver(std::move(body), deadlineMs);
-    if (result != Confirmation::CONFIRMED || !slot.image.writerCurrent()) lose(slot);
+    if (result != Confirmation::CONFIRMED || !slot.image.answers()) lose(slot);
     bool clearing = slot.clear && slot.clear->through > before &&
         slot.clear->through <= slot.receiver->position();
     if (clearing && !slot.unconfirmed) {

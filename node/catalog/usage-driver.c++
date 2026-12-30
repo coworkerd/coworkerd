@@ -110,10 +110,11 @@ kj::Promise<void> UsageDriver::writerLoop() {
 kj::Promise<void> UsageDriver::write(bool catchUp) {
   // Only this loop consumes batches. Finish exactly one pass. At 1,001
   // tenant-hours the second batch follows immediately in the same pass.
-  auto remaining = ledger->dirtyCount();
+  const auto openHour = catchUp ? std::string() : usageHour(wallMs());
+  auto remaining = ledger->dueCount(openHour);
   bool failed = false;
   while (remaining && !lost) {
-    auto ids = ledger->flushBatch(std::min<size_t>(remaining, 1000));
+    auto ids = ledger->flushBatch(std::min<size_t>(remaining, 1000), openHour);
     KJ_REQUIRE(!ids.empty(), "usage pass lost pending rows");
     remaining -= ids.size();
     for (const auto& id: ids) {

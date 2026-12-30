@@ -260,14 +260,14 @@ int run(Launch launch) {
                 << "\"}" << std::endl;
   }
   if (serverConfig.managementToken.empty()) {
-    // The management endpoints (state, drain, rotation, trial loads, every tenant's log lines) take the token; a node
+    // The management endpoints (state, drain, trial loads, every tenant's log lines) take the token; a node
     // without one starts only where its configuration says so, for development.
     KJ_REQUIRE(serverConfig.managementAllowWithoutToken, "no management token: set management.token or "
         "COWORKERD_MANAGEMENT_TOKEN (16 to 4096 printable characters); a development node may start without one with "
         "management.allowWithoutToken: true -- its management endpoints are then open to whoever reaches it");
     std::cout << "[server] {\"event\":\"management\",\"tokenSet\":false,\"allowWithoutToken\":true,\"warning\":\"the "
                  "management endpoints have no token: whoever reaches this Server's ingress or peer address can read its state "
-                 "and every tenant's log lines, drain, rotate and trial-load; set management.token or COWORKERD_MANAGEMENT_TOKEN\"}"
+                 "and every tenant's log lines, drain and trial-load; set management.token or COWORKERD_MANAGEMENT_TOKEN\"}"
               << std::endl;
   }
   coworkerd::PeerAuth peerAuth(serverConfig.peerAuth, serverConfig.serverId, timer);
@@ -440,7 +440,8 @@ int run(Launch launch) {
     auto& tenantUsage = *usage;
     if (settings.backend == "objectStore") {
       fileCache.emplace(settings);
-      auto state = kj::heap<Deployment>(*binding, settings, timer, catalog::defaultCatalogLimits(60000),
+      auto state = kj::heap<Deployment>(*binding, settings, timer,
+          catalog::defaultCatalogLimits(60000, settings.tenantCacheMaxBytes),
           "*", *revocations, notices, tenantUsage, [&](std::vector<catalog::RuntimeTicket>) {
         // The consumers installed the new immutable inputs synchronously.
         // Queue a summary write without calling back into the catalog.
@@ -486,10 +487,7 @@ int run(Launch launch) {
             coworkerd::DEFAULT_D1_QUERY_LIMIT}, server.assetStatistics(), *headerTable)));
   }
   server.addStateSection("host", [&hostCheck]() { return hostCheck.json(); });
-  // The limits each Worker names: the pool reads the limit rows its processes write against them, and
-  // sizes a new generation's WebAssembly memory cap by the largest of them.
-  runtime.setWorkerLimits({[&server](const std::string& workerId) { return server.namedLimits(workerId); },
-                           [&server]() { return server.maxNamedMemoryMiB(); }});
+  runtime.setWorkerLimits({[&server](const std::string& workerId) { return server.namedLimits(workerId); }});
   server.setConfiguration(configuration, "{\"form\":\"" + launch.form + "\",\"configFile\":\"" + jsonEscape(launch.configFile.string()) +
       "\",\"experimentalNaiveLease\":" + (launch.experimentalNaiveLease ? "true" : "false") + "}");
   PeerForwarder peerForwarder(
@@ -708,9 +706,9 @@ int run(Launch launch) {
           (server.catalogIngress() ? "null" : "\"" + std::to_string(desiredState->state().revision()) + "\"") + "}";
     });
   }
-  // Inbound WebSocket connections: a retiring process generation's go away (1001) at the rotation's switch.
-  runtime.setRetiring([&server](const std::string& processId, uint64_t generation) {
-    return server.webSockets().goAwayGeneration(processId, generation, "rotation");
+  // Close only relays owned by the failing generation.
+  runtime.setRetiring([&server](const std::string& processId, uint64_t generation, auto why) {
+    server.webSockets().goAwayGeneration(processId, generation, why);
   });
   if (!deployment) runtime.setRootMaintenance([&server, &logPort, &publishCatalog]() -> kj::Promise<void> {
     const auto pending = server.rootMaintenanceRequest();

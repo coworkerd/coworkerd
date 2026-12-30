@@ -211,6 +211,7 @@ public:
   // Set once by the data entry point before launching a process.
   void useWriterChannels();
   bool writerCurrent(const std::string& processId, uint64_t generation) const;
+  bool writerLost(const std::string& processId, uint64_t generation) const;
   void writerStarted(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd nodeEnd);
 
   // A heartbeat of the current epoch settled: confirmations that waited for it are judged again.
@@ -241,7 +242,10 @@ private:
   kj::Promise<void> installWriter(std::shared_ptr<const data::WriterOpening>);
   kj::Promise<void> writerAttached(std::shared_ptr<const data::WriterOpening>);
   kj::Promise<void> quiesceWriters(std::shared_ptr<const data::TermRecord>, std::string partner = {});
+  kj::Promise<void> answerWaiting(std::shared_ptr<const data::TermRecord>);
   kj::Promise<uint64_t> drainWriter(std::shared_ptr<const data::WriterOpening>, bool continuing = false);
+  kj::Promise<std::shared_ptr<const data::CarriedDatabase>> carriedDatabase(data::Database, data::Term home,
+      std::optional<std::string> channel = {});
   void closePreserved(std::shared_ptr<const data::TermRecord>);
   void forgetWriter(std::shared_ptr<const data::WriterOpening>);
   friend void data::bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, data::DataHooks);

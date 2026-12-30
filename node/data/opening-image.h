@@ -137,6 +137,29 @@ public:
     KJ_REQUIRE(bool(image) && !prepared);
     prepared = true;
   }
+  // The process still has this database open. What its former stream left
+  // takes the place of everything that an opening reads and rebuilds.
+  LocalPosition adopt(const CarriedDatabase& kept) {
+    live();
+    auto& history = kept.image->history;
+    KJ_REQUIRE(!measuring && !synced && !image && !prepared && !job.staging && history.database() == job.db &&
+        holder.answeredCut(job.db) == kept.cut, "unrelated kept database");
+    auto position = verifiedPosition(history);
+    saved = LocalCheckpoint{position, {}};
+    if (auto& last = history.boundary()) {
+      auto& plan = history.plan();
+      auto file = plan.logs.empty() ? *plan.snapshot : plan.logs.back();
+      auto item = std::ranges::find(kept.logs, key(FileKey{job.db, file}), &ListedObject::key);
+      saved->endpoint = VerifiedEndpoint{{job.db, file}, {}, item == kept.logs.end() ? 0 : item->size,
+          history.checksum(), last->pageSize, last->pageCount};
+    }
+    sidecar = kept.image->recovered.sidecar;
+    logsForOwner = std::make_shared<const std::vector<ListedObject>>(kept.logs);
+    job.point = position;
+    image = kept.image;
+    prepared = true;
+    return position;
+  }
   void evict() override { KJ_FAIL_REQUIRE("cannot evict a private installation"); }
 
   std::shared_ptr<const ReplayResult> result(LocalPosition position) const {

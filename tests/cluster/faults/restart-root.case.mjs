@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { eventually, json, request } from '../cluster.mjs';
+import { crashChild, eventually, json, request } from '../cluster.mjs';
 import { applyWal, digest, history, servingTerm } from './restart-root-files.mjs';
 
 const worker = [
@@ -54,23 +54,12 @@ async function ready(cluster, node) {
     started: server.startedAtUnixMs };
 }
 
-async function rotate(cluster, node, before) {
-  const token = cluster.management;
-  const { requests: [ticket] } = json(await request(cluster.urls[node],
-    '/__coworkerd/rotate?process=' + before.processId, { method: 'POST', token }), 200, 'request rotation');
-  return eventually('drained durable child', async () => {
-    const { requests: [status], records: [completed] } = json(await request(cluster.urls[node],
-      '/__coworkerd/rotation?requests=' + ticket.requestId, { token }), 200, 'rotation result');
-    assert.equal(status.status, 'completed');
-    assert.equal(completed.oldGeneration, before.generation);
-    assert.equal(completed.drainOutcome, 'drained');
-    const after = await ready(cluster, node);
-    assert.equal(after.generation, before.generation + 1);
-    assert.notEqual(after.pid, before.pid);
-    assert.equal(after.instance, before.instance);
-    assert.equal(after.started, before.started);
-    return after;
-  }, { timeout: 45000 });
+async function restartChild(cluster, node, before) {
+  await crashChild(cluster, node, before);
+  const after = await ready(cluster, node);
+  assert.equal(after.instance, before.instance);
+  assert.equal(after.started, before.started);
+  return after;
 }
 
 // The node uses the winning term as dataEpoch. After an unannounced
@@ -239,12 +228,12 @@ async function run(cluster, barriers) {
     await call(stage, value, { returned: current });
     assert.deepEqual(await ready(cluster, node), current, 'another process served the request');
     const events = await trace();
-    const term = servingTerm(events, root, current, rotated);
+    const term = servingTerm(events, root, current, recovered);
     const after = await capture(cluster, root, term);
     assert.ok(after.main, 'active term has no local main');
     activeTerm = term;
     const { main, endpoint } = history(events, scope, through);
-    if (!prepared) assert.ok(before.main && before.wal, 'missing main or WAL before rotation');
+    if (!prepared) assert.ok(before.main && before.wal, 'missing main or WAL before restart');
     const prior = prepared?.main ?? applyWal(before.main, before.wal);
     assert.ok(prior.equals(main), 'local pages before reopen differ from replay');
     assert.ok(after.main.equals(main), 'reopened pages differ from replay');
@@ -275,8 +264,8 @@ async function run(cluster, barriers) {
 
   const first = randomUUID();
   await call('first-write', first, { write: true });
-  const rotated = await rotate(cluster, node, await ready(cluster, node));
-  const matching = await reopen('first-rotation', rotated, first, 1);
+  const recovered = await restartChild(cluster, node, await ready(cluster, node));
+  const matching = await reopen('first-restart', recovered, first, 1);
   // SIGTERM requests maintenance and releases the shard to a successor.
   // Stop the verified owner's process without notice, then restore the same
   // container. This does not exercise a planned restart mark or a host reboot.
@@ -291,9 +280,9 @@ async function run(cluster, barriers) {
   const returned = await eventually('new daemon on the original node', async () => {
     await cluster.refreshUrl(node);
     const current = await ready(cluster, node);
-    assert.notEqual(current.instance, rotated.instance);
-    assert.notEqual(current.started, rotated.started);
-    assert.equal(BigInt(current.epoch), BigInt(rotated.epoch) + 1n);
+    assert.notEqual(current.instance, recovered.instance);
+    assert.notEqual(current.started, recovered.started);
+    assert.equal(BigInt(current.epoch), BigInt(recovered.epoch) + 1n);
     return current;
   });
   epochs[node] = returned.epoch;
@@ -302,7 +291,7 @@ async function run(cluster, barriers) {
   await reopen('node-restart', returned, first, 1, matching);
   const second = randomUUID();
   await call('second-write', second, { write: true });
-  await reopen('second-rotation', await rotate(cluster, node, returned), second, 2);
+  await reopen('second-restart', await restartChild(cluster, node, returned), second, 2);
 }
 
 export default {

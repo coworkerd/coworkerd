@@ -1,5 +1,7 @@
 #pragma once
 
+#include "state/change-recovery.h"
+
 #include "tenant-store.h"
 #include "state/fresh-bucket.h"
 #include "state/tenant-objects.h"
@@ -146,8 +148,30 @@ public:
 
   uint64_t manifestReadBudget() const override { return readBudget; }
 
+  // Keep the intent on any unknown write outcome. A later immutable
+  // publication at the same key also settles this obligation.
+  kj::Promise<void> prepareChange(std::string fact) {
+    co_await checkWriter();
+    auto reply = co_await objects.put(state::pendingPrefix() + fact, "1");
+    requireStorage(reply.status == 200, "cannot record pending change");
+  }
+
+  kj::Promise<void> settled(std::string fact) override {
+    // The change is durable. A failed cleanup leaves a redundant hint
+    // that the maintenance pass can announce and remove later.
+    try {
+      co_await checkWriter();
+      auto reply = co_await objects.remove(state::pendingPrefix() + fact);
+      requireStorage(reply.status == 200 || reply.status == 204 || reply.status == 404,
+          "pending change cleanup failed");
+    } catch (const kj::Exception& error) {
+      KJ_LOG(WARNING, "retaining published change intent", error);
+    }
+  }
+
   kj::Promise<CreatedRevision> createRevision(state::ManifestKey name, std::string bytes) override {
     KJ_REQUIRE(name.revision, "expected numbered manifest");
+    co_await prepareChange(state::key(name));
     co_await checkWriter();
     auto result = co_await objects.createOnce(state::key(name), std::move(bytes));
     // A 409 can be in flight. Even a 412 after read-back or a retry

@@ -40,7 +40,7 @@ test('cowctl status and node list print summary ages and last known fields when 
         storage: { appliedTenantsRevision: null },
         drain: { draining: false, phase: 'none' },
         deployment: { progress: { ...progress, workers: 0, digest: 'a'.repeat(64) } },
-        processes: [{ processId: 'p0', processClass: 'ordinary', generation: 1, pid: 101, state: 'ready', rotationCount: 0 }],
+        processes: [{ processId: 'p0', processClass: 'ordinary', generation: 1, pid: 101, state: 'ready', restartCount: 3, rotationCount: 0 }],
       },
       {
         nodeId: 'node-2', state: 'active', reachable: false, address: '10.0.0.2:8934', epoch: '1',
@@ -50,7 +50,7 @@ test('cowctl status and node list print summary ages and last known fields when 
         storage: { appliedTenantsRevision: null },
         drain: { draining: false, phase: 'none' },
         deployment: { progress: { ...progress, tenants: 1 } },
-        processes: [{ processId: 'p0', processClass: 'ordinary', generation: 2, pid: 202, state: 'ready', rotationCount: 1 }],
+        processes: [{ processId: 'p0', processClass: 'ordinary', generation: 2, pid: 202, state: 'ready', restartCount: 2, rotationCount: 7 }],
       },
       {
         nodeId: 'node-3', state: 'active', reachable: false, address: '10.0.0.3:8934', epoch: '1',
@@ -118,6 +118,9 @@ test('cowctl status and node list print summary ages and last known fields when 
   const nodeOut = (await runCowctl(['node', 'list'], { cwd: dir, token: 'admin-token' })).stdout;
   assert.match(nodeOut, /node-1\s+active\s+coworkerd 0\.7\.0.*\(summary 4\.3 s old\)/);
   assert.match(nodeOut, /suspects: unavailable/);
+  assert.match(nodeOut, /generation 1 restarts 3/);
+  assert.match(nodeOut, /generation 2 restarts 2/);
+  assert.doesNotMatch(nodeOut, /rotations/);
   assert.match(nodeOut, /node-2\s+active\s+unreachable at 10\.0\.0\.2:8934: object store could not be read since 2026-12-11T04:15:00Z/);
   assert.match(nodeOut, /last known \(summary 35 s old\): coworkerd 0\.7\.0\s+2 processes \+ 1 quarantine/);
   assert.match(nodeOut, /suspect: tenant acme \(acme\/bad\)/);

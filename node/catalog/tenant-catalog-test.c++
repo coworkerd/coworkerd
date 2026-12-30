@@ -268,7 +268,7 @@ struct Fake final: CatalogSource, ContentGraph {
   }
 };
 
-constexpr CatalogLimits standard{4, 8, 100, 100, 1000, 200};
+constexpr CatalogLimits standard{4 * 4096, 8, 100, 100, 1000, 200};
 
 struct Fixture {
   Fake store;
@@ -867,7 +867,7 @@ void invalidTrialManifest(kj::WaitScope& wait) {
 }
 
 void misses(kj::WaitScope& wait) {
-  Fixture f(wait, {3, 2, 10, 4, 20, 200});
+  Fixture f(wait, {3 * 4096, 2, 10, 4, 20, 200});
   f.start();
   auto& s = f.store;
   auto absent = [&](std::string id) { error(f.get(id), LookupError::NOT_FOUND); };
@@ -909,7 +909,7 @@ void misses(kj::WaitScope& wait) {
 }
 
 void capacity(kj::WaitScope& wait) {
-  Fixture f(wait, {3, 1, 10, 100, 100, 200});
+  Fixture f(wait, {3 * 4096, 1, 10, 100, 100, 200});
   for (auto id : {"a", "b", "c", "d"}) f.store.put(id);
   f.start();
   TenantAccess& access = f.catalog;
@@ -944,6 +944,265 @@ void capacity(kj::WaitScope& wait) {
   f.catalog.evict();
   f.catalog.evict();
   check(f.catalog.loadedIds() == std::vector<std::string>{"default"}, "default was evicted");
+}
+
+void byteCapacity(kj::WaitScope& wait) {
+  constexpr uint64_t budget = 5 * 4096;
+  Fixture f(wait, {budget, 8, 100, 100, 1000, 200});
+  f.start();
+  auto& s = f.store;
+  auto& catalog = f.catalog;
+  for (auto id: {"a", "b", "c", "d"}) {
+    s.put(id);
+    expect(f.get(id), id);
+  }
+  auto usage = catalog.usage();
+  check(usage.residentBytes == budget && usage.pinnedBytes == 4096 && usage.pinnedCount == 1,
+      "incorrect default charge or exact-fit admission");
+  auto held = catalog.resident("b");
+  auto a = catalog.resident("a");
+  catalog.pin(a);
+  catalog.pin(a);
+  catalog.unpin("a");
+  auto before = catalog.usage();
+  check(before.pinnedBytes == 8192 && before.pinnedCount == 2, "duplicate pin charge");
+
+  // A large definition cannot fit even after evicting every unpinned
+  // entry. The attempted admission leaves the LRU and all tenants intact.
+  std::string definition(budget, 'x');
+  auto hash = sha256Hex(definition);
+  s.put("heavy").workers["app"].versions["v"] = {hash, 1};
+  s.identities[hash] = {"app", "v"};
+  s.objects["heavy"] = {{{"heavy", CodeKey::DEFINITION, hash}, definition}};
+  error(f.get("heavy"), LookupError::CACHE_FULL);
+  usage = catalog.usage();
+  check(usage.refusals == 1 && usage.evictions == 0 && usage.residentBytes == budget,
+      "unadmittable definition displaced resident tenants");
+
+  s.put("a", 2).note = std::string(8000, 'x');
+  f.refresh(changed("a", 2));
+  usage = catalog.usage();
+  check(usage.evictions == 2 && usage.residentCount == 3 &&
+      catalog.loadedIds() == std::vector<std::string>{"a", "d", "default"} &&
+      held->manifest.tenantId == "b" && a->manifest.revision == 1 &&
+      usage.residentBytes <= budget && usage.pinnedBytes == usage.residentBytes - 4096,
+      "growing pinned revision evicted wrong victims or lost its pins");
+  s.put("a", 3).note = std::string(budget, 'x');
+  rejects(catalog.refresh(changed("a", 3, 3)), wait);
+  error(f.get("a"), LookupError::STORAGE_UNAVAILABLE);
+  check(catalog.usage().pinnedBytes == usage.pinnedBytes && catalog.usage().evictions == 2 &&
+      catalog.applied().at(writer) == 2, "oversized replacement escaped its fence");
+  s.put("a", 4).note.reset();
+  f.refresh(changed("a", 4, 4));
+  check(catalog.usage().pinnedBytes == before.pinnedBytes, "smaller revision kept its prior charge");
+  catalog.unpin("a");
+  check(catalog.usage().pinnedBytes == 4096, "lost the system pin or leaked a user pin");
+  s.deleted.insert("a");
+  f.refresh(changed("a", 5, 5));
+  check(catalog.usage().residentBytes == 8192, "deletion kept the retired tenant charge");
+}
+
+void boundedRefresh(kj::WaitScope& wait) {
+  Fixture f(wait, {1 << 20, 8, 100, 100, 1000, 200, 1, 1, 1});
+  f.start();
+  auto& s = f.store;
+  for (auto id: {"a", "b"}) {
+    s.put(id);
+    expect(f.get(id), id);
+  }
+  auto gate = s.delay("read:a");
+  auto all = f.catalog.refresh({{{writer, 2}}, {}, true});
+  check(!all.poll(wait) && s.calls["read:a"] == 2 && s.calls["read:b"] == 1 &&
+      s.calls["read:default"] == 1, "gap started more than one resident read");
+  s.put("b", 2);
+  auto newer = f.catalog.refresh(changed("b", 2, 3));
+  check(!newer.poll(wait) && s.calls["read:b"] == 1, "overlapping changes bypassed the queue");
+  s.put("cold");
+  expect(f.get("cold"), "cold");
+  gate->fulfill();
+  newer.wait(wait);
+  all.wait(wait);
+  expect(f.get("b"), "b", 2);
+  check(s.calls["read:b"] == 2 && f.catalog.applied().at(writer) == 3,
+      "queued change lost its revision floor or duplicated its read");
+  auto cancel = s.delay("read:a");
+  {
+    auto stopped = f.catalog.refresh({{{writer, 4}}, {}, true});
+    check(!stopped.poll(wait), "canceled recheck did not stall");
+  }
+  check(!cancel->isWaiting(), "canceled refresh held its permit");
+  f.refresh({{{writer, 4}}, {}, true});
+  check(f.catalog.applied().at(writer) == 4, "cancellation stranded a queued reader");
+}
+
+void retryFloorAfterEviction(kj::WaitScope& wait) {
+  Fixture f(wait);
+  f.start();
+  f.store.put("b");
+  expect(f.get("b"), "b");
+  f.store.errors.insert("read:b");
+  rejects(f.catalog.refresh(changed("b", 5)), wait);
+  f.store.errors.clear();
+  // No later notice. Eviction retires the progress ticket during the
+  // targeted retry, but the promoted read still owes b@5.
+  f.store.put("b", 2);
+  auto gate = f.store.delay("read:b");
+  const std::set<std::string> failed{"b"};
+  auto retry = f.catalog.retryFailed(failed);
+  check(!retry.poll(wait) && !f.store.stalls.contains("read:b"), "failed read did not retry");
+  f.catalog.evict();
+  auto fresh = f.catalog.byId("b");
+  gate->fulfill();
+  error(fresh.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+  rejects(kj::mv(retry), wait);
+  check(!f.catalog.resident("b"), "retry published below the original notice");
+}
+
+void evictedRefresh(kj::WaitScope& wait) {
+  // Publication requires a live ticket. Evicting a resident retires
+  // even its outstanding refresh ticket, as in LiveCatalog.
+  struct Tickets final: CatalogEvents {
+    std::map<std::string, uint64_t> active;
+    uint64_t next = 0;
+    bool admitsLoad() const override { return true; }
+    uint64_t loading(const std::string& id) override { return active[id] = ++next; }
+    bool checking(uint64_t serial, const Manifest& m) override { return active[m.tenantId] == serial; }
+    void retired(const std::string& id, bool) override { active.erase(id); }
+    Tenant accept(uint64_t serial, Tenant t, uint64_t) override {
+      return checking(serial, t->manifest) ? t : nullptr;
+    }
+    void observed(const Claim&) override {}
+    void observed(const Manifest&) override {}
+    void forgotten(const std::string&) override {}
+    void withdrawn(const std::string&) override {}
+    void installed(uint64_t, const Tenant&) override {}
+    void failedRead(uint64_t, const std::string&) override {}
+  };
+
+  // Opposite join order. The host starts an ID read for a new proof
+  // on b@2. After cancellation only the change for b@3 still waits.
+  for (bool request: {false, true}) {
+    Fake store;
+    Tickets events;
+    TenantCatalog catalog(store, standard, "base.test", store, &events);
+    catalog.start({}).wait(wait);
+    store.put("b");
+    expect(catalog.byId("b").wait(wait), "b");
+    auto& next = store.put("b", 2);
+    next.hostnames["site.test"] = {"new", 1};
+    store.claim("b", "site.test");
+    auto initial = store.delay("code:b");
+    std::optional<kj::Promise<Lookup>> host(catalog.route("site.test", "/"));
+    check(!host->poll(wait) && !store.stalls.contains("code:b"), "host did not start an ID read");
+    const auto first = events.active.at("b");
+    store.put("b", 3);
+    auto blocked = store.delay("code:b");
+    auto refresh = catalog.refresh(changed("b", 3));
+    host.reset();
+    check(!refresh.poll(wait) && !initial->isWaiting() && !store.stalls.contains("code:b") &&
+        events.active.at("b") != first, "refresh did not restart the shared ID read");
+    const auto old = events.active.at("b");
+    catalog.evict();
+    check(!events.active.contains("b"), "eviction kept the replacement ticket");
+    std::optional<kj::Promise<Lookup>> fresh;
+    if (request) fresh.emplace(catalog.byId("b"));
+    blocked->fulfill();
+    if (fresh) {
+      expect(fresh->wait(wait), "b", 3);
+      check(events.active.at("b") != old, "ID request reused the retired ticket");
+    }
+    refresh.wait(wait);
+    check(bool(catalog.resident("b")) == request && events.active.contains("b") == request,
+        "canceled host retained demand across eviction");
+  }
+
+  enum Stage { QUEUED, READING, REGRESSED, RETRIED, HOST, CANCELED_HOST, TRIAL, REJOINED };
+  for (auto stage: {QUEUED, READING, REGRESSED, RETRIED, HOST, CANCELED_HOST, TRIAL, REJOINED}) {
+    Fake store;
+    Tickets events;
+    CatalogLimits limits{3 * 65536, 8, 100, 100, 1000, 200};
+    limits.minResidentBytes = 65536;  // room for three tenants even with the hostname
+    limits.maxRefreshes = 1;
+    TenantCatalog catalog(store, limits, "base.test", store, &events);
+    catalog.start({}).wait(wait);
+    for (auto id: {"b", "a"}) {
+      store.put(id);
+      expect(catalog.byId(id).wait(wait), id);
+    }
+    const bool host = stage == HOST || stage == CANCELED_HOST;
+    auto& next = store.put("b", 2);
+    if (host) {
+      next.hostnames["site.test"] = {"new", 1};
+      next.workers["site"].routes.push_back({"site.test", "/"});
+      store.claim("b", "site.test");
+    }
+    if (stage == RETRIED) store.put("b", 5);
+    auto blocked = store.delay(stage == QUEUED ? "read:a" : "code:b");
+    auto gap = catalog.refresh({{{writer, 2}}, {}, true});
+    check(!gap.poll(wait) && (stage == QUEUED ? store.calls["read:b"] == 1 : store.calls["code:b"] == 2),
+        "refresh did not wait at the intended stage");
+
+    // This proof is absent from b@1. A foreground request can therefore
+    // join the refresh even before eviction retires the ticket.
+    std::optional<kj::Promise<Lookup>> earlier;
+    if (host) {
+      earlier.emplace(catalog.route("site.test", "/"));
+      check(!earlier->poll(wait) && store.calls["read:b"] == 4, "host did not join the refresh");
+      if (stage == CANCELED_HOST) earlier.reset();
+    }
+    // An older notice can restart the read between observing b@5 and
+    // eviction. The next attempt still owes at least that revision.
+    kj::Own<kj::PromiseFulfiller<void>> retryGate;
+    std::optional<kj::Promise<void>> retry;
+    if (stage == RETRIED) {
+      store.tenants.at("b").erase(5);
+      retryGate = store.delay("read:b");
+      retry.emplace(catalog.refresh(changed("b", 2, 3)));
+      check(!retry->poll(wait) && !store.stalls.contains("read:b"), "retry did not start");
+    }
+    if (stage == REGRESSED) store.tenants.at("b").erase(2);
+    if (stage == QUEUED || stage == READING) store.put("b", 3);
+    const auto old = events.active.at("b");
+    auto gate = store.delay("read:b");
+    store.put("c");
+    expect(catalog.byId("c").wait(wait), "c");
+    check(!events.active.contains("b") || events.active.at("b") != old, "eviction kept the refresh ticket");
+    std::optional<kj::Promise<Lookup>> first(catalog.byId("b"));
+    if (stage == QUEUED) blocked->fulfill();
+    check(!first->poll(wait) && !store.stalls.contains("read:b"), "no fresh attempt after eviction");
+    if (stage == REJOINED) {
+      // The gap still awaits the new ticket after the only request cancels.
+      const auto promoted = events.active.at("b");
+      first.reset();
+      first.emplace(catalog.byId("b"));
+      check(!first->poll(wait) && gate->isWaiting() && events.active.at("b") == promoted,
+          "rejoining after cancellation restarted a live ticket");
+    }
+    auto second = catalog.byId("b");
+    TrialDiagnostic failure;
+    std::optional<kj::Promise<Lookup>> trial;
+    // A trial requesting b@4 cannot use b@2 or raise the floor for
+    // ordinary requests already sharing a healthy replacement read.
+    if (stage == TRIAL) trial.emplace(catalog.trialBase("b", 4, &failure));
+    check(!second.poll(wait) && gate->isWaiting(), "a follower restarted the promoted read");
+    gate->fulfill();
+    if (stage == REGRESSED || stage == RETRIED) {
+      error(first->wait(wait), LookupError::STORAGE_UNAVAILABLE);
+      error(second.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+      rejects(kj::mv(gap), wait);
+      if (retry) rejects(kj::mv(*retry), wait);
+    } else {
+      const auto expected = store.tenants.at("b").rbegin()->first;
+      expect(first->wait(wait), "b", expected);
+      expect(second.wait(wait), "b", expected);
+      if (earlier) expect(earlier->wait(wait), "b", 2);
+      if (trial) {
+        error(trial->wait(wait), LookupError::STORAGE_UNAVAILABLE);
+        check(failure.fields() == R"(,"proposalFailure":"base-behind")", "lost the trial waiter's higher floor");
+      }
+      gap.wait(wait);
+    }
+  }
 }
 
 struct Errors final: kj::ExceptionCallback {
@@ -1203,7 +1462,7 @@ void reconciliation(kj::WaitScope& wait) {
   check(s.total == before + 4, "periodic check not rescheduled");
 }
 void failedBatch(kj::WaitScope& wait) {
-  Fixture f(wait, {6, 8, 100, 100, 1000, 200});
+  Fixture f(wait, {6 * 4096, 8, 100, 100, 1000, 200});
   auto& s = f.store;
   f.catalog.start({{writer, 17}}).wait(wait);
   for (auto id : {"a", "b", "other", "untouched"}) {
@@ -1563,7 +1822,7 @@ void lateChanges(kj::WaitScope& wait) {
   s.errors.insert("read:holder");
   expect(f.route("site.test", "/app"), "holder");
 
-  Fixture full(wait, {2, 0, 0, 10, 10, 100});
+  Fixture full(wait, {2 * 4096, 0, 0, 10, 10, 100});
   full.store.put("a");
   full.store.put("b");
   full.start();
@@ -1737,7 +1996,7 @@ void coldBounds(kj::WaitScope& wait) {
     rejects(f.catalog.start({}), wait);
     check(f.catalog.loadedIds().empty(), "started without default");
   }
-  Fixture f(wait, {2, 1, 10, 1, 10, 0});
+  Fixture f(wait, {10 * 1024, 1, 10, 1, 10, 0});
   auto& s = f.store;
   f.start();
   s.route("one", "site.test", "/");
@@ -1758,14 +2017,14 @@ void coldBounds(kj::WaitScope& wait) {
   before = s.total;
   f.catalog.recheckDue().wait(wait);
   check(s.total > before, "zero recheck interval did not recheck");
-  Fixture none(wait, {2, 0, 0, 0, 1, 1});
+  Fixture none(wait, {2 * 4096, 0, 0, 0, 1, 1});
   none.start();
   before = none.store.total;
   error(none.get("a"), LookupError::MISS_LIMIT);
   error(none.route("h.test", "/a"), LookupError::MISS_LIMIT);
   check(none.store.total == before, "zero miss allowance read storage");
 
-  Fixture fifo(wait, {2, 2, 20, 50, 100, 100});
+  Fixture fifo(wait, {2 * 4096, 2, 20, 50, 100, 100});
   fifo.start();
   error(fifo.route("old.test", "/"), LookupError::NOT_FOUND);
   error(fifo.get("a"), LookupError::NOT_FOUND);
@@ -1789,7 +2048,7 @@ void coldBounds(kj::WaitScope& wait) {
 void oldMisses(kj::WaitScope& wait) {
   for (bool host: {true, false}) {
     // Four lookups for each window of 100 ms. A miss is old after 10 ms.
-    Fixture f(wait, {6, 8, 10, 4, 100, 1000});
+    Fixture f(wait, {6 * 4096, 8, 10, 4, 100, 1000});
     auto& s = f.store;
     f.start();
     const auto read = std::string(host ? "claim:site.test" : "read:late");
@@ -1839,7 +2098,7 @@ void oldMisses(kj::WaitScope& wait) {
   }
 
   // Without allowance no look starts, and the answer stays.
-  Fixture spent(wait, {6, 8, 10, 1, 1000, 1000});
+  Fixture spent(wait, {6 * 4096, 8, 10, 1, 1000, 1000});
   spent.start();
   error(spent.get("a"), LookupError::NOT_FOUND);
   spent.store.now = 500;
@@ -1866,7 +2125,7 @@ void oldMisses(kj::WaitScope& wait) {
 
   // The catalog goes while a look is under way.
   {
-    Fixture f(wait, {6, 8, 10, 4, 100, 1000});
+    Fixture f(wait, {6 * 4096, 8, 10, 4, 100, 1000});
     f.start();
     error(f.get("a"), LookupError::NOT_FOUND);
     f.store.now = 10;
@@ -1878,7 +2137,7 @@ void oldMisses(kj::WaitScope& wait) {
 }
 
 void pendingBounds(kj::WaitScope& wait) {
-  Fixture f(wait, {2, 0, 0, 10, 10, 100});
+  Fixture f(wait, {64 * 4096, 0, 0, 10, 10, 100, 2, 2});
   auto& s = f.store;
   f.start();
   for (auto id : {"a", "b", "c"}) s.put(id);
@@ -2087,7 +2346,7 @@ void winningClaimDuringRecheck(kj::WaitScope& wait) {
 void firstClaimDuringFallback(kj::WaitScope& wait) {
   enum Step { REFUSED, UNOWNED, VERIFYING, CANCELLED, WRONG_SLOT, WRONG_NUMBER, REPEATED_ADD };
   for (auto step : {REFUSED, UNOWNED, VERIFYING, CANCELLED, WRONG_SLOT, WRONG_NUMBER, REPEATED_ADD}) {
-    Fixture f(wait, {4, 0, 0, step == REFUSED || step == REPEATED_ADD ? 1u : 2u, 2500, 200});
+    Fixture f(wait, {4 * 4096, 0, 0, step == REFUSED || step == REPEATED_ADD ? 1u : 2u, 2500, 200});
     auto& s = f.store;
     s.route("blue", "*", "/blue");
     s.route("red", "site.test", "/");
@@ -2222,7 +2481,7 @@ void firstClaimById(kj::WaitScope& wait) {
 
 void firstClaimFollower(kj::WaitScope& wait) {
   for (auto allowance : {1u, 2u, 3u}) {
-    Fixture f(wait, {4, 0, 0, allowance, 2500, 200});
+    Fixture f(wait, {4 * 4096, 0, 0, allowance, 2500, 200});
     auto& s = f.store;
     s.route("blue", "*", "/blue");
     s.route("green", "*", "/green");
@@ -2391,7 +2650,7 @@ void firstClaimBeforeEmptyCheck(kj::WaitScope& wait) {
 // paid for neither. After a first claim it has no reservation for the
 // recheck, while the request that paid keeps its own (§7.2).
 void firstClaimFreeFollower(kj::WaitScope& wait) {
-  Fixture f(wait, {4, 0, 0, 3, 2500, 200});
+  Fixture f(wait, {4 * 4096, 0, 0, 3, 2500, 200});
   auto& s = f.store;
   s.route("blue", "*", "/blue");
   s.route("green", "*", "/green");
@@ -2435,7 +2694,7 @@ void firstClaimFreeFollower(kj::WaitScope& wait) {
 // recheck is pending when green finishes, so the free follower joins it
 // and spends no miss allowance (§7.2).
 void firstClaimFollowerJoinsRecheck(kj::WaitScope& wait) {
-  Fixture f(wait, {4, 0, 0, 3, 2500, 200});
+  Fixture f(wait, {4 * 4096, 0, 0, 3, 2500, 200});
   auto& s = f.store;
   s.route("blue", "*", "/blue");
   s.route("green", "*", "/green");
@@ -2477,7 +2736,7 @@ void firstClaimFollowerJoinsRecheck(kj::WaitScope& wait) {
 // Without a cached miss the request keeps the slot its own hostname read
 // checked. Seeing that same immutable slot again is not a new claim.
 void sameSlotWithoutNegativeCache(kj::WaitScope& wait) {
-  Fixture f(wait, {4, 0, 0, 100, 1000, 200});
+  Fixture f(wait, {4 * 4096, 0, 0, 100, 1000, 200});
   auto& s = f.store;
   s.route("blue", "*", "/blue");
   s.put("former");
@@ -2505,7 +2764,7 @@ void sameSlotWithoutNegativeCache(kj::WaitScope& wait) {
 
 void ownershipBeforeOtherClaims(kj::WaitScope& wait) {
   for (bool byId : {false, true}) {
-    Fixture f(wait, {4, 0, 0, 100, 1000, 200});
+    Fixture f(wait, {4 * 4096, 0, 0, 100, 1000, 200});
     auto& s = f.store;
     s.put("a");
     s.route("b", "site.test", "/");
@@ -2659,7 +2918,7 @@ void deletionAfterEviction(kj::WaitScope& wait) {
 }
 
 void releaseDuringRecheck(kj::WaitScope& wait) {
-  Fixture f(wait, {4, 0, 0, 100, 1000, 200});
+  Fixture f(wait, {4 * 4096, 0, 0, 100, 1000, 200});
   auto& s = f.store;
   s.route("b", "*", "/b");
   s.put("a");
@@ -2684,7 +2943,7 @@ void releaseDuringRecheck(kj::WaitScope& wait) {
 // The former owner may already have a new pending attempt. Repeated
 // probes observing the same old claim must not starve its claim read.
 void pendingAttemptDuringRecheck(kj::WaitScope& wait) {
-  Fixture f(wait, {4, 0, 0, 100, 1000, 200});
+  Fixture f(wait, {4 * 4096, 0, 0, 100, 1000, 200});
   auto& s = f.store;
   s.route("b", "*", "/b");
   s.put("a");
@@ -2763,7 +3022,8 @@ void delayedProofs(kj::WaitScope& wait) {
 
 void publicationDuringMiss(kj::WaitScope& wait) {
   for (bool duringFallback : {false, true}) {
-    Fixture f(wait, {2, 8, 100, 20, 1000, 200});
+    // The two-tenant budget includes a route and a verified host.
+    Fixture f(wait, {10 * 1024, 8, 100, 20, 1000, 200});
     auto& s = f.store;
     s.route("a", "*", "/a");
     s.route("b", "site.test", "/");
@@ -3073,6 +3333,10 @@ int main() {
   misses(wait);
   oldMisses(wait);
   capacity(wait);
+  byteCapacity(wait);
+  boundedRefresh(wait);
+  evictedRefresh(wait);
+  retryFloorAfterEviction(wait);
   publication(wait);
   missingVersion(wait);
   registrations(wait);

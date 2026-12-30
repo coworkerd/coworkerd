@@ -1,6 +1,7 @@
 #include "owner-recovery.h"
 #include "owner-files.h"
 #include "owner-handover.h"
+#include "owner-receipt.h"
 #include "test-owner-recovery.h"
 #include "owner-log.h"
 
@@ -9,6 +10,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <variant>
@@ -16,6 +18,12 @@
 namespace {
 using namespace coworkerd;
 using namespace coworkerd::data;
+
+// As a file worker that has just started.
+OwnerIndexReply runIndex(const std::filesystem::path& stack, const OwnerIndexJob& job) {
+  OwnerReceiptNames names;
+  return OwnerIndexReply::run(stack, job, names);
+}
 
 const Database facet{{std::string(64, 'a'), std::string(64, 'b')}, 3};
 const Database root{facet.object, 0};
@@ -530,11 +538,16 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   TermRecord old{{space.namespaceId, shard}, 1, *ticket, "original",
       std::string(32, 'a'), {}, 0};
   OwnerIndexJob job{*ticket, ticket, space, old, {}, 7, OwnerIndexJob::PROPOSE};
-  auto start = [&] { OwnerIndexReply::run(path, job); };
+  // One file worker for all of it, with the names that it has listed once.
+  OwnerReceiptNames receiptNames;
+  auto runIndex = [&](const std::filesystem::path& stack, const OwnerIndexJob& job) {
+    return OwnerIndexReply::run(stack, job, receiptNames);
+  };
+  auto start = [&] { runIndex(path, job); };
   auto freeze = [&] {
     auto read = job;
     read.action = OwnerIndexJob::INDEX;
-    return OwnerIndexReply::run(path, read).index->page(old, 0);
+    return runIndex(path, read).index->page(old, 0);
   };
   reject([&] { freeze(); });
   // An idle partnered term has neither a solo receipt nor a writer
@@ -545,12 +558,12 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   idle.previous.confirmations = 1;
   reject([&] { idle.afterDepartureFreeze("other-process"); });
   idle.afterDepartureFreeze("original");
-  auto idlePage = OwnerIndexReply::run(path, idle).index->page(idle.previous, 0);
+  auto idlePage = runIndex(path, idle).index->page(idle.previous, 0);
   expect(idlePage.total == 0, "idle maintenance required a journal");
   auto liveIdle = idle;
   idle.owner.nodeEpoch++;
   idle.afterDepartureFreeze("new-process");
-  reject([&] { OwnerIndexReply::run(path, idle); });
+  reject([&] { runIndex(path, idle); });
   job.frozenHere = true;
   expect(freeze().total == 0, "fenced live process required an earlier registration's receipt");
   job.frozenHere = false;
@@ -558,19 +571,46 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
     auto scan = job;
     scan.action = OwnerIndexJob::RECEIPTS;
     scan.scope = old.shard;
-    return OwnerIndexReply::run(path, scan).receipts;
+    return runIndex(path, scan).receipts;
   };
   auto discard = [&] {
     auto drop = job;
     drop.action = OwnerIndexJob::DISCARD;
-    OwnerIndexReply::run(path, drop);
+    runIndex(path, drop);
   };
   expect(receipts().empty(), "unexpected proposal");
   start();
   OwnerInventory::reclaimNamespace(path, std::string(64, 'f'), DeletionBasis::NAMESPACE);
   expect(receipts().size() == 1, "unrelated deletion discarded proposal");
   OwnerInventory::reclaimNamespace(path, space.namespaceId, DeletionBasis::REGISTRATION_GONE);
-  expect(receipts().empty(), "proposal survived removal of its registration");
+  expect(receipts().empty(), "a name without its file, or a proposal that survived removal of its registration");
+  // Nobody else puts a receipt there. So one that appears beside the worker
+  // shows that it did not list the directory again.
+  {
+    auto records = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::MODIFY);
+    auto beside = old;
+    beside.number = 9;
+    auto name = kj::Path::parse(receiptName(beside.shard, beside.number).c_str());
+    records->openFile(name, kj::WriteMode::CREATE)->writeAll(("0" + encodeTerm(beside, 7)).c_str());
+    expect(receipts().empty(), "listed the whole directory for one shard");
+    receiptNames.forget();
+    expect(receipts().size() == 1, "missed a receipt after listing the directory again");
+    receiptNames.forget();
+    records->remove(name);
+    expect(receipts().empty(), "kept a receipt that is gone");
+    // Journals of other shards and terms are not read, whatever is in them.
+    auto other = std::string(root.object.objectId);
+    while (shardOf(other, space.shards) == shard) other = std::string(63, '0') + char('1' + (other.back() + 1) % 9);
+    for (auto stem: {ownerStem({{space.namespaceId, other}, 0}, Term{1}), ownerStem(root, Term{77}),
+             ownerStem({{std::string(64, 'e'), root.object.objectId}, 0}, Term{1})})
+      records->openFile(kj::Path::parse((stem + ".recovery").c_str()), kj::WriteMode::CREATE)->writeAll("not a journal");
+    start();
+    expect(freeze().total == 0, "read the journal of another shard");
+    for (auto& entry: records->listNames())
+      if (entry.endsWith(".recovery")) records->remove(kj::Path::parse(entry));
+    discard();
+    expect(receipts().empty(), "stale receipt");
+  }
   start();
   start();
   expect(receipts() == std::vector<OwnerReceipt>{{old, true}}, "missing state-0 receipt");
@@ -580,9 +620,9 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   discard();
   discard();
   expect(receipts().empty(), "stale receipt after refusal");
-  auto released = OwnerIndexReply::run(path, liveIdle).index->page(liveIdle.previous, 0);
+  auto released = runIndex(path, liveIdle).index->page(liveIdle.previous, 0);
   expect(released.total == 0, "missing owner journal blocked maintenance");
-  reject([&] { OwnerIndexReply::run(path, idle); });
+  reject([&] { runIndex(path, idle); });
   start();
   expect(freeze().total == 0, "unwritten winner owed data");
   job.previous.nonce = std::string(32, 'b');
@@ -713,6 +753,76 @@ void stoppedTrim(const kj::Directory& stack, const std::filesystem::path& path) 
   }
 }
 
+// Records of two databases that this disk alone has reach it with one flush.
+void recordsTogether(const kj::Directory& stack) {
+  auto space = Reader{}.record;
+  auto shard = shardOf(root.object.objectId, space.shards);
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  std::vector<bool> flushed;  // true: the directory
+  size_t broken = SIZE_MAX;
+  RecordGroup group([&](const kj::FsNode& node) {
+    flushed.push_back(node.stat().type == kj::FsNode::Type::DIRECTORY);
+    KJ_REQUIRE(flushed.size() - 1 != broken, "broken disk");
+  });
+  LateDisk late;
+  late.written = [] { KJ_FAIL_REQUIRE("left the only copy to the write-back"); };
+  late.together = &group;
+  Term epoch{term + 20};
+  std::vector<std::pair<bool, size_t>> answers;  // on the disk, after how many flushes
+  auto append = [&](const Database& db, uint64_t n, std::string body = std::string(536, 'a')) {
+    OwnerFiles(*dir, db, epoch, shard, late).append({db, shard, epoch, n, n - 1, n, {0, 512, std::move(body)}});
+    group.answer([&](kj::Maybe<kj::Exception> error) { answers.emplace_back(error == kj::none, flushed.size()); });
+  };
+  auto settle = [&](std::vector<bool> flushes, bool good) {
+    auto count = answers.size();
+    expect(!count, "answered before the flush");
+    group.settle();
+    expect(flushed == flushes, "different flushes");
+    expect(!answers.empty() && std::ranges::all_of(answers, [&](auto& answer) {
+      return answer == std::pair(good, flushes.size());
+    }), "answered before the last flush, or not alike");
+    flushed.clear();
+    answers.clear();
+  };
+  auto there = [&](const Database& db, uint64_t n) { return bool(OwnerFiles(*dir, db, epoch, shard).read(n)); };
+  for (auto& db: {root, facet}) RecoveryJournal(*dir, db, epoch).registered(space);
+  append(root, 1);
+  settle({false, true}, true);  // A single one: its file, then the directory.
+  append(root, 2);
+  append(facet, 1);
+  append(root, 3);
+  settle({false, false, false, true}, true);
+  expect(there(root, 3) && there(facet, 1), "missing records");
+  // One that cannot be flushed fails all of them, and none is left behind.
+  for (size_t at: {1, 3}) {
+    broken = at;
+    append(root, 4);
+    append(facet, 2);
+    append(root, 5);
+    settle(at == 1 ? std::vector{false, false} : std::vector{false, false, false, true}, false);
+    expect(!there(root, 4) && !there(root, 5) && !there(facet, 2) && there(root, 3), "kept an unflushed record");
+    reject([&] { append(root, 5); });  // The gap stays closed.
+  }
+  // The disk takes no change any more, not even the removal. The answer is no.
+  auto fd = KJ_ASSERT_NONNULL(dir->getFd());
+  broken = 0;
+  append(root, 4);
+  KJ_SYSCALL(fchmod(fd, 0500));
+  settle({false}, false);
+  KJ_SYSCALL(fchmod(fd, 0700));
+  dir->tryRemove(kj::Path::parse(kj::str(ownerStem(root, epoch).c_str(), "-4.commit")));
+  // A repeated record was there before. It stays when its flush fails.
+  broken = 0;
+  append(root, 3);
+  settle({false}, false);
+  expect(there(root, 3), "lost an earlier record");
+  broken = SIZE_MAX;
+  append(root, 4);
+  settle({false, true}, true);
+  group.settle();
+  expect(flushed.empty(), "flushed nothing");
+}
+
 void publishedFacet(const kj::Directory& stack, const std::filesystem::path& path) {
   auto space = Reader{}.record;
   auto ticket = std::make_shared<const Member>(Member{"owner", 1});
@@ -777,7 +887,8 @@ void settledInstall(const kj::Directory& stack, const std::filesystem::path& pat
       expect(!files.read(5) && saved.settled == 5 && saved.published == 4 && saved.exposed == 5 &&
           saved == journal.read(), "lost installed admission bound during trim");
     }
-    FrozenOwnerIndex index(path, job);
+    OwnerReceiptNames names;
+    FrozenOwnerIndex index(path, job, names);
     bool deleted = false;
     Handover verify{space.shards,
       [&](TermRecord record, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
@@ -928,7 +1039,7 @@ void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   TermRecord previous{{space.namespaceId, shard}, term, {"owner", 1}, "original",
       std::string(32, 'a'), {}, 0};
   auto ticket = std::make_shared<const Member>(previous.owner);
-  auto capture = [&] { return FrozenOwnerIndex(path, {*ticket, ticket, space, previous, {}}); };
+  auto capture = [&] { OwnerReceiptNames names; return FrozenOwnerIndex(path, {*ticket, ticket, space, previous, {}}, names); };
   reject([&] { capture(); });
   auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
   reject([&] { capture(); });
@@ -1100,7 +1211,7 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   earlier.published({root, {File::SMALL_LOG, 1, 9, prior}});
   auto ticket = std::make_shared<const Member>(Member{"owner", 2});
   OwnerIndexJob job{*ticket, ticket, space, old, {}};
-  auto run = [&] { return OwnerIndexReply::run(path, job); };
+  auto run = [&] { return runIndex(path, job); };
   auto result = run();
   auto& index = *result.index;
   auto a = index.page(old, 0), b = index.page(old, 32);
@@ -1184,7 +1295,7 @@ void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::W
   job.read.reset();
   auto different = job;
   different.space.namespaceId = std::string(64, 'f');
-  reject([&] { FrozenOwnerIndex(path, different); });
+  reject([&] { OwnerReceiptNames names; FrozenOwnerIndex(path, different, names); });
   auto changed = old;
   ++changed.owner.nodeEpoch;
   reject([&] { index.page(changed, 0); });
@@ -1406,6 +1517,108 @@ void restartFence(const kj::Directory& dir, kj::WaitScope& wait) {
 }
 }  // namespace
 
+void replaced(const kj::Directory& stack, const std::filesystem::path& path) {
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  const auto space = Reader{}.record;
+  const auto shard = shardOf(root.object.objectId, space.shards);
+  const Term next{9}, last{12};
+  auto file = [&](const Database& db, Term t, const char* suffix = ".recovery") {
+    return kj::Path::parse((ownerStem(db, t) + suffix).c_str());
+  };
+  auto receipt = [&](uint32_t number, Term t) { return kj::Path::parse(receiptName({space.namespaceId, number}, t).c_str()); };
+  auto put = [&](kj::Path name, const char* body) { dir->openFile(name, kj::WriteMode::CREATE)->writeAll(kj::StringPtr(body)); };
+  auto covered = [&](const Database& db, Term t) {
+    RecoveryJournal journal(*dir, db, t);
+    journal.registered(space);
+    journal.published({db, {File::SMALL_LOG, 1, 4, t}});
+  };
+  // In either order of the names.
+  auto sweep = [&] {
+    std::vector<std::string> names;
+    for (auto& name: dir->listNames()) names.push_back(name.cStr());
+    std::ranges::sort(names);
+    size_t removed = 0;
+    for (bool back: {false, true}) {
+      if (back) std::ranges::reverse(names);
+      ReplacedRecords found;
+      for (auto& name: names) found.observe(name);
+      auto older = found.take();
+      if (!back) for (auto& item: older) {
+        expect(item.term < item.later, "replaced by an earlier term");
+      } else for (auto& item: older) removed += ReplacedRecords::removable(*dir, item) && dir->tryRemove(kj::Path::parse(item.name().c_str()));
+    }
+    return removed;
+  };
+  const Database busy{root.object, 4}, settled{root.object, 5}, indexed{root.object, 6}, unready{root.object, 7},
+      alone{root.object, 8}, owing{root.object, 9};
+  for (auto t: {term, next, last}) covered(root, t);
+  // The bucket lacks a record of the earlier term.
+  RecoveryJournal(*dir, busy, term).registered(space);
+  Commit entry{busy, shard, term, 1, 0, 1, {0, 512, std::string(536, 'a')}};
+  OwnerFiles(*dir, busy, term, shard).append(entry);
+  covered(busy, next);
+  covered(settled, term);
+  RecoveryJournal(*dir, settled, term).settle(4, DeletionBasis::FACET);
+  covered(settled, next);
+  covered(indexed, term);
+  covered(indexed, next);
+  put(file(indexed, term, ".ranges"), "x");
+  covered(unready, term);
+  put(file(unready, next), "");
+  covered(alone, term);
+  // It says that a record left the owner, and there is no file of it.
+  covered(owing, term);
+  RecoveryJournal(*dir, owing, term).endsAt(5);
+  covered(owing, next);
+  put(receipt(3, term), "1used");
+  put(receipt(3, next), "0proposed");
+  put(receipt(3, last), "1used");
+  put(receipt(4, term), "1used");
+  put(receipt(5, term), "1used");
+  put(receipt(5, next), "0proposed");
+  // The later file was there for the walk and is gone since.
+  for (auto [name, suffix]: {std::pair(ownerStem(alone, term), ".recovery"),
+      std::pair(std::string(receipt(4, term).toString().cStr()), ".holder")}) {
+    auto stream = name.substr(0, name.rfind('-') + 1);
+    expect(!ReplacedRecords::removable(*dir, {stream, suffix, term, next}), "removed without a later term");
+  }
+  {
+    ReplacedRecords found;
+    for (auto& name: dir->listNames()) found.observe(name.cStr());
+    unsigned refused = 0;
+    for (auto& item: found.take()) try {
+      if (ReplacedRecords::removable(*dir, item)) dir->remove(kj::Path::parse(item.name().c_str()));
+    } catch (const kj::Exception&) {
+      ++refused;  // of the empty file, which only a start can judge
+    }
+    expect(refused == 1, "judged an empty journal");
+  }
+  expect(!dir->exists(file(root, term)) && !dir->exists(file(root, next)) && dir->exists(file(root, last)),
+      "kept a replaced journal or lost the latest one");
+  expect(dir->exists(file(busy, term)) && dir->exists(file(busy, term, "-1.commit")) && dir->exists(file(busy, next)),
+      "removed the journal of a record that is not in the bucket");
+  expect(dir->exists(file(settled, term)) && dir->exists(file(indexed, term)) && dir->exists(file(unready, term)) &&
+      dir->exists(file(alone, term)) && dir->exists(file(owing, term)), "removed a journal that is still needed");
+  expect(!dir->exists(receipt(3, term)) && dir->exists(receipt(3, next)) && dir->exists(receipt(3, last)) &&
+      dir->exists(receipt(4, term)), "wrong receipts removed");
+  // The proposal can be lost. Then this is the receipt of the last term that served.
+  expect(dir->exists(receipt(5, term)) && dir->exists(receipt(5, next)), "a proposal replaced a used receipt");
+  dir->remove(file(unready, next));
+  expect(!sweep(), "removed something later");
+  // The record reaches the bucket. Its file goes before the journal does.
+  RecoveryJournal(*dir, busy, term).published({busy, {File::SMALL_LOG, 1, 1, term}});
+  expect(!sweep() && dir->exists(file(busy, term)), "left a record without its journal");
+  dir->remove(file(busy, term, "-1.commit"));
+  expect(sweep() == 1 && !dir->exists(file(busy, term)), "kept the journal of an uploaded record");
+  // A start finds a complete directory. The latest term can still prove what it held.
+  expect(OwnerInventory::load(path).streams.size() == 1, "a start lost the settled stream");
+  TermRecord holder{{space.namespaceId, shard}, last, {"owner", 1}, "original", std::string(32, 'a'), {}, 0};
+  auto ticket = std::make_shared<const Member>(holder.owner);
+  OwnerReceiptNames listed;
+  expect(FrozenOwnerIndex(path, {*ticket, ticket, space, holder, {}}, listed).page(holder, 0).total == 1,
+      "the latest term lost its roster");
+}
+
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
@@ -1421,6 +1634,7 @@ int main() {
       std::filesystem::path(temp) / "unwritten");
   stoppedTrim(*dir->openSubdir(kj::Path({"trim"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "trim");
+  recordsTogether(*dir->openSubdir(kj::Path({"together"}), kj::WriteMode::CREATE));
   publishedFacet(*dir->openSubdir(kj::Path({"deleted"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "deleted");
   settledInstall(*dir->openSubdir(kj::Path({"installed"}), kj::WriteMode::CREATE),
@@ -1429,6 +1643,8 @@ int main() {
       std::filesystem::path(temp) / "sizes");
   rangeCredits(*dir->openSubdir(kj::Path({"ranges"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "ranges");
+  replaced(*dir->openSubdir(kj::Path({"replaced"}), kj::WriteMode::CREATE),
+      std::filesystem::path(temp) / "replaced");
   inventory(*dir, temp);
   frozen(*dir->openSubdir(kj::Path({"frozen"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "frozen", wait);

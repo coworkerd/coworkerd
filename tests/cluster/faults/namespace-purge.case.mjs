@@ -155,12 +155,21 @@ async function run(cluster) {
     assert.deepEqual((await store(mark)).keys, [mark]);
   }
 
+  // Nodes that hold database files of the namespace.
+  async function holders(id) {
+    const held = await Promise.all(cluster.nodes.map(node => cluster.compose(['exec', '-T', node, 'sh', '-c',
+      'ls /var/lib/coworkerd/do | grep -c "$0" || true', 'coworkerd-do-root-v1-' + id])));
+    return held.filter(count => Number(count)).length;
+  }
+
   async function remove(url, kind, id) {
     await full();
+    assert.ok(await holders(id), 'no node has a database file');
     const result = await api(url, { method: 'DELETE' });
     assert.equal(result[kind].namespaceId, id);
     await cluster.waitForChange(path, result.change);
     await purged(id);
+    await eventually('nodes drop the files of ' + id, async () => assert.equal(await holders(id), 0));
     assert.equal((await api(url, { status: 404 })).code, 'NOT_FOUND');
   }
 

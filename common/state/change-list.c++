@@ -519,6 +519,7 @@ kj::Promise<void> ChangeStore::dispatch(ChangeKey at, Change change, std::string
     try {
       if (co_await createOnce(at, change)) {
         writer.confirm(at.sequence);
+        if (published) co_await published();
         co_return;
       }
     } catch (kj::Exception& error) {
@@ -546,6 +547,7 @@ kj::Promise<void> ChangeStore::dispatch(ChangeKey at, Change change, std::string
   KJ_REQUIRE(found.change == change && (!found.bytes || *found.bytes == bytes),
       "change position has different content");
   writer.confirm(at.sequence);
+  if (published) co_await published();
 }
 
 ChangeWriter::ChangeWriter(ChangeStore& store): store(store), next(newChangeWriter()) {}
@@ -597,7 +599,7 @@ kj::Promise<Cursor> startAtHeads(ChangeStore& store) {
 namespace {
 struct Round {
   Changes changes;
-  std::set<std::string> gaps;
+  std::set<std::string> gaps, expired;
   std::exception_ptr failure;
   bool listFailed = false;
 };
@@ -607,7 +609,7 @@ struct Round {
 // them, even if a delayed duplicate makes a writer look present again.
 kj::Promise<Round> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
     bool discover, ChangeWindow& window, std::string& lastWriter,
-    const std::map<std::string, Changes>& outstanding, std::function<void(const Change*)> invalidate) {
+    const std::map<std::string, Changes>& outstanding, std::function<void(const Change*)> invalidate, bool covered = false) {
   KJ_REQUIRE(limit > 0, "empty change batch limit");
   Round round;
   auto& result = round.changes;
@@ -627,7 +629,10 @@ kj::Promise<Round> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
       for (auto& [writer, head] : window.heads) {
         auto now = fresh->heads.find(writer);
         if (now == fresh->heads.end()) {
-          gaps.insert(writer);
+          auto known = result.through.find(writer);
+          if (covered && known != result.through.end() && known->second >= head && !outstanding.contains(writer))
+            round.expired.insert(writer);
+          else gaps.insert(writer);
           result.through.erase(writer);
         } else if (now->second < head &&
             (!result.through.contains(writer) || result.through.at(writer) < head)) {
@@ -671,6 +676,10 @@ kj::Promise<Round> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
     ready.pop_front();
     auto& [writer, through] = *it;
     if (through == MAX_COUNTER || outstanding.contains(writer)) continue;
+    if (covered) {
+      auto head = window.heads.find(writer);
+      if (head == window.heads.end() || through >= head->second) continue;
+    }
     ChangeKey next{writer, through + 1};
     --probes;
     lastWriter = writer;
@@ -800,7 +809,7 @@ std::optional<Changes> ChangeReader::pending() const {
   return result;
 }
 
-kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool recheck) {
+kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool recheck, bool covered) {
   KJ_REQUIRE(!polling, "overlapping change polls");
   polling = true;
   KJ_DEFER(polling = false);
@@ -810,7 +819,7 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
   Round round;
   try {
     round = co_await follow(store, cursor, maxEntries, discover, window, lastWriter, outstanding,
-        [this](const Change* change) { invalidate(change); });
+        [this](const Change* change) { invalidate(change); }, covered && discover && !recheckPending);
   } catch (...) {
     reached.missed = true;  // an entry that cannot be read, not a request that failed
     throw;
@@ -833,6 +842,16 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
   // Without a result the walk continues in the next poll.
   reached.ended = batch.observedHeads.has_value();
   reached.missed = !gaps.empty();
+  if (!round.expired.empty()) {
+    // Dispatch separately, before any writer advances. No partial walk
+    // can retire a position. An unread tail still takes the gap path.
+    Changes retirement;
+    retirement.retirement = true;
+    retirement.observedHeads = window.heads;
+    for (const auto& writer: gaps) retirement.observedHeads->try_emplace(writer, 0);
+    co_await refresh(std::move(retirement));
+    for (const auto& writer: round.expired) cursor.erase(writer);
+  }
   std::set<std::string> ready;
   if (batch.observedHeads && recheckPending) {
     // Two complete discoveries without a writer are enough to forget

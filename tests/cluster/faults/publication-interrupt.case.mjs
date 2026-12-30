@@ -7,7 +7,7 @@ export const options = {
   // Keep normal space on both cold-open nodes.
   nodeComposeResources: node => node === 'node-1' ? { tmpfs: ['/tmp:size=64m,mode=1777'] } : {},
   nodeEnvironment: () => ({
-    COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,64,33554432,11534336,5000,0',
+    COWORKERD_UPLOAD_POLICY_FOR_TEST: '1000,64,33554432,11534336,5000,86400000',
   }),
 };
 

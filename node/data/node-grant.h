@@ -17,6 +17,7 @@ struct NodeOpen;
 struct OpenedDatabase;
 struct NodeImage;
 struct FacetHandle;
+struct CarriedDatabase;
 struct ObjectSizeHooks;
 class LocalDatabase;
 
@@ -34,7 +35,7 @@ struct NodeClaim {
   std::function<bool(const TermRecord&)> dispatched = {};
   // A route's successor and partners must use the same complete view.
   // The term module repeats that read immediately before a fresh PUT.
-  std::optional<std::vector<Member>> selection = {};
+  std::optional<BucketMembers::Snapshot> selection = {};
   NamespaceRevocations::Proof candidate = {};
   void begin(const TermRecord& proposal) {
     KJ_REQUIRE(bool(revocations), "missing candidate registry");
@@ -225,6 +226,11 @@ public:
     return result;
   }
 
+  // What an earlier term of this owner left of a database that can go on
+  // in its process, or null.
+  kj::Promise<std::shared_ptr<const CarriedDatabase>> carried(std::shared_ptr<OpenedShard> held, Database,
+      std::optional<std::string> channel = {}) const;
+
   // The same proposal (including its original nonce) survives retries.
   // The term module decides whether it may be created or only read back.
   // Do not expose OPEN to the caller before the namespace pin succeeds.
@@ -252,12 +258,11 @@ private:
     KJ_REQUIRE(canAcquire(proposal), "shard already held");
     bindLocator(checks, claim, proposal);
     auto store = terms(members.bind(shard, std::move(checks)));
-    std::vector<Member> view;
-    if (claim.selection) view = std::move(*claim.selection);
-    else view = co_await members.read(shard);
+    if (!claim.selection) claim.selection = co_await members.routingView(shard);
+    auto view = std::move(*claim.selection);
     node->beginTakeover(local);
-    auto result = co_await takeOver(store, partners, proposal, std::move(view),
-        std::move(markDue), uploadedSoleTerm, policy);
+    auto result = co_await takeOver(store, partners, proposal, std::move(view.participants),
+        std::move(markDue), uploadedSoleTerm, policy, std::move(view.draining));
     if (result.status == Takeover::OPEN) {
       auto current = [&] { return !store.fenced(proposal); };
       if (!co_await adopt(proposal.number, claim.candidate, current,
@@ -305,7 +310,6 @@ public:
 
   kj::Promise<int64_t> copyRestore(RestoreWorkers&, Term);
   kj::Promise<void> scanAlarmHints(Term term);
-  kj::Promise<void> retireLocator(Term term, std::optional<AlarmLocator> old, RecordRemoval recordOnly);
   kj::Promise<void> openDatabase(NodeOpen request);
   // Historical evidence of an answered ATTACH, never a fresh route
   // grant or proof that the child has returned any SQL result.

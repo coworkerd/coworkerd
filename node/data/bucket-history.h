@@ -66,6 +66,14 @@ public:
   static std::variant<VerifiedHistory, ReadFailure> resolve(
       Database, std::span<const ListedObject>, const Apply&, const Pin& = {});
 
+  // From the stream that has written the database, at rest and with every
+  // upload answered. Its former verified history and its own files since
+  // are as good as reading all of them back (§6.1).
+  static VerifiedHistory continued(Database db, ReadPlan plan, uint64_t checksum,
+      std::optional<PageBoundary> last, FileEnds ends) {
+    return {std::move(db), std::move(plan), checksum, std::move(last), std::move(ends)};
+  }
+
   const Database& database() const { return db; }
   const ReadPlan& plan() const { return selected; }
   uint64_t checksum() const { return sum; }

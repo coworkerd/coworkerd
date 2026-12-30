@@ -109,7 +109,7 @@ public:
     CATALOG_STOPPED,
     OWNER_RETIRED,
     MEMBERS_TOO_OLD,
-    CATALOG_TOO_OLD,     // the marker check or the change poll
+    CATALOG_TOO_OLD,     // the change poll
     UNKNOWN_CHANGE,      // a change notice was lost, unreadable or of an unknown kind
     TENANT_NOT_LOADED,
     TENANT_CHANGED,      // or was not at one revision throughout the verification
@@ -216,7 +216,7 @@ public:
     std::string reasons, ages;
     for (size_t i = 0; i < REASONS.size(); ++i) reasons += (i ? "," : "") + field(REASONS[i], count.full[i]);
     // Since the start of the newest applied round. -1: none.
-    constexpr std::array<const char*, ControlRounds::KINDS.size()> names{"members", "retirement", "marker", "changes"};
+    constexpr std::array<const char*, ControlRounds::KINDS.size()> names{"members", "changes", "retirement"};
     for (auto kind: ControlRounds::KINDS)
       ages += (ages.empty() ? "" : ",") + field(names[kind], int64_t(env.rounds->ageMs(kind)));
     return "{\"enabled\":true," + field("held", held()) + "," + field("hits", count.hits) + "," +
@@ -304,7 +304,7 @@ private:
   std::optional<Reason> doubt(Grant& grant) const {
     if (env.rounds->changesMissed() != grant.misses) return UNKNOWN_CHANGE;
     if (!fresh(ControlRounds::MEMBERS, grant)) return MEMBERS_TOO_OLD;
-    if (!fresh(ControlRounds::MARKER, grant) || !fresh(ControlRounds::CHANGES, grant)) return CATALOG_TOO_OLD;
+    if (!fresh(ControlRounds::CHANGES, grant)) return CATALOG_TOO_OLD;
     if (grant.changed || !grant.proof.tenant) return TENANT_CHANGED;
     if (auto loaded = env.tenants.identity(grant.proof.registration.tenantId)) {
       if (loaded != grant.proof.tenant) return TENANT_CHANGED;

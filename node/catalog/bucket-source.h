@@ -2,6 +2,7 @@
 
 #include "../asset-reader.h"
 #include "bucket-reader.h"
+#include "manifest-recovery.h"
 #include "namespace-owner.h"
 #include "routed-source.h"
 #include "runtime-consumers.h"
@@ -21,8 +22,8 @@ struct CatalogStartup {
   uint64_t metadataReads = 0;
 };
 
-// What a view holds in memory: the definitions and directories of the active
-// versions. The control plane's graph names every stored version and file,
+// What a view verifies before publication: the active definitions and
+// their directories. The control plane's graph names every stored version and file,
 // for they must stay in the bucket.
 class LoadedContentGraph final: public state::ContentGraph {
 public:
@@ -102,8 +103,35 @@ public:
     return state::largestClaim(claims, std::move(hostname));
   }
 
+  void useRecovery(ManifestRecovery& disk) { recovery = &disk; }
+
+  kj::Promise<std::optional<state::Manifest>> cold(std::string id) final {
+    if (recovery) {
+      auto hit = co_await recovery->read(id, readBudget);
+      if (hit) co_return std::move(hit);
+    }
+    co_return co_await read(std::move(id));
+  }
+
   kj::Promise<std::optional<state::Manifest>> read(std::string id) final {
-    return reader.read(std::move(id));
+    auto before = recovery ? recovery->ticket() : 0;
+    std::string bytes;
+    if (!before) co_return co_await reader.read(std::move(id));
+    std::optional<state::Manifest> manifest;
+    std::optional<kj::Exception> oversized;
+    try {
+      manifest = co_await reader.read(id, &bytes);
+    } catch (const kj::Exception& error) {
+      if (error.getDetail(CatalogSource::OVERSIZED_HEAD_DETAIL) == kj::none) throw;
+      oversized.emplace(error.clone());
+    }
+    if (manifest && manifest->status == "active") {
+      co_await recovery->store(before, *manifest, std::move(bytes));
+    } else {
+      co_await recovery->forget(id);
+      if (oversized) kj::throwFatalException(kj::mv(*oversized));
+    }
+    co_return std::move(manifest);
   }
 
   // Fetch only the missing part of this call's binding tree. The table
@@ -116,10 +144,10 @@ public:
     RuntimeClosure staged{index, {}, {}, {}, {}};
     auto get = [&](state::CodeKey name) -> kj::Promise<const state::CodeObject*> {
       if (auto known = staged.content(name)) co_return known;
-      auto response = co_await objects.get(state::key(name));
-      KJ_REQUIRE(available() && response.status == 200, "pinned content unavailable");
+      auto bytes = co_await readObject(name);
+      KJ_REQUIRE(available() && bytes.has_value(), "pinned content unavailable");
       const auto id = std::pair{name.kind, name.hash};
-      co_return &staged.fetched.emplace(id, state::CodeObject{std::move(name), std::move(response.bytes)}).first->second;
+      co_return &staged.fetched.emplace(id, state::CodeObject{std::move(name), std::move(*bytes)}).first->second;
     };
 
     KJ_REQUIRE(pins != nullptr && pins->size() <= MAX_DEPLOYMENT_CLOSURE, "invalid lock table");
@@ -192,14 +220,38 @@ public:
     }, std::move(replaced));
   }
 
-  kj::Promise<void> fetchCode(const LoadedTenant& next, const LoadedTenant& old) final {
-    if (!storedFiles) co_return;
+  // Keep only what synchronous binding needs. Multiple Workers can
+  // share the same directory. An unrelated edit can reuse its loader hash.
+  kj::Promise<void> prepareContent(LoadedTenant& next, const LoadedTenant* old) final {
+    if (!storedFiles || next.content->empty()) co_return;
+    const bool compact = storedFiles->packages() != nullptr;
     std::set<std::string> before;
-    for (const auto& object: *old.content) if (object.key.kind == state::CodeKey::PACKAGE) before.insert(object.key.hash);
+    if (old) {
+      for (const auto& object: *old->content)
+        if (object.key.kind == state::CodeKey::PACKAGE) before.insert(object.key.hash);
+    }
     std::map<std::string, uint64_t> modules;
+    LoadedTenant::Packages packages;
+    std::vector<state::CodeObject> definitions;
     for (const auto& object: *next.content) {
-      if (object.key.kind != state::CodeKey::PACKAGE || before.contains(object.key.hash)) continue;
-      for (const auto& module: state::readDirectory(object).modules) modules.emplace(module.sha256, module.bytes);
+      const auto& hash = object.key.hash;
+      if (object.key.kind != state::CodeKey::PACKAGE) {
+        if (compact) definitions.push_back(object);
+        continue;
+      }
+      if (old && old->packages && old->packages->contains(hash)) {
+        packages.emplace(hash, old->packages->at(hash));
+        continue;
+      }
+      const bool fetch = old && !before.contains(hash);
+      if (!fetch && !compact) continue;
+      auto directory = state::readDirectory(object);
+      if (compact) packages.emplace(hash, deploymentSha256(packageJson(directory)));
+      if (fetch) for (const auto& module: directory.modules) modules.emplace(module.sha256, module.bytes);
+    }
+    if (compact) {
+      next.content = std::make_shared<const std::vector<state::CodeObject>>(std::move(definitions));
+      next.packages = std::make_shared<const LoadedTenant::Packages>(std::move(packages));
     }
     kj::Vector<kj::Promise<std::string>> files;
     const auto deadline = monotonicTimeMs() + 30000;
@@ -292,7 +344,9 @@ private:
     for (auto& [hash, use]: directories) {
       state::CodeKey name{id, state::CodeKey::PACKAGE, hash};
       if (!(co_await read(name))) continue;
-      if (!state::verifyContent(result.back())) continue;
+      // Return a digest mismatch for complete() to diagnose. readDirectory
+      // performs full validation, including the directory shape, once.
+      if (deploymentSha256(result.back().bytes) != hash) continue;
       auto directory = state::readDirectory(result.back());
       requireStorage(use.assets == !directory.assets.empty(), "tenant asset directory mismatch");
       for (const auto& entry: directory.modules) {
@@ -372,6 +426,7 @@ private:
   };
 
   Objects& objects;
+  ManifestRecovery* recovery = nullptr;
   const kj::MonotonicClock& clock;
   const uint64_t readBudget;
   StoredFiles* const storedFiles;
@@ -382,11 +437,18 @@ private:
   state::NamespaceReader* checked = nullptr;
   LoadedContentGraph graph;
 
-  kj::Promise<bool> append(std::vector<state::CodeObject>& result, state::CodeKey name) {
+  kj::Promise<std::optional<std::string>> readObject(state::CodeKey name) {
+    if (storedFiles && storedFiles->packages()) co_return co_await storedFiles->packages()->metadata(std::move(name));
     auto response = co_await objects.get(state::key(name));
-    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return false;
+    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
     if (response.status != 200) failStorage("tenant content read failed", response.status);
-    result.push_back({std::move(name), std::move(response.bytes)});
+    co_return std::move(response.bytes);
+  }
+
+  kj::Promise<bool> append(std::vector<state::CodeObject>& result, state::CodeKey name) {
+    auto bytes = co_await readObject(name);
+    if (!bytes) co_return false;
+    result.push_back({std::move(name), std::move(*bytes)});
     if (auto* startup = metadata.startup) {
       startup->lastProgress = clock.now();
       ++startup->objectsRead;

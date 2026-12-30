@@ -130,7 +130,6 @@ kj::Promise<void> LogSide::countTurns() {
 
 DurableLog::Hooks LogSide::asking() {
   DurableLog::Hooks hooks;
-  hooks.idleImages = [this] { return writers ? writers->idleImages() : data::CacheInventory{}; };
   hooks.line = [&shared = shared](std::string line) {
     shared.lines.line(std::move(line));
     shared.linesAdded.raise();
@@ -572,7 +571,7 @@ kj::Promise<void> DurableLogPort::processEnded(const std::string& processId) {
 kj::Promise<void> DurableLogPort::drainChannel(const std::string& processId) {
   if (dataControl) dataControl->serving->ended(processId);
   return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId) {
-    return side.writerHost().rotate(processId);
+    return side.writerHost().drainChannel(processId);
   }, processId);
 }
 

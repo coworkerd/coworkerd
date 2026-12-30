@@ -35,6 +35,7 @@ struct OpenedShard;
 struct DataState;
 struct RouteInputs;
 struct WriterOpening;
+struct CarriedDatabase;
 class DepartureSession;
 struct DepartureInventory;
 struct TermRecord;
@@ -130,7 +131,6 @@ struct NodeControl {
   // False: a change notice is missing or unreadable, so the caller has to
   // read the namespace itself.
   kj::Promise<bool> inform(Member local) const;
-  bool reportingLocator(const Shard&, uint64_t, const std::string& name) const;
   std::set<std::string> missingPeers(const Member& local, const MemberTable&) const;
   void fenceOpening(const Shard&, uint64_t through);
   std::map<std::pair<std::string, uint32_t>, std::shared_ptr<OpenedShard>> openings = {};
@@ -139,6 +139,9 @@ struct NodeControl {
   void stopConfirming(const TermRecord&);
   kj::Promise<DepartureInventory> freezeOwners(Member);
   kj::Promise<void> authorizeDeparture(const std::shared_ptr<const WriterOpening>&);
+  // Whether this node is stopping, drains this writer and knows by itself that
+  // nobody has a later term of the shard. If not, the full question stands.
+  kj::Promise<bool> settles(std::shared_ptr<const WriterOpening>);
 };
 
 void bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, DataHooks);

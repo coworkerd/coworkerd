@@ -6,7 +6,7 @@ This document is for operators and contributors who need to know what runs where
 
 | Component | Form | Responsible for | Not responsible for |
 | --- | --- | --- | --- |
-| `coworkerd` | The node daemon, one per stack directory | The ingress and the management endpoints; placement per call and forwarding to peers; the pool of workerd processes with its watchdog, limits, suspects, quarantine, eviction and rotation; per-tenant logs and usage; its membership, suspects and usage in the object store; following the desired state | Writing tenants, credentials or deployments; talking to `cowctl` |
+| `coworkerd` | The node daemon, one per stack directory | The ingress and the management endpoints; placement per call and forwarding to peers; the pool of workerd processes with its watchdog, limits, suspects, quarantine, eviction and slot recovery; per-tenant logs and usage; its membership, suspects and usage in the object store; following the desired state | Writing tenants, credentials or deployments; talking to `cowctl` |
 | `coworkerd-apiserver` | The control plane, an executable of its own | The `/v1` API; tenants and credentials; validation and trial loads of new versions; publishing code packages to object storage; writing the desired state; collecting state and logs from the nodes and summing usage from the object store; the operations tool `coworkerd-apiserver tool` | Running tenant code; serving tenant requests |
 | `coworkerd-launcher` | A small C program, built only for Linux | Setting up the least-privilege environment of one workerd process and installing its system call filter, then executing workerd | Anything else |
 | `coworkerd-threaded` | Built from the pinned workerd fork commit | Loading Worker packages and environments, dispatching HTTP and RPC, running Durable Objects on home threads and enforcing execution limits | Placement, state, policy |
@@ -35,7 +35,7 @@ The node's working state is its stack directory (`stackDirectory`, default `/var
 - `cache/` holds the code and the static files that were used on this node, up to `storage.cacheMaxBytes` in all. It can be removed while the node is stopped.
 - `sandbox/` (mode 0700) is the launcher's root, created on Linux when the sandbox is not `off` and the launcher is an executable file.
 
-The stack also holds `do/` for SQLite databases and facets, and `do/log/` for the append log and recovery metadata. The latest confirmed tail may exist only on the owner and its confirming peers before upload; an empty stack recovers uploaded history and any surviving peer tail, not necessarily every acknowledged write. See [cluster state](cluster-state.md), section 12, for trusted-file reuse and the remaining recovery boundaries. A second node started on the same stack directory finds the first one's sockets live and refuses to start, changing nothing.
+The stack also holds `do/` for SQLite databases and facets, and `do/log/` for the append log and recovery metadata. The latest confirmed tail may exist only on the owner and its confirming peers before upload; an empty stack recovers uploaded history and any surviving peer tail, not necessarily every acknowledged write. A node removes the database files of its earlier runs when it starts. See [cluster state](cluster-state.md), section 12, for the remaining recovery boundaries. A second node started on the same stack directory finds the first one's sockets live and refuses to start, changing nothing.
 
 Durable objects run in a separate category of workerd processes, `d0`, `d1`, … (`durableObjects.processes`, default 1). The kernel loads each class with its variables, secrets, object and database bindings. The node's `DurableShards` owns and routes shards; `DurableLog` confirms committed SQLite frames with peers, seals segments, publishes per-object manifests and snapshots, and rebuilds objects. D1 uses a platform SQL Worker class on this same path, one namespace / shard / object per database. The SQL Worker implements the SQL HTTP protocol; workerd's D1 client exposes the supported JavaScript methods.
 
@@ -101,7 +101,7 @@ Durable objects run in a separate category of workerd processes, `d0`, `d1`, …
 | Directory | Contents |
 | --- | --- |
 | `node/` | The node daemon: the ingress, placement and peers (`serving/`, one translation unit with `main.c++`, which starts the node), the process pool, the asynchronous logs, membership on the object store, following the desired state, the code cache, tenants, usage, suspects, the memory watermark, egress, peer authentication and the storage check |
-| `apiserver/` | The control plane: `/v1`, tenants and credentials, the mirror of the desired state and its write protocol, the deployment tool, the rotation tool |
+| `apiserver/` | The control plane: `/v1`, tenants and credentials, the mirror of the desired state and its write protocol, the deployment and drain tools |
 | `common/` | Shared by both: the object storage client and the state on it (revision sequences, the membership's objects, the tenant manifests and indexes, sealed secrets), the deployment state, code packages, tenancy, configuration, log cleaning and the log writer, JSON helpers and the Cap'n Proto schema |
 | `launcher/` | `coworkerd-launcher` and the description of its protocol with the node |
 | `cli/` | `cowctl` and the wrangler adapter |

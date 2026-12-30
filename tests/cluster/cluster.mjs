@@ -78,6 +78,20 @@ export function deploymentPosition(report) {
   if (position) return { writer: position[1], sequence: position[2] };
 }
 
+export async function crashChild(cluster, node, before) {
+  assert.ok(Number.isSafeInteger(before.pid) && before.pid > 1);
+  await cluster.compose(['exec', '-T', node, '/bin/sh', '-c', 'kill -KILL "$1"', 'sh', String(before.pid)]);
+  return eventually(before.processId + ' recovered on ' + node, async () => {
+    const { processes } = await cluster.state(node);
+    const after = processes.entries.find(p => p.processId === before.processId);
+    assert.equal(after.state, 'ready');
+    assert.equal(after.generation, before.generation + 1);
+    assert.notEqual(after.pid, before.pid);
+    assert.equal(after.lastExitedGeneration, before.generation);
+    return after;
+  }, { timeout: 45000 });
+}
+
 export async function waitForDurableMembership(cluster, candidates = cluster.nodes) {
   // An early call can claim a shard or confirm a write using an incomplete
   // membership view.
@@ -97,7 +111,7 @@ export class Cluster {
     controlDurableLifecycle = false, writableDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
     databaseAlarmFixture = false, alarmWallMs, alarmRetryStartMs, launcherSandbox = false, ordinaryJoinGateNode, ordinaryTestBinary,
-    composeOverlay, useComposeNodeConfig = false, daemonSampleFixture = false, fourNodes = false,
+    composeOverlay, useComposeNodeConfig = false, daemonSampleFixture = false, twoNodes = false, fourNodes = false,
     trialOnlyProxy = false, apiserverMembership,
   } = {}) {
     this.directory = directory;
@@ -105,7 +119,7 @@ export class Cluster {
     this.signal = signal;
     this.project = `coworkerd-test-${randomBytes(6).toString('hex')}`;
     this.urls = {};
-    this.nodes = singleNode ? nodes.slice(0, 1) : fourNodes ? [...nodes, 'node-4'] : nodes;
+    this.nodes = fourNodes ? [...nodes, 'node-4'] : nodes.slice(0, singleNode ? 1 : twoNodes ? 2 : nodes.length);
     this.env = {
       ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(COMPOSE_|COWORKERD_|COWCTL_)/.test(name))),
       COWORKERD_VERSION: this.project,
@@ -353,7 +367,6 @@ export class Cluster {
             checkpointBytes: 65536, confirmTimeoutMs: this.confirmTimeoutMs,
             versionDrainTimeoutMs: this.versionDrainTimeoutMs,
           },
-          rotation: { drainTimeoutMs: 3000, termGraceMs: 1000 },
         } : {}),
         ...(this.recoveryRelayGate ? {
           durableObjects: { peerBufferBytes: 1048576, confirmTimeoutMs: 1000, recoverParallelism: 1 },
@@ -459,7 +472,10 @@ export class Cluster {
     await this.command('docker', ['image', 'inspect', '--format', '{{.Id}}', 'node:22-trixie'])
       .catch(() => this.command('docker', ['pull', '--quiet', 'node:22-trixie'], { timeout: 600000 }));
     this.startedAt = Date.now();
-    await this.compose(['up', '-d', '--wait', '--wait-timeout', '120'], { timeout: 180000 });
+    // Both extra nodes belong to the same Compose profile. For a two-node
+    // project select the services explicitly, along with their dependencies.
+    const services = this.nodes.length === 2 ? ['apiserver', ...this.nodes] : [];
+    await this.compose(['up', '-d', '--wait', '--wait-timeout', '120', ...services], { timeout: 180000 });
     await Promise.all([...this.nodes, 'apiserver'].map(service => this.refreshUrl(service)));
     this.admin = await this.compose(['exec', '-T', 'apiserver', 'coworkerd-entrypoint', 'tool', 'admin-credential']);
     this.management = await this.compose(['exec', '-T', 'apiserver', 'coworkerd-entrypoint', 'tool', 'token']);

@@ -2,7 +2,7 @@
 
 ## Building
 
-- **The daemons for the host** (macOS or Linux, with CMake 3.24 or newer, Ninja, OpenSSL, Git and a C++23 compiler):
+- **The daemons for the host** (macOS or Linux, with CMake 3.24 or newer, Ninja, OpenSSL, SQLite 3.31 or newer, Git and a C++23 compiler):
   `bash scripts/build.sh` builds `build/coworkerd` and `build/coworkerd-apiserver`. It fetches Cap'n Proto from GitHub
   and applies the [node's Cap'n Proto patches](patches/README.md) to it. The launcher, `coworkerd-launcher`, is
   Linux only: there `build.sh` builds it too, which takes a C compiler as well.
@@ -158,7 +158,7 @@ support. Set `KERNEL_DIR` to your unpacked kernel directory if you [built it fro
 ```bash
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
-  clang-19 libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
+  clang-19 libstdc++-14-dev cmake ninja-build libssl-dev libsqlite3-dev git curl ca-certificates python3
 npm ci --prefix cli --registry=https://registry.npmjs.org
 export CC=clang-19 CXX=clang++-19 CMAKE_BUILD_PARALLEL_LEVEL=4 WRANGLER_SEND_METRICS=false
 kernel="${KERNEL_DIR:-$(python3 scripts/fetch-kernel.py)}"

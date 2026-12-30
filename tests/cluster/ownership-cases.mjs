@@ -392,6 +392,10 @@ export async function retainedFacets(cluster, action) {
     await start(cluster, node);
     await waitForDurableMembership(cluster);
   }
+  // Membership can precede ordinary Worker readiness. Keep the first
+  // application read after the final restart a single, strict check.
+  await eventually(node + ' accepts requests', async () =>
+    assert.equal((await request(cluster.urls[node], '/__coworkerd/ready')).status, 200));
   const result = json(await call(node), 200, 'read ledger and page after restart');
   if (action === 'delete') {
     // Reusing the name must open a fresh number with no old value.

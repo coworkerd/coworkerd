@@ -444,8 +444,8 @@ again without an explicit id creates a new operation and is refused because the 
 
 The control plane reserves the new name and namespace with the original request, operation ID
 and resolved source point. A restoring database cannot serve requests. A reservation does not extend
-source retention. Restore points can expire even though 0.7.10 leaves
-the source files in place ([#987](https://github.com/coworkerd/coworkerd/issues/987)).
+source retention: a restore point can expire while the restore waits, and the owner of the source
+then removes files that only this point needed.
 Activation requires verification of the complete destination image against the
 reserved point. Its history starts when the first destination file was written. Earlier
 timestamps are refused.

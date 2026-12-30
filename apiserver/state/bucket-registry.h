@@ -175,6 +175,7 @@ private:
     state::Change change;
     change.revisions.emplace(key.tenantId, 1);
     co_await state::appendChange(namespaces.changes, *announcement, std::move(change));
+    co_await storage.settled(state::key(key));
   }
 
   kj::Promise<void> markDeleting(std::string id) override {

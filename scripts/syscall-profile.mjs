@@ -17,8 +17,7 @@
 //           back over binding.sock); cpu-limit (an infinite loop the CPU limit ends); memory-limit (an
 //           over-limit ArrayBuffer refused); oom (a Wasm allocation: V8's fatal OOM, the exit, the next
 //           generation's startup); after-oom; idle-gc (a Worker's old generation grown by a few MiB, then left
-//           idle: the node's idle collection between requests); rotation (every slot rotated: a generation
-//           change); then the Server's SIGTERM (the exit)
+//           idle: the node's idle collection between requests), then the Server's SIGTERM (the exit)
 //     idle  idle eviction at 2 s: an isolate removed, destroyed and recreated
 // Environment:
 //   COWORKERD_PROFILE_BIN_DIR     directory containing the binaries to profile (see profile-lab.mjs)
@@ -121,20 +120,6 @@ try {
       return { status: r.status, body: (r.body ?? r.error ?? "").slice(0, 300) };
     });
     await window("after-oom", () => repeat("/ordinary", 5));
-    // The generation change: every slot rotated, each slot's next generation starting while requests run.
-    await window("rotation", async () => {
-      const before = await h.state();
-      const requested = await h.request("/__coworkerd/rotate?all=1", { method: "POST", timeoutMs: 30000 });
-      const requests = load({ path: "/ordinary", clients: 2, periodMs: 50, durationMs: 1000 });
-      await h.waitFor(async () => {
-        const now = await h.state();
-        return now.processes.rotation.inProgress === null && now.processes.rotation.queue.length === 0 &&
-          now.processes.entries.every(e => e.state === "ready") &&
-          now.processes.entries.every((e, i) => e.generation > before.processes.entries[i].generation);
-      }, "every slot rotated", 120000);
-      return { requested: requested.status, load: await requests,
-        generations: (await h.state()).processes.entries.map(e => ({ processId: e.processId, generation: e.generation })) };
-    });
     data.beforeShutdown = await census();
   } else if (run === "idle") {
     Object.assign(data, await h.setup({ sandbox: "off", workers: { ordinary: w.ordinary }, env: environment, trace: true,

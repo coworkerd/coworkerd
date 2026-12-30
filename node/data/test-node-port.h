@@ -14,6 +14,8 @@ namespace test {
 // Only the component binary observes CONTROL between listing and dispatch
 // or advances a child-side retirement between two pins.
 inline thread_local BucketMembers::Observe observeListing;
+// CONTROL has taken over what the open database of a former term left, and has not installed it yet.
+inline thread_local std::function<kj::Promise<void>(const Database&)> keptAdopted;
 inline thread_local std::function<void(const Database&)> beforeFacetDrain;
 
 // What a case of the listener fixture can turn on one of its nodes, on CONTROL.

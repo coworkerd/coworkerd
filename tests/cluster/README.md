@@ -20,7 +20,7 @@ For a clean Ubuntu 24.04 system with Node.js and Docker already installed:
 ```sh
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
-  clang-19 libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
+  clang-19 libstdc++-14-dev cmake ninja-build libssl-dev libsqlite3-dev git curl ca-certificates python3
 export CC=clang-19 CXX=clang++-19 CMAKE_BUILD_PARALLEL_LEVEL=4
 npm ci --prefix cli --registry=https://registry.npmjs.org
 kernel="${KERNEL_DIR:-$(python3 scripts/fetch-kernel.py)}"
@@ -48,12 +48,16 @@ Run it by name with `node tests/cluster/run.mjs "$kernel" first-smoke`. It creat
 `smoke`, issues a credential, then sends one authenticated upload of a plain Worker with path routing.
 Both clients run inside the private relay. Compose passes the archive and credential through
 the upload process environment. Upload, trial, ingress and storage share one event clock.
-The first staging attempt must follow authentication and active tenant verification. A lost
+Initialization must create the bucket marker, then register the exact `change-recovery`
+feature before registering the system tenant. The first staging attempt must follow
+authentication and active tenant verification. A lost
 create reply needs matching read-back or a verified absence before retrying identical bytes.
 After confirming the revision the writer must recheck each new code object
 and confirm the change for revision two before answering the upload.
 
-Once one node confirms the position, the case restarts only that node, keeping its directory.
+Once one node confirms the position, the case restarts only that node. Its data volume
+and identity persist. A separate tmpfs for `storage.cacheDirectory` discards all trial
+reads on restart so the first request must fetch the manifest and code from storage.
 The full resident list must gain `smoke` on the first GET. Only reads completed between
 that GET and its response headers count. Definitions, packages and modules must match
 their complete content hashes. The `First smoke` JSON line records the upload digest,
@@ -67,6 +71,17 @@ A stalled upload or GET fails after 30 seconds. A lagging change gets 15 seconds
 the trial client's 1 MiB inspection budget. Larger records cannot establish evidence.
 Excess polling or retries that exceed 2,048 events, or an encoded event target over 1 KiB,
 fail the trace before the runner's 4 MiB output limit.
+
+### Tenant availability during a storage outage
+
+`tenant-availability` checks the exact manifest intent and its contents before each
+commit. The API server must publish the change after the commit and remove the intent
+only after the change succeeds. The case checks other deletions against the manifest
+retention rules. As in `first-smoke`, restarting the node clears only its cache.
+The first request loads the warm caller and its shared policy. While storage is paused,
+the warm caller must still work and the cold caller must receive a retryable 503
+without dispatch. The first cold request after recovery must succeed without retries.
+The relay checks the manifest and all code reads in their respective windows.
 
 ### Running shards
 
@@ -104,6 +119,9 @@ found. The relay uses the signing access key to identify a node or the API serve
 native storage check and initialization use those same identities. JS fixtures that borrow
 either identity set an unsigned marker in `storage/s3-request.mjs` which the relay strips.
 Marked and unknown writers count as fixtures. Their writes still undergo layout checks.
+Initialization covers `cluster/features/change-recovery`. Manifest publication, hostname
+handoff and namespace purge cover all three `cluster/changes/pending/` patterns. Their
+successful writes count even when cleanup removes the intents before teardown.
 
 A named run or shard reports coverage by pattern, writer and case. Set
 `COWORKERD_CLUSTER_CENSUS_FILE` to save that report as JSON. Only the required Linux job
@@ -141,6 +159,21 @@ Selecting the release case by name still starts a fresh project for that case al
 
 Custom runners can request at most one shard per project. CI runs nine shards.
 
+### Database tenant takeover
+
+`database-tenant-takeover` starts a fresh two-node project. It creates one database for each of 300
+tenants, writes a distinct value into each and verifies every value and shard owner. After killing
+the second node and waiting for membership to converge, it reads all 300 values again without
+retrying any query. The surviving node must own every database and retain the corresponding tenants.
+
+The case limits each durable process to 32 database execution threads (`durableObjects.maxHomes`).
+This lets it recycle idle threads and their sockets before it runs out of registration memory.
+Retiring an idle thread leaves ownership of its shard and the corresponding tenant pin intact.
+
+```sh
+node tests/cluster/run.mjs "$kernel" database-tenant-takeover
+```
+
 ### Node.js module guide
 
 `node-module-guide` reads the builtin import list from the compatibility guide and compares it with
@@ -171,8 +204,8 @@ test bound is not a minimum system requirement or a promise of delivery under me
 ### Local WebSocket placement and tenant logs
 
 `websocket-local-placement` and `tenant-log-delivery` share a single-node project in that order.
-Placement needs fresh close counters. It rotates the sole ordinary process, waits for the WebSocket
-counts to return to zero and checks that the replacement serves requests.
+Placement needs fresh close counters. It checks that a retired management request fails with 410
+and that closing the WebSocket returns both role counts to zero.
 
 Log delivery uses a different tenant. For the delayed call, the test checks that the log row's
 `processId` matches the value recorded before the call. Only the bounded and cancelled calls
@@ -334,10 +367,10 @@ stops the fill at 300 minutes and uploads `report.md`, `report.json`, the fill l
 gh workflow run bucket-fill.yml -R coworkerd/coworkerd --ref main -f store=rustfs -f series=databases
 ```
 
-The stateless placement-receipt and thread-rotation cases use the kernel's
+The stateless placement-receipt and thread-recovery cases use the kernel's
 `//src/workerd/threaded:coworkerd-threaded-ordinary-test` binary. Set
 `COWORKERD_CLUSTER_ORDINARY_TEST_BINARY` to that binary and select
-`stateless-placement-receipt` or `stateless-thread-rotation` explicitly. The
+`stateless-placement-receipt` or `stateless-thread-recovery` explicitly. The
 fixtures use a local join barrier and small injected resource decisions.
 
 The kernel archive build runs two launcher cases against the freshly generated system call tables. Both use the
@@ -432,10 +465,16 @@ node tests/cluster/run.mjs "$kernel" durable-threaded-unconfirmed-close
 The fixture supplies an unconfirmed-close lifecycle count for one threaded generation while both
 replication peers hold a write's acknowledgements. It checks the pre-execution refusal during drain,
 releases the acknowledgements, and observes the old process exit before the successor starts and reads
-the confirmed value. It prints the elapsed time from setting the report to the first successful read and
-the times recorded by the rotation supervisor. The old report stays in place. The fixture also leaves
-a second report queued behind another rotation while the reported process exits. Once the queue
-advances, the node skips the stale request and the ready replacement keeps serving.
+the confirmed value. It reports elapsed time to first read and checks that a stale report
+for the reaped generation cannot restart its successor. A subsequent write must succeed.
+
+### Rolling platform upgrades
+
+The [Linux driver](process-upgrade.mjs) runs two releases against a temporary SeaweedFS
+bucket in one isolated network namespace. It also exercises a replicated write with its
+acknowledgement held, a lost WAL channel, an unconfirmed close and an old object definition
+whose process cannot respond during drain. [PR #1201](https://github.com/coworkerd/coworkerd/pull/1201)
+includes the commands and results for the 0.7.16 to 0.7.17 upgrade and rollback.
 
 ### Threaded durable home capacity
 
@@ -943,7 +982,6 @@ design, because the syscall tables come only with a published archive.
 | `fatal-attribution` (test kernel) | A confirmed fatal exit fails to route the tenant's next call to quarantine, a peer fails to apply the suspect mark, a repeat exit affects the ordinary process, an unrelated tenant fails to recover, shared-cage exhaustion marks the last allocator, an exit through V8's own API check or one during the load stays unattributed, or V8's diagnostic is missing. |
 | `log-quota` | A node keeps too many log lines per second, discards another tenant's lines, keeps an older line over the tenant's byte budget, or returns a shortened line without `truncated: true`. |
 | `tenant-log-delivery` | A stateless Worker's last `waitUntil()` log survives a delayed POST. An unanswered POST closes within the response drain limit, and a CPU abort releases another in-flight POST on the same process generation. |
-| `durable-cache-preview` | Four databases on three nodes exceed a small disk limit. Match pressure reports to the writes, check that their local files remain and read back the values. Actual reclamation and recovery after removal remain open in #952. |
 | `durable-peer-ack` | An HTTP reply and a JS RPC result wait while both replication peers hold positive append acknowledgements. After the acknowledgements are released, each write completes and reads back its value. A separate object serves reads during the hold. |
 | `durable-drain-traffic` | Issue a read and a write every 500 ms through the third node across five stops and returns of a non-owner partner. Check every first response, a pair while offline, the exact counter, an admitted call on the draining node, lease removal and the unchanged term. The named-only `durable-drain-traffic-50ms` project runs the same checks every 50 ms through the Durable acceptance measurement workflow (`scope: drain-50ms`). Automatic shard coverage awaits the confirmation-rate work in #983 and #985. |
 | `durable-drain-finish` | In the isolated project, kill the owner after a partner announces drain. Require a takeover and a confirmed increment while that partner still drains. |
@@ -960,8 +998,8 @@ design, because the syscall tables come only with a published archive.
 | `durable-store-pause-lease-return`, `durable-store-pause-lease-return-short`, `durable-owner-pause-lease-return-short`, `durable-store-pause-lease-return-single-node`, `durable-store-pause-lease-return-websocket` | The object store, or only the shard owner's node, is paused for twice the time after which a member is removed, with the node defaults and with short membership settings. Every paused node registers a new epoch in the same process. Every node must then serve the object written before the pause again without a restart, keep serving it, and accept a new write that every node reads. The single-node case runs the same checks on one node, where the owner's term has no partners. In the WebSocket case a client holds a hibernating WebSocket to the object across the pause; afterwards no node still waits for writers of the earlier registration, and a new WebSocket reaches the object. |
 | `durable-takeover` | After the owner is killed during concurrent writes, another live node must take ownership in a later epoch and recover every write for which the client received a complete success response. Writes without such a response may survive or be lost. The case detects premature acknowledgements that lead to lost writes in the run. It measures neither a recovery deadline nor survival after multiple node losses. |
 | `durable-slow-holder` | After owner loss a TCP relay holds a live partner's finish replies. The successor reports one of two answers and the missing partner, refuses reads across a full membership loss window, then opens the same candidate and reads the confirmed value when replies resume. |
-| `durable-threaded-rotation-recovery` | HTTP and RPC replies on a threaded owner wait for peer acknowledgements while another home serves a read. Rotation waits for a gated write, and clean rotation, a cut WAL socket, and rotation of a stopped child must reopen confirmed data. A due alarm survives its owner's drain and fires on a successor. The restarted threaded node then confirms a write as a peer and recovers it in a later ownership epoch. |
-| `durable-threaded-database-alarm` | Two shard owners each clear a real alarm on `SqlDatabase`. After the owner's durable process rotates, the database still reads its saved SQL row, holds no alarm and receives no further dispatches for it. The test executable supplies the setup and observation requests. |
+| `durable-threaded-process-recovery` | HTTP and RPC replies on a threaded owner wait for peer acknowledgements while another home serves a read. Crash recovery, a cut WAL socket and a stopped child with a lost channel must all reopen confirmed data. A due alarm survives its owner's drain and fires on a successor. The restarted threaded node then confirms a write as a peer and recovers it in a later ownership epoch. |
+| `durable-threaded-database-alarm` | Two shard owners each clear a real alarm on `SqlDatabase`. After the owner's durable process restarts, the database still reads its saved SQL row, holds no alarm and receives no further dispatches for it. The test executable supplies the setup and observation requests. |
 | `durable-threaded-database-accounting` | Public SQL on two shard owners is attributed to the same database Worker in admitted executions, dispatch logs and native metering. A non-database platform object on the threaded owner uses the same tenant's platform Worker. |
 | `durable-threaded-takeover` | The owner-loss workload runs on three threaded nodes, with positive peer acknowledgements held at the moment of owner loss. Every fully acknowledged write must survive takeover. |
 | `durable-platform-definition` | A separate node executable installs fixture definitions for two tenants. Ordinary bindings reach the shard owner's build across two builds. Copy tokens show warm reuse within a tenant and isolation across tenants. A platform object runs an alarm, reopens after idle release, and recovers every acknowledged SQL write after owner loss. |

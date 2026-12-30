@@ -25,20 +25,21 @@ Wait for this deployment's writer and sequence, then read the namespace
 id of `Note` from the tenant API. The node and the threaded kernel must
 both speak private WAL revision 5.
 
-Call `checkColdFacets({ url, namespaceId, admin, restart, getObject })`
+Call `checkColdFacets({ url, namespaceId, admin, crash, restart, getObject })`
 with these operations from the isolated fixture.
 
 - `url()` supplies the current public Worker URL without a trailing slash.
   Compose may publish a different host port when the node restarts.
 - `admin(path, method)` returns the parsed management response for the
   path under `/__coworkerd/`, defaulting to GET.
+- `crash(child)` kills the durable child and waits for a ready successor.
 - `restart()` stops the node cleanly, waits for exit, then starts the
   same node on its original directory and addresses.
 - `getObject(key)` reads the exact bucket key independently and returns
   the HTTP response, including its body on a missing key.
 
 Both roots write their own value and two different child values. After
-process rotation, the first root deletes just the left name and the
+process recovery, the first root deletes just the left name and the
 second clears its storage. Neither opens a child before the operation.
 The helper checks the permanent marks after each response and before
 the restart. In the new node epoch the first root and its right child
@@ -652,7 +653,7 @@ Use a bounded outer timeout.
   pool, with the actual pid, generation and inherited socket supplied
   by the fixture. Only after READY does this fixture request service.
 - `dispatch()` writes `run` and a newline to the child once the node
-  holds the reservation. The node has also started rotating the process
+  holds the reservation. The node has also started draining the process
   and rejected a new request. The outstanding hold protects this one.
 - `waitForExit()` collects the two `confirmed` lines and waits for actual
   child exit. Check the status and stderr separately. Keep another copy
@@ -666,7 +667,7 @@ the second checksum with the subsequent `confirmed` callback.
 For the two-tenant case set `writerSockets.process.twoTenants` to true
 and have `dispatch()` write `run-pair` and a newline. Use the same private
 working directory for the child and the port. Keep this generation live
-through both commits. Skip the rotation and restart callbacks. The red
+through both commits. Skip the drain and restart callbacks. The red
 and blue tenants share an object id and shard number in different
 registered namespaces. Red opens first, reports an unset alarm and sends
 an actor reset. Leave it attached. Blue must then open, report its own
@@ -704,14 +705,14 @@ live report can be lost and cannot substitute for this commit field.
 
 For the default 68 MiB request limit set `writerSockets.process.splitLogs`
 to true and write `run-split` and a newline on dispatch. Use a fresh stack
-shared by the port and child without a second tenant, rotation callbacks
+shared by the port and child without a second tenant, drain callbacks
 or a replacement child. Each of two SQLite transactions adds forty rows
 of one MiB of random bytes. Check two confirmations and two single-commit
 files. Each fits the limit and their combined size exceeds it. Independent
 replay must agree with the child's final checksum. Check SQLite integrity
 and require 80 rows, the sum 42 and 83886080 bytes of payload.
 
-For a graceful rotation write `run-close` instead. Add
+For a graceful drain write `run-close` instead. Add
 `waitForCheckpoint()` to collect both confirmations and the subsequent
 `checkpointed` line. CONTROL resumes at this point and returns the
 request hold. LOG asks the live root to close. The kernel must close
@@ -720,7 +721,7 @@ drain does `releaseExit()` write `exit` and a newline to the child.
 Here `waitForExit()` only needs to collect the exit status.
 
 For a separate maintenance case set `writerSockets.process.namespaceClose`
-to true with the same checkpoint and exit callbacks. This time rotate
+to true with the same checkpoint and exit callbacks. This time drain
 only after the checkpoint. Ask to close
 the namespace with a relay hold still live. Refuse further dispatches.
 Even after CLOSED, the namespace must stay busy

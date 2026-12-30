@@ -914,7 +914,7 @@ struct Bucket final: CatalogSource {
 void catalogResidency(kj::WaitScope& wait) {
   Bucket bucket;
   state::ManifestContentGraph graph;
-  TenantCatalog catalog(bucket, {1, 8, 100, 10, 100, 1}, "base.test", graph);
+  TenantCatalog catalog(bucket, {4096, 8, 100, 10, 100, 1}, "base.test", graph);
   const TenantAccess& access = catalog;
   auto current = [&](const Tenant& view) {
     auto reads = bucket.reads;

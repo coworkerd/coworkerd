@@ -41,9 +41,14 @@ public:
         "unbound Worker source");
     const auto& version = this->closure->definition(selected.workerId);
     KJ_REQUIRE(versionPin(version) == selected && !version.mainModule.empty(), "invalid Worker entry");
-    directory = this->closure->directory({tenant()->manifest.tenantId, state::CodeKey::PACKAGE, selected.contentHash});
-    KJ_REQUIRE(directory != nullptr, "missing tenant code object");
-    loader.contentHash = directory->loaderHash;
+    state::CodeKey key{tenant()->manifest.tenantId, state::CodeKey::PACKAGE, selected.contentHash};
+    inlineDirectory = this->closure->directory(key);
+    if (inlineDirectory) loader.contentHash = inlineDirectory->loaderHash;
+    else {
+      auto hash = this->closure->revision->loaderHash(key);
+      KJ_REQUIRE(hash != nullptr, "missing tenant code object");
+      loader.contentHash = *hash;
+    }
     const auto& caller = tenant()->manifest;
     if (caller.outbound && this->policy) {
       const auto& config = *caller.outbound;
@@ -186,6 +191,19 @@ public:
     KJ_REQUIRE(requested == loader, "Worker loader pin mismatch");
     auto* files = closure->revision->view()->files;
     KJ_REQUIRE(files != nullptr, "missing file cache");
+    const state::CodeKey key{tenant()->manifest.tenantId, state::CodeKey::PACKAGE, bound().pin.contentHash};
+    auto directory = inlineDirectory;
+    if (directory) {
+      // The sender can supply a private package. Check the exact object
+      // against its stored pin again at the loader boundary.
+      auto object = closure->content(key);
+      KJ_REQUIRE(object && object->key == key && deploymentSha256(object->bytes) == key.hash,
+          "missing or damaged tenant code object");
+    } else {
+      KJ_REQUIRE(files->packages() != nullptr, "missing package store");
+      directory = co_await files->packages()->directory(key, deadline, StoredFiles::Use::CODE);
+      KJ_REQUIRE(directory != nullptr && directory->loaderHash == loader.contentHash, "wrong package");
+    }
     std::map<std::string, uint64_t> wanted;
     for (const auto& module: directory->modules) wanted.emplace(module.sha256, module.bytes);
     std::map<std::string, kj::Promise<AssetRead>> reads;
@@ -197,7 +215,7 @@ public:
       KJ_REQUIRE(module.reason.empty(), "unavailable Worker module", module.reason.c_str());
       bytes.emplace(hash, std::move(module.bytes));
     }
-    const auto manifest = packageJson(state::readDirectory(object(state::CodeKey::PACKAGE, bound().pin.contentHash)));
+    const auto manifest = directory->manifest();
     using json::quote;
     co_return "{\"workerId\":" + quote(loader.workerId) + ",\"versionId\":" + quote(loader.versionId) +
         ",\"contentHash\":" + quote(loader.contentHash) + ",\"source\":" +
@@ -208,14 +226,7 @@ private:
   std::shared_ptr<const RuntimeClosure> closure, policy;
   std::shared_ptr<const OutboundPolicyAttachment> attachment;
   VersionPin loader;
-  SharedDirectory directory;
-
-  const state::CodeObject& object(state::CodeKey::Kind kind, const std::string& hash) const {
-    state::CodeKey key{closure->revision->view()->manifest.tenantId, kind, hash};
-    const auto* found = closure->content(key);
-    KJ_REQUIRE(found && found->key == key, "missing tenant code object");
-    return *found;
-  }
+  SharedDirectory inlineDirectory;
 };
 
 // CONTROL holds residency until placement completes. The execution

@@ -26,6 +26,12 @@ struct NamespaceObjects {
 
   kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
     co_await storage.checkWriter();
+    auto parsed = state::parseKey(name);
+    auto ns = parsed ? std::get_if<state::NamespaceKey>(&*parsed) : nullptr;
+    if (ns && ns->deleted) {
+      co_await storage.prepareChange(name);
+      co_await storage.checkWriter();
+    }
     if (beforeCreate) beforeCreate();
     co_return co_await objects.createOnce(std::move(name), std::move(bytes));
   }
@@ -271,6 +277,7 @@ private:
       if (!changes.locallyConfirmed(*work.notice))
         co_await state::appendChange(changes, *work.notice, std::move(change));
       work.announced = true;
+      co_await io.storage.settled(state::key(state::NamespaceKey{record.namespaceId, true}));
     }
     work.step = Step::ANNOUNCED;
   }

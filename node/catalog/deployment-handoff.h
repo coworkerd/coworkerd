@@ -26,7 +26,10 @@ public:
 inline std::optional<std::vector<RefreshTicket>> deliverChanges(DeploymentProgress& progress,
     NamespaceDispatch& dispatch, DeploymentInvalidation& cache, uint64_t version,
     const std::optional<state::Changes>& complete) {
-  if (!complete || complete->entries.size() != complete->entryKeys.size()) return std::nullopt;
+  if (!complete) return std::nullopt;
+  if (complete->recovered) {
+    if (!complete->through.empty() || !complete->entryKeys.empty() || complete->observedHeads) return std::nullopt;
+  } else if (complete->entries.size() != complete->entryKeys.size()) return std::nullopt;
   return progress.apply(version, complete, complete->observedHeads, [&](const state::Changes& changes) {
     bool ready = !changes.recheckLoaded || cache.gap();
     for (const auto& entry: changes.entries) {
