@@ -625,9 +625,13 @@ not equal the stream in the deployment receipt.
 visible to readers. A writer confirms the facts first, then creates one notice
 with `If-None-Match: *` at the next position. A fresh writer locates the tail.
 A writer may keep a local hint. On contention it catches up and tries the next
-free position. No slot is reserved in advance. A claim or a namespace deletion
-can also need its own notice. Repeating an invalidation is safe. The API answers
-success only after confirmation of the required notices.
+free position. Measure the age of a paginated tail search from its first
+page. Repeat a search that spans the minimum retention interval or a clock
+reversal. If a cached position could have been pruned, confirm the new key
+against the tail before returning a receipt. No slot is reserved in advance.
+A claim or a namespace deletion can also need its own notice. Repeating an
+invalidation is safe. The API answers success only after confirmation of the
+required notices.
 
 If a write fails before the edit, report the failure. Once the edit might
 be visible, an unconfirmed publication has an unknown outcome. A cold lookup
@@ -635,8 +639,11 @@ can already see the revision while a cached view may remain stale indefinitely.
 Do not delete a revision another reader may have used. After a lost response
 or `503 DEPLOYMENT_OUTCOME_UNKNOWN`, read the tenant and republish the desired
 state as appropriate. An identical retry of a staged upload can announce the
-existing revision. There is no background repair guarantee for an unpublished
-edit. A crash cannot leave a reserved gap in the change sequence.
+existing revision. So can an explicit same-value tenant PATCH after checking
+the current state. A resumed deletion announces the existing deleting
+revision before writing the permanent mark. An unpublished edit has no
+general background repair guarantee. A crash cannot leave a reserved gap
+in the change sequence.
 
 **Consumption.** With a valid cursor N a node gets N+1 by name every
 `desiredState.pollIntervalMs` (default 5 seconds). A present entry leads
@@ -674,8 +681,21 @@ the idle timeout.
 The usable window is **less than half the retention period** (12 hours by
 default). A missing checkpoint, a different cluster or cursor format, clock
 reversal, expired coverage or an unsupported entry prevents reuse of unverified
-rows. Establish a fresh tail, discard mutable rows and recheck residents when
-coverage is lost. Preserve immutable content and package directories by hash.
+rows. Upon losing coverage, block disk reuse and invalidate outstanding fills
+before waiting for a new baseline. Discard mutable rows and recheck residents.
+If the listing fails, keep the cache suspended and let those checks finish
+across retries. Check the residents again if the tail moved. Preserve immutable
+content and package directories by hash.
+
+Use the first page’s timestamp for a baseline. Retry once if the search itself exhausts
+the recovery window. A live `404 NoSuchKey` without a `Date` ends the poll
+without renewing the checkpoint. Measure elapsed time from the last dated
+response using the local timer and the suspend-aware lease clock. The next
+store date covers the same interval. If every miss stays undated for half
+the retention period (12 hours by default), the node expires coverage and
+lists the tail to rebuild its baseline. On restart an undated miss alone
+cannot verify the time spent offline.
+
 Only `default` is loaded eagerly. An explicit minimum revision, refresh or
 ownership check still reads the relevant current facts. A cached manifest
 never authorizes a shard grant.

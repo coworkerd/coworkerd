@@ -80,6 +80,7 @@ struct Store {
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token,
       std::string delimiter = {}, std::string after = {}) {
+    if (prefix == delay && gate) co_await *std::exchange(gate, nullptr);
     if (errors.contains(prefix)) failStorage("listing unavailable");
     if (changePage && prefix == writerPrefix(GLOBAL_WRITER)) co_return changePage(std::move(token));
     if (claims) {
@@ -2592,7 +2593,28 @@ void shortLivedWriter(kj::WaitScope& wait) {
       "recovering a withdrawn tenant refreshed healthy residents");
 }
 
-void recoverChanges(kj::WaitScope& wait) {
+void suspendedDiskRead(kj::WaitScope& wait) {
+  Store store;
+  Stack stack(store, wait);
+  ManifestRecovery disk(stack.directory / "cache", stack.proposal.clusterId, 1 << 20);
+  disk.checkpoint().wait(wait);
+  auto manifest = active("a");
+  auto ticket = disk.ticket();
+  disk.store(ticket, manifest, encodeManifest(manifest, {})).wait(wait);
+  check(disk.read("a", 1 << 20).wait(wait).has_value(), "did not prime a disk read");
+  auto pending = disk.read("a", 1 << 20);
+  disk.suspend();
+  check(!disk.ticket() && !disk.read("a", 1 << 20).wait(wait), "read began without coverage");
+  disk.reset({{GLOBAL_WRITER, 4}}, 10000).wait(wait);
+  disk.resume();
+  check(!pending.wait(wait), "a suspended disk read survived recovery");
+  disk.store(ticket, manifest, encodeManifest(manifest, {})).wait(wait);
+  check(!disk.read("a", 1 << 20).wait(wait), "a pre-gap fill restored an old row");
+}
+
+enum class RecoveryCase { REPLAY, BLOCKED, RETRY, UNDATED, RESTART, DELETION, BASELINE, MIXED, SLEEP };
+
+void recoverChanges(kj::WaitScope& wait, RecoveryCase test = RecoveryCase::REPLAY) {
   Store store;
   Stack stack(store, wait);
   Feed cache;
@@ -2601,10 +2623,13 @@ void recoverChanges(kj::WaitScope& wait) {
   NodeBinding node(store, "node", stack.directory);
   store.date = 100000;
   node.bind(timer, 10, 100).wait(wait);
+  constexpr uint64_t minute = 60 * 1000;
+  const bool timing = test == RecoveryCase::BASELINE || test == RecoveryCase::MIXED || test == RecoveryCase::SLEEP;
   auto open = [&] {
     return LiveCatalog<Store>::open(node, ManifestLimits{}.encodedBytes, defaultCatalogLimits(60000),
         "*", revoked, cache, stack.ledger, [](auto) {}, {1 << 20, [](auto, auto, auto) {}},
-        timer, nullptr, nullptr, {stack.directory / "cache"}).wait(wait);
+        timer, nullptr, nullptr, {stack.directory / "cache", 512ull << 20,
+            timing ? 30 * minute : CHANGE_RETENTION_MS / 2}).wait(wait);
   };
   auto tick = [&] {
     store.date += 15000;
@@ -2626,6 +2651,95 @@ void recoverChanges(kj::WaitScope& wait) {
   };
   auto at = [&](uint64_t number) { return key(ChangeKey{writer, number}); };
   notice(1, 1);
+  if (timing) {
+    auto advance = [&](unsigned minutes) {
+      store.date += minutes * minute;
+      timer.advanceTo(timer.now() + minutes * kj::MINUTES);
+    };
+    auto poll = [&](auto& live) {
+      live->poll(16, true, false).wait(wait);
+      live->drain().wait(wait);
+    };
+    if (test == RecoveryCase::BASELINE) {
+      // A valid but slow baseline must keep its first observation on disk.
+      notice(2, 1);
+      const auto start = store.date;
+      unsigned delay = 12;
+      store.changePage = [&](std::string token) {
+        ObjectListingPage page;
+        if (token.empty()) {
+          page.objects.push_back({at(1)});
+          page.nextToken = "second";
+        } else {
+          check(token == "second", "unexpected page");
+          page.objects.push_back({at(2)});
+          if (delay == 45) {
+            // Commit after this page was sampled, before it comes back.
+            publish("c", 2);
+            store.data[at(3)] = encodeChange({{{"c", 2}}, {}, {}});
+            notice(4, 1);
+          } else if (!delay) {
+            page.objects.push_back({at(3)});
+            page.objects.push_back({at(4)});
+          }
+          advance(std::exchange(delay, 0));
+        }
+        page.dateUnixMs = store.date;
+        return page;
+      };
+      {
+        auto live = open();
+        check(revision(live, "c") == 1, "initial c");
+      }
+      {
+        ManifestCache disk(stack.directory / "cache", stack.proposal.clusterId);
+        auto cp = disk.checkpoint().wait(wait);
+        check(cp.cursor == Cursor{{writer, 2}} && cp.dateUnixMs == start, "dated baseline by its final page");
+      }
+      auto live = open();
+      check(revision(live, "c") == 1, "warm c");
+      advance(35);
+      delay = 45;
+      poll(live);
+      check(!delay, "long baseline did not run");
+      store.changePage = {};
+      advance(22);
+      notice(5, 1);
+      for (unsigned i = 1; i <= 4; ++i) store.data.erase(at(i));
+      poll(live);
+      check(revision(live, "c") == 2 && store.reads[at(5)] && live->watchConnected(),
+          "slow baseline granted a new window to a pruned cursor");
+      return;
+    }
+    auto live = open();
+    live->noteRounds(std::make_shared<ControlRounds>([&] { return double(store.date); }));
+    check(revision(live, "b") == 1, "initial b");
+    store.reads.clear();
+    store.directories.clear();
+    store.errors[at(2)] = {404, "<Error><Code>NoSuchKey</Code></Error>", 0};
+    if (test == RecoveryCase::MIXED) {
+      advance(16);
+      poll(live);
+      store.errors.clear();
+      notice(2, 1);
+      tick();
+      poll(live);
+      check(!store.reads[reg] && store.directories.empty() && store.reads[at(3)] == 1,
+          "debited the same interval for an undated miss and the next Date");
+    } else {
+      // The node lease counts host suspend even if the event timer stops.
+      publish("b", 2);
+      store.data.erase(at(1));
+      notice(3, 1);
+      store.date += 70 * minute;
+      tick();
+      poll(live);
+      poll(live);
+      check(revision(live, "b") == 2 && store.reads[at(4)] && live->watchConnected(),
+          "undated miss after suspend certified a pruned cursor");
+    }
+    return;
+  }
   {
     auto live = open();
     check(revision(live, "a") == 1 && revision(live, "b") == 1 && revision(live, "c") == 1, "first fills");
@@ -2649,6 +2763,106 @@ void recoverChanges(kj::WaitScope& wait) {
     live->drain().wait(wait);
     check(revision(live, "a") == 2 && store.reads[at(3)] == 1 && store.reads[at(4)] == 1 &&
         !store.reads[reg], "a full batch deferred the next entry");
+  }
+  const auto prefix = writerPrefix(GLOBAL_WRITER);
+  auto tenantKey = [](const char* id) { return key(TenantIdKey{id, false}); };
+  if (test != RecoveryCase::REPLAY) {
+    auto live = open();
+    check(revision(live, "b") == 1, "missing warm resident");
+    store.reads.clear();
+    store.directories.clear();
+    if (test == RecoveryCase::DELETION) {
+      // A resumed deletion announced the deleting revision. The
+      // permanent marks can already be present by the time we poll.
+      for (auto id: {"b", "c"}) {
+        store.data[key(TenantIdKey{id, true})] = encodeDeletion(TenantDeletion{id, store.date});
+        store.data.erase(key(ManifestKey{id, 1}));
+      }
+      store.data[at(4)] = encodeChange({{{"b", 2}}, {}, {}});
+      store.data[at(5)] = encodeChange({{{"c", 2}}, {}, {}});
+      live->poll(16, true, false).wait(wait);
+      live->drain().wait(wait);
+      check(!live->consumers().current("b") && !store.reads[tenantKey("c")],
+          "failed to retire resident or preloaded disk-only deletion");
+      for (auto id: {"b", "c"}) {
+        auto result = live->tenants().byId(id).wait(wait);
+        check(std::holds_alternative<LookupError>(result) && std::get<LookupError>(result) == LookupError::NOT_FOUND,
+            "deletion notice left a manifest usable");
+      }
+      return;
+    }
+    if (test == RecoveryCase::UNDATED || test == RecoveryCase::RESTART) {
+      store.errors[at(4)] = {404, "<Error><Code>NoSuchKey</Code></Error>", 0};
+      for (int i = 0; i < 4; ++i) {
+        tick();
+        live->poll(16, true, false).wait(wait);
+        live->drain().wait(wait);
+      }
+      check(store.reads[at(4)] == 4 && store.directories.empty() && !store.reads[reg],
+          "undated misses listed the log or refreshed a healthy tenant");
+      if (test == RecoveryCase::RESTART) {
+        live = nullptr;
+        {
+          ManifestCache disk(stack.directory / "cache", stack.proposal.clusterId);
+          auto cp = disk.checkpoint().wait(wait);
+          check(cp.cursor == Cursor{{writer, 3}} && cp.dateUnixMs && cp.dateUnixMs < store.date,
+              "undated tail renewed the checkpoint");
+        }
+        // An undated first response cannot establish how long we were
+        // down. Starting from the old row would miss this revision.
+        publish("c", 2);
+        store.date += CHANGE_RETENTION_MS;
+        live = open();
+        check(revision(live, "c") == 2 && store.reads[tenantKey("c")],
+            "undated restart trusted an expired checkpoint");
+        return;
+      }
+      // The local monotonic budget still runs out. A dated rebase
+      // establishes a new boundary without invalidating on every tick.
+      publish("b", 2);
+      store.date += CHANGE_RETENTION_MS / 2;
+      timer.advanceTo(timer.now() + (CHANGE_RETENTION_MS / 2) * kj::MILLISECONDS);
+      live->poll(16, true, false).wait(wait);
+      live->drain().wait(wait);
+      check(revision(live, "b") == 2 && std::ranges::count(store.directories, prefix) == 1,
+          "undated misses extended the recovery window");
+      return;
+    }
+    // The skipped notice for c expired. Its old row is only on disk.
+    publish("c", 2);
+    store.date += CHANGE_RETENTION_MS / 2;
+    notice(5, 3);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    if (test == RecoveryCase::BLOCKED) {
+      store.delay = prefix;
+      store.gate = &gate.promise;
+      auto poll = live->poll(16, true, false);
+      check(!poll.poll(wait) && !store.gate, "baseline search did not block");
+      check(revision(live, "c") == 2 && store.reads[tenantKey("c")],
+          "expired disk row escaped while the baseline was blocked");
+      gate.fulfiller->fulfill();
+      poll.wait(wait);
+      live->drain().wait(wait);
+      return;
+    }
+    store.delay = reg;
+    store.gate = &gate.promise;
+    store.errors[prefix] = {503, "unavailable", store.date};
+    refusedBucket([&] { live->poll(16, true, false).wait(wait); });
+    auto drain = live->drain();
+    check(!drain.poll(wait) && !store.gate, "no resident check after expiry");
+    tick();
+    refusedBucket([&] { live->poll(16, true, false).wait(wait); });
+    check(!drain.poll(wait) && gate.fulfiller->isWaiting() && store.reads[reg] == 1 &&
+        store.reads[tenantKey("default")] == 1 && !live->watchConnected(),
+        "failed baseline retry cancelled or repeated a healthy read");
+    gate.fulfiller->fulfill();
+    drain.wait(wait);
+    check(revision(live, "c") == 2, "retry re-enabled an unverified row");
+    live = nullptr;
+    ManifestCache disk(stack.directory / "cache", stack.proposal.clusterId);
+    check(!disk.checkpoint().wait(wait).dateUnixMs, "failed rebase certified a checkpoint");
+    return;
   }
   // A backlog larger than the old 4,096-entry cutoff must not discard b.
   store.reads.clear();
@@ -5259,7 +5473,10 @@ int main(int argc, char** argv) {
   stoppedLookups(wait);
   discoveryWatch(wait);
   shortLivedWriter(wait);
-  recoverChanges(wait);
+  suspendedDiskRead(wait);
+  for (auto test: {RecoveryCase::MIXED, RecoveryCase::SLEEP, RecoveryCase::BASELINE,
+           RecoveryCase::BLOCKED, RecoveryCase::RETRY, RecoveryCase::UNDATED,
+           RecoveryCase::RESTART, RecoveryCase::DELETION, RecoveryCase::REPLAY}) recoverChanges(wait, test);
   uncountedNotices(wait);
   controlRounds(wait);
   foreignNotices(wait);

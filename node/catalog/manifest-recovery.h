@@ -93,10 +93,17 @@ public:
     }
   }
 
-  uint64_t ticket() const { return enabled ? generation : 0; }
+  // Stop reuse synchronously at the observation that loses coverage.
+  // In-flight disk reads and remote fills must lose their old tickets too.
+  void suspend() {
+    ++generation;
+    suspended = true;
+  }
+  void resume() { suspended = false; }
+  uint64_t ticket() const { return enabled && !suspended ? generation : 0; }
   kj::Promise<std::optional<state::Manifest>> read(const std::string& id, uint64_t budget) {
-    if (!enabled || invalidating) co_return std::nullopt;
     auto before = ticket();
+    if (!before || invalidating) co_return std::nullopt;
     try {
       auto row = co_await cache.read(id);
       if (row && before == ticket() && row->bytes.size() <= budget) {
@@ -131,7 +138,7 @@ public:
 private:
   ManifestCache cache;
   uint64_t generation = 1, hits = 0, misses = 0, replayed = 0, resets = 0;
-  bool enabled = false;
+  bool enabled = false, suspended = false;
   size_t invalidating = 0;
 
   void disable(const kj::Exception& error) {

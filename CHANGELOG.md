@@ -12,7 +12,8 @@
   the changes it missed and reuses unaffected cached manifests. The default
   retention is 24 hours and the local recovery window is 12 hours.
 - A manifest can be visible before its change notice. If publication is
-  uncertain, check the tenant and republish as needed. See
+  uncertain, check the tenant and republish as needed. An explicit same-value
+  tenant PATCH returns a fresh receipt for the existing revision. See
   [deployment confirmation](docs/control-plane-api.md#deployment-confirmation-in-07).
 
 ## 0.7.17 (unreleased)

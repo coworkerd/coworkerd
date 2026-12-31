@@ -323,6 +323,7 @@ public:
   // it before the first poll. The driver's polls end once a leaving node has
   // handed over its shards.
   void noteRounds(std::shared_ptr<ControlRounds> value) {
+    if (journal) journal->useLeaseClock([value] { return value ? value->nowMs() : leaseClockMs(); });
     rounds = std::move(value);
     if (!rounds) return;
     rounds->renewCatalog = [this] { return renewals.wrap(renewRounds()); };

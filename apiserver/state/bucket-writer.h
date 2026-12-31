@@ -274,6 +274,21 @@ public:
     co_return std::move(result);
   }
 
+  // A new request that found the exact revision may be finishing another
+  // writer's work. Recheck after staging. Use our own position and discard
+  // the stream if interrupted. No manifest create was attempted here.
+  kj::Promise<void> announceCurrent(PublishedTenant& result) {
+    auto stream = co_await take();
+    const auto& id = result.manifest.tenantId;
+    auto current = co_await read(id);
+    if (!current || *current != result.manifest) failConflict("tenant changed during publication repair");
+    // BucketChanges checks writer admission again on the conditional create.
+    state::Change change;
+    change.revisions.emplace(id, current->revision);
+    result.change = co_await stream->confirmations.append(std::move(change));
+    recycle(kj::mv(stream));
+  }
+
 private:
   template <typename> friend class CredentialRequests;
   template <typename> friend class BucketRemoval;
@@ -343,22 +358,6 @@ private:
     kj::ForkedPromise<std::shared_ptr<const PublishedTenant>> result = nullptr;
   };
   std::map<RemovalTarget, Removal> removals;
-
-
-  // A new request that found the exact revision may be finishing another
-  // writer's work. Recheck after staging. Use our own position and discard
-  // the stream if interrupted. No manifest create was attempted here.
-  kj::Promise<void> announceCurrent(PublishedTenant& result) {
-    auto stream = co_await take();
-    const auto& id = result.manifest.tenantId;
-    auto current = co_await read(id);
-    if (!current || *current != result.manifest) failConflict("tenant changed during publication repair");
-    // BucketChanges checks writer admission again on the conditional create.
-    state::Change change;
-    change.revisions.emplace(id, current->revision);
-    result.change = co_await stream->confirmations.append(std::move(change));
-    recycle(kj::mv(stream));
-  }
 
   void requireReady() const {
     KJ_REQUIRE(ready && !stopped, "control bucket is not active");

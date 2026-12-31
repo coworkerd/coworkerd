@@ -49,7 +49,9 @@ Every request carries `Authorization: Bearer <credential>`. Answers are JSON, ap
 | `GET /v1/tenants/{t}/databases` | The tenant or the administrator | The tenant's databases |
 | `POST /v1/tenants/{t}/databases/{d}/query` | The tenant or the administrator | One or more SQL statements on the database, in D1's own request and answer |
 
-Below `/v1/tenants/{t}/`, a tenant that is being deleted accepts only reads: a write is refused with `409 CONFLICT` (`tenant <t> is being deleted`).
+While a tenant is being deleted, its subresources under `/v1/tenants/{t}/` accept
+only reads. Writes return `409 CONFLICT` (`tenant <t> is being deleted`). The
+administrator can repeat `DELETE /v1/tenants/{t}` to resume the deletion.
 
 **The status answer** identifies the control plane by version, instance and start time.
 Administrators also see `storageEndpoint` and `pathRouting`. The reply includes the caller
@@ -145,6 +147,18 @@ identifies the revision the writer tried to create. Another writer may have won 
 Read the tenant's current state before deciding what to do. The response supplies no `change`
 to wait for. Never replay an uncertain edit automatically.
 
+For an uncertain tenant PATCH, inspect `GET /v1/tenants/{id}` first. If the fields
+still have the intended values, an administrator can submit those fields again.
+For example, repeat `{"defaultLimits":{"cpuMs":40}}` only if those limits are
+still desired. An explicit same-value PATCH rechecks the current revision and
+returns a fresh `change` for it without creating a new manifest. Wait on that
+receipt. An empty PATCH (`{}` or `{"egress":{}}`) requests no publication.
+If a concurrent edit changed the fields, reconcile it before submitting an update.
+
+When DELETE or maintenance resumes a tenant already marked `deleting`, it
+announces the existing revision before completing permanent deletion. An
+interrupted deletion can therefore produce a duplicate invalidation.
+
 The tenant or an administrator can check a change with
 `GET /v1/tenants/{id}/deployment?writer={writer}&sequence={sequence}`.
 For example, a tenant might receive `{"confirmed":2,"unconfirmed":1,"complete":false}`.
@@ -231,8 +245,8 @@ Hostname claims and namespace registrations have their own keys. The tool's `app
 makes one attempt by default. Use `--max-retries` to allow retries on a confirmed conflict.
 
 Before acknowledging a publication, the writer verifies newly referenced objects and
-registrations, completes the hostname claims, writes the tenant's `current` hint and
-appends to its change stream. The response identifies the committed tenant revision
+registrations, completes the hostname claims and their `current` hints, and
+appends to the global change stream. The response identifies the committed tenant revision
 and the writer position to [confirm](#deployment-confirmation-in-07).
 A write can commit even when its publication could not be confirmed. Read the
 current tenant state before deciding whether to submit another edit.

@@ -454,14 +454,38 @@ kj::Promise<void> PagedChangeStore::prune(uint64_t keepMs) {
   } while (!walk.range.done());
 }
 
-// Scope baseline searches to the one active stream. Legacy keys can
-// remain in the bucket without adding pages to startup or publication.
-kj::Promise<Cursor> PagedChangeStore::streamHeads(std::string prefix, std::string after) {
-  Scan scan;
-  scan.prefix = std::move(prefix);
-  if (!after.empty()) scan.walk.range.startAfter(std::move(after));
-  while (!(co_await nextPage(scan))) {}
-  co_return std::move(scan.window.heads);
+// Publishers and readers can search the tail in several pages. Before
+// a search finishes its earliest observation can already be pruned. A
+// recent final page alone does not establish a usable lower bound.
+static constexpr uint64_t MIN_RETENTION_MS = 60ull * 60 * 1000;
+
+kj::Promise<Cursor> PagedChangeStore::streamHeads(std::string prefix, std::string after, uint64_t* sampled) {
+  for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    Scan scan;
+    scan.prefix = prefix;
+    if (!after.empty()) scan.walk.range.startAfter(after);
+    uint64_t first = 0, previous = 0;
+    bool dated = true;
+    for (;;) {
+      bool done = co_await nextPage(scan);
+      auto date = bucket.storeTime();
+      if (!date) {
+        dated = false;
+      } else {
+        if (!first) first = date;
+        if (date < previous || date - first >= MIN_RETENTION_MS) break;
+        previous = date;
+      }
+      if (done) {
+        // Include the whole walk in the age checked after the PUT. An
+        // undated page requires a separate confirmation of the tail.
+        if (sampled) *sampled = dated ? first : 0;
+        co_return std::move(scan.window.heads);
+      }
+    }
+    after.clear();
+  }
+  failStorage("change tail search outlived retention");
 }
 
 kj::Promise<Cursor> GlobalChangeLog::heads() {
@@ -488,9 +512,8 @@ kj::Promise<void> GlobalChangeLog::append(ChangeKey& at, std::string bytes) {
       // On a collision list only the suffix after our last known position.
       // A 409 alone cannot prove that the conflicting create succeeded.
       auto current = co_await streamHeads(writerPrefix(GLOBAL_WRITER),
-          confirmed ? key(ChangeKey{GLOBAL_WRITER, confirmed}) : std::string{});
+          confirmed ? key(ChangeKey{GLOBAL_WRITER, confirmed}) : std::string{}, &sampled);
       tail = std::max(confirmed, current[GLOBAL_WRITER]);
-      sampled = io.storeTime();
     }
     requireStorage(*tail < MAX_COUNTER, "global change sequence exhausted");
     confirmed = *tail;
@@ -517,7 +540,7 @@ kj::Promise<void> GlobalChangeLog::append(ChangeKey& at, std::string bytes) {
     const auto now = io.storeTime();
     // A sleeping writer can recreate a key below the retained prefix.
     // Such a write cannot wake readers. Append again at the real tail.
-    if (!sampled || now < sampled || now - sampled >= 60 * 60 * 1000) {
+    if (!sampled || now < sampled || now - sampled >= MIN_RETENTION_MS) {
       auto current = co_await heads();
       requireStorage(current.contains(GLOBAL_WRITER), "missing published change");
       if (current.at(GLOBAL_WRITER) != candidate.sequence) continue;

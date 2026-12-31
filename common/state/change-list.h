@@ -162,7 +162,7 @@ public:
   uint64_t damagedEntries() const { return damaged; }
 
 protected:
-  kj::Promise<Cursor> streamHeads(std::string prefix, std::string after);
+  kj::Promise<Cursor> streamHeads(std::string prefix, std::string after, uint64_t* sampled = nullptr);
 
 private:
   ChangeBucket& bucket;

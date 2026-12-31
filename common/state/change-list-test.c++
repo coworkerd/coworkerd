@@ -55,6 +55,7 @@ struct Bucket final: ChangeBucket {
   kj::Promise<void>* delayedRead = nullptr;
   kj::Promise<void>* delayedCreate = nullptr;
   std::function<void(unsigned)> onPage;
+  std::function<void(const std::string&)> beforeRange;
   bool cycle = false, expiredOnRepeat = false;
   bool manyWriters = false, repeatAtEnd = false, cycleInSeek = false, repeatAfterSkip = false;
   bool reuseAfterSkip = false, resumed = false, emptySeek = false;
@@ -95,6 +96,7 @@ struct Bucket final: ChangeBucket {
     ++pages;
     if (repeatAfterSkip) check(pages <= 10, "continued past the repeated page after a seek");
     if (onPage) onPage(pages);
+    if (beforeRange) beforeRange(after);
     ObjectListingPage page;
     page.dateUnixMs = now;
     if (manyWriters) {
@@ -179,6 +181,35 @@ struct Bucket final: ChangeBucket {
     objects.erase(name);
   }
 };
+
+void staleTailSearch(kj::WaitScope& wait) {
+  Bucket bucket;
+  GlobalChangeLog log(bucket);
+  const auto at = [](uint64_t n) { return ChangeKey{GLOBAL_WRITER, n}; };
+  const Change old{{{"other", 1}}, {}, {}};
+  const Change update{{{"target", 2}}, {}, {}};
+  for (unsigned i = 1; i <= 8001; ++i) bucket.put(at(i), old);
+  // The bounded search already observed 8001. During its final page
+  // another writer publishes twice and the retained prefix moves.
+  bool paused = false;
+  bucket.beforeRange = [&](const std::string& after) {
+    if (paused || after != key(at(MAX_COUNTER))) return;
+    paused = true;
+    bucket.now += CHANGE_RETENTION_MS + 1;
+    bucket.objects.clear();
+    bucket.put(at(8003), old, bucket.now);
+  };
+  auto receipt = newChangeWriter();
+  log.publish(receipt, update).wait(wait);
+  unsigned seen = 0;
+  ChangeReader reader(log, {{GLOBAL_WRITER, 8003}}, [&](Changes part) {
+    if (part.entries == std::vector<Change>{update}) ++seen;
+    return kj::Promise<void>(kj::READY_NOW);
+  });
+  reader.consume(log, 8).wait(wait);
+  check(paused && receipt == at(8004) && seen == 1 && reader.reach().complete,
+      "confirmed an invisible notice behind a reader after a long tail search");
+}
 
 void globalSequence(kj::WaitScope& wait) {
   Bucket bucket;
@@ -1742,6 +1773,7 @@ int main() {
     kj::WaitScope wait(loop);
     codec();
     versionTokens(wait);
+    staleTailSearch(wait);
     globalSequence(wait);
     damagedHint(wait);
     dispatchOutcomes(wait);

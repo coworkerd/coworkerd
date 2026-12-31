@@ -170,10 +170,14 @@ private:
   kj::Promise<void> publish(state::ManifestKey key) override {
     KJ_REQUIRE(initial.tenantId == key.tenantId && key.revision == 1 && !proposed.empty(),
         "unexpected initial publication");
+    co_await announce(key);
+  }
+
+  kj::Promise<void> announce(state::ManifestKey key) {
     co_await storage.checkWriter();
     if (!announcement) announcement = namespaces.position();
     state::Change change;
-    change.revisions.emplace(key.tenantId, 1);
+    change.revisions.emplace(key.tenantId, key.revision);
     co_await namespaces.changes.publish(*announcement, std::move(change));
   }
 
@@ -184,13 +188,17 @@ private:
       KJ_REQUIRE(*closed == id, "different tenant deletion");
       co_return;
     }
-    co_await namespaces.confirm(namespaces.tenants.commit(id, [](const state::Manifest& base) -> std::optional<Revision> {
+    auto head = co_await namespaces.confirm(namespaces.tenants.commit(id, [](const state::Manifest& base) -> std::optional<Revision> {
       KJ_REQUIRE(base.revision, "missing tenant during deletion");
       if (base.status == "deleting") return std::nullopt;
       Revision edit{base};
       state::markTenantDeleting(edit.manifest);
       return edit;
     }, closing), closing);
+    // Another request may have committed the deleting revision and died
+    // before announcing it. Make that revision visible to cached readers
+    // before the permanent mark removes our last chance to resume it.
+    if (!closing) co_await announce({id, head.revision});
     closed = std::move(id);
   }
 

@@ -37,6 +37,32 @@ struct Service {
   }
 };
 
+void repairPatch(kj::WaitScope& wait) {
+  Service s(wait);
+  auto& o = s.o;
+  auto untouched = o.data;
+  auto empty = s.patch(wait, "{}");
+  check(empty.status == 200 && empty.body.ends_with(R"("change":null})") && o.data == untouched,
+      "empty PATCH wrote a notification");
+  auto body = R"({"defaultLimits":{"cpuMs":40}})";
+  o.failPublication = 2;
+  auto first = s.patch(wait, body);
+  check(first.status == 503 && first.code == "DEPLOYMENT_OUTCOME_UNKNOWN" &&
+      o.revision(2).defaultLimits.cpuMs == 40, "PATCH did not stop after commit");
+  auto before = o.data;
+  o.failPublication = 0;
+  auto retry = s.patch(wait, body);
+  check(retry.status == 200 && retry.body.find(R"("revision":"2","change":{"writer":)") != retry.body.npos &&
+      o.data.size() == before.size() + 1 && !o.data.contains(key(ManifestKey{"a", 3})),
+      "same-value PATCH did not return a fresh receipt");
+  for (const auto& [name, bytes]: o.data) {
+    if (before.contains(name)) continue;
+    auto change = decodeChange(bytes);
+    check(name.starts_with(writerPrefix(GLOBAL_WRITER)) && change && change->revisions == Cursor{{"a", 2}},
+        "same-value PATCH announced the wrong state");
+  }
+}
+
 void accepted(kj::WaitScope& wait) {
   Service s(wait);
   auto& o = s.o;
@@ -45,18 +71,22 @@ void accepted(kj::WaitScope& wait) {
   o.data.erase(hint);
   auto before = o.data;
   auto same = s.patch(wait, R"({"hostnames":["old.test","keep.test"],"egress":{}})");
-  check(same.status == 200 && same.body.ends_with(R"("revision":"1","change":null})") &&
+  check(same.status == 200 && same.body.find(R"("revision":"1","change":{"writer":)") != same.body.npos &&
       o.revision(1) == base && !o.data.contains(key(ManifestKey{"a", 2})) &&
       decodeCurrentHint(o.data.at(hint)) == base.hostnames.at("keep.test").sequence,
       "unchanged patch lost the hint or replaced the pair");
   std::set<std::string> refreshed;
+  unsigned tenantNotices = 0;
   for (const auto& [name, bytes]: o.data) {
     if (!name.starts_with(changesPrefix()) || before.contains(name)) continue;
     auto change = decodeChange(bytes);
-    check(change && change->revisions.empty(), "unchanged patch published a revision");
+    check(change && (change->revisions.empty() || change->revisions == Cursor{{"a", 1}}),
+        "unchanged patch announced a different revision");
+    if (!change->revisions.empty()) ++tenantNotices;
     refreshed.insert(change->claimedHostnames.begin(), change->claimedHostnames.end());
   }
-  check(refreshed == std::set<std::string>{"keep.test", "old.test"}, "missing fresh claim notice");
+  check(tenantNotices == 1 && refreshed == std::set<std::string>{"keep.test", "old.test"},
+      "missing tenant or claim notice on an unchanged patch");
   auto result = s.patch(wait, R"({"hostnames":["keep.test","new.test"],"quot\u0061s":{"secretBytes":9007199254740993}})");
   check(result.status == 200, "tenant patch failed");
   auto m = o.revision(2);
@@ -74,7 +104,7 @@ void accepted(kj::WaitScope& wait) {
       !o.count("list " + manifestsPrefix("p")) && !o.count("list " + tenantIdsPrefix()),
       "wrong receipt or scanned unrelated state");
   auto keep = s.patch(wait, R"({"egress":{},"defaultLimits":{"cpuMs":31}})");
-  check(keep.status == 200 && keep.body.ends_with(R"("revision":"2","change":null})"), "empty network grant cleared");
+  check(keep.status == 200 && keep.body.find(R"("revision":"2","change":{"writer":)") != keep.body.npos, "empty network grant cleared");
   auto clear = s.patch(wait, R"({"defaultLimits":{"cpuMs":9},"egress":{"privateNetwork":false},
       "outbound":null,"hostnames":[]})");
   check(clear.status == 200, "cannot clear fields");
@@ -213,7 +243,9 @@ void interruptedPair(kj::WaitScope& wait, bool afterHint) {
   o.afterCreate = [&](const auto& name) {
     if (!name.starts_with(changesPrefix()) || before.contains(name)) return;
     auto notice = decodeChange(o.data.at(name));
-    check(notice && notice->revisions.empty(), "reversed retry published a revision");
+    check(notice && (notice->revisions.empty() || notice->revisions == Cursor{{"a", 2}}),
+        "reversed retry announced a different revision");
+    if (!notice->revisions.empty()) return;
     announced.insert(notice->claimedHostnames.begin(), notice->claimedHostnames.end());
     if (announced.size() == 2) o.publishing = &gate.promise;
   };
@@ -341,6 +373,7 @@ void policy(kj::WaitScope& wait) {
 int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  repairPatch(wait);
   accepted(wait);
   refused(wait);
   race(wait);

@@ -68,6 +68,41 @@ void loseWrite() {
   kj::throwFatalException(kj::mv(error));
 }
 
+// A fresh request or maintenance can meet a deleting revision whose
+// publisher never got as far as writing the notice. No namespace work
+// will incidentally wake a reader of this tenant.
+void resumeUnannounced(kj::WaitScope& wait) {
+  for (bool maintenance: {true, false}) {
+    Removal r(wait);
+    auto& o = r.o;
+    auto head = o.revision(1);
+    head.workers.clear();
+    head.databases.clear();
+    o.seed(head);
+    o.data.erase(reg);
+    o.data.erase(key(NamespaceKey{cls, false}));
+    o.failPublication = 2;
+    auto error = failed(wait, r.remove.removeTenant("a"));
+    check(isWriteOutcomeUnknown(error) && o.revision(2).status == "deleting" && !o.data.contains(dead),
+        "did not interrupt the first deleting revision");
+    BucketRemoval<Objects> fresh(r.api);
+    auto resume = [&] { return maintenance ? fresh.resumeTenant("a") : fresh.removeTenant("a"); };
+    failed(wait, resume());
+    check(!o.data.contains(dead), "permanent deletion skipped a failed repair");
+    o.failPublication = 0;
+    auto notice = key(ChangeKey{GLOBAL_WRITER, 1});
+    o.beforeCreate = [&](const auto& name) {
+      if (name == dead) check(o.data.contains(notice), "permanent mark preceded the repair");
+    };
+    resume().wait(wait);
+    auto change = decodeChange(o.data.at(notice));
+    check(o.data.contains(dead) && change && change->revisions == Cursor{{"a", 2}} &&
+        o.count("write " + key(ManifestKey{"a", 2})) == 1 &&
+        o.count("write " + key(ManifestKey{"a", 3})) == 0,
+        maintenance ? "maintenance purged without notice" : "DELETE retry purged without notice");
+  }
+}
+
 void attemptedRevision(kj::WaitScope& wait) {
   for (bool whole: {false, true}) {
     for (uint64_t revision: {2, 3}) {
@@ -969,6 +1004,7 @@ void pendingSystemMapping(kj::WaitScope& wait) {
 int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  resumeUnannounced(wait);
   pendingBudget(wait);
   dispatchWindow(wait);
   lateOrphanRelease(wait);
