@@ -15,7 +15,7 @@ kj::Promise<std::optional<Record>> readTenantRecord(Objects& objects, TenantIdKe
     std::optional<Record> (*decode)(std::string_view)) {
   auto response = co_await objects.get(key(name));
   if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
-  requireStorage(response.status == 200, "cannot read tenant id");
+  if (response.status != 200) failStorage("cannot read tenant id", response.status);
   auto record = decode(response.bytes);
   requireStorage(record && record->tenantId == name.tenantId, "invalid tenant id record");
   co_return record;

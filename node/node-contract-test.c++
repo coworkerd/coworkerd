@@ -3856,6 +3856,15 @@ void cacheFaults(bool slow) {
       expectEmpty();
     };
     unavailable(Mode::MISSING, "object not found");
+    // A bare 404 does not prove NoSuchKey. Keep its status for the trial diagnostic.
+    auto missing = kj::runCatchingExceptions([&] {
+      cache.metadata({"app", state::CodeKey::DEFINITION, key}, 2000).wait(io.waitScope);
+    });
+    KJ_IF_SOME(error, missing) {
+      KJ_REQUIRE(isStorageFailure(error) && describeObjectCreateFailure(error).status == 404);
+    } else {
+      KJ_FAIL_REQUIRE("unclassified metadata 404 must fail the read");
+    }
     unavailable(Mode::CORRUPT, "content hash mismatch");
     unavailable(Mode::CUT, "fetch failed");
     KJ_REQUIRE(service.cuts > 0, "the fake store must cut a response after writing part of its body");

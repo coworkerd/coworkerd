@@ -53,6 +53,7 @@ private:
     std::shared_ptr<const std::string> bytes;
     std::string reason;
     bool absent = false;
+    unsigned httpStatus = 0;
   };
   // Downloads at once. The others wait for their turn, and each request only
   // until its own deadline. A download goes on without its request.
