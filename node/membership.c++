@@ -1077,8 +1077,6 @@ private:
           }
           co_return result;
         });
-    if (round && rounds->announced && cpReadFailures == 0)
-      rounds->announced({ControlRounds::CHANGES, round->atMs, round->generation}, state.controlPlanes.changes());
     if (starting && cpReadFailures > 0) {
       state.controlPlanes.noteListingFailure();
       KJ_FAIL_REQUIRE("failed to read control plane registration during startup", cpReadFailures);

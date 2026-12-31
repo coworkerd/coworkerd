@@ -164,6 +164,7 @@ struct DesiredStateConfig {
   uint64_t tenantCacheMaxBytes = 128ull << 20;
   uint64_t packageCacheMaxBytes = 32ull << 20;
   uint64_t manifestCacheMaxBytes = 512ull << 20;
+  uint32_t changeRetentionHours = 24;
 };
 
 // Node defaults for tenant Workers' outbound requests. Tenant attachments and

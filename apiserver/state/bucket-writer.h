@@ -9,7 +9,6 @@
 #include <kj/timer.h>
 
 #include <chrono>
-#include <exception>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -36,9 +35,7 @@ public:
     std::function<bool()> canWrite;
     Stop stopNamespace;
     kj::Timer* timer = nullptr;
-    // After each change notice, and after an edit that ended without its own.
-    std::function<kj::Promise<void>()> published = {};
-    std::function<void()> abandoned = {};
+    uint64_t retentionMs = state::CHANGE_RETENTION_MS;
   };
 
   BucketWriter(Objects& objects, state::Bucket expected, state::MemberFeatures local, Options options)
@@ -46,7 +43,7 @@ public:
         markers(objects), storage(objects, markers, this->expected, this->local,
             [this] { return !stopped && this->options.canWrite(); },
             this->options.minimumAgeMs, this->options.readBudget, [this] { stop(); }),
-        listing(objects, [this] { return storage.checkWriter(); }),
+        objects(objects),
         transport{objects, storage, this->local.role} {
     KJ_REQUIRE(!this->local.memberId.empty() && (this->local.role == state::MemberFeatures::CONTROL_PLANE ||
         this->local.role == state::MemberFeatures::TOOL), "expected an admitted control writer");
@@ -76,42 +73,12 @@ public:
   kj::Promise<void> pruneChanges() {
     requireReady();
     KJ_REQUIRE(servesApi(), "only the control plane prunes change entries");
+    if (!std::exchange(pruneDue, false)) co_return;
+    bool completed = false;
+    KJ_DEFER(if (!completed) pruneDue = true);
     co_await storage.checkWriter();
-    // The restart window is shorter than this retention period.
-    // Each DELETE checks writer admission again.
-    co_await reader.changes.prune(state::CHANGE_RETENTION_MS);
-    // Close the commit-to-notice window left by a dead writer. No TTL
-    // can prove a PUT will never land. An absent fact stays pending.
-    state::PagedChangeStore repairs(listing, 1000);
-    repairs.published = options.published;
-    state::ChangeWriter repair(repairs);
-    std::exception_ptr failure;
-    ListingProgress pages;
-    std::string token;
-    do {
-      auto page = co_await state::pendingPage(transport.objects, std::move(token));
-      pages.advance(page.nextToken);
-      for (auto& item: page.objects) {
-        if (item.lastModifiedUnixMs + 60000 > page.dateUnixMs) continue;
-        std::string fact;
-        state::Change change;
-        try {
-          change = state::checkedPendingChange(item.key);
-          fact = item.key.substr(state::pendingPrefix().size());
-          if (!(co_await state::confirmedChange(transport.objects, fact))) continue;
-        } catch (const kj::Exception& error) {
-          // An unreadable fact cannot prevent repairs of later intents.
-          // Writer admission and notice publication still fail the pass.
-          if (!isStorageFailure(error)) throw;
-          if (!failure) failure = std::current_exception();
-          continue;
-        }
-        co_await repair.append(std::move(change));
-        co_await storage.settled(std::move(fact));
-      }
-      token = std::move(page.nextToken);
-    } while (!token.empty());
-    if (failure) std::rethrow_exception(failure);
+    co_await reader.changes.prune(options.retentionMs);
+    completed = true;
   }
 
   bool isStopped() const { return stopped; }
@@ -307,6 +274,21 @@ public:
     co_return std::move(result);
   }
 
+  // A new request that found the exact revision may be finishing another
+  // writer's work. Recheck after staging. Use our own position and discard
+  // the stream if interrupted. No manifest create was attempted here.
+  kj::Promise<void> announceCurrent(PublishedTenant& result) {
+    auto stream = co_await take();
+    const auto& id = result.manifest.tenantId;
+    auto current = co_await read(id);
+    if (!current || *current != result.manifest) failConflict("tenant changed during publication repair");
+    // BucketChanges checks writer admission again on the conditional create.
+    state::Change change;
+    change.revisions.emplace(id, current->revision);
+    result.change = co_await stream->confirmations.append(std::move(change));
+    recycle(kj::mv(stream));
+  }
+
 private:
   template <typename> friend class CredentialRequests;
   template <typename> friend class BucketRemoval;
@@ -320,32 +302,37 @@ private:
   bool ready = false, stopped = false;
   state::integration::SetupStore<Objects> markers;
   BucketTenantStorage<Objects> storage;
-  state::BucketChanges<Objects> listing;
+  Objects& objects;
+  bool pruneDue = false;
   NamespaceObjects<Objects> transport;
   state::ManifestContentGraph graph;
 
   // A slot spans the whole operation, including a suspended orphan purge.
-  // Settled streams retain their sequences. Cancelling a request releases
-  // its slot but discards its ids: an old PUT may still arrive.
+  // The manifest identity is local. The next global key is decided by
+  // create-if-absent, even between two slots of the same process.
   struct Stream {
     explicit Stream(BucketWriter& owner)
-        : changes(owner.listing, 1000), claims(owner.storage, owner.options.defaultHost),
+        : listing(owner.objects, [&owner] { return owner.storage.checkWriter(); }),
+          changes(listing), claims(owner.storage, owner.options.defaultHost),
           names(owner.transport, claims, changes, state::newChangeWriter(), state::newChangeWriter(),
               owner.options.limits, owner.graph, owner.options.stopNamespace) {
       claims.bind(names.tenants);
-      changes.published = owner.options.published;
+      changes.published = [&owner]() -> kj::Promise<void> {
+        owner.pruneDue = true;
+        return kj::READY_NOW;
+      };
     }
     ~Stream() noexcept(false) {
       if (pool) {
         if (removing) --pool->removing;
         --pool->allocated;
         pool->notifyAvailable();
-        if (!pool->stopped && pool->options.abandoned) pool->options.abandoned();
       }
     }
     BucketWriter* pool = nullptr;
     bool removing = false;
-    state::PagedChangeStore changes;
+    state::BucketChanges<Objects> listing;
+    state::GlobalChangeLog changes;
     state::ChangeWriter confirmations{changes};
     BucketClaims<Objects> claims;
     BucketNamespaces<Objects> names;
@@ -371,22 +358,6 @@ private:
     kj::ForkedPromise<std::shared_ptr<const PublishedTenant>> result = nullptr;
   };
   std::map<RemovalTarget, Removal> removals;
-
-
-  // A new request that found the exact revision may be finishing another
-  // writer's work. Recheck after staging. Use our own position and discard
-  // the stream if interrupted. No manifest create was attempted here.
-  kj::Promise<void> announceCurrent(PublishedTenant& result) {
-    auto stream = co_await take();
-    const auto& id = result.manifest.tenantId;
-    auto current = co_await read(id);
-    if (!current || *current != result.manifest) failConflict("tenant changed during publication repair");
-    // BucketChanges checks writer admission again on the conditional create.
-    state::Change change;
-    change.revisions.emplace(id, current->revision);
-    result.change = co_await stream->confirmations.append(std::move(change));
-    recycle(kj::mv(stream));
-  }
 
   void requireReady() const {
     KJ_REQUIRE(ready && !stopped, "control bucket is not active");

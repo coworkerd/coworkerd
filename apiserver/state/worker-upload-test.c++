@@ -287,7 +287,7 @@ void repair(kj::WaitScope& wait) {
     check(done.status == 200, "retry failed");
     auto position = receipt(f.o, done, 2);
     auto next = receipt(f.o, f.send(wait, request), 2);
-    check(denied && position.writer != denied->writer && position.writer == next.writer &&
+    check(denied && position == *denied && position.writer == GLOBAL_WRITER && position.writer == next.writer &&
         position.sequence + 1 == next.sequence &&
         f.o.data.at(key(ManifestKey{"a", 2})) == bytes && !f.o.data.contains(key(ManifestKey{"a", 3})),
         "retry rewrote a revision or failed to advance the notice stream");

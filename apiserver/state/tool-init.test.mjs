@@ -20,7 +20,7 @@ test('settle competing proposals before control admission and serve only the sco
   let probeFault;
   const probePrefix = 'members/checker/probe/';
   const objects = new Map();
-  const writes = [], requests = [];
+  const writes = [], requests = [], registrations = [];
   let delayed, trials = 0, rejectTrial = false;
   const batchTrials = [];
   const statements = [];
@@ -37,6 +37,7 @@ test('settle competing proposals before control admission and serve only the sco
       const listing = url.searchParams.has('list-type');
       const target = listing ? url.searchParams.get('prefix') : key;
       assert.doesNotMatch(target, /^cluster\/(?:tenants|credentials)/, 'used an aggregate index');
+      if (/^(PUT|DELETE)$/.test(req.method) && key.startsWith('members/control-plane-')) registrations.push(key);
       trace.push(listing ? 'LIST ' + target : req.method + ' ' + target);
       if (req.method === 'DELETE') {
         objects.delete(key);
@@ -178,22 +179,18 @@ test('settle competing proposals before control admission and serve only the sco
       req.socket.destroy();
     }
   });
-  // The control plane can run maintenance while coldRequests probes
-  // the node. Count each client's storage requests independently.
-  const nodeRequests = [];
-  const nodeServer = bucket(nodeRequests);
   const toolRequests = [];
   const server = bucket(requests);
   const toolServer = bucket(toolRequests);
   t.after(async () => {
-    for (const listener of [server, toolServer, nodeServer]) {
+    for (const listener of [server, toolServer]) {
       listener.close();
       listener.closeAllConnections();
     }
     await rm(dir, { recursive: true, force: true });
     if (failure) throw failure;
   });
-  for (const listener of [server, toolServer, nodeServer]) {
+  for (const listener of [server, toolServer]) {
     listener.listen(0, '127.0.0.1');
     await once(listener, 'listening');
   }
@@ -228,15 +225,7 @@ test('settle competing proposals before control admission and serve only the sco
   assert.equal(writes.filter(name => name.startsWith('tenants/default/manifest/')).length, 1);
   assert.ok(writes.some(name => name.startsWith('cluster/changes/')));
   assert.ok(writes.every(name => name === marker || name === 'tenant-ids/default' ||
-    name === 'cluster/features/change-recovery' ||
     name.startsWith('tenants/default/') || name.startsWith('cluster/changes/')));
-  const recovery = 'cluster/features/change-recovery';
-  assert.deepEqual(JSON.parse(objects.get(recovery)), { format: 2, name: 'change-recovery', kind: 'may-ignore' });
-  objects.delete(recovery);  // An existing cluster with pre-recovery writers.
-  await resume();
-  assert.equal(objects.has(recovery), false, 'implicit upgrade on ordinary restart');
-  await init('--setup-file', path, '--enable-change-recovery');
-  assert.ok(objects.has(recovery));
   const settled = writes.slice();
   await resume();
   await assert.rejects(init(), e => reserved(e) && JSON.parse(e.stderr.split('\n')[0]).clusterId !== proposal.clusterId);
@@ -383,7 +372,6 @@ test('settle competing proposals before control admission and serve only the sco
       return value;
     };
     // Exercise system tenant protection through the same handlers as other tenants.
-    // The control plane may renew its own registration during these requests.
     const systemState = () => [...objects].filter(([k]) => /^(tenant-ids|tenants|credentials)\/default(\/|$)/.test(k));
     const beforeSystem = systemState();
     const system = await request('GET', 'tenants/default', admin);
@@ -676,24 +664,18 @@ test('settle competing proposals before control admission and serve only the sco
     assert.deepEqual(copies, [completed.namespaceId]);
     await request('DELETE', 'tenants/a/credentials/' + key.keyId, admin);
     await request('GET', 'tenants/a', key.credential, undefined, 401);
-    const member = [...objects.keys()].find(k => k.startsWith('members/control-plane-'));
-    const record = JSON.parse(objects.get(member));
-    assert.equal(record.clusterId, proposal.clusterId);
-    assert.equal(record.role, 'control-plane');
-    assert.equal(record.memberId, member.slice('members/control-plane-'.length));
-    assert.deepEqual(record.knownFeatures, ['change-recovery']);
-    assert.ok(!Object.hasOwn(record, 'format'));
-    const nodeStorage = { ...storage, endpoint: 'http://127.0.0.1:' + nodeServer.address().port };
-    await coldRequests({ url, dir, env, admin, storage: nodeStorage, keyFile, requests: nodeRequests, proposal });
+    assert.deepEqual([...objects.keys()].filter(k => k.startsWith('members/control-plane-')), []);
+    // The idle tool listener now traces only the cold node. API maintenance
+    // on the other listener can read a tenant during the same interval.
+    await coldRequests({ url, dir, env, admin, storage: { ...storage, endpoint: toolEndpoint },
+      keyFile, requests: toolRequests, proposal });
   } finally {
     child.kill('SIGTERM');
     const [code] = await stopped;
     clearTimeout(kill);
     assert.equal(code, 0);
   }
-  // Only what the commands that wrote left behind for the nodes.
-  assert.deepEqual([...objects.keys()].filter(k => k.startsWith('members/control-plane-')), ['members/control-plane-tool']);
-  assert.ok(requests.some(k => k.startsWith('DELETE members/control-plane-')));
+  assert.deepEqual(registrations, []);
   assert.deepEqual(writes.filter(k => k === marker), [marker, marker]);
   const afterShutdown = writes.slice();
   objects.set(marker, Buffer.from(JSON.stringify({ ...proposal, clusterId: randomBytes(16).toString('hex') })));

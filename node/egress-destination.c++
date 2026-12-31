@@ -32,8 +32,7 @@ constexpr uint32_t TENANT_LOOKUPS = 32, LOOKUPS_OF_ONE_TENANT = 8;
 constexpr uint32_t CLUSTER_LOOKUPS = 16, LOOKUPS_OF_ONE_NAME = 4;
 kj::Promise<std::vector<Address>> systemLookup(std::string host, Place place);
 // Where a node's ingress and its peer listener are unless the configuration says otherwise (listenAddress,
-// peerListenAddress). The control plane's port needs no such rule: when it listens on every address it registers those of all
-// its interfaces, up to 64, and when it listens on one, only that one answers (controlAddresses() in apiserver/main.c++).
+// peerListenAddress). Operators list the control plane in egress.clusterAddresses.
 constexpr uint16_t DEFAULT_PEER_PORT = 8934;
 const std::set<uint16_t> DEFAULT_NODE_PORTS = {8930, DEFAULT_PEER_PORT};
 
@@ -515,7 +514,7 @@ kj::Promise<void> EgressDestinations::refreshOnce() {
       if (scheme != INGRESS_SCHEME) port = scheme == "https" ? 443 : 80;
     }
     if (auto slash = text.find('/'); slash != std::string::npos) text.resize(slash);
-    // An address alone, as a control plane announces its own: the last group of an IPv6 one is no port.
+    // A legacy control-plane address has no port, even if its last IPv6 group looks like one.
     if (auto address = parseIp(text)) {
       next.addresses.insert(*address);
       if (port) ports.insert(*port);

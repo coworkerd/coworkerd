@@ -137,7 +137,6 @@ public:
   // A storage failure without isWriteOutcomeUnknown means this call
   // could not commit. Mark ambiguous dispatches, including a lost reply.
   // Such a failure on a retry cannot settle an earlier dispatch.
-  virtual kj::Promise<void> settled(std::string fact) { return kj::READY_NOW; }
   virtual kj::Promise<CreatedRevision> createRevision(state::ManifestKey, std::string bytes) = 0;
 };
 

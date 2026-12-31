@@ -26,12 +26,6 @@ struct NamespaceObjects {
 
   kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
     co_await storage.checkWriter();
-    auto parsed = state::parseKey(name);
-    auto ns = parsed ? std::get_if<state::NamespaceKey>(&*parsed) : nullptr;
-    if (ns && ns->deleted) {
-      co_await storage.prepareChange(name);
-      co_await storage.checkWriter();
-    }
     if (beforeCreate) beforeCreate();
     co_return co_await objects.createOnce(std::move(name), std::move(bytes));
   }
@@ -275,9 +269,8 @@ private:
       // Confirmation can precede delivery to this coroutine. The hint
       // may already have expired when the cancelled operation resumes.
       if (!changes.locallyConfirmed(*work.notice))
-        co_await state::appendChange(changes, *work.notice, std::move(change));
+        co_await changes.publish(*work.notice, std::move(change));
       work.announced = true;
-      co_await io.storage.settled(state::key(state::NamespaceKey{record.namespaceId, true}));
     }
     work.step = Step::ANNOUNCED;
   }

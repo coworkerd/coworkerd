@@ -2249,57 +2249,13 @@ void controlPlaneAddresses() {
       const auto id = std::string("cp") + (i < 10 ? "0" : "") + std::to_string(i);
       KJ_REQUIRE(bounded.entries().contains(id), id.c_str());
     }
-    KJ_REQUIRE(!bounded.changes(), "counted notices although some control planes were left out");
   }
 
-  // What the control planes say of their change notices.
+  // A legacy publication count has no bearing on network isolation.
   {
-    ControlPlaneDirectory planes;
-    std::map<std::string, std::pair<std::string, uint64_t>> stored;  // body and age
-    bool failing = false;
-    unsigned fetched = 0;
-    auto counts = [&] {
-      ObjectListing listing;
-      for (auto& [id, item] : stored)
-        listing.objects.push_back({controlPlaneRegistrationKey(id), 9'000'000 - item.second,
-            "\"" + std::to_string(std::hash<std::string>{}(item.first)) + "\"", 40, 9'000'000});
-      run(planes.apply(listing, 0.0, [&](const std::string& key) -> kj::Promise<ControlPlaneFetchResult> {
-        ++fetched;
-        if (failing) return ControlPlaneFetchResult{false, false, {}, "HTTP 503"};
-        return ControlPlaneFetchResult{true, false, stored.at(parseControlPlaneKey(key).value()).first, {}};
-      }));
-      return planes.changes();
-    };
-    auto body = [](std::optional<ChangeCount> count) { return controlPlaneRecordJson({"host:1", {"10.0.0.1"}, count}); };
-    using Counts = std::optional<ChangeCounts>;
-    KJ_REQUIRE(counts() == Counts(ChangeCounts{}));
-    stored["a"] = {body(ChangeCount{7, 2}), 1000};
-    stored["b"] = {body(ChangeCount{}), 0};
-    KJ_REQUIRE(counts() == Counts(ChangeCounts{{"a", {7, 2}}, {"b", {}}}) && fetched == 2);
-    KJ_REQUIRE(counts() == Counts(ChangeCounts{{"a", {7, 2}}, {"b", {}}}) && fetched == 2, "read an unchanged registration");
-    // One that no longer renews has ended, whether it counted or not.
-    stored["a"].second = CONTROL_PLANE_SILENT_MS;
-    KJ_REQUIRE(counts()->size() == 2);
-    stored["a"].second = CONTROL_PLANE_SILENT_MS + 1;
-    KJ_REQUIRE(counts() == Counts(ChangeCounts{{"b", {}}}), "a control plane that ended still counted");
-    stored["old"] = {body(std::nullopt), CONTROL_PLANE_SILENT_MS + 1};
-    KJ_REQUIRE(counts() == Counts(ChangeCounts{{"b", {}}}), "one of an earlier version that ended kept the nodes polling");
-    stored["old"].second = 0;
-    KJ_REQUIRE(!counts(), "left out one that does not count");
-    stored.erase("old");
-    KJ_REQUIRE(counts().has_value());
-    // Unknown for as long as the newest registration cannot be read or understood.
-    stored["b"].first = body(ChangeCount{1});
-    failing = true;
-    KJ_REQUIRE(!counts(), "went by an earlier count");
-    failing = false;
-    KJ_REQUIRE(counts() == Counts(ChangeCounts{{"b", {1}}}));
-    stored["b"].first = "{malformed";
-    KJ_REQUIRE(!counts(), "went by an earlier count");
-    for (std::string wrong : {R"("changes":7)", R"("changes":"x")", R"("changes":"-1")", R"("changes":"")", R"("changes":"1","abandoned":2)"})
-      KJ_REQUIRE(!parseControlPlaneRecord(R"({"instance":"h:1","addresses":[],)" + wrong + "}"), wrong.c_str());
-    auto lone = parseControlPlaneRecord(R"({"instance":"h:1","addresses":[],"changes":"18446744073709551615"})");
-    KJ_REQUIRE(lone.has_value() && lone->changes == ChangeCount{UINT64_MAX});
+    auto legacy = parseControlPlaneRecord(
+        R"({"instance":"host:1","addresses":["10.0.0.1"],"changes":"7","abandoned":"2"})");
+    KJ_REQUIRE(legacy.has_value() && legacy->addresses == std::vector<std::string>{"10.0.0.1"});
   }
 }
 

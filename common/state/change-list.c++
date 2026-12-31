@@ -311,8 +311,8 @@ struct Walk {
   unsigned run = 0;
   bool searchTail = false;
 
-  kj::Promise<ObjectListingPage> next(ChangeBucket& bucket, uint32_t pageSize) {
-    auto page = co_await range.next(bucket, changesPrefix(), pageSize);
+  kj::Promise<ObjectListingPage> next(ChangeBucket& bucket, uint32_t pageSize, std::string prefix = changesPrefix()) {
+    auto page = co_await range.next(bucket, std::move(prefix), pageSize);
     if (!range.done() && !page.objects.empty()) {
       if (auto last = position(page.objects.back().key)) {
         if (writer != last->writer) {
@@ -331,6 +331,7 @@ struct Walk {
 }  // namespace
 
 struct PagedChangeStore::Scan {
+  std::string prefix = changesPrefix();
   Walk walk;
   ChangeWindow window;
   std::optional<ListingRange> seek;
@@ -395,7 +396,7 @@ kj::Promise<bool> PagedChangeStore::nextPage(Scan& scan) {
     co_return false;
   }
 
-  auto page = co_await walk.next(bucket, pageSize);
+  auto page = co_await walk.next(bucket, pageSize, scan.prefix);
   for (auto& item : page.objects) {
     if (auto at = position(item.key)) {
       scan.window.first.try_emplace(at->writer, at->sequence);
@@ -453,10 +454,198 @@ kj::Promise<void> PagedChangeStore::prune(uint64_t keepMs) {
   } while (!walk.range.done());
 }
 
+// Publishers and readers can search the tail in several pages. Before
+// a search finishes its earliest observation can already be pruned. A
+// recent final page alone does not establish a usable lower bound.
+static constexpr uint64_t MIN_RETENTION_MS = 60ull * 60 * 1000;
+
+kj::Promise<Cursor> PagedChangeStore::streamHeads(std::string prefix, std::string after, uint64_t* sampled) {
+  for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    Scan scan;
+    scan.prefix = prefix;
+    if (!after.empty()) scan.walk.range.startAfter(after);
+    uint64_t first = 0, previous = 0;
+    bool dated = true;
+    for (;;) {
+      bool done = co_await nextPage(scan);
+      auto date = bucket.storeTime();
+      if (!date) {
+        dated = false;
+      } else {
+        if (!first) first = date;
+        if (date < previous || date - first >= MIN_RETENTION_MS) break;
+        previous = date;
+      }
+      if (done) {
+        // Include the whole walk in the age checked after the PUT. An
+        // undated page requires a separate confirmation of the tail.
+        if (sampled) *sampled = dated ? first : 0;
+        co_return std::move(scan.window.heads);
+      }
+    }
+    after.clear();
+  }
+  failStorage("change tail search outlived retention");
+}
+
+kj::Promise<Cursor> GlobalChangeLog::heads() {
+  return streamHeads(writerPrefix(GLOBAL_WRITER), {});
+}
+
+kj::Promise<void> GlobalChangeLog::publish(ChangeKey& at, Change change) {
+  if (locallyConfirmed(at)) co_return;
+  try {
+    co_await append(at, encodeChange(change));
+  } catch (kj::Exception& error) {
+    // The fact already exists. Even a definite failure to append cannot
+    // be reported as a rejected edit or safely undo the visible fact.
+    markWriteOutcomeUnknown(error);
+    throw;
+  }
+}
+
+kj::Promise<void> GlobalChangeLog::append(ChangeKey& at, std::string bytes) {
+  uint64_t confirmed = 0;
+  for (unsigned attempt = 0; attempt < 64; ++attempt) {
+    const bool freshlyRead = !tail;
+    if (freshlyRead) {
+      // On a collision list only the suffix after our last known position.
+      // A 409 alone cannot prove that the conflicting create succeeded.
+      auto current = co_await streamHeads(writerPrefix(GLOBAL_WRITER),
+          confirmed ? key(ChangeKey{GLOBAL_WRITER, confirmed}) : std::string{}, &sampled);
+      tail = std::max(confirmed, current[GLOBAL_WRITER]);
+    }
+    requireStorage(*tail < MAX_COUNTER, "global change sequence exhausted");
+    confirmed = *tail;
+    ChangeKey candidate{GLOBAL_WRITER, confirmed + 1};
+    // Cancellation, a lost reply and a conflict all force a fresh search.
+    // No sequence is reserved before the object itself exists.
+    tail.reset();
+    bool created = false;
+    std::optional<kj::Exception> lost;
+    try {
+      created = co_await io.createOnce(key(candidate), bytes);
+    } catch (kj::Exception& error) {
+      if (!isWriteOutcomeUnknown(error)) throw;
+      lost.emplace(kj::mv(error));
+    }
+    if (lost) {
+      auto found = co_await io.read(key(candidate));
+      if (!found) kj::throwFatalException(kj::mv(*lost));
+      // Another publisher can have the very same payload. Only a fresh
+      // tail observation after our facts can certify such a receipt.
+      created = *found == bytes && freshlyRead;
+    }
+    if (!created) continue;
+    const auto now = io.storeTime();
+    // A sleeping writer can recreate a key below the retained prefix.
+    // Such a write cannot wake readers. Append again at the real tail.
+    if (!sampled || now < sampled || now - sampled >= MIN_RETENTION_MS) {
+      auto current = co_await heads();
+      requireStorage(current.contains(GLOBAL_WRITER), "missing published change");
+      if (current.at(GLOBAL_WRITER) != candidate.sequence) continue;
+    }
+    sampled = now;
+    tail = candidate.sequence;
+    at = std::move(candidate);
+    if (published) co_await published();
+    co_return;
+  }
+  failStorage("global change publication contention");
+}
+
+kj::Promise<void> GlobalChangeLog::prune(uint64_t keepMs) {
+  // Delete only after seeing a successor. Even an idle bucket retains
+  // its highest sequence forever. Stop at the first unexpired object.
+  ListingRange range;
+  std::optional<std::string> expired;
+  do {
+    auto page = co_await range.next(io, writerPrefix(GLOBAL_WRITER), 1000);
+    for (auto& item: page.objects) {
+      auto at = position(item.key);
+      if (!at || at->writer != GLOBAL_WRITER) continue;
+      if (expired) co_await io.remove(std::move(*expired));
+      auto now = item.pageDateUnixMs ? item.pageDateUnixMs : page.dateUnixMs;
+      if (!item.lastModifiedUnixMs || now < item.lastModifiedUnixMs ||
+          now - item.lastModifiedUnixMs < keepMs) co_return;
+      expired = std::move(item.key);
+    }
+  } while (!range.done());
+}
+
+kj::Promise<GlobalChangeLog::Batch> GlobalChangeLog::readBatch(Cursor cursor, uint32_t limit) {
+  KJ_REQUIRE(limit > 0);
+  Batch result;
+  auto& part = result.changes;
+  part.through = std::move(cursor);
+  uint64_t last = part.through.empty() ? 0 : part.through.at(GLOBAL_WRITER);
+  size_t bytes = 0;
+  while (part.entries.size() < std::min(limit, 128u) && bytes < MAX_CHANGE_BYTES) {
+    if (last == MAX_COUNTER) {
+      result.caughtUp = true;  // No representable successor. Publishers refuse to wrap.
+      break;
+    }
+    ChangeKey at{GLOBAL_WRITER, last + 1};
+    Hint hint;
+    try {
+      hint = co_await lookup(at);
+    } catch (const kj::Exception& error) {
+      // Deliver a confirmed prefix before surfacing the failed GET.
+      if (part.entries.empty()) throw;
+      result.failure.emplace(error.clone());
+      break;
+    }
+    if (hint.unsupported) {
+      part.recheckLoaded = true;
+      part.through[GLOBAL_WRITER] = at.sequence;
+      break;
+    }
+    if (!hint.change) {
+      result.caughtUp = true;
+      break;
+    }
+    if (hint.bytes) bytes += hint.bytes->size();
+    part.through[GLOBAL_WRITER] = ++last;
+    part.entries.push_back(std::move(*hint.change));
+    part.entryKeys.push_back(std::move(at));
+  }
+  co_return std::move(result);
+}
+
+kj::Promise<void> ChangeReader::consume(GlobalChangeLog& log, uint32_t maxEntries) {
+  reached = {};
+  do {
+    auto batch = co_await log.readBatch(cursor, maxEntries);
+    auto& part = batch.changes;
+    if (part.recheckLoaded) {
+      reached.missed = true;
+      invalidate(nullptr);
+    }
+    if (part.recheckLoaded || !part.entries.empty()) {
+      auto next = part.through;
+      co_await apply(std::move(part));
+      cursor = std::move(next);
+    }
+    if (batch.failure) kj::throwFatalException(kj::mv(*batch.failure));
+    if (batch.caughtUp) break;
+  } while (true);
+  reached.ended = true;
+  reached.complete = !reached.missed;
+}
+
+kj::Promise<void> ChangeReader::reset(Cursor heads) {
+  reached = {true, false, true};
+  invalidate(nullptr);
+  co_await apply(Changes{heads, {}, true});
+  cursor = std::move(heads);
+}
+
 ChangeKey newChangeWriter() {
   kj::byte bytes[8];
   KJ_REQUIRE(RAND_bytes(bytes, sizeof(bytes)) == 1, "cannot draw change writer");
-  return {kj::encodeHex(bytes).cStr(), 1};
+  std::string id = kj::encodeHex(bytes).cStr();
+  if (id == GLOBAL_WRITER) id.back() = '1';
+  return {std::move(id), 1};
 }
 
 ChangeKey takeChangePosition(ChangeKey& next) {
@@ -465,6 +654,10 @@ ChangeKey takeChangePosition(ChangeKey& next) {
   if (next.sequence == MAX_COUNTER) next = newChangeWriter();
   else ++next.sequence;
   return at;
+}
+
+kj::Promise<void> ChangeStore::publish(ChangeKey& at, Change change) {
+  return appendChange(*this, at, std::move(change));
 }
 
 kj::Promise<void> appendChange(ChangeStore& store, ChangeKey at, Change change) {
@@ -558,7 +751,12 @@ kj::Promise<ChangeKey> ChangeWriter::finish() {
   // confirmed publication whose delivery to this writer was cancelled.
   if (it == store.dispatched.end() || it->second.high != next.sequence ||
       it->second.confirmedDigest.empty() || it->second.confirmedDigest != sha256Hex(encodeChange(*pending))) {
-    co_await appendChange(store, next, *pending);
+    auto position = next;
+    co_await store.publish(position, *pending);
+    if (position.writer == GLOBAL_WRITER) {
+      pending.reset();
+      co_return position;
+    }
   }
   auto written = takeChangePosition(next);
   pending.reset();
@@ -599,7 +797,7 @@ kj::Promise<Cursor> startAtHeads(ChangeStore& store) {
 namespace {
 struct Round {
   Changes changes;
-  std::set<std::string> gaps, expired;
+  std::set<std::string> gaps;
   std::exception_ptr failure;
   bool listFailed = false;
 };
@@ -609,7 +807,7 @@ struct Round {
 // them, even if a delayed duplicate makes a writer look present again.
 kj::Promise<Round> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
     bool discover, ChangeWindow& window, std::string& lastWriter,
-    const std::map<std::string, Changes>& outstanding, std::function<void(const Change*)> invalidate, bool covered = false) {
+    const std::map<std::string, Changes>& outstanding, std::function<void(const Change*)> invalidate) {
   KJ_REQUIRE(limit > 0, "empty change batch limit");
   Round round;
   auto& result = round.changes;
@@ -629,10 +827,7 @@ kj::Promise<Round> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
       for (auto& [writer, head] : window.heads) {
         auto now = fresh->heads.find(writer);
         if (now == fresh->heads.end()) {
-          auto known = result.through.find(writer);
-          if (covered && known != result.through.end() && known->second >= head && !outstanding.contains(writer))
-            round.expired.insert(writer);
-          else gaps.insert(writer);
+          gaps.insert(writer);
           result.through.erase(writer);
         } else if (now->second < head &&
             (!result.through.contains(writer) || result.through.at(writer) < head)) {
@@ -676,10 +871,6 @@ kj::Promise<Round> follow(ChangeStore& store, Cursor cursor, uint32_t limit,
     ready.pop_front();
     auto& [writer, through] = *it;
     if (through == MAX_COUNTER || outstanding.contains(writer)) continue;
-    if (covered) {
-      auto head = window.heads.find(writer);
-      if (head == window.heads.end() || through >= head->second) continue;
-    }
     ChangeKey next{writer, through + 1};
     --probes;
     lastWriter = writer;
@@ -809,7 +1000,7 @@ std::optional<Changes> ChangeReader::pending() const {
   return result;
 }
 
-kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool recheck, bool covered) {
+kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool recheck) {
   KJ_REQUIRE(!polling, "overlapping change polls");
   polling = true;
   KJ_DEFER(polling = false);
@@ -819,7 +1010,7 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
   Round round;
   try {
     round = co_await follow(store, cursor, maxEntries, discover, window, lastWriter, outstanding,
-        [this](const Change* change) { invalidate(change); }, covered && discover && !recheckPending);
+        [this](const Change* change) { invalidate(change); });
   } catch (...) {
     reached.missed = true;  // an entry that cannot be read, not a request that failed
     throw;
@@ -842,16 +1033,6 @@ kj::Promise<void> ChangeReader::poll(uint32_t maxEntries, bool discover, bool re
   // Without a result the walk continues in the next poll.
   reached.ended = batch.observedHeads.has_value();
   reached.missed = !gaps.empty();
-  if (!round.expired.empty()) {
-    // Dispatch separately, before any writer advances. No partial walk
-    // can retire a position. An unread tail still takes the gap path.
-    Changes retirement;
-    retirement.retirement = true;
-    retirement.observedHeads = window.heads;
-    for (const auto& writer: gaps) retirement.observedHeads->try_emplace(writer, 0);
-    co_await refresh(std::move(retirement));
-    for (const auto& writer: round.expired) cursor.erase(writer);
-  }
   std::set<std::string> ready;
   if (batch.observedHeads && recheckPending) {
     // Two complete discoveries without a writer are enough to forget

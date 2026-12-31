@@ -182,9 +182,12 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
 # one NativeRegistrationUnavailableCause ordinal, or refuses with L followed
 # by one NativeResource ordinal. U proves that no execution was claimed,
 # regardless of whether the node recognizes the cause.
-const nativeExecutionSessionProtocol :UInt16 = 9;
+const nativeExecutionSessionProtocol :UInt16 = 10;
 # A zero length prefix on the inherited parent socket starts generation drain.
 const nativeExecutionDrainControl :UInt64 = 0;
+# A prefix of one says that the next message on that socket, with its own
+# length prefix, is a NativeTenantGone. No message has a length of one.
+const nativeTenantGoneControl :UInt64 = 1;
 
 struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
   processIdentity @0 :Text;
@@ -221,6 +224,14 @@ struct NativeExecutionAttempt @0xc86eefa95bc791bd {
 struct NativeSqlCancel @0xe8d89d3b707a700f {
   attempt @0 :NativeExecutionAttempt;
   budgetTicket @1 :UInt64;
+}
+
+# The node deleted this tenant. Its copies leave the process: none is given
+# to a new call, and every call that runs in one ends within the owner
+# handoff limit. A tenant id is never used again. Durable homes ignore the
+# message; the node closes their trees through the data channel.
+struct NativeTenantGone @0xc4f1e07a9b3d5286 {
+  tenant @0 :Text;
 }
 
 enum NativeExecutionRefusal @0xb92212efddbf25e7 {
@@ -1100,14 +1111,15 @@ struct DesiredStateConfig {
   deploymentApplyDelayMsForTest @7 :UInt32 = 0;
   objectStore @8 :ObjectStoreConfig;
   cache @9 :BundleCacheConfig;
-  # objectStore: how often the tenant index's hint is read (one GET; a changed one reads the index and the manifests it
-  # names anew).
+  # Read the next global change by key and continue until it is absent.
   pollIntervalMs @10 :UInt32 = 5000;
   # Independent RAM budgets for tenant views (including pins and default)
   # and hot package directories. Zero disables only the latter.
   tenantCacheMaxBytes @11 :UInt64 = 134217728;
   packageCacheMaxBytes @12 :UInt64 = 33554432;
   manifestCacheMaxBytes @13 :UInt64 = 536870912;
+  # Cluster-wide. Readers trust a checkpoint for half the retention period.
+  changeRetentionHours @14 :UInt32 = 24;
 }
 
 struct ObjectStoreConfig {

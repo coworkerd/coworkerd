@@ -49,7 +49,9 @@ Every request carries `Authorization: Bearer <credential>`. Answers are JSON, ap
 | `GET /v1/tenants/{t}/databases` | The tenant or the administrator | The tenant's databases |
 | `POST /v1/tenants/{t}/databases/{d}/query` | The tenant or the administrator | One or more SQL statements on the database, in D1's own request and answer |
 
-Below `/v1/tenants/{t}/`, a tenant that is being deleted accepts only reads: a write is refused with `409 CONFLICT` (`tenant <t> is being deleted`).
+While a tenant is being deleted, its subresources under `/v1/tenants/{t}/` accept
+only reads. Writes return `409 CONFLICT` (`tenant <t> is being deleted`). The
+administrator can repeat `DELETE /v1/tenants/{t}` to resume the deletion.
 
 **The status answer** identifies the control plane by version, instance and start time.
 Administrators also see `storageEndpoint` and `pathRouting`. The reply includes the caller
@@ -131,15 +133,31 @@ by its credential. Store credentials used by the policy in that Worker's secret 
 ### Deployment confirmation in 0.7
 
 A published change has a `change` object with a 16-digit lowercase hexadecimal `writer` and a positive
-decimal string `sequence`. Keep both strings intact. A tenant manifest revision identifies the tenant's
+decimal string `sequence`. The shared stream uses `0000000000000000` for
+`writer`. Keep both strings intact. A tenant manifest revision identifies the tenant's
 state and cannot tell whether a node processed that change.
 
-A deployment that returns `503 DEPLOYMENT_OUTCOME_UNKNOWN` can have committed. When the manifest
+A deployment that returns `503 DEPLOYMENT_OUTCOME_UNKNOWN` can have committed.
+A confirmed manifest is visible immediately, even when the notification failed.
+Cold and cached lookups can disagree until a subsequent publication. The server
+leaves the visible revision in place. When the manifest
 attempt is known, the response includes `tenantId` and `attemptedRevision`, a decimal string.
 For example, `{"code":"DEPLOYMENT_OUTCOME_UNKNOWN","tenantId":"shop","attemptedRevision":"42"}`
 identifies the revision the writer tried to create. Another writer may have won that revision.
 Read the tenant's current state before deciding what to do. The response supplies no `change`
 to wait for. Never replay an uncertain edit automatically.
+
+For an uncertain tenant PATCH, inspect `GET /v1/tenants/{id}` first. If the fields
+still have the intended values, an administrator can submit those fields again.
+For example, repeat `{"defaultLimits":{"cpuMs":40}}` only if those limits are
+still desired. An explicit same-value PATCH rechecks the current revision and
+returns a fresh `change` for it without creating a new manifest. Wait on that
+receipt. An empty PATCH (`{}` or `{"egress":{}}`) requests no publication.
+If a concurrent edit changed the fields, reconcile it before submitting an update.
+
+When DELETE or maintenance resumes a tenant already marked `deleting`, it
+announces the existing revision before completing permanent deletion. An
+interrupted deletion can therefore produce a duplicate invalidation.
 
 The tenant or an administrator can check a change with
 `GET /v1/tenants/{id}/deployment?writer={writer}&sequence={sequence}`.
@@ -227,8 +245,8 @@ Hostname claims and namespace registrations have their own keys. The tool's `app
 makes one attempt by default. Use `--max-retries` to allow retries on a confirmed conflict.
 
 Before acknowledging a publication, the writer verifies newly referenced objects and
-registrations, completes the hostname claims, writes the tenant's `current` hint and
-appends to its change stream. The response identifies the committed tenant revision
+registrations, completes the hostname claims and their `current` hints, and
+appends to the global change stream. The response identifies the committed tenant revision
 and the writer position to [confirm](#deployment-confirmation-in-07).
 A write can commit even when its publication could not be confirmed. Read the
 current tenant state before deciding whether to submit another edit.
@@ -313,7 +331,7 @@ the inherited trial budget stale, activation answers `409 CONFLICT`; retry again
 - **Versions are immutable.** A version id that already has a different definition is refused (`409 VERSION_EXISTS`); uploading the same content again keeps the definition; an activating upload may still change Worker limits. `cowctl deploy` names versions `v1`, `v2`, ... by itself and takes the next number on a conflict.
 - **Upload and activate** (`?activate=true`) is checked before anything is published: the Worker must be valid afterwards -- every declared secret has a value, every Binding target is valid and has Worker code, the closure has at most 64 Workers -- and the activation must not invalidate any other active Worker. A violation returns `422 DEPLOYMENT_REFUSED`. A failure of the object store is `503 STORAGE_UNAVAILABLE`, told by the failure's kind rather than by the words of its reason, so a refusal whose reason mentions the store is 422 like any other. An upload without it publishes the version without a trial load and checks none of this -- its activation does both (the answer's `record.trial` is `{"enabled":false,"atActivation":true}`) -- and lists no routes: one whose manifest lists routes or Worker limits is refused with `400 INVALID_REQUEST`, since routes are written by an activating upload or `PUT .../routes`.
 - **Activate** (`:activate`) moves the active pointer to a version uploaded before and keeps the Worker's routes; it is validated like an activating upload and trial-loads the version again unless it is already active with unchanged limits, or has only static assets. A rollback is activating an older version.
-- **Deployment visibility.** Each node follows the writers' change streams. Until it processes a change, it may still serve the previous version or return `404 ROUTE_NOT_FOUND` for a new route. Check the [writer position](#deployment-confirmation-in-07) returned by this operation.
+- **Deployment visibility.** Each node follows the shared change sequence. Until it processes a change, it may still serve the previous version or return `404 ROUTE_NOT_FOUND` for a new route. Check the [writer position](#deployment-confirmation-in-07) returned by this operation.
 
 An upload (including `?activate=false`), activation or `PUT …/routes` can answer
 `503 DEPLOYMENT_OUTCOME_UNKNOWN` if the manifest write may have applied but the writer
@@ -328,7 +346,7 @@ Activating the original version again can change which version serves traffic.
 - **Delete a version.** Only an inactive version can be removed. The write removes the version entry from the tenant manifest. The 0.7 sweep reports unreferenced content and leaves it in storage. The response sets `objects.deletedObjects` to zero and both `objects.keptObjects` and `objects.deferredObjects` to `null`.
 - **Remove a Worker** (`DELETE .../workers/{w}`). Removing an active Worker clears its active pointer and routes. Its versions and secrets stay. An empty entry has no active version, stored version, secret or namespace entry. Deleting it succeeds and releases the name and its quota slot. Any other Worker without an active version returns `404`.
   The control plane refuses removal while another active Worker binds the target, even if that Worker is invalid. An inactive reference alone does not block removal. The tenant's outbound setting is separate.
-- **Delete a tenant (0.7).** Deletion starts purging data immediately. The tenant stops serving new requests (what is already running [can go on calling out](guide/outbound-tcp.md#take-the-grant-back)), its namespaces and credentials are removed and the permanent deletion mark prevents reuse of the id. Retry an interrupted deletion to finish it. Worker names can be reused after deletion within a live tenant. Class and database names become available after namespace deletion completes, with fresh namespace ids.
+- **Delete a tenant (0.7).** Deletion starts purging data immediately. The tenant stops serving new requests, and from 0.7.18 what is still running of it is ended within seconds: requests in progress, open WebSockets and Durable Objects at work (up to 0.7.17 that work went on until it ended by itself). Its namespaces and credentials are removed and the permanent deletion mark prevents reuse of the id. Retry an interrupted deletion to finish it. Worker names can be reused after deletion within a live tenant. Class and database names become available after namespace deletion completes, with fresh namespace ids.
 - **Retention** is the platform's: there is no automatic cleanup of old versions.
 
 ### 6.1. Upload archive
