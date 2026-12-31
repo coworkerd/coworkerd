@@ -442,7 +442,7 @@ public:
 
     auto slot = std::move(admitted.slot);
     auto credit = std::make_unique<coworkerd::NativeExecutionByteCredit>(
-        memory, coworkerd::NativeExecutionBytes::INGRESS, coworkerd::INGRESS_CONTROL_BYTES);
+        memory, coworkerd::NativeExecutionBytes::INGRESS, sizeof(PeerExecutionControlServer) + sizeof(coworkerd::NativeExecutionByteCredit));
     if (!credit->isAcquired()) {
       server.observeRefusal(server.nodeResourceRefusal("node peer preparation memory", req->ingressRoot),
           req->ingressRoot ? "peerIngress" : "peerBinding");

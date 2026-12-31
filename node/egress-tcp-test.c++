@@ -1197,23 +1197,101 @@ void tenants() {
     KJ_REQUIRE(f.connect("1.1.1.1:5432").status == 200);
   }
   constexpr auto kind = static_cast<size_t>(NativeExecutionBytes::EGRESS);
-  constexpr uint64_t tunnelBytes = 2 * (16384 + 4) + 4096;
+  constexpr uint64_t tunnelBytes = 2 * 16384;
   // Refuse before resolving or dialing. A failed dial must release both credits.
-  for (const bool refuse : {true, false}) {
+  for (const auto share : {uint64_t{0}, tunnelBytes - 1, tunnelBytes}) {
     Options options;
     options.sockets = std::make_shared<InvocationSocketBudget>(16);
-    options.memory = std::make_shared<NativeExecutionByteBudget>(refuse ? 0 : 4 * tunnelBytes);
+    options.memory = std::make_shared<NativeExecutionByteBudget>(4 * share);
     Fixture f(options);
-    if (refuse) {
+    if (share < tunnelBytes) {
       KJ_REQUIRE(f.refusal("tenant.test:5432") ==
           "502 EGRESS_FAILED: node egress memory | coworkerd; error=connection_limit_reached");
       KJ_REQUIRE(f.names.asked.count("tenant.test") == 0 && f.network.dialled.empty());
     } else {
       KJ_REQUIRE(f.refusal("tenant.test:5432") == DIALLED && f.network.dialled.size() == 1);
     }
+    KJ_REQUIRE(options.memory->peak()[kind] == (share == tunnelBytes ? tunnelBytes : share ? tunnelBytes / 2 : 0));
     KJ_REQUIRE(options.memory->snapshot()[kind] == 0);
     KJ_REQUIRE(options.sockets->snapshot().owned(InvocationSocket::EGRESS_UPSTREAM) == 0);
   }
+  // Exhaust the shared pool on the second buffer. Releasing the competing
+  // allocation must allow a whole tunnel with the same TCP share.
+  {
+    Options options;
+    options.memory = std::make_shared<NativeExecutionByteBudget>(4 * tunnelBytes);
+    Fixture f(options);
+    {
+      NativeExecutionByteCredit competing(options.memory, NativeExecutionBytes::INGRESS, 3 * tunnelBytes + 1);
+      KJ_REQUIRE(competing.isAcquired());
+      KJ_REQUIRE(f.refusal("tenant.test:5432") ==
+          "502 EGRESS_FAILED: node egress memory | coworkerd; error=connection_limit_reached");
+      KJ_REQUIRE(f.names.asked.count("tenant.test") == 0 && f.network.dialled.empty());
+      KJ_REQUIRE(options.memory->peak()[kind] == tunnelBytes / 2 && options.memory->snapshot()[kind] == 0);
+    }
+    KJ_REQUIRE(f.refusal("tenant.test:5432") == DIALLED && f.network.dialled.size() == 1);
+    KJ_REQUIRE(options.memory->snapshot()[kind] == 0);
+  }
+  // A pending dial holds a place just like an open tunnel. Cancellation
+  // releases the upstream descriptor and both memory credits.
+  for (const bool descriptors : {true, false}) {
+    Options options;
+    options.sockets = std::make_shared<InvocationSocketBudget>(descriptors ? 8 : 16);
+    options.memory = std::make_shared<NativeExecutionByteBudget>(4 * (descriptors ? 2 : 1) * tunnelBytes);
+    Fixture f(options);
+    f.network.targets = {{"1.1.1.1 5432", "hang"}};
+    auto pending = f.open("1.1.1.1:5432", f.source());
+    auto until = f.timer.now() + 3 * kj::SECONDS;
+    while (f.network.dialled.empty()) {
+      KJ_REQUIRE(f.timer.now() < until);
+      f.pause(1);
+    }
+    KJ_REQUIRE(options.memory->snapshot()[kind] == tunnelBytes);
+    KJ_REQUIRE(options.sockets->snapshot().owned(InvocationSocket::EGRESS_UPSTREAM) == 1);
+    KJ_REQUIRE(f.refusal("tenant.test:5432", "neighbour/api") == std::string("502 EGRESS_FAILED: ") +
+        (descriptors ? "node descriptors" : "node egress memory") + " | coworkerd; error=connection_limit_reached");
+    KJ_REQUIRE(f.names.asked.count("tenant.test") == 0 && f.network.dialled.size() == 1);
+    pending.stream = nullptr;
+    until = f.timer.now() + 3 * kj::SECONDS;
+    while (options.memory->snapshot()[kind] != 0) {
+      KJ_REQUIRE(f.timer.now() < until);
+      f.pause(1);
+    }
+    KJ_REQUIRE(options.sockets->snapshot().owned(InvocationSocket::EGRESS_UPSTREAM) == 0);
+    auto target = f.listen();
+    f.network.targets["1.1.1.1 5432"] = target.address;
+    auto next = f.connect("1.1.1.1:5432", "neighbour/api");
+    KJ_REQUIRE(next.status == 200);
+    f.stop();
+    KJ_REQUIRE(options.memory->snapshot()[kind] == 0);
+  }
+#ifdef __linux__
+  // The script is done while the target has yet to acknowledge the last
+  // records. The target buffer and descriptor still belong to settle().
+  {
+    Options options;
+    options.sockets = std::make_shared<InvocationSocketBudget>(16);
+    options.memory = std::make_shared<NativeExecutionByteBudget>(4 * tunnelBytes);
+    Fixture f(options);
+    auto target = f.listen(4096);
+    f.network.targets = {{"1.1.1.1 5432", target.address}};
+    auto client = f.connect("1.1.1.1:5432");
+    KJ_REQUIRE(client.status == 200);
+    auto remote = target.receiver->accept().wait(f.wait);
+    remote->shutdownWrite();
+    f.send(*client.stream, records(pattern(200000)) + END);
+    KJ_REQUIRE(parse(f.soon(f.receive(*client.stream)).bytes).ended);
+    KJ_REQUIRE(options.memory->snapshot()[kind] == tunnelBytes / 2);
+    KJ_REQUIRE(options.sockets->snapshot().owned(InvocationSocket::EGRESS_UPSTREAM) == 1);
+    KJ_REQUIRE(f.refusal("1.1.1.1:5432", "neighbour/api") ==
+        "502 EGRESS_FAILED: node egress memory | coworkerd; error=connection_limit_reached");
+    KJ_REQUIRE(f.network.dialled.size() == 1 && options.memory->snapshot()[kind] == tunnelBytes / 2);
+    KJ_REQUIRE(f.soon(f.receive(*remote)).bytes.size() == 200000);
+    KJ_REQUIRE(f.ended() == "null");
+    KJ_REQUIRE(options.memory->snapshot()[kind] == 0);
+    KJ_REQUIRE(options.sockets->snapshot().owned(InvocationSocket::EGRESS_UPSTREAM) == 0);
+  }
+#endif
   // The node's share: a quarter of the descriptors, a quarter of the memory.
   for (const bool descriptors : {true, false}) {
     Options options;
@@ -1232,6 +1310,9 @@ void tenants() {
     std::string error;
     fetchStatus(f, "third/api", error);
     KJ_REQUIRE(error == "EGRESS_FAILED: connect", "three quarters are left for fetch()", error.c_str());
+    KJ_REQUIRE(f.network.dialled.size() == 3 && f.network.dialled.back() == "1.1.1.1 80");
+    KJ_REQUIRE(options.memory->snapshot()[kind] == 2 * tunnelBytes);
+    KJ_REQUIRE(options.sockets->snapshot().owned(InvocationSocket::EGRESS_UPSTREAM) == 2);
     one.stream = nullptr;
     f.ended();
     KJ_REQUIRE(options.memory->snapshot()[kind] == tunnelBytes);

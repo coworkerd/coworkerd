@@ -11,6 +11,11 @@ public:
       std::vector<std::string> compatibilityFlags = {});
   const std::string name;
   VersionDefinition version(const std::string& tenant) const;
+  // The tenant-qualified worker identity is checked against the execution.
+  bool matchesCode(const VersionDefinition& version) const {
+    return version.versionId == definition.versionId && version.contentHash == definition.contentHash &&
+        version.definitionHash == definition.definitionHash;
+  }
   std::string sourceJson(const VersionPin& pin) const;
 
 private:

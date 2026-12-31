@@ -877,7 +877,7 @@ public:
     if (forwarded) *forwarded = false;
     bool homeFailed = avoidance.avoided(home, monotonicTimeMs());
     bool localFirst = coworkerd::chooseHotLocalPlacement(lastResort, selfRanked,
-        [&] { return server.hot(version->definitionHash); }, [&] {
+        [&] { return server.hot(*version); }, [&] {
           return !server.admission(version->workerId, allocation.ingressRoot,
               allocation.expiresAtMonotonicMs, false, false, nullptr, true, false);
         });
@@ -923,15 +923,19 @@ public:
         -> kj::Promise<InvocationAttempt> {
       InvocationAttempt result;
       pathMark(allocation.timing, "admission-start");
-      auto admitted = co_await server.admit(version->workerId, allocation.ingressRoot,
-          allocation.expiresAtMonotonicMs, false, false, nullptr, {}, preferIdle);
+      auto admitted = server.reserveLocal(version->workerId, allocation.ingressRoot,
+          allocation.expiresAtMonotonicMs, preferIdle);
       pathMark(allocation.timing, "admission-end");
       if (admitted.refused) result = {nullptr, std::move(admitted.refused), true};
       else {
         auto slot = std::move(admitted.slot);
         pathMark(allocation.timing, "code-start");
-        auto unavailable = co_await server.prepareWorkerCode(*version, allocation.expiresAtMonotonicMs,
-            *slot, allocation.workerSource);
+        const bool resident = server.prepareResidentCode(*version, *slot, allocation.workerSource);
+        std::string unavailable;
+        if (!resident) {
+          unavailable = co_await server.prepareWorkerCode(*version, allocation.expiresAtMonotonicMs,
+              *slot, allocation.workerSource);
+        }
         pathMark(allocation.timing, "code-end");
         if (!unavailable.empty()) {
           server.rejectVersionUnavailable(unavailable);
@@ -941,21 +945,27 @@ public:
         } else if (auto missing = server.secretRefusal(*version, allocation.ingressRoot,
                        false, allocation.workerSource.get())) {
           result = {nullptr, std::move(missing), true};
-        } else if (auto current = co_await server.admit(version->workerId,
-                       allocation.ingressRoot, allocation.expiresAtMonotonicMs, false, false, nullptr, slot, preferIdle);
-                   current.refused) {
-          result = {nullptr, std::move(current.refused), true};
-        } else if (auto check = co_await server.loadCheck(version, allocation.entrypoint, allocation.expiresAtMonotonicMs,
-                       allocation.ingressRoot, retired ? std::optional{retired->invocationSequence} : std::nullopt,
-                       allocation.workerSource);
-                   check.refusal) {
-          // Nothing of the call ran: another candidate only for a package this Server lacks.
-          const bool retry = rerouteAfter(*check.refusal);
-          result = {nullptr, std::move(check.refusal), retry};
         } else {
-          auto finalAdmission = co_await server.admit(version->workerId,
-              allocation.ingressRoot, allocation.expiresAtMonotonicMs, false, false, nullptr, slot, preferIdle);
-          if (finalAdmission.refused) co_return InvocationAttempt{nullptr, std::move(finalAdmission.refused), true};
+          LoadCheck check;
+          auto immediate = resident ? server.tryAdmitResident(*version, allocation.entrypoint,
+              allocation.ingressRoot, allocation.expiresAtMonotonicMs, slot, preferIdle) : std::nullopt;
+          if (immediate) {
+            if (immediate->refused) co_return InvocationAttempt{nullptr, std::move(immediate->refused), true};
+          } else {
+            auto current = co_await server.admit(version->workerId, allocation.ingressRoot,
+                allocation.expiresAtMonotonicMs, false, false, nullptr, slot, preferIdle);
+            if (current.refused) co_return InvocationAttempt{nullptr, std::move(current.refused), true};
+            check = co_await server.loadCheck(version, allocation.entrypoint, allocation.expiresAtMonotonicMs,
+                allocation.ingressRoot, retired ? std::optional{retired->invocationSequence} : std::nullopt,
+                allocation.workerSource);
+            if (check.refusal) {
+              const bool retry = rerouteAfter(*check.refusal);
+              co_return InvocationAttempt{nullptr, std::move(check.refusal), retry};
+            }
+            auto finalAdmission = co_await server.admit(version->workerId,
+                allocation.ingressRoot, allocation.expiresAtMonotonicMs, false, false, nullptr, slot, preferIdle);
+            if (finalAdmission.refused) co_return InvocationAttempt{nullptr, std::move(finalAdmission.refused), true};
+          }
           if (requestLeaseEnded(allocation.requestLease)) {
             server.rejectExpiredLease("lease expired before execution");
             co_return InvocationAttempt{nullptr, server.refusal("LEASE_EXPIRED", "lease expired before execution", 410), true};

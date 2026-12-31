@@ -442,6 +442,47 @@ void nativeUpgradeResponse(bool accept, const char* handoffNonce = ACCEPTING_HAN
       state.outcome.has_value() && state.outcome->first == (accept ? 101 : 403));
 }
 
+void ingressAttemptAccounting() {
+  const SelectedIngressRequest selected{};
+  auto& attempts = *selected.attempts;
+  auto grant = [](uint64_t sequence) {
+    return ExecutionGrant("invocation", sequence, 1, "process", 1, "hash", std::string(2048, 'x'), false);
+  };
+  constexpr auto ingress = static_cast<size_t>(NativeExecutionBytes::INGRESS);
+  // An attempt needs only the delivery charge, including its descriptor.
+  auto meter = std::make_shared<NativeExecutionByteBudget>(65536);
+  auto credit = ExecutionGrantHandoff::chargeDelivery(meter, grant(1));
+  const auto bytes = meter->snapshot()[ingress];
+  KJ_REQUIRE(bytes >= sizeof(ExecutionGrantHandoff::Delivery) + 2048);
+  credit.reset();
+  auto shortBudget = std::make_shared<NativeExecutionByteBudget>(bytes - 1);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { attempts.put(grant(1), shortBudget); }) != kj::none);
+  KJ_REQUIRE(shortBudget->snapshot()[ingress] == 0);
+
+  auto budget = std::make_shared<NativeExecutionByteBudget>(bytes);
+  const auto first = attempts.put(grant(1), budget);
+  KJ_REQUIRE(budget->snapshot()[ingress] == bytes);
+  attempts.cancel(first);
+  KJ_REQUIRE(budget->snapshot()[ingress] == 0 && !attempts.take(first));
+  const auto second = attempts.put(grant(2), budget);
+  attempts.cancel(first);
+  auto taken = attempts.take(second);
+  KJ_REQUIRE(taken.has_value() && taken->grant.invocationSequence == 2 && !attempts.take(second));
+  attempts.cancel(second);
+  KJ_REQUIRE(budget->snapshot()[ingress] == bytes);
+  taken.reset();
+  KJ_REQUIRE(budget->snapshot()[ingress] == 0);
+
+  // Both ends must see the same lazily created peer mailbox across retries.
+  KJ_REQUIRE(!selected.peer);
+  const auto peer = selected.peerAttempts().put(RemotePeerAttempt{});
+  selected.peerAttempts().cancel(peer);
+  const auto retry = selected.peerAttempts().put(RemotePeerAttempt{});
+  KJ_REQUIRE(retry != peer && !selected.peerAttempts().take(peer));
+  KJ_REQUIRE(selected.peerAttempts().take(retry).has_value());
+  selected.peerAttempts().cancel(retry);
+}
+
 void enqueueAccounting() {
   // Simulate an RPC capability retaining both requests past cancellation.
   // Only the side which removed the mailbox entry gets to settle the ticket.
@@ -588,9 +629,9 @@ void webSocketBindingRefill(unsigned order) {
 
   auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
-  InvocationLeases leases;
+  InvocationLeases leases(timer);
   auto generation = leases.add(invocation, InvocationLeaseState{"socket-tree", {1, 1}, 0, 100, nullptr, "ingress"});
-  leases.holdSocket(invocation, generation, 100, std::make_shared<RequestLease>(timer));
+  leases.holdSocket(invocation, generation, 100);
   auto* lease = leases.find(invocation);
   KJ_REQUIRE(lease->budget.debit(false) == BudgetDebit::charged && lease->budget.remaining == 0);
 
@@ -679,7 +720,8 @@ void bindingMemoryRefusals() {
   capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
   auto headers = builder.build();
   TaskErrors errors; kj::TaskSet background(errors);
-  auto memory = std::make_shared<NativeExecutionByteBudget>(4096);
+  // The empty RPC dispatcher fits. Adding a selected request with its envelope does not.
+  auto memory = std::make_shared<NativeExecutionByteBudget>(sizeof(SelectedIngressRequest));
   auto sockets = std::make_shared<InvocationSocketBudget>(128);
   NativeExecutionOwner native(io.provider->getNetwork(), timer, background, 1, sockets, memory);
   auto gateway = kj::heap<Gateway>(); auto& observed = *gateway;
@@ -720,9 +762,10 @@ void bindingMemoryRefusals() {
   {
     kj::HttpHeaders inputHeaders(*headers); inputHeaders.add("X-Metadata", "owned-value");
     std::optional<BindingMemoryRefused> failure;
-    try { reserveBindingHttpMetadata(memory, "https://binding.test/", inputHeaders); }
+    auto headerOnly = std::make_shared<NativeExecutionByteBudget>(sizeof(kj::HttpHeaders));
+    try { reserveBindingHttpMetadata(headerOnly, "https://binding.test/", inputHeaders); }
     catch (const BindingMemoryRefused& error) { failure = error; }
-    KJ_REQUIRE(failure.has_value());
+    KJ_REQUIRE(failure.has_value() && headerOnly->snapshot() == NativeExecutionByteBudget::Totals{});
     HttpState state; TestResponse response(state);
     unsigned reported = 0, released = 0;
     sendBindingMemoryRefusal(*failure, kj::HttpMethod::GET, inputHeaders, response,
@@ -1070,6 +1113,7 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  ingressAttemptAccounting();
   for (unsigned mode = 0; mode < 6; ++mode) run(mode);
   State state;
   auto memory = std::make_shared<NativeExecutionByteBudget>(INGRESS_CONTROL_BYTES - 1);

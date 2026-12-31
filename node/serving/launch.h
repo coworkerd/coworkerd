@@ -241,7 +241,11 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
   const auto [nodeBytes, memorySource] = coworkerd::MemoryWatermark::nodeMemory(config.memoryBudgetBytes);
   const coworkerd::ExecutionSlots slots{uint64_t(pool.count) + pool.quarantineProcesses, pool.durableProcesses};
   const auto memoryShare = slots.memoryShare(nodeBytes);
-  if (pool.threadedMemoryBytes == 0) pool.threadedMemoryBytes = memoryShare;
+  if (pool.threadedMemoryBytes == 0) {
+    pool.threadedMemoryBytes = memoryShare;
+    if (slots.count() > 1 && pool.count > 0)
+      pool.executionPoolBytes = nodeBytes - nodeBytes / 5;
+  }
   KJ_REQUIRE(slots.count() == 0 ||
       (pool.threadedMemoryBytes > 0 && pool.threadedMemoryBytes <= memoryShare),
       "native process memory budget exceeds its node share", memorySource.c_str());
@@ -308,9 +312,13 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
     }
   }
   if (slots.ordinary != 0) {
-    constexpr uint64_t minimumMemory = 72ull << 20;
-    KJ_REQUIRE(coworkerd::ordinaryProcessRssAdmissionLine(pool.threadedMemoryBytes) > minimumMemory,
-        "native process memory budget leaves no room for a Worker", minimumMemory, pool.threadedMemoryBytes);
+    // Match the temporary heap needed to start a copy. The ordinary child
+    // measures its own runtime and resident stack pages in the RSS sample.
+    constexpr uint64_t startingHeap = 2ull << 20;
+    const auto smallestBudget = pool.executionPoolBytes && !pool.quarantineProcesses
+        ? pool.executionPoolBytes : pool.threadedMemoryBytes;
+    KJ_REQUIRE(coworkerd::ordinaryProcessRssAdmissionLine(smallestBudget) > startingHeap,
+        "native process memory budget leaves no room for a Worker", startingHeap, smallestBudget);
   }
   pool.idleEvictMs = static_cast<uint32_t>(environmentUnsigned("COWORKERD_IDLE_EVICT_MS", pool.idleEvictMs, UINT32_MAX));
   if (const char* mode = std::getenv("COWORKERD_SANDBOX_MODE")) pool.sandboxMode = mode;

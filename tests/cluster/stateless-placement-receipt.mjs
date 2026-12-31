@@ -51,6 +51,23 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
 
   const gate = join(cluster.ordinaryJoinGate, 'hold');
   const handoffGate = gate + '.handoff';
+  if (!transitionOnly) {
+    // Before the first execution the native registration belongs to the
+    // load probe. Its proven refusal must survive the HTTP adapter too.
+    const cold = gate + '.descriptors';
+    await writeFile(cold, '');
+    try {
+      const refused = json(await send(home), 503, 'cold probe resource receipt');
+      assert.equal(refused.code, 'OVERLOADED');
+      assert.equal(refused.reason, 'process admission budget is full');
+      assert.equal(refused.dispatched, false);
+      assert.equal(refused.retryable, true);
+    } finally {
+      await rm(cold, { force: true });
+    }
+    await cluster.compose(['exec', '-T', home, 'test', '!', '-e',
+      '/tmp/cluster-test-ordinary-join/hold.descriptors']);
+  }
   await writeFile(gate, '');
   let joined;
   try {
@@ -61,7 +78,9 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
       assert.equal(state.copyThreadsExitedAwaitingJoin, 1);
       assert.equal(state.copyThreads, 1);
       assert.equal(state.resourceBudget.descriptors, 6, 'only the owner descriptors remain charged');
-      assert.ok(state.resourceBudget.memoryBytes > state.resourceBudget.copyThreadChargeBytes);
+      assert.equal(state.resourceBudget.copyThreadChargeBytes, 0);
+      assert.equal(state.resourceBudget.copyThreadReservedBytes, 0);
+      assert.ok(state.resourceBudget.memoryBytes > 0);
       return state;
     });
     const response = json(await send(ingress), 200, 'retry confirmed unavailability on a second node');
@@ -89,13 +108,13 @@ export async function statelessPlacementReceipt(cluster, { transitionOnly = fals
     assert.equal((await lifecycle()).copyThreadStarts, fenced.copyThreadStarts);
 
     await rm(gate);
-    joined = await eventually('join returns the thread charge and leaves the evaluated copy', async () => {
+    joined = await eventually('join returns the owner descriptors and leaves the evaluated copy', async () => {
       const state = await lifecycle();
       assert.equal(state.copyThreads, 0);
       assert.equal(state.copyThreadsExitedAwaitingJoin, 0);
       assert.equal(state.resourceBudget.descriptors, 0);
-      assert.equal(fenced.resourceBudget.memoryBytes - state.resourceBudget.memoryBytes,
-        fenced.resourceBudget.copyThreadChargeBytes);
+      assert.equal(state.resourceBudget.copyThreadReservedBytes, 0);
+      assert.equal(state.resourceBudget.memoryBytes, fenced.resourceBudget.memoryBytes);
       assert.ok(state.residentWorkers.some(copy => copy.workerId === workerId));
       return state;
     });

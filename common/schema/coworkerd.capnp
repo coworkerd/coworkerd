@@ -184,6 +184,9 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
   executionOwner @3 :UInt64;
   executionIncarnation @4 :UInt64;
   sessionIncarnation @5 :UInt64;
+  # Only meaningful in the binary A registration receipt. Excluded from
+  # endpoint identity. An older peer or a cold copy leaves this at zero.
+  registrationResident @6 :UInt64;
 }
 
 # One bounded JSON line follows the private generation socket's 'S' preface.
@@ -288,6 +291,14 @@ struct NativeExecutionOpenResult @0x869a06fd588662bc {
     prepared :group {
       dispatcher @2 :EventDispatcher;
       budgetAccepted @3 :Bool;
+      # Nonzero only for a loaded ordinary Worker or tenant object. This hint is
+      # scoped to the authenticated session, its exact route and live copy.
+      # Zero (including an older peer) requires the full descriptor.
+      residentInstance @7 :UInt64;
+      # A typed Open returns exactly one endpoint. Old peers return dispatcher.
+      http @8 :import "/capnp/compat/http-over-capnp.capnp".HttpService;
+      # Both ends of this socket offer can deliver a complete message directly.
+      directMessages @9 :Bool;
     }
     refused :group {
       reason @4 :NativeExecutionRefusal;
@@ -304,14 +315,28 @@ enum NativeExecutionCancelDisposition @0xc8296a02fbbbe34e {
 }
 
 interface NativeExecutionSession @0xab2cb2ee744535f9 {
-  # Prepared grants a dispatcher. It is neither proof of execution nor proof
+  # Prepared grants an endpoint. It is neither proof of execution nor proof
   # that the attempt can be replayed. A refusal is legal only after the owner
   # fences this attempt before execution. A dropped reply supplies no proof.
   # ordinaryReselected suppresses optional balancing after the node's one
   # authenticated FENCED reselection; it never suppresses owner validity checks.
   open @0 (attempt :NativeExecutionAttempt, cfBlobJson :Text, coworkerdProps :AnyPointer,
            budgetLifetime :Capability, budgetTicket :UInt64, lease :NativeLeaseControl,
-           ordinaryCpuHeadroom :Bool, ordinaryReselected :Bool)
+           ordinaryCpuHeadroom :Bool, ordinaryReselected :Bool, residentInstance :UInt64,
+           # Optional one-shot offer for this attempt. Only startWebSocket
+           # is implemented. No dispatch, JS RPC, or replay through this path.
+           socketUpgrade :import "/capnp/compat/http-over-capnp.capnp".HttpService.ClientRequestContext,
+           # Public ordinary HTTP only. The sender owns lease expiry and uses
+           # cancel(attempt) through drain. The receiver may return http without
+           # a dispatcher or a reverse whenEnded call. A missing flag retains
+           # both legacy behaviours. No handler runs until the HTTP request.
+           ingressHttp :Bool,
+           # The ordinary HTTP callback accepts NativeHttpReply for fixed bodies.
+           fixedResponse :Bool,
+           # Only the authenticated, one-shot socketUpgrade route.
+           directMessages :Bool,
+           # The reply accepts a fixed response and body in a single call.
+           directResponse :Bool)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)
@@ -327,12 +352,34 @@ interface NativeExecutionDrainObserver @0xdbb3f96b35a336ee {
 
 # These capabilities are exchanged only on the authenticated native execution hop.
 interface NativeWebSocket @0xcb9b494aff84a76f extends (import "/capnp/compat/http-over-capnp.capnp".WebSocket) {
-  startMessage @0 (sequence :UInt64, text :Bool, bytes :UInt32)
-      -> (body :import "/capnp/compat/byte-stream.capnp".ByteStream, receipt :NativeMessageReceipt);
+  # A complete message fitting one fragment may travel on the open itself.
+  # Only a positive receipt confirms delivery. An old receiver ignores complete
+  # and returns the body for this same sequence. Never replay a lost receipt.
+  startMessage @0 (sequence :UInt64, text :Bool, bytes :UInt32, complete :Data)
+      -> (body :import "/capnp/compat/byte-stream.capnp".ByteStream, receipt :NativeMessageReceipt,
+          delivered :Bool);
+  # For negotiated whole messages of at most one fragment. One in flight
+  # per direction. Return means consumed. No receipt or stream is exported.
+  deliver @1 (sequence :UInt64, text :Bool, data :Data) -> ();
+  # A regular call can interrupt an awaiting deliver on this endpoint.
+  cancelDelivery @2 (sequence :UInt64) -> ();
 }
 
 interface NativeMessageReceipt @0xb368f1a846b7cbd9 {
   abort @0 ();
+}
+
+# Only when fixedResponse was offered. Headers are delivered immediately.
+# The body can arrive in several acknowledged writes. The final write also
+# ends the downstream body. Cancellation travels independently of that write.
+interface NativeHttpReply @0xce34467e8e3b31a1 extends (import "/capnp/compat/http-over-capnp.capnp".HttpService.ClientRequestContext) {
+  startFixed @0 (response :import "/capnp/compat/http-over-capnp.capnp".HttpResponse)
+      -> (receipt :NativeMessageReceipt);
+  writeFixed @1 (bytes :Data) -> () $Cxx.allowCancellation;
+  # No body handle or separate receipt for a complete, immediately available
+  # response. Only one response per HTTP callback. Cancel only that response.
+  deliverFixed @2 (response :import "/capnp/compat/http-over-capnp.capnp".HttpResponse, bytes :Data) -> ();
+  cancelFixed @3 () -> ();
 }
 
 interface NativeBodyStream @0xc7a29de2a4807355 extends (import "/capnp/compat/byte-stream.capnp".ByteStream) {
@@ -1604,6 +1651,10 @@ interface SelectedIngress {
   # HTTP capability on which to send the frame body back to CONTROL.
   socketEvent @6 (ticket :UInt64, transport :IngressExecutionTransport)
       -> (opened :Bool, terminalCode :Text, delivery :SocketDelivery) $Cxx.allowCancellation;
+  # Private to one forwarding loop. A local handoff can return a one-shot
+  # service (e.g. a prepared refusal), or need the transferable WebSocket
+  # protocol. Only these cases import a capability across the private channel.
+  claim @7 (id :UInt64) -> (http :HttpService, control :IngressExecutionControl);
   # Each opened frame has one completion on CONTROL. The upload owner waits
   # for settlement before issuing another frame. Dropping it cancels delivery.
   interface SocketDelivery {

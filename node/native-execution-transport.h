@@ -12,9 +12,6 @@
 
 namespace coworkerd {
 
-// Construct the capability on its transport loop, never on another owner.
-capnp::Capability::Client newExecutionBudgetToken(ExecutionBudgetReturns::Token token);
-
 class RequestLease;
 struct DurableBudgetRegistry;
 
@@ -86,29 +83,46 @@ public:
   // calls open() with its accounting owner and reserves neither channel.
   OpenEvent openGranted(ExecutionGrant grant,
       std::shared_ptr<capnp::MallocMessageBuilder> localProps = {},
-      std::shared_ptr<RequestLease> localLease = {}, std::function<void()> afterReport = {});
+      std::shared_ptr<RequestLease> localLease = {}, std::function<void()> afterReport = {},
+      NativeExecutionState::Delivery delivery = NativeExecutionState::Delivery::EVENT);
 
-  kj::Promise<v1::rpc::EventDispatcher::Client> openThreaded(std::string ownedDescriptor,
+  kj::Promise<NativeExecutionPrepared> openThreaded(std::string ownedDescriptor,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
       std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
       kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
       bool threadedSql, std::shared_ptr<RequestLease> lease,
       std::shared_ptr<NativeExecutionState> operation,
-      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {});
+      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {}, ExecutionLoad load = {});
   kj::Own<kj::NetworkAddress> address;
   OpenEvent open(std::string descriptor, std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
       kj::Maybe<capnp::Capability::Client> budgetLifetime, std::function<void()> onDispatched,
       std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused, bool threadedSql,
       std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation,
       std::shared_ptr<void> pendingDurableAdmission,
-      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {}) {
+      std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget = {}, ExecutionLoad load = {}) {
     auto ready = kj::newPromiseAndFulfiller<void>();
     auto refusal = threadedDurable ? kj::newPromiseAndFulfiller<PreExecutionRefusal>()
         : kj::PromiseFulfillerPair<PreExecutionRefusal>{PreExecutionRefusal::NONE, {}};
-    const bool retainReceipt = pendingDurableAdmission || transferredBudget != nullptr;
-    v1::rpc::EventDispatcher::Client dispatcher(openThreaded(std::move(descriptor), std::move(nativeProps),
+    const bool retainReceipt = pendingDurableAdmission || (threadedDurable && transferredBudget != nullptr);
+    const bool http = operation->delivery != NativeExecutionState::Delivery::EVENT;
+    auto prepared = openThreaded(std::move(descriptor), std::move(nativeProps),
         kj::mv(budgetLifetime), std::move(onDispatched), std::move(onRefused), kj::mv(ready.fulfiller),
-        kj::mv(refusal.fulfiller), threadedSql, std::move(lease), std::move(operation), std::move(transferredBudget)));
+        kj::mv(refusal.fulfiller), threadedSql, std::move(lease), std::move(operation), std::move(transferredBudget),
+        std::move(load));
+    if (http) {
+      KJ_REQUIRE(!threadedDurable && !retainReceipt);
+      auto service = prepared.then([](NativeExecutionPrepared result) -> capnp::HttpService::Client {
+        KJ_IF_SOME(direct, result.http) { return kj::mv(direct); }
+        // Rolling upgrades: use the already granted legacy dispatcher once.
+        return result.dispatcher.getHttpServiceRequest().send().getHttp();
+      });
+      OpenEvent event{nullptr, kj::mv(ready.promise), kj::mv(refusal.promise)};
+      event.http = capnp::HttpService::Client(kj::mv(service));
+      return event;
+    }
+    v1::rpc::EventDispatcher::Client dispatcher(prepared.then([](NativeExecutionPrepared result) {
+      return kj::mv(result.dispatcher);
+    }));
     if (retainReceipt) {
       // The application can drop its dispatcher before the child's cancel or
       // refusal arrives. Keep the charged preparation and its decision alive
@@ -129,7 +143,7 @@ private:
   }
   bool isRetiring() const { return destination->isRetired(); }
   using ExecutionSession = NativeRpcSession::Use;
-  kj::Promise<ExecutionSession> findSharedSession(std::string key, kj::String route,
+  kj::Promise<ExecutionSession> awaitSharedRegistration(std::string key, kj::String route, std::string incarnation,
       uint64_t generation, uint64_t fencedSession, kj::Maybe<kj::TimePoint> durableDeadline);
   kj::Promise<ExecutionSession> registerSharedSession(std::string key, kj::String route,
       std::string incarnation, uint64_t generation, uint64_t fencedSession, bool reuseRegistered = true);

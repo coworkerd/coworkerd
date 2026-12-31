@@ -1,0 +1,129 @@
+diff --git a/c++/src/capnp/compat/http-over-capnp.h b/c++/src/capnp/compat/http-over-capnp.h
+index c23b586..3602411 100644
+--- a/c++/src/capnp/compat/http-over-capnp.h
++++ b/c++/src/capnp/compat/http-over-capnp.h
+@@ -97,6 +97,9 @@ public:
+     struct WebSocketCall {
+       kj::Maybe<kj::Promise<void>> committed;
+       kj::Maybe<kj::Promise<void>> terminal;
++      // Only for a retained native endpoint whose wire bridge cannot shorten paths and
++      // whose owner cancels the call on disconnect. Never infer this from a WebSocket GET.
++      bool nativeSocket = false;
+     };
+     virtual WebSocketCall* webSocketCall() { return nullptr; }
+
+diff --git a/c++/src/capnp/compat/http-over-capnp.c++ b/c++/src/capnp/compat/http-over-capnp.c++
+index 9b5a2f7..418d0ee 100644
+--- a/c++/src/capnp/compat/http-over-capnp.c++
++++ b/c++/src/capnp/compat/http-over-capnp.c++
+@@ -44,7 +44,7 @@ public:
+     }
+   }
+   CapnpToKjWebSocketAdapter(kj::Own<kj::WebSocket> webSocket,
+-                            kj::Promise<Capability::Client> shorteningPromise)
++                            kj::Maybe<kj::Promise<Capability::Client>> shorteningPromise)
+       : webSocket(*webSocket), ownWebSocket(kj::mv(webSocket)),
+         shorteningPromise(kj::mv(shorteningPromise)) {}
+   // `onEnd` is resolved if and when the stream (in this direction) ends cleanly.
+@@ -120,11 +120,12 @@ public:
+   }
+
+   kj::Maybe<kj::Promise<Capability::Client>> shortenPath() override {
++    if (shorteningPromise == kj::none) return kj::none;
+     auto onAbort = canceler.wrap(KJ_ASSERT_NONNULL(webSocket).whenAborted())
+         .then([]() -> kj::Promise<Capability::Client> {
+       return KJ_EXCEPTION(DISCONNECTED, "WebSocket was aborted");
+     });
+-    return shorteningPromise
++    return KJ_ASSERT_NONNULL(shorteningPromise)
+         .then([this](Capability::Client&& shorterPath) {
+       shortened = true;
+       return kj::mv(shorterPath);
+@@ -170,7 +171,7 @@ public:
+ private:
+   kj::Maybe<kj::WebSocket&> webSocket;  // becomes none when canceled
+   kj::Own<kj::WebSocket> ownWebSocket;
+-  kj::Promise<Capability::Client> shorteningPromise;
++  kj::Maybe<kj::Promise<Capability::Client>> shorteningPromise;
+   kj::Maybe<kj::Maybe<CapnpToKjWebSocketAdapter&>&> selfRef;
+
+   kj::Canceler canceler;
+@@ -224,7 +225,7 @@ public:
+       kj::Own<kj::PromiseFulfiller<kj::Promise<Capability::Client>>> shorteningFulfiller)
+       : in(kj::mv(in)), out(kj::mv(out)), shorteningFulfiller(kj::mv(shorteningFulfiller)) {}
+   ~KjToCapnpWebSocketAdapter() noexcept(false) {
+-    if (shorteningFulfiller->isWaiting()) {
++    if (shorteningFulfiller.get() != nullptr && shorteningFulfiller->isWaiting()) {
+       // We want to make sure the fulfiller is not rejected with a bogus "PromiseFulfiller
+       // destroyed" error, so fulfill it with never-done.
+       shorteningFulfiller->fulfill(kj::NEVER_DONE);
+@@ -293,7 +294,9 @@ public:
+   }
+
+   kj::Promise<void> pumpTo(WebSocket& other) override {
+-    if (budgetedReceive) return KJ_ASSERT_NONNULL(in)->pumpTo(other);
++    if (budgetedReceive || shorteningFulfiller.get() == nullptr) {
++      return KJ_ASSERT_NONNULL(in)->pumpTo(other);
++    }
+     KJ_IF_SOME(optimized, kj::dynamicDowncastIfAvailable<KjToCapnpWebSocketAdapter>(other)) {
+       shorteningFulfiller->fulfill(
+           kj::cp(KJ_REQUIRE_NONNULL(optimized.out, "already called disconnect()")));
+@@ -393,21 +396,29 @@ public:
+
+     auto params = context.getParams();
+
+-    auto shorteningPaf = kj::newPromiseAndFulfiller<kj::Promise<Capability::Client>>();
+-
+     auto headers = factory.capnpToKj(params.getHeaders());
+     KJ_IF_SOME(receiver, kj::dynamicDowncastIfAvailable<WebSocketReceiver>(kjResponse)) {
+       if (receiver.retainsWebSocket(headers)) {
++        // The native wire bridge terminates both capabilities. There is no shorter path,
++        // and disconnect is owned by the retained call rather than a promise resolution.
++        kj::Maybe<kj::Promise<Capability::Client>> shortening;
++        kj::Own<kj::PromiseFulfiller<kj::Promise<Capability::Client>>> fulfiller;
++        if (!nativeSocket) {
++          auto pair = kj::newPromiseAndFulfiller<kj::Promise<Capability::Client>>();
++          shortening = kj::mv(pair.promise);
++          fulfiller = kj::mv(pair.fulfiller);
++        }
+         auto pipe = kj::newWebSocketPipe();
+         auto socket = kj::heap<KjToCapnpWebSocketAdapter>(
+-            kj::mv(pipe.ends[0]), params.getUpSocket(), kj::mv(shorteningPaf.fulfiller));
++            kj::mv(pipe.ends[0]), params.getUpSocket(), kj::mv(fulfiller));
+         auto results = context.getResults(MessageSize { 16, 1 });
+         results.setDownSocket(kj::heap<CapnpToKjWebSocketAdapter>(
+-            kj::mv(pipe.ends[1]), kj::mv(shorteningPaf.promise)));
++            kj::mv(pipe.ends[1]), kj::mv(shortening)));
+         receiver.takeWebSocket(headers, kj::mv(socket));
+         return kj::READY_NOW;
+       }
+     }
++    auto shorteningPaf = kj::newPromiseAndFulfiller<kj::Promise<Capability::Client>>();
+     auto webSocket = kjResponse.acceptWebSocket(headers);
+
+     auto upWrapper = kj::heap<KjToCapnpWebSocketAdapter>(
+@@ -479,6 +490,8 @@ public:
+     }
+   }
+
++  void useNativeSocket() { nativeSocket = true; }
++
+   bool hasSentResponse() {
+     return sentResponse;
+   }
+@@ -527,6 +540,7 @@ private:
+   bool unknownLengthResponse = false;
+   bool sentResponse = false;
+   bool closingForOverload = false;
++  bool nativeSocket = false;
+
+   kj::Promise<void> finishPumpInner() {
+     KJ_IF_SOME(r, responsePumpTask) {
+@@ -717,6 +731,7 @@ public:
+         // after the first RPC failed without starting a response.
+         auto signal = kj::mv(KJ_ASSERT_NONNULL(call->committed));
+         call->committed = kj::none;
++        if (call->nativeSocket) context.useNativeSocket();
+         auto result = pipeline.ignoreResult().fork();
+         bool committed = false;
+         co_await result.addBranch().exclusiveJoin(signal.then([&committed] { committed = true; }));

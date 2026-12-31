@@ -55,7 +55,11 @@ export async function heldSocketTenantDeletion(cluster) {
     assert.equal(child.admissionInFlight, 0);
     assert.equal(copyOwners.length, count);
     assert.equal(copyThreads, count);
-    assert.ok(budget.copyThreadChargeBytes > 0);
+    assert.ok(budget.processRssBytes > 0);
+    if (copyOwners.length) {
+      if (Object.hasOwn(copyOwners[0], 'retainedEndpoints')) assert.equal(budget.copyThreadChargeBytes, 0);
+      else assert.ok(budget.copyThreadChargeBytes > 0);
+    }
     assert.equal(budget.copyThreadReservedBytes, count * budget.copyThreadChargeBytes);
     assert.equal(state.leases.length, count);
     for (const side of [state.webSockets.ingress, state.webSockets.execution]) {

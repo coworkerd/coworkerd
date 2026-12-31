@@ -101,6 +101,9 @@ public:
   // Releases what nothing has held for the grace, and rebuilds the shared
   // dictionary without it (at most every compactEveryMs).
   void collect(double nowMs, const std::vector<Residents>& residents);
+  // Read the process snapshots only when a sent descriptor or an outstanding
+  // recovery depends on them. Reservations and compaction use the same clock.
+  void collectFrom(double nowMs, const std::function<std::vector<Residents>()>& readResidents);
 
   // Held values that are no longer current, for the in-process cleaning, and a
   // number that changes whenever they may have.

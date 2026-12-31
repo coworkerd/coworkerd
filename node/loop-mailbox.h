@@ -274,6 +274,7 @@ private:
 // and destroyed on the loop of this side.
 template <typename Side>
 class LoopEnd {
+  struct Questions;
 public:
   // After this many entries the loop's sockets and timers get their turn.
   static constexpr uint32_t ENTRIES_PER_TURN = 64;
@@ -309,17 +310,68 @@ public:
   // that has ended refuses the question.
   template <typename T, typename There, typename Func, typename... Args>
   kj::Promise<T> ask(const std::shared_ptr<LoopMailbox<There>>& there, Func, Args... args) {
-    KJ_IF_SOME(reason, questions->refused) { return reason.clone(); }
-    auto paf = kj::newPromiseAndFulfiller<T>();
-    auto asker = kj::heap<Asker<There>>(questions, ++questions->last, there);
-    questions->open.emplace(asker->number, kj::heap<Asked<T>>(kj::mv(paf.fulfiller)));
-    there->post(kj::heap<Question<There, T, Func, Args...>>(mailbox, asker->number, kj::mv(args)...));
-    return paf.promise.attach(kj::mv(asker));
+    return askWithCancel<T>(there, []() noexcept {}, Func{}, kj::mv(args)...);
+  }
+
+  // Cancellation can awaken the other loop before a suspended coroutine's local
+  // destructors run. Publish any local withdrawal state before posting Stop.
+  // This hook runs only on the asking loop, only for an unanswered question.
+  template <typename T, typename There, typename BeforeStop, typename Func, typename... Args>
+  kj::Promise<T> askWithCancel(const std::shared_ptr<LoopMailbox<There>>& there,
+      BeforeStop beforeStop, Func, Args... args) {
+    return askImpl<T, false>(there, kj::mv(beforeStop), nullptr, Func{}, kj::mv(args)...);
+  }
+
+  // Only the asking loop can use this token. An accepted offer can answer
+  // the original question here, without waiting for an acknowledgement
+  // from its issuer. Reuse the same single-consumer table as a wire answer.
+  template <typename T>
+  class LocalReply {
+  public:
+    bool fulfill(T value) {
+      auto table = questions.lock();
+      if (!table) return false;
+      auto waiting = table->take(number);
+      if (waiting.get() == nullptr) return false;
+      static_cast<Asked<T>&>(*waiting).asker->fulfill(kj::mv(value));
+      return true;
+    }
+  private:
+    friend class LoopEnd;
+    std::weak_ptr<Questions> questions;
+    uint64_t number = 0;
+  };
+
+  // The recipient returns a Promise<optional<T>>. Return nullopt only
+  // after observing the issuer's local commitment. Cancellation and
+  // errors before then follow the ordinary question protocol.
+  template <typename T, typename There, typename BeforeStop, typename Func, typename... Args>
+  kj::Promise<T> askDelegated(const std::shared_ptr<LoopMailbox<There>>& there,
+      BeforeStop beforeStop, LocalReply<T>& local, Func, Args... args) {
+    static_assert(!std::is_void_v<T>);
+    return askImpl<T, true>(there, kj::mv(beforeStop), &local, Func{}, kj::mv(args)...);
   }
 
   Side& side;
 
 private:
+  template <typename T, bool delegated, typename There, typename BeforeStop, typename Func, typename... Args>
+  kj::Promise<T> askImpl(const std::shared_ptr<LoopMailbox<There>>& there,
+      BeforeStop beforeStop, LocalReply<T>* local, Func, Args... args) {
+    static_assert(std::is_nothrow_invocable_v<BeforeStop&>);
+    KJ_IF_SOME(reason, questions->refused) { return reason.clone(); }
+    auto paf = kj::newPromiseAndFulfiller<T>();
+    auto asker = kj::heap<Asker<There, BeforeStop>>(questions, ++questions->last, there, kj::mv(beforeStop));
+    questions->open.emplace(asker->number, kj::heap<Asked<T>>(kj::mv(paf.fulfiller)));
+    if constexpr (delegated) {
+      KJ_REQUIRE(local->number == 0, "local reply already assigned");
+      local->questions = questions;
+      local->number = asker->number;
+    }
+    there->post(kj::heap<Question<There, T, delegated, Func, Args...>>(mailbox, asker->number, kj::mv(args)...));
+    return paf.promise.attach(kj::mv(asker));
+  }
+
   template <typename> friend class LoopEnd;
   using Entry = typename LoopMailbox<Side>::Entry;
 
@@ -346,14 +398,19 @@ private:
     }
   };
   // Goes with the promise of the answer.
-  template <typename There>
+  template <typename There, typename BeforeStop>
   struct Asker {
-    Asker(std::shared_ptr<Questions> questions, uint64_t number, std::shared_ptr<LoopMailbox<There>> there)
-        : questions(kj::mv(questions)), number(number), there(kj::mv(there)),
+    Asker(std::shared_ptr<Questions> questions, uint64_t number, std::shared_ptr<LoopMailbox<There>> there,
+        BeforeStop beforeStop)
+        : beforeStop(kj::mv(beforeStop)), questions(kj::mv(questions)), number(number), there(kj::mv(there)),
           stop(kj::heap<typename LoopEnd<There>::Stop>(number)) {}
     ~Asker() noexcept(false) {
-      if (questions->take(number).get() != nullptr) there->post(kj::mv(stop));
+      if (questions->take(number).get() != nullptr) {
+        beforeStop();
+        there->post(kj::mv(stop));
+      }
     }
+    [[no_unique_address]] BeforeStop beforeStop;
     std::shared_ptr<Questions> questions;
     const uint64_t number;
     std::shared_ptr<LoopMailbox<There>> there;
@@ -384,7 +441,7 @@ private:
     kj::Maybe<kj::Exception> error;
   };
   // A question to the side `There`, which owns the answer until it is sent: one that is dropped is answered, too.
-  template <typename There, typename T, typename Func, typename... Args>
+  template <typename There, typename T, bool delegated, typename Func, typename... Args>
   struct Question final: LoopMailbox<There>::Entry {
     static_assert(std::is_empty_v<Func>, "what crosses is an argument, not a capture");
     static_assert((crossesLoops<Args> && ...), "this belongs to one of the loops and cannot cross");
@@ -399,7 +456,12 @@ private:
       };
       if constexpr (isPromise<std::invoke_result_t<Func, There&, Args&&...>>) {
         auto answered = [&]() {
-          if constexpr (std::is_void_v<T>) return kj::evalNow(call).then([this]() { fulfill(true); });
+          if constexpr (delegated) {
+            return kj::evalNow(call).then([this](std::optional<T>&& result) {
+              if (result) fulfill(kj::mv(*result));
+              else answer = nullptr;  // Answered by the original loop.
+            });
+          } else if constexpr (std::is_void_v<T>) return kj::evalNow(call).then([this]() { fulfill(true); });
           else return kj::evalNow(call).then([this](T&& value) { fulfill(kj::mv(value)); });
         }();
         there.keepAnswering(answer->number,

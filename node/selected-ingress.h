@@ -11,6 +11,7 @@
 
 #include <kj/compat/http.h>
 #include <capnp/message.h>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -68,6 +69,7 @@ struct IngressHttpMetadata {
   std::string url;
   std::vector<std::pair<std::string, std::string>> headers;
   IngressWait wait;
+  bool webSocket = false;
 };
 
 inline std::string ingressHost(std::string host) {
@@ -80,43 +82,62 @@ inline std::string ingressHost(std::string host) {
 
 inline std::string ingressPath(const std::string& url) { return url.substr(0, url.find('?')); }
 
-// One in-flight placement attempt. Each retry gets a fresh one-shot receiver
-// and ticket; delayed replies cannot consume a later candidate's grant. The
-// selected request's ingress credit covers this fixed-size mailbox.
+// One in-flight placement attempt. Each retry gets a fresh ticket. Delayed
+// replies cannot consume a later candidate's grant. Only the accepting loop
+// or cancellation can take ownership of the pending delivery.
 class IngressAttemptMailbox {
 public:
+  // A public local grant may start HTTP as soon as the target accepts it.
+  // The only competing decision is withdrawal (e.g. the drain deadline).
+  // A refusal never calls commitLocal(): CONTROL can still offer another
+  // candidate. Neither side can override a decision that has already won.
+  bool commitLocal() noexcept {
+    auto expected = Decision::PENDING;
+    return decision.compare_exchange_strong(expected, Decision::LOCAL);
+  }
+  bool endPlacement() noexcept {
+    auto expected = Decision::PENDING;
+    return decision.compare_exchange_strong(expected, Decision::ENDED) || expected == Decision::ENDED;
+  }
+  bool pendingPlacement() const noexcept { return decision.load() == Decision::PENDING; }
+
   std::shared_ptr<ManagedSocketWriteSlot> socketOutput() {
     std::lock_guard lock(mutex);
     if (!output) output = std::make_shared<ManagedSocketWriteSlot>();
     return output;
   }
-  uint64_t put(ExecutionGrantHandoff::Receiver receiver) {
+  uint64_t put(ExecutionGrant grant, const std::shared_ptr<NativeExecutionByteBudget>& budget) {
+    KJ_REQUIRE(!grant.direct, "CONTROL-local execution cannot cross owners");
+    auto memory = ExecutionGrantHandoff::chargeDelivery(budget, grant);
+    KJ_REQUIRE(memory->isAcquired(), "node ingress attempt delivery memory");
+    auto delivery = std::make_unique<Delivery>(Delivery{std::move(grant), std::move(memory)});
     std::lock_guard lock(mutex);
     KJ_REQUIRE(!pending && next != UINT64_MAX, "overlapping ingress placement attempts");
-    pending.emplace(std::move(receiver));
+    pending = std::move(delivery);
     return ++next;
   }
   std::optional<ExecutionGrantHandoff::Delivery> take(uint64_t ticket) {
-    std::optional<ExecutionGrantHandoff::Receiver> receiver;
-    {
-      std::lock_guard lock(mutex);
-      if (ticket != next || !pending) return {};
-      receiver = std::move(pending); pending.reset();
-    }
-    return receiver->take();
+    auto delivery = withdraw(ticket);
+    if (!delivery) return {};
+    return std::move(*delivery);
   }
   void cancel(uint64_t ticket) {
-    std::optional<ExecutionGrantHandoff::Receiver> receiver;
-    {
-      std::lock_guard lock(mutex);
-      if (ticket != next) return;
-      receiver = std::move(pending); pending.reset();
-    }
+    // Destroy the withdrawn grant (including its return tokens) outside the lock.
+    withdraw(ticket);
   }
 private:
+  enum class Decision : uint8_t { PENDING, LOCAL, ENDED };
+  std::atomic<Decision> decision = Decision::PENDING;
+  using Delivery = ExecutionGrantHandoff::Delivery;
+  std::unique_ptr<Delivery> withdraw(uint64_t ticket) {
+    std::lock_guard lock(mutex);
+    if (ticket != next) return {};
+    return std::move(pending);
+  }
   std::mutex mutex;
   uint64_t next = 0;
-  std::optional<ExecutionGrantHandoff::Receiver> pending;
+  std::unique_ptr<Delivery> pending;
+  friend struct SelectedIngressRequest;
   std::shared_ptr<ManagedSocketWriteSlot> output;
 };
 
@@ -168,7 +189,14 @@ struct SelectedIngressRequest {
   std::optional<WebSocketBindingObservation> bindingSocketObservation;
   bool bindingHasProps = false;
   std::shared_ptr<BindingAssetHandoff> bindingAsset;
-  std::shared_ptr<RemotePeerAttemptMailbox> peerAttempts = std::make_shared<RemotePeerAttemptMailbox>();
+  // Share the attempts lock, but keep the peer slot on the request. The
+  // socket output can retain 'attempts' after a WebSocket upgrade.
+  mutable std::unique_ptr<RemotePeerAttemptMailbox> peer;
+  RemotePeerAttemptMailbox& peerAttempts() const {
+    std::lock_guard lock(attempts->mutex);
+    if (!peer) peer = std::make_unique<RemotePeerAttemptMailbox>();
+    return *peer;
+  }
   std::shared_ptr<PeerCallerLeaseOffer> callerLease;
   // Set on the accepting loop, before publishing the request to CONTROL.
   bool mayServeAssets = false;
@@ -182,7 +210,7 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
     IngressRoutingPublication::Reader& reader, std::shared_ptr<NativeExecutionByteBudget> budget,
     std::string host, std::string path, uint64_t bytes) {
   auto credit = std::make_unique<NativeExecutionByteCredit>(
-      std::move(budget), NativeExecutionBytes::INGRESS, std::max<uint64_t>(4096, bytes));
+      std::move(budget), NativeExecutionBytes::INGRESS, std::max<uint64_t>(sizeof(SelectedIngressRequest), bytes));
   if (!credit->isAcquired()) return {};
   const auto* view = reader.get();
   KJ_REQUIRE(view != nullptr, "ingress routing requires a published view");
@@ -201,7 +229,7 @@ inline std::shared_ptr<SelectedIngressRequest> captureIngressRequest(
   KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { host = value.cStr(); }
   host = ingressHost(std::move(host));
   auto path = ingressPath(url.cStr());
-  uint64_t bytes = 4096;
+  uint64_t bytes = sizeof(SelectedIngressRequest);
   const auto add = [&](uint64_t value) {
     KJ_REQUIRE(value <= UINT64_MAX - bytes, "ingress metadata size overflow");
     bytes += value;
@@ -209,9 +237,9 @@ inline std::shared_ptr<SelectedIngressRequest> captureIngressRequest(
   add(url.size()); add(host.size()); add(path.size());
   size_t headerCount = 0;
   headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-    // Cover owned string objects, their allocations and vector storage in
-    // addition to the byte payload; reserve the vector once after admission.
-    add(name.size()); add(value.size()); add(256);
+    // Account for headers at ingress even when the file route does not need
+    // a second copy on CONTROL. Keep the same charge on both routes.
+    add(name.size()); add(value.size()); add(sizeof(decltype(IngressHttpMetadata::headers)::value_type));
     ++headerCount;
   });
   auto credit = std::make_unique<NativeExecutionByteCredit>(budget, NativeExecutionBytes::INGRESS, bytes);
@@ -225,16 +253,22 @@ inline std::shared_ptr<SelectedIngressRequest> captureIngressRequest(
     mayServeAssets = selection.version && selection.version->assets && view->mayServeAssets(selection.workerId);
   }
   IngressHttpMetadata metadata{method, std::string(url.cStr(), url.size()), {}, std::move(wait)};
-  metadata.headers.reserve(headerCount);
-  headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-    metadata.headers.emplace_back(std::string(name.cStr(), name.size()),
-        std::string(value.cStr(), value.size()));
-  });
+  // The published route is already selected. CONTROL needs the upgrade
+  // decision, never the full header list. Catalog resolution can still
+  // inspect arbitrary headers, so it owns a snapshot across the handoff.
+  metadata.webSocket = headers.isWebSocket();
+  if (!reader) {
+    metadata.headers.reserve(headerCount);
+    headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+      metadata.headers.emplace_back(std::string(name.cStr(), name.size()),
+          std::string(value.cStr(), value.size()));
+    });
+  }
   auto request = std::make_shared<SelectedIngressRequest>(SelectedIngressRequest{
       std::move(host), std::move(path), std::move(selection), std::move(credit), std::move(metadata),
       std::move(grantReturn)});
   request->mayServeAssets = mayServeAssets;
-  if (request->grantReturn && method == kj::HttpMethod::GET && headers.isWebSocket()) {
+  if (request->grantReturn && method == kj::HttpMethod::GET && request->http->webSocket) {
     request->socketReports = WebSocketPolicyReports::reserve(std::move(budget));
   }
   return request;
@@ -248,9 +282,9 @@ public:
   // a route selection. Keep their headers bounded even when CONTROL stalls,
   // independently of tenant pressure so state and drain remain reachable.
   NativeExecutionByteCredit reserveControlHeaders(kj::StringPtr target, const kj::HttpHeaders& headers) const {
-    uint64_t bytes = 4096 + target.size();
+    uint64_t bytes = sizeof(kj::HttpHeaders) + target.size();
     headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-      bytes += name.size() + value.size() + 256;
+      bytes += name.size() + value.size() + sizeof(std::pair<std::string, std::string>);
     });
     return {controlMemory, NativeExecutionBytes::INGRESS, bytes};
   }

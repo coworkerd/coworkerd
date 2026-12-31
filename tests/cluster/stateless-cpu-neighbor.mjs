@@ -176,10 +176,12 @@ export async function statelessCpuNeighbor(cluster) {
       const owners = ordinary.lifecycle.copyOwners.filter(owner => owner.instance === copies[0].instance);
       assert.equal(owners.length, 1);
       const [owner] = owners;
-      // Six sockets pin one copy. A second Worker may still have its own
-      // thread here, so compare the reservation to live owners, not sockets.
-      const { copyThreadChargeBytes, copyThreadReservedBytes } = ordinary.lifecycle.resourceBudget;
-      assert.ok(copyThreadChargeBytes > 0);
+      // Each copy still owns an actual thread. The paired runtime accounts
+      // resident stack pages in RSS and reports no per-owner precharge.
+      const { copyThreadChargeBytes, copyThreadReservedBytes, processRssBytes } = ordinary.lifecycle.resourceBudget;
+      assert.ok(ordinary.lifecycle.copyThreads >= 1 && processRssBytes > 0);
+      if (reportsEndpoints) assert.equal(copyThreadChargeBytes, 0);
+      else assert.ok(copyThreadChargeBytes > 0);
       assert.equal(copyThreadReservedBytes, ordinary.lifecycle.copyThreads * copyThreadChargeBytes);
       // Registration transfers each foreground claim to an endpoint pin on
       // the same owner. Older kernels keep the call until the socket closes.

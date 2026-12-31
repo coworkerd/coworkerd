@@ -147,7 +147,6 @@ private:
   kj::Promise<void> observeReports(kj::Timer& timer);
   SelectedIngressOwner& gateway;
   std::shared_ptr<SelectedIngressMailbox> mailbox;
-  capnp::TwoPartyServer owner;
   uint16_t boundPort = 0;
   uint16_t boundPeerPort = 0;
   std::atomic<bool> draining{false};

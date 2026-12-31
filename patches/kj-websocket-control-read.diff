@@ -1,0 +1,134 @@
+--- a/c++/src/kj/compat/http.h
++++ b/c++/src/kj/compat/http.h
+@@ -699,7 +699,31 @@
+   // Read one message from the WebSocket and return it. Can only call once at a time. Do not call
+   // again after Close is received.
+
+-  virtual kj::Promise<Message> receiveOrPark(size_t maxSize, ReadReadyEvent& event) {
++  // Pause delivery at the next application or Close header. While paused,
++  // a decoder can still process preceding Ping and Pong frames. No additional
++  // message buffer or second reader is required. Keep the gate alive until
++  // the pending receive and its readable event have both been canceled.
++  class ReadGate {
++  public:
++    void hold() { blocked = true; }
++    void release() {
++      blocked = false;
++      ready.notify();
++    }
++    bool parkIfHeld(ReadReadyEvent& event) {
++      if (!blocked) return false;
++      KJ_REQUIRE(ready.trySubscribe(event), "overlapping WebSocket gate subscriptions");
++      return true;
++    }
++  private:
++    bool blocked = false;
++    ReadReadyEvent::Slot ready;
++  };
++
++  virtual kj::Promise<Message> receiveOrPark(
++      size_t maxSize, ReadReadyEvent& event, ReadGate* gate = nullptr) {
++    // Generic sockets cannot distinguish control frames. Do not read ahead.
++    if (gate != nullptr && gate->parkIfHeld(event)) return Message();
+     return receive(maxSize);
+   }
+   // As receive(), with an optional one-shot idle notification. An unset Message
+--- a/c++/src/kj/compat/http.c++
++++ b/c++/src/kj/compat/http.c++
+@@ -2949,14 +2949,14 @@
+   }
+
+   kj::Promise<Message> receive(size_t maxSize) override {
+-    return receiveImpl(maxSize, nullptr);
+-  }
+-
+-  kj::Promise<Message> receiveOrPark(size_t maxSize, ReadReadyEvent& event) override {
+-    return receiveImpl(maxSize, &event);
+-  }
+-
+-  kj::Promise<Message> receiveImpl(size_t maxSize, ReadReadyEvent* event) {
++    return receiveImpl(maxSize, nullptr, nullptr);
++  }
++
++  kj::Promise<Message> receiveOrPark(size_t maxSize, ReadReadyEvent& event, ReadGate* gate) override {
++    return receiveImpl(maxSize, &event, gate);
++  }
++
++  kj::Promise<Message> receiveImpl(size_t maxSize, ReadReadyEvent* event, ReadGate* gate) {
+     for (;;) {  // To handle ping/pong packets without recursion.
+       KJ_IF_SOME(ex, receiveException) {
+         return ex.clone();
+@@ -2981,7 +2981,7 @@
+           recvData = recvBuffer.first(recvData.size());
+         }
+
+-        auto refill = [this, maxSize, event](size_t actual) -> kj::Promise<Message> {
++        auto refill = [this, maxSize, event, gate](size_t actual) -> kj::Promise<Message> {
+           receivedBytes += actual;
+           if (actual == 0) {
+             if (recvData.size() > 0) {
+@@ -2994,7 +2994,7 @@
+           }
+
+           recvData = recvBuffer.first(recvData.size() + actual);
+-          return receiveImpl(maxSize, event);
++          return receiveImpl(maxSize, event, gate);
+         };
+
+         auto space = recvBuffer.slice(recvData.size());
+@@ -3013,8 +3013,8 @@
+             if (step.is<kj::Promise<void>>()) {
+               // The readiness waiter borrows no memory. Release the staging area before parking.
+               parkUpgradeRead();
+-              return kj::mv(step.get<kj::Promise<void>>()).then([this, maxSize, event]() {
+-                return receiveImpl(maxSize, event);
++              return kj::mv(step.get<kj::Promise<void>>()).then([this, maxSize, event, gate]() {
++                return receiveImpl(maxSize, event, gate);
+               });
+             }
+             // Preserve the yield between reads, even for a continuous stream of control frames.
+@@ -3027,6 +3027,13 @@
+       }
+
+       auto& recvHeader = *reinterpret_cast<Header*>(recvData.begin());
++      // Do not consume a data/Close header or reserve its payload while the
++      // previous application frame is still with the consumer. Never scan
++      // past it looking for a later Ping. The current staging area stays valid.
++      if (gate != nullptr && recvHeader.getOpcode() != OPCODE_PING &&
++          recvHeader.getOpcode() != OPCODE_PONG && gate->parkIfHeld(*event)) {
++        return Message();
++      }
+       if (recvHeader.hasRsv2or3()) {
+         return sendCloseDueToError(1002, "Received frame had RSV bits 2 or 3 set");
+       }
+@@ -3155,7 +3162,7 @@
+       }
+
+       auto handleMessage =
+-          [this,event,opcode,payloadTarget,payloadLen,mask,isFin,maxSize,originalMaxSize,
++          [this,event,gate,opcode,payloadTarget,payloadLen,mask,isFin,maxSize,originalMaxSize,
+            isCompressed,message=kj::mv(message)]() mutable
+           -> kj::Promise<Message> {
+         if (!mask.isZero()) {
+@@ -3166,7 +3173,7 @@
+           // Add fragment to the list and loop.
+           auto newMax = maxSize - message.size();
+           fragments.add(kj::mv(message));
+-          return receiveImpl(newMax, event);
++          return receiveImpl(newMax, event, gate);
+         }
+
+         // Provide a reasonable error if a compressed frame is received without compression enabled.
+@@ -3259,10 +3266,10 @@
+           case OPCODE_PING:
+             // Send back a pong.
+             queuePong(kj::mv(message));
+-            return receiveImpl(maxSize, event);
++            return receiveImpl(maxSize, event, gate);
+           case OPCODE_PONG:
+             // Unsolicited pong. Ignore.
+-            return receiveImpl(maxSize, event);
++            return receiveImpl(maxSize, event, gate);
+           default:
+             {
+               auto description = kj::str("Unknown opcode ", opcode);

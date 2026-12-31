@@ -1,5 +1,6 @@
 // Tenant Workers' outbound requests: see egress.h.
 #include "egress.h"
+#include "egress-buffer.h"
 #include "egress-connection.h"
 #include "egress-destination.h"
 #include "egress-tcp.h"
@@ -279,13 +280,65 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
     return kj::defer([to = &to] { to->abortWrite(KJ_EXCEPTION(DISCONNECTED, "the relayed body ended early")); });
   }
 
-  // Copies `size` bytes or until the end, counting what was written; each read waits at most timeoutMs.
+  // KJ may invalidate the incoming headers on the first body read. Store the
+  // forwarded strings in one checked allocation, including each trailing NUL.
+  // A policy sees the original Host. For a physical request we supply the
+  // normalized authority and filter hop-by-hop and handshake fields.
+  kj::Maybe<kj::HttpHeaders> tryRequestHeaders(const kj::HttpHeaders& source, const Destination* destination,
+      bool websocket) const {
+    auto visit = [&](auto&& add) {
+      source.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+        if (startsWithText(name, "x-coworkerd-egress")) return;
+        if (destination && (connectionHeader(name) ||
+            (websocket && startsWithText(name, "sec-websocket-") && !sameText(name, "sec-websocket-protocol")))) return;
+        add(name, value);
+      });
+    };
+    size_t bytes = destination ? destination->authority.size() + 1 : 0;
+    visit([&](kj::StringPtr name, kj::StringPtr value) { bytes += name.size() + value.size() + 2; });
+    auto buffer = tryEgressBuffer(memory, bytes);
+    if (buffer == kj::none) return kj::none;
+    auto& storage = KJ_ASSERT_NONNULL(buffer);
+    auto remaining = storage.asChars();
+    auto copy = [&](kj::StringPtr text) {
+      auto place = remaining.first(text.size() + 1);
+      std::memcpy(place.begin(), text.cStr(), place.size());
+      remaining = remaining.slice(place.size());
+      return kj::StringPtr(place.begin(), text.size());
+    };
+    kj::HttpHeaders result(headerTable);
+    visit([&](kj::StringPtr name, kj::StringPtr value) { result.addPtrPtr(copy(name), copy(value)); });
+    if (destination) result.setPtr(kj::HttpHeaderId::HOST, copy(destination->authority.c_str()));
+    if (bytes) result.takeOwnership(storage.releaseAsChars());
+    return kj::mv(result);
+  }
+
+  // Response::send() and acceptWebSocket() consume these synchronously.
+  kj::HttpHeaders responseHeaders(const kj::HttpHeaders& source, bool websocket) const {
+    kj::HttpHeaders result(headerTable);
+    source.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+      if (connectionHeader(name) || startsWithText(name, "x-coworkerd-egress") ||
+          (websocket && startsWithText(name, "sec-websocket-") && !sameText(name, "sec-websocket-protocol"))) return;
+      result.addPtrPtr(name, value);
+    });
+    return result;
+  }
+
+  // A known short body needs only its own length. Allocate before committing
+  // the request or response so a capacity failure can still return a 502.
+  kj::Maybe<kj::Array<kj::byte>> tryBodyBuffer(kj::Maybe<uint64_t> length) const {
+    return tryEgressBuffer(memory, std::min<uint64_t>(PUMP_BUFFER_BYTES, length.orDefault(PUMP_BUFFER_BYTES)));
+  }
+
+  // Copies until the end, counting what was written; each read waits at most timeoutMs.
   // `upload`: the target's connection under `to`. HTTP/1.1 has no mark for a cut body, so when the source fails the
   // target learns of it from the end of that direction, and may still answer. Otherwise it could wait for the rest
   // of the body, and the exchange for the end of its answer, without a limit.
-  kj::Promise<void> pump(kj::AsyncInputStream& from, kj::AsyncOutputStream& to, uint64_t& counted, Counts& counts, bool request,
-      const std::string& tenant, kj::AsyncIoStream* upload = nullptr) {
-    auto buffer = kj::heapArray<kj::byte>(PUMP_BUFFER_BYTES);
+  kj::Promise<void> pump(kj::Array<kj::byte> storage, kj::AsyncInputStream& from, kj::AsyncOutputStream& to,
+      uint64_t& counted, Counts& counts, bool request, const std::string& tenant, kj::AsyncIoStream* upload = nullptr) {
+    // Release on exit, even if the upload promise is still held for the response.
+    auto buffer = kj::mv(storage);
+    if (buffer.size() == 0) co_return;
     auto cut = abortUnlessWhole(to);
     while (true) {
       size_t read = 0;
@@ -310,6 +363,14 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> pumpMessages(kj::WebSocket& from, kj::WebSocket& to, uint64_t& counted, Counts& counts, bool request,
       const std::string& tenant) {
+    // A successful upgrade has no HTTP body pumps. Charge incoming payloads
+    // in the decoder, before it allocates, until the matching send finishes.
+    if (memory) {
+      KJ_REQUIRE(from.setReceiveAllocator([memory = memory](size_t size) {
+        // Even a zero-length fragment holds an array entry and its credit.
+        return tryEgressBuffer(memory, size, sizeof(kj::Array<kj::byte>) + sizeof(NativeExecutionByteCredit));
+      }), "egress WebSocket lacks a budgeted decoder");
+    }
     while (true) {
       auto message = co_await from.receive();
       KJ_SWITCH_ONEOF(message) {
@@ -353,12 +414,21 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
         : owner(owner), inner(inner), exchange(exchange), counts(counts), method(method) {}
     kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
         kj::Maybe<uint64_t> length) override {
+      const bool noBody = method == kj::HttpMethod::HEAD || status == 204 || status == 304;
+      auto bodyLength = noBody ? kj::Maybe<uint64_t>(uint64_t{0}) : length;
+      auto buffer = owner.tryBodyBuffer(bodyLength);
+      if (buffer == kj::none) {
+        memoryRefused = true;
+        auto error = KJ_EXCEPTION(OVERLOADED, "node egress memory");
+        // A policy may catch the write error. The waiting response must still finish.
+        completion.fulfiller->reject(error.clone());
+        kj::throwFatalException(kj::mv(error));
+      }
       mark(status);
       auto clean = filtered(headers);
       auto output = inner.send(status, text, clean, length);
-      const bool noBody = method == kj::HttpMethod::HEAD || status == 204 || status == 304;
-      auto pipe = kj::newOneWayPipe(noBody ? kj::Maybe<uint64_t>(uint64_t{0}) : length);
-      transfer = copy(kj::mv(pipe.in), kj::mv(output))
+      auto pipe = kj::newOneWayPipe(bodyLength);
+      transfer = copy(kj::mv(KJ_ASSERT_NONNULL(buffer)), kj::mv(pipe.in), kj::mv(output))
           .then([this] { completion.fulfiller->fulfill(); }, [this](kj::Exception&& error) {
             completion.fulfiller->reject(kj::mv(error));
           }).eagerlyEvaluate(nullptr);
@@ -375,6 +445,7 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
     // The policy's call returned without an error, so the end of its body is a real one.
     void callReturned() { returned.fulfiller->fulfill(); }
     bool started = false;
+    bool memoryRefused = false;
   private:
     void mark(uint status) {
       KJ_REQUIRE(!started);
@@ -387,26 +458,25 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
     kj::HttpHeaders filtered(const kj::HttpHeaders& headers) {
       kj::HttpHeaders clean(owner.headerTable);
       headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-        if (!startsWithText(name, "x-coworkerd-egress")) clean.add(kj::str(name), kj::str(value));
+        if (!startsWithText(name, "x-coworkerd-egress")) clean.addPtrPtr(name, value);
       });
       return clean;
     }
-    kj::Promise<void> copy(kj::Own<kj::AsyncInputStream> input, kj::Own<kj::AsyncOutputStream> output) {
-      auto buffer = kj::heapArray<kj::byte>(PUMP_BUFFER_BYTES);
+    kj::Promise<void> copy(kj::Array<kj::byte> buffer, kj::Own<kj::AsyncInputStream> input,
+        kj::Own<kj::AsyncOutputStream> output) {
       auto cut = abortUnlessWhole(*output);
       const auto limit = owner.config.timeoutMs * kj::MILLISECONDS;
-      while (true) {
+      while (buffer.size() != 0) {
         auto size = co_await owner.timer.timeoutAfter(limit, input->tryRead(buffer.begin(), 1, buffer.size()));
-        if (size == 0) {
-          // A failing call drops its stream first, which also reads as an end here; its error then cancels this
-          // copy. A call reports its failure at once: one that still runs after the limit has only background work
-          // left and does not hold back the end of a whole body.
-          co_await returned.promise.exclusiveJoin(owner.timer.afterDelay(limit));
-          cut.cancel();
-          co_return;
-        }
+        if (size == 0) break;
         co_await output->write(buffer.first(size));
       }
+      buffer = nullptr;
+      // A failing call drops its stream first, which also reads as an end here; its error then cancels this
+      // copy. A call reports its failure at once: one that still runs after the limit has only background work
+      // left and does not hold back the end of a whole body.
+      co_await returned.promise.exclusiveJoin(owner.timer.afterDelay(limit));
+      cut.cancel();
     }
     Impl& owner;
     kj::HttpService::Response& inner;
@@ -525,18 +595,6 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
     }
     if (sockets && sockets->acceptedOverBudget())
       co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node descriptors", 502);
-    kj::Own<NativeExecutionByteCredit> memoryCredit;
-    if (memory) {
-      // Each direction can be stalled while it owns its pump buffer. Also
-      // retain the request and cloned upstream header storage.
-      uint64_t bytes = 2 * PUMP_BUFFER_BYTES + 4096 + 2 * url.size();
-      headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-        bytes += 2 * (name.size() + value.size() + 64);
-      });
-      memoryCredit = kj::heap<NativeExecutionByteCredit>(memory, NativeExecutionBytes::EGRESS, bytes);
-      if (!memoryCredit->isAcquired())
-        co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node egress memory", 502);
-    }
     const auto charged = plan.charge(invocation);
     plan.charge = {};
     switch (charged.result) {
@@ -565,6 +623,9 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
       reservation = std::make_shared<CountsCredit>(ledger);
     }
     if (plan.policy) {
+      auto policyHeaders = tryRequestHeaders(headers, nullptr, ex.websocket);
+      if (policyHeaders == kj::none)
+        co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node egress memory", 502);
       auto operation = std::make_shared<OutboundEgressOperation>();
       operation->source = {ex.tenant, ex.workerId, ex.versionId};
       operation->reservation = reservation;
@@ -574,11 +635,7 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
       try {
         auto selected = plan.policy(std::move(operation), monotonicTimeMs() + config.timeoutMs, charged);
         ex.policyVersion = std::move(selected.version);
-        kj::HttpHeaders policyHeaders(headerTable);
-        headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-          if (!startsWithText(name, "x-coworkerd-egress")) policyHeaders.add(kj::str(name), kj::str(value));
-        });
-        auto call = selected.service->request(method, url, policyHeaders, requestBody, tracked)
+        auto call = selected.service->request(method, url, KJ_ASSERT_NONNULL(policyHeaders), requestBody, tracked)
             .then([&tracked] { tracked.callReturned(); });
         co_await kj::joinPromisesFailFast(kj::arr(kj::mv(call), tracked.whenDone()));
         log(ex, &counts);
@@ -591,7 +648,8 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
         }
         const auto code = rpcFailureCode(error);
         const bool untagged = error.getDetail(COWORKERD_CODE_DETAIL_ID) == kj::none;
-        failed = code == "BINDING_HOP_LIMIT" ? "depth" : code == "OUTBOUND_LIMIT" ? "outbound-limit" :
+        failed = tracked.memoryRefused ? "node egress memory" :
+            code == "BINDING_HOP_LIMIT" ? "depth" : code == "OUTBOUND_LIMIT" ? "outbound-limit" :
             code == "OUTBOUND_TIMEOUT" || (untagged && error.getType() == kj::Exception::Type::OVERLOADED) ? "timeout" :
             code == "OUTBOUND_UNAVAILABLE" ? "outbound-unavailable" : "outbound-error";
         status = failed == "depth" ? 508 : failed == "outbound-limit" ? 429 : failed == "outbound-unavailable" ? 503 : 502;
@@ -613,6 +671,13 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
     ex.host = d.host.host;
     ex.port = d.port;
     ex.websocket = headers.isWebSocket();
+    auto upstreamHeaders = tryRequestHeaders(headers, &d, ex.websocket);
+    if (upstreamHeaders == kj::none)
+      co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node egress memory", 502);
+    auto expected = ex.websocket ? kj::Maybe<uint64_t>(uint64_t{0}) : requestBody.tryGetLength();
+    auto upload = tryBodyBuffer(expected);
+    if (upload == kj::none)
+      co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node egress memory", 502);
     auto opened = co_await destinations.open(d.host, d.port, rule(d.port, plan.privateNetwork), deadline,
         EgressDestinations::View::BACKGROUND, ex.tenant);
     ex.address = opened.address;
@@ -630,14 +695,6 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
       }
       if (!failed.empty()) co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", failed, 502);
     }
-    // The request as the tenant wrote it, less what belongs to the connection and this node's own header.
-    kj::HttpHeaders upstreamHeaders(headerTable);
-    headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-      if (connectionHeader(name) || startsWithText(name, "x-coworkerd-egress")) return;
-      if (ex.websocket && startsWithText(name, "sec-websocket-") && !sameText(name, "sec-websocket-protocol")) return;
-      upstreamHeaders.add(kj::str(name), kj::str(value));
-    });
-    upstreamHeaders.set(kj::HttpHeaderId::HOST, kj::str(d.authority.c_str()));
     kj::HttpClientSettings settings;
     settings.entropySource = entropy;
     auto client = kj::newHttpClient(headerTable, *stream, settings);
@@ -645,42 +702,42 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
       kj::HttpClient::WebSocketResponse opened;
       std::string failed;
       try {
-        opened = co_await timer.timeoutAt(deadline, client->openWebSocket(d.target.c_str(), upstreamHeaders));
+        opened = co_await timer.timeoutAt(deadline, client->openWebSocket(d.target.c_str(), KJ_ASSERT_NONNULL(upstreamHeaders)));
       } catch (const kj::Exception& error) {
         failed = error.getType() == kj::Exception::Type::OVERLOADED ? "timeout" : "protocol";
       }
       if (!failed.empty()) co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", failed, 502);
+      // Destroy the owner. HttpHeaders::clear() only resets the index.
+      upstreamHeaders = kj::none;
+      d = {};
       ex.status = opened.statusCode;
-      kj::HttpHeaders downstreamHeaders(headerTable);
-      opened.headers->forEach([&](kj::StringPtr name, kj::StringPtr value) {
-        if (connectionHeader(name) || startsWithText(name, "x-coworkerd-egress") ||
-            (startsWithText(name, "sec-websocket-") && !sameText(name, "sec-websocket-protocol"))) return;
-        downstreamHeaders.add(kj::str(name), kj::str(value));
-      });
       KJ_SWITCH_ONEOF(opened.webSocketOrBody) {
         KJ_CASE_ONEOF(upstream, kj::Own<kj::WebSocket>) {
           ++counts.allowed;
           ++totalAllowed;
-          auto downstream = response.acceptWebSocket(downstreamHeaders);
+          auto downstream = response.acceptWebSocket(responseHeaders(*opened.headers, true));
           ex.result = "allowed";
           try {
             co_await kj::joinPromisesFailFast(kj::arr(
                 pumpMessages(*downstream, *upstream, ex.requestBytes, counts, true, ex.tenant),
                 pumpMessages(*upstream, *downstream, ex.responseBytes, counts, false, ex.tenant)));
-          } catch (const kj::Exception&) {
-            ex.result = "allowed";
-            ex.rule = "closed";
+          } catch (const kj::Exception& error) {
+            ex.rule = error.getType() == kj::Exception::Type::OVERLOADED ? "node egress memory" : "closed";
           }
           log(ex, &counts);
           co_return;
         }
         KJ_CASE_ONEOF(body, kj::Own<kj::AsyncInputStream>) {
+          auto length = body->tryGetLength();
+          auto buffer = tryBodyBuffer(length);
+          if (buffer == kj::none)
+            co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node egress memory", 502);
           ++counts.allowed;
           ++totalAllowed;
           ex.result = "allowed";
-          auto out = response.send(opened.statusCode, opened.statusText, downstreamHeaders, body->tryGetLength());
+          auto out = response.send(opened.statusCode, opened.statusText, responseHeaders(*opened.headers, true), length);
           try {
-            co_await pump(*body, *out, ex.responseBytes, counts, false, ex.tenant);
+            co_await pump(kj::mv(KJ_ASSERT_NONNULL(buffer)), *body, *out, ex.responseBytes, counts, false, ex.tenant);
           } catch (const kj::Exception&) {
             ex.rule = "closed";
           }
@@ -690,10 +747,10 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
       }
       KJ_UNREACHABLE;
     }
-    auto expected = requestBody.tryGetLength();
-    auto call = client->request(method, d.target.c_str(), upstreamHeaders, expected);
+    auto call = client->request(method, d.target.c_str(), KJ_ASSERT_NONNULL(upstreamHeaders), expected);
     // The request body goes out while the response is awaited (a destination may answer before it read it all).
-    auto sent = pump(requestBody, *call.body, ex.requestBytes, counts, true, ex.tenant, stream.get())
+    auto sent = pump(kj::mv(KJ_ASSERT_NONNULL(upload)), requestBody, *call.body, ex.requestBytes, counts, true,
+        ex.tenant, stream.get())
         .then([body = kj::mv(call.body)]() mutable { body = nullptr; }).fork();
     kj::HttpClient::Response upstream;
     std::string failed;
@@ -703,26 +760,26 @@ struct EgressService::Impl final: private kj::TaskSet::ErrorHandler {
       failed = error.getType() == kj::Exception::Type::OVERLOADED ? "timeout" : "protocol";
     }
     if (!failed.empty()) co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", failed, 502);
+    upstreamHeaders = kj::none;
+    d = {};
+    auto length = upstream.body->tryGetLength();
+    auto download = tryBodyBuffer(method == kj::HttpMethod::HEAD ? kj::Maybe<uint64_t>(uint64_t{0}) : length);
+    if (download == kj::none)
+      co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node egress memory", 502);
     ex.status = upstream.statusCode;
     ex.result = "allowed";
     ++counts.allowed;
     ++totalAllowed;
-    kj::HttpHeaders downstreamHeaders(headerTable);
-    upstream.headers->forEach([&](kj::StringPtr name, kj::StringPtr value) {
-      if (connectionHeader(name) || startsWithText(name, "x-coworkerd-egress")) return;
-      downstreamHeaders.add(kj::str(name), kj::str(value));
-    });
     // A HEAD response keeps the length the destination announced (KJ sends it, and no body).
-    kj::Maybe<uint64_t> length = upstream.body->tryGetLength();
     if (method == kj::HttpMethod::HEAD) {
       length = uint64_t(0);
       KJ_IF_SOME(announced, upstream.headers->get(kj::HttpHeaderId::CONTENT_LENGTH)) {
         KJ_IF_SOME(value, announced.tryParseAs<uint64_t>()) length = value;
       }
     }
-    auto out = response.send(upstream.statusCode, upstream.statusText, downstreamHeaders, length);
+    auto out = response.send(upstream.statusCode, upstream.statusText, responseHeaders(*upstream.headers, false), length);
     try {
-      co_await pump(*upstream.body, *out, ex.responseBytes, counts, false, ex.tenant);
+      co_await pump(kj::mv(KJ_ASSERT_NONNULL(download)), *upstream.body, *out, ex.responseBytes, counts, false, ex.tenant);
       co_await sent.addBranch();
     } catch (const kj::Exception&) {
       ex.rule = "closed";

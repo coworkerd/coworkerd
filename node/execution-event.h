@@ -27,6 +27,9 @@ struct OpenEvent {
   // Local to the transport loop. Only a public ordinary upgrade installs
   // an endpoint before invoking the prepared HTTP service.
   std::weak_ptr<NativeExecutionLifetime> ordinary;
+  // A known HTTP ingress can receive the single-use service at admission.
+  // Other callers continue to select an event through dispatcher.
+  kj::Maybe<capnp::HttpService::Client> http;
 };
 
 }  // namespace coworkerd

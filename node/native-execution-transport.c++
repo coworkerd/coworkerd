@@ -4,6 +4,7 @@
 #include "rpc-error.h"
 #include "support.h"
 #include "json.h"
+#include "ordinary-routing.h"
 #include "event-loop.h"
 #include <capnp/compat/json.h>
 #include <algorithm>
@@ -18,17 +19,6 @@ constexpr char NATIVE_NODE_CAPACITY[] = "NATIVE_NODE_CAPACITY";
 constexpr char NATIVE_REGISTRATION_PREFACE_EXPIRED[] = "NATIVE_REGISTRATION_PREFACE_EXPIRED";
 double mono() { return std::chrono::duration<double, std::milli>(
     std::chrono::steady_clock::now().time_since_epoch()).count(); }
-uint64_t nativeEndpointBytes(int fd) {
-  auto socketBuffer = [fd](int option) {
-    int bytes = 0;
-    socklen_t size = sizeof(bytes);
-    KJ_SYSCALL(getsockopt(fd, SOL_SOCKET, option, &bytes, &size));
-    KJ_REQUIRE(size == sizeof(bytes) && bytes > 0, "invalid Unix socket buffer size");
-    return uint64_t(bytes);
-  };
-  // One cap for read-ahead, registration metadata, and the initial RPC tables.
-  return (128ull << 10) + socketBuffer(SO_SNDBUF) + socketBuffer(SO_RCVBUF);
-}
 std::string escape(const std::string& value) {
   std::string result;
   for (auto ch : value) {
@@ -42,22 +32,10 @@ std::string escape(const std::string& value) {
 }
 }  // namespace
 
-namespace {
-class ReturnedBudgetLifetime final: public v1::rpc::InvocationBudgetLifetime::Server {
-public:
-  explicit ReturnedBudgetLifetime(ExecutionBudgetReturns::Token token): token(std::move(token)) {}
-private:
-  ExecutionBudgetReturns::Token token;
-};
-}  // namespace
-
-capnp::Capability::Client newExecutionBudgetToken(ExecutionBudgetReturns::Token token) {
-  return kj::heap<ReturnedBudgetLifetime>(std::move(token));
-}
-
 OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
     std::shared_ptr<capnp::MallocMessageBuilder> localProps,
-    std::shared_ptr<RequestLease> localLease, std::function<void()> afterReport) {
+    std::shared_ptr<RequestLease> localLease, std::function<void()> afterReport,
+    NativeExecutionState::Delivery delivery) {
   KJ_REQUIRE(!grant.direct && grant.nativeStart.has_value() && grant.budgetReturn.has_value() &&
       (!grant.threadedSql || threadedDurable),
       "native transport requires reserved start and budget returns");
@@ -87,15 +65,16 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
       std::make_shared<NativeExecutionLifetime>(std::move(grant.clientState)),
       std::move(admitted), std::move(outcomes),
       [source, flush] { source->neverSubmitted(); flush(); });
-  kj::Maybe<capnp::Capability::Client> budget;
-  std::shared_ptr<ExecutionBudgetReturns::Token> transferred;
-  if (threadedDurable) transferred = std::make_shared<ExecutionBudgetReturns::Token>(std::move(*grant.budgetReturn));
-  else budget = newExecutionBudgetToken(std::move(*grant.budgetReturn));
+  // The export itself holds the local return. A fenced retry can briefly
+  // share the token, but only its last owner returns the budget.
+  auto transferred = std::make_shared<ExecutionBudgetReturns::Token>(std::move(*grant.budgetReturn));
+  if (localLease && !threadedDurable) operation->delivery = delivery;
   auto ordinary = threadedDurable ? nullptr : operation->lifetime;
   auto sqlLifetime = grant.threadedSql ? operation->lifetime : nullptr;
   auto result = open(std::move(grant.descriptor), std::move(localProps),
-      kj::mv(budget), std::move(submitted), std::move(refused),
-      grant.threadedSql, localLease, std::move(operation), {}, std::move(transferred));
+      kj::none, std::move(submitted), std::move(refused),
+      grant.threadedSql, localLease, std::move(operation), {}, std::move(transferred),
+      std::move(grant.load));
   result.ordinary = ordinary;
   if (sqlLifetime) result.sqlClientDisconnected = [sqlLifetime] { sqlLifetime->sqlClientDisconnected(); };
   result.httpEvents.responseStarted = [source, flush] { source->httpResponseStarted(); flush(); };
@@ -126,13 +105,14 @@ OpenEvent NativeExecutionTransport::openGranted(ExecutionGrant grant,
 
 // An ordinary invocation's RPC export keeps its connection alive through its existing drain.
 // Durable objects report drain independently over the generation's parent socket.
+template <typename Token>
 class ThreadedBudgetLifetime final: public v1::rpc::InvocationBudgetLifetime::Server {
 public:
-  ThreadedBudgetLifetime(NativeRpcSession::Use connection, capnp::Capability::Client token)
+  ThreadedBudgetLifetime(NativeRpcSession::Use connection, Token token)
       : connection(std::move(connection)), token(kj::mv(token)) {}
 private:
   NativeRpcSession::Use connection;
-  capnp::Capability::Client token;
+  Token token;
 };
 
 class NativeLeaseControl final: public v1::rpc::NativeLeaseControl::Server {
@@ -177,7 +157,7 @@ public:
   kj::Promise<void> whenEnded(WhenEndedContext) override {
     if (adopted) return kj::NEVER_DONE;
     return lease->whenClosed().then([lifetime = lifetime]() -> kj::Promise<void> {
-      if (lifetime->socketAdopted || lifetime->isWebSocketUpgraded()) return kj::NEVER_DONE;
+      if (lifetime->isWebSocketUpgraded()) return kj::NEVER_DONE;
       return kj::READY_NOW;
     });
   }
@@ -193,23 +173,6 @@ private:
   std::weak_ptr<NativeSocketEndpoint> socket;
   kj::Own<kj::PromiseFulfiller<void>> released;
 };
-
-// Match the child's registry identity before the child chooses a loop. The
-// prefix carries only this fingerprint, never any descriptor fields.
-static kj::String ordinaryRoutingKey(capnp::JsonCodec& codec, capnp::JsonValue::Reader descriptor) {
-  auto plan = json::field(descriptor, "rootPlan");
-  auto selection = json::field(descriptor, "rootSelection");
-  auto fingerprint = json::field(plan, "versionFingerprint");
-  KJ_REQUIRE(fingerprint.isString(), "missing ordinary Worker revision");
-  auto identity = kj::str(
-      codec.encodeRaw(json::field(descriptor, "workerId")), "\n",
-      codec.encodeRaw(json::field(descriptor, "versionId")), "\n",
-      codec.encodeRaw(json::field(descriptor, "definitionHash")), "\n",
-      codec.encodeRaw(fingerprint), "\n",
-      codec.encodeRaw(json::field(selection, "durableObjectBindings")), "\n",
-      codec.encodeRaw(json::field(descriptor, "nativeNamespaces")));
-  return kj::str(sha256Hex(std::string_view(identity.begin(), identity.size())).c_str());
-}
 
 void NativeExecutionTransport::forgetSharedRoute(std::string_view route, uint64_t session) {
   auto at = sharedSessionRoutes.find(route);
@@ -238,21 +201,9 @@ void NativeExecutionTransport::rememberSharedRoute(std::string key, uint64_t ses
   rollback.cancel();
 }
 
-kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::findSharedSession(
-    std::string key, kj::String route, uint64_t generation, uint64_t fencedSession,
+kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::awaitSharedRegistration(
+    std::string key, kj::String route, std::string incarnation, uint64_t generation, uint64_t fencedSession,
     kj::Maybe<kj::TimePoint> durableDeadline) {
-  auto incarnation = executionIncarnation->read();
-  if (incarnation.empty() || isRetiring()) co_return ExecutionSession{};
-  key = incarnation + "\n" + key;
-  if (auto found = sharedSessionRoutes.find(key); found != sharedSessionRoutes.end() && found->second.session != fencedSession) {
-    auto& execution = sharedExecutions.at(found->second.session);
-    if (!execution.socket->isDraining()) {
-      auto& routes = execution.routes;
-      routes.splice(routes.begin(), routes, found->second.recent);
-      co_return execution.socket->use();
-    }
-    if (threadedDurable) co_return ExecutionSession{};
-  }
   auto registration = std::pair(key, fencedSession);
   std::shared_ptr<PendingRegistration> pending;
   if (auto opening = pendingSharedSessions.find(registration); opening != pendingSharedSessions.end()) {
@@ -261,7 +212,7 @@ kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::findSharedSession(
   } else {
     pending = std::make_shared<PendingRegistration>();
     pending->bytes = kj::heap<NativeExecutionByteCredit>(sharedMemory, NativeExecutionBytes::REGISTRATION,
-        1024 + 4 * key.size() + route.size());
+        sizeof(PendingRegistration) + key.size() + route.size());
     if (!pending->bytes->isAcquired())
       kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(OVERLOADED, "node registration memory"), NATIVE_NODE_CAPACITY));
     KJ_ASSERT(pendingSharedSessions.emplace(registration, pending).second);
@@ -329,7 +280,7 @@ kj::Promise<NativeRpcSession::Use> NativeExecutionTransport::registerSharedSessi
     if (!threadedDurable) connecting = timer->timeoutAt(ordinaryLimit, kj::mv(connecting));
     auto stream = co_await connecting;
     auto memory = kj::heap<NativeExecutionByteCredit>(sharedMemory, NativeExecutionBytes::SESSION,
-        nativeEndpointBytes(KJ_REQUIRE_NONNULL(stream->getFd())));
+        sizeof(NativeRpcSession));
     if (!memory->isAcquired())
       kj::throwRecoverableException(tagRpcError(KJ_EXCEPTION(OVERLOADED, "node native session memory"), NATIVE_NODE_CAPACITY));
     socket->setStream(kj::mv(stream).attach(kj::mv(memory)));
@@ -439,12 +390,74 @@ static v1::rpc::NativeExecutionRefusal localOpenRefusal(PreExecutionRefusal refu
   KJ_UNREACHABLE;
 }
 
-kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThreaded(std::string ownedDescriptor,
+namespace {
+struct OpenMetadata {
+  double expiry;
+  kj::String invocationId;
+  std::string key;
+  kj::String route;
+  bool checkingLoad = false, preparation = false, alarm = false, socketEvent = false;
+};
+
+// Normal calls carry the route issued by CONTROL. The compatibility decoder
+// is only for descriptor-only inputs (including trials and load probes).
+OpenMetadata openMetadata(kj::StringPtr descriptor, bool durable,
+    const std::string& invocationId, ExecutionLoad& prepared) {
+  if (auto* object = std::get_if<DurableOpen>(&prepared)) {
+    KJ_REQUIRE(durable && !invocationId.empty() && !object->key.empty() &&
+        object->routeBegin < descriptor.size() && descriptor.size() - object->routeBegin >= 3 &&
+        descriptor[object->routeBegin] == '{' && descriptor[descriptor.size() - 2] == '}' &&
+        descriptor[descriptor.size() - 1] == '}', "invalid durable registration");
+    if (const auto& tail = object->fallback; tail.definition) {
+      KJ_REQUIRE(!object->alarm && !object->socketEvent && tail.prefixBytes < object->routeBegin &&
+          object->routeBegin < tail.queuedBegin && tail.queuedBegin < tail.queuedEnd &&
+          tail.queuedEnd < descriptor.size(), "invalid durable load fallback");
+    }
+    auto route = kj::str(descriptor.slice(object->routeBegin, descriptor.size() - 1));
+    return {object->expiresAtMonotonicMs, kj::str(invocationId.c_str()), std::move(object->key),
+        kj::mv(route), false, false, object->alarm, object->socketEvent};
+  }
+  if (auto& load = std::get<OrdinaryLoad>(prepared); load.definition) {
+    KJ_REQUIRE(!durable && load.prefixBytes < descriptor.size() && !invocationId.empty() && !load.route.empty(),
+        "invalid ordinary load fallback");
+    auto route = kj::str(load.route.c_str());
+    return {load.expiresAtMonotonicMs, kj::str(invocationId.c_str()), std::move(load.route), kj::mv(route)};
+  }
+
+  capnp::MallocMessageBuilder storage;
+  capnp::JsonCodec codec;
+  auto root = storage.initRoot<capnp::JsonValue>();
+  codec.decodeRaw(descriptor.asArray(), root);
+  auto raw = root.asReader();
+  auto expiry = json::field(json::field(raw, "lease"), "expiresAtMonotonicMs");
+  auto id = json::field(raw, "invocationId");
+  KJ_REQUIRE(expiry.isNumber() && id.isString(), "invalid native invocation identity or deadline");
+  kj::String route, key;
+  if (durable) {
+    auto target = json::field(raw, "durableTestRoute");
+    route = codec.encodeRaw(target);
+    key = kj::str(codec.encodeRaw(json::field(target, "namespaceId")), "\n",
+        codec.encodeRaw(json::field(target, "objectId")), "\n",
+        codec.encodeRaw(json::field(target, "dataEpoch")), "\n",
+        codec.encodeRaw(json::field(target, "shardEpoch")), "\n",
+        codec.encodeRaw(json::field(target, "openId")), "\n",
+        codec.encodeRaw(json::field(target, "definition")));
+  } else {
+    route = kj::str(ordinaryRoutingKey(codec, raw).c_str());
+    key = kj::str(route);
+  }
+  return {expiry.getNumber(), kj::str(id.getString()), std::string(key.begin(), key.size()), kj::mv(route),
+      json::boolean(raw, "loadCheck"), json::boolean(raw, "trial"),
+      json::field(raw, "durableAlarm").isObject(), json::field(raw, "durableSocket").isObject()};
+}
+}  // namespace
+
+kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std::string ownedDescriptor,
     std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
     std::function<void()> onDispatched, std::function<void(PreExecutionRefusal, kj::StringPtr)> onRefused,
     kj::Own<kj::PromiseFulfiller<void>> ready, kj::Own<kj::PromiseFulfiller<PreExecutionRefusal>> refused,
     bool threadedSql, std::shared_ptr<RequestLease> lease, std::shared_ptr<NativeExecutionState> operation,
-    std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget) {
+    std::shared_ptr<ExecutionBudgetReturns::Token> transferredBudget, ExecutionLoad input) {
   auto cancelled = kj::defer([operation] {
     if (operation->openFinished) operation->openFinished(false);
   });
@@ -478,14 +491,15 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
     publishOutcomes();
   });
   try {
-    capnp::MallocMessageBuilder builder;
-    capnp::JsonCodec codec;
-    auto root = builder.initRoot<capnp::JsonValue>();
-    codec.decodeRaw(descriptor.asArray(), root);
-    const auto expiry = json::field(json::field(root.asReader(), "lease"), "expiresAtMonotonicMs");
-    KJ_REQUIRE(expiry.isNumber() && std::isfinite(expiry.getNumber()) && expiry.getNumber() > 0 &&
-        expiry.getNumber() < double(INT64_MAX) / 1000000, "invalid native invocation deadline");
-    const auto remaining = std::max(expiry.getNumber() - mono(), 0.0);
+    auto [expiry, invocationId, sharedKey, sharedRoute, checkingLoad, preparation, alarm, socketEvent] =
+        openMetadata(descriptor, threadedDurable, operation->invocationId, input);
+    const auto* object = std::get_if<DurableOpen>(&input);
+    const LoadFallback* load = object ? &object->fallback : &std::get<OrdinaryLoad>(input);
+    if (!load->definition) load = nullptr;
+    KJ_REQUIRE(!threadedSql || !load, "SQL requires an inline definition");
+    KJ_REQUIRE(std::isfinite(expiry) && expiry > 0 && expiry < double(INT64_MAX) / 1000000,
+        "invalid native invocation deadline");
+    const auto remaining = std::max(expiry - mono(), 0.0);
     const auto waitMs = threadedDurable ? remaining : std::min(remaining,
         double(REQUEST_DRAIN_LIMIT / kj::MILLISECONDS));
     const auto registrationDeadline = timer->now() + int64_t(waitMs * 1000000) * kj::NANOSECONDS;
@@ -498,18 +512,11 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       return !lease || (!lease->isClosed() &&
           (!threadedDurable || beganDuringDrain || !lease->wasAbandoned()));
     };
-    kj::String invocation;
     uint64_t envelopeBytes = descriptor.size();
     if (nativeProps) {
       for (auto segment: nativeProps->getSegmentsForOutput()) envelopeBytes += segment.asBytes().size();
     }
-    if (threadedDurable) {
-      const auto id = json::field(root.asReader(), "invocationId");
-      if (id.isString()) invocation = kj::str(id.getString());
-    }
     ExecutionSession shared;
-    std::string sharedKey;
-    kj::String sharedRoute;
     kj::Own<NativeExecutionByteCredit> waitingBytes;
     auto confirmRefusal = [&](PreExecutionRefusal reason, kj::StringPtr message = "") {
       if (attemptRecord && attemptRecord->outcome == Outcome::QUEUED) {
@@ -536,14 +543,30 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
     };
     auto recordAdmissionRefusal = [&](kj::StringPtr resource) {
       fprintf(stderr, "[durable-admission] {\"invocationId\":\"%s\",\"resource\":\"%s\"}\n",
-          escape(invocation.cStr()).c_str(), resource.cStr());
+          escape(invocationId.cStr()).c_str(), resource.cStr());
     };
     auto findShared = [&](uint64_t fencedSession = 0) -> kj::Promise<ExecutionSession> {
       for (;;) {
         if (!maySubmit()) throw refuseEndedLease();
         if (timer->now() >= registrationDeadline) throw refuseRegistrationDeadline();
-        auto registration = findSharedSession(
-            sharedKey, kj::str(sharedRoute), operation->generation, fencedSession, durableDeadline);
+        // Pin a live route on its owning loop before creating any registration
+        // wait, deadline or interruption branch. The Open still has its own
+        // submission checks, receipt deadline and cancellation watch below.
+        auto incarnation = executionIncarnation->read();
+        if (incarnation.empty() || isRetiring()) co_return ExecutionSession{};
+        auto key = incarnation + "\n" + sharedKey;
+        auto found = sharedSessionRoutes.find(key);
+        if (found != sharedSessionRoutes.end() && found->second.session != fencedSession) {
+          auto& execution = sharedExecutions.at(found->second.session);
+          if (!execution.socket->isDraining()) {
+            auto& routes = execution.routes;
+            routes.splice(routes.begin(), routes, found->second.recent);
+            co_return execution.socket->use();
+          }
+          if (threadedDurable) co_return ExecutionSession{};
+        }
+        auto registration = awaitSharedRegistration(std::move(key), kj::str(sharedRoute), std::move(incarnation),
+            operation->generation, fencedSession, durableDeadline);
         registration = kj::mv(registration).exclusiveJoin(timer->atTime(registrationDeadline).then([]() -> ExecutionSession {
           throw tagRpcError(KJ_EXCEPTION(DISCONNECTED, "native registration deadline expired"),
               "NATIVE_REGISTRATION_DEADLINE");
@@ -579,33 +602,11 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         KJ_UNREACHABLE;
       }
     };
-    const auto loadCheck = json::field(root.asReader(), "loadCheck");
-    const auto trial = json::field(root.asReader(), "trial");
-    const bool preparation = trial.isBoolean() && trial.getBoolean();
     const bool sharedSql = threadedSql;
-    const bool alarm = json::field(root.asReader(), "durableAlarm").isObject();
-    const bool socketEvent = json::field(root.asReader(), "durableSocket").isObject();
     {
-      auto raw = root.asReader();
-      kj::String route;
-      kj::String key;
-      if (threadedDurable) {
-        auto durable = json::field(raw, "durableTestRoute");
-        route = codec.encodeRaw(durable);
-        key = kj::str(codec.encodeRaw(json::field(durable, "namespaceId")), "\n",
-            codec.encodeRaw(json::field(durable, "objectId")), "\n",
-            codec.encodeRaw(json::field(durable, "dataEpoch")), "\n",
-            codec.encodeRaw(json::field(durable, "shardEpoch")), "\n",
-            codec.encodeRaw(json::field(durable, "openId")), "\n",
-            codec.encodeRaw(json::field(durable, "definition")));
-      } else {
-        route = ordinaryRoutingKey(codec, raw);
-        key = kj::str(route);
-      }
-      sharedKey.assign(key.begin(), key.size());
-      sharedRoute = kj::mv(route);
       waitingBytes = kj::heap<NativeExecutionByteCredit>(sharedMemory, NativeExecutionBytes::WAITER,
-          1024 + 2 * envelopeBytes + sharedKey.size() + sharedRoute.size());
+          sizeof(NativeExecutionByteCredit) + envelopeBytes + (load ? load->additionalBytes() : 0) +
+              sharedKey.size() + sharedRoute.size());
       if (!waitingBytes->isAcquired()) {
         if (threadedDurable) recordAdmissionRefusal("node-waiter-memory");
         refuseCapacity("node waiter memory");
@@ -665,14 +666,19 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
     });
     bool reselected = false;
     const char* openKind = sharedSql ? "sql" : alarm ? "alarm" : socketEvent ? "socket"
-        : loadCheck.isBoolean() && loadCheck.getBoolean() ? "load-check" : preparation ? "trial" : "application";
+        : checkingLoad ? "load-check" : preparation ? "trial" : "application";
     for (;;) {
       if (!maySubmit()) throw refuseEndedLease();
       if (timer->now() >= registrationDeadline) throw refuseRegistrationDeadline();
       KJ_REQUIRE(!threadedSql || !operation->lifetime->sqlClientGone, "SQL client disconnected before native execution submission");
-      // Charge the copied invocation envelope, framing, and RPC question before
-      // Cap'n Proto builds the request, including for a fenced resubmission.
-      const auto openBytes = envelopeBytes + (4ull << 10);
+      // Bound the envelope actually submitted, including a fenced resubmission.
+      // A pre-execution fence may reselect once. Always send a complete
+      // definition on that path. An ambiguous submission is never repeated.
+      const auto resident = load && !reselected ? connection->residentInstance(sharedKey) : 0;
+      std::string full;
+      if (load && !resident) full = load->full(ownedDescriptor);
+      const auto wire = full.empty() ? descriptor : kj::StringPtr(full.c_str(), full.size());
+      const auto openBytes = envelopeBytes - descriptor.size() + wire.size() + sizeof(NativeRpcSession::OpenWriteCredit);
       std::shared_ptr<NativeRpcSession::OpenWriteCredit> openCredit;
       try {
         openCredit = connection->reserveOpenWrite(sharedMemory, openBytes);
@@ -684,8 +690,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         throw;
       }
       capnp::Capability::Client budgetToken = nullptr;
-      if (transferredBudget) {
-        KJ_REQUIRE(threadedDurable && durableControl != nullptr);
+      if (transferredBudget && !threadedDurable) {
+        budgetToken = kj::heap<ThreadedBudgetLifetime<decltype(transferredBudget)>>(connection, transferredBudget);
+      } else if (transferredBudget) {
+        KJ_REQUIRE(durableControl != nullptr);
         try { budgetTicket = durableControl->retain(transferredBudget, sharedMemory); }
         catch (const kj::Exception& error) {
           if (error.getType() == kj::Exception::Type::OVERLOADED) {
@@ -701,11 +709,10 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
           budgetTicket = durableBudgets->control->allocateTicket();
           KJ_ASSERT(durableBudgets->tokens.emplace(budgetTicket, capnp::Capability::Client(token)).second);
         } else {
-          budgetToken = kj::heap<ThreadedBudgetLifetime>(connection, capnp::Capability::Client(token));
+          budgetToken = kj::heap<ThreadedBudgetLifetime<capnp::Capability::Client>>(
+              connection, capnp::Capability::Client(token));
         }
       }
-      auto invocationId = json::field(root.asReader(), "invocationId");
-      KJ_REQUIRE(invocationId.isString(), "native execution preview needs an invocation identity");
       kj::Maybe<capnp::AnyPointer::Reader> props;
       if (nativeProps) props = nativeProps->getRoot<capnp::AnyPointer>().asReader();
       kj::Maybe<v1::rpc::NativeLeaseControl::Client> nativeLease;
@@ -722,11 +729,12 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         if (!traceNativeSessions()) return;
         fprintf(stderr, "[native-shared-test] {\"phase\":\"%s\",\"kind\":\"%s\",\"role\":\"%s\","
             "\"invocationId\":\"%s\",\"generation\":%llu,\"owner\":%llu,\"session\":%llu,\"sequence\":%llu,"
-            "\"budgetTicket\":%llu,\"transferredBudget\":%s}\n",
-            phase, openKind, threadedDurable ? "durable" : "ordinary", escape(invocationId.getString().cStr()).c_str(),
+            "\"budgetTicket\":%llu,\"transferredBudget\":%s,\"resident\":%llu,\"descriptorBytes\":%zu}\n",
+            phase, openKind, threadedDurable ? "durable" : "ordinary", escape(invocationId.cStr()).c_str(),
             (unsigned long long)endpoint.processGeneration, (unsigned long long)endpoint.executionOwner,
             (unsigned long long)endpoint.sessionIncarnation, (unsigned long long)sequence,
-            (unsigned long long)budgetTicket, transferredBudget ? "true" : "false");
+            (unsigned long long)budgetTicket, threadedDurable && transferredBudget ? "true" : "false",
+            (unsigned long long)resident, wire.size());
       };
       // After the send boundary, only a validated reply can establish a refusal or preparation.
       // Keep observing it independently of the caller's wait.
@@ -740,12 +748,19 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       // the exact native receipt, never by reinterpreting an uncertain send.
       if (isRetiring())
         refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
-      auto submitted = connection->prepareOpen(invocationId.getString(), descriptor, props,
+      auto submitted = connection->prepareOpen(invocationId, wire, props,
           kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease), !threadedDurable && operation->ordinaryCpuHeadroom,
-          !threadedDurable && reselected)
+          !threadedDurable && reselected, resident,
+          operation->delivery == NativeExecutionState::Delivery::PUBLIC_UPGRADE,
+          operation->delivery != NativeExecutionState::Delivery::EVENT)
           .send([&](const NativeExecutionAttempt& attempt) {
         endpoint = attempt.endpoint;
         sequence = attempt.sequence;
+        // CONTROL has one idle slot for load probes across all generations.
+        // A non-probe submission promotes this session to the normal CONTROL
+        // lifetime. Pending opens and exported capabilities already pin it.
+        if (nodeOwner == 0 && !threadedDurable && idleSessions && !checkingLoad)
+          connection->disableIdleCache();
         if (threadedSql) {
           KJ_REQUIRE(budgetTicket != 0, "shared SQL must have a durable budget ticket");
           if (!durableControl->reserveSql(budgetTicket, attempt, sharedMemory))
@@ -813,7 +828,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         }
         auto cancel = kj::mv(shouldCancel).then(
             [session = connection.weak(),
-            attempt = NativeExecutionAttempt{endpoint, kj::str(invocationId.getString()), sequence},
+            attempt = NativeExecutionAttempt{endpoint, kj::str(invocationId), sequence},
             weak = std::weak_ptr<NativeExecutionLifetime>(operation->lifetime)](bool ended) mutable -> kj::Promise<void> {
           if (!ended) return kj::READY_NOW;
           auto active = session.lock();
@@ -824,7 +839,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
         });
         // A close may already be queued when adoption retires this watch.
         // Keep the decision alive until the watch exits, never until socket close.
-        if (!threadedDurable) {
+        if (operation->delivery == NativeExecutionState::Delivery::PUBLIC_UPGRADE) {
           cancel = kj::mv(cancel).attach(std::shared_ptr<NativeExecutionLifetime>(operation->lifetime));
         }
         tasks.add(cancelWatch->wrap(kj::mv(cancel)).catch_([](kj::Exception&&) {})
@@ -879,6 +894,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
           budgetTicket = 0;
         }
         ticketSubmitted = false;
+        if (resident && denial.reason == Reason::FENCED) connection->noteResident(sharedKey, sequence, 0);
         if (denial.reason == Reason::CAPACITY) {
           using Owner = v1::rpc::NativeResourceOwner;
           using Resource = v1::rpc::NativeResource;
@@ -958,6 +974,9 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       }
       auto& prepared = opened.get<NativeExecutionPrepared>();
       KJ_REQUIRE(budgetTicket == 0 || prepared.budgetAccepted, "durable execution did not accept its budget ticket");
+      if (load) {
+        connection->noteResident(sharedKey, sequence, prepared.residentInstance);
+      }
       KJ_REQUIRE(!threadedSql || !operation->lifetime->sqlClientGone, "SQL client disconnected before native application entry");
       cancelPendingSql.cancel();
       traceOpen("prepared");
@@ -965,7 +984,7 @@ kj::Promise<v1::rpc::EventDispatcher::Client> NativeExecutionTransport::openThre
       if (refused.get() != nullptr) refused->fulfill(PreExecutionRefusal::NONE);
       finish();
       ready->fulfill();
-      co_return kj::mv(prepared.dispatcher);
+      co_return kj::mv(prepared);
     }
   } catch (const kj::Exception& error) {
     if (!everSubmitted) operation->noteNeverSent();

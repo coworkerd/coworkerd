@@ -47,6 +47,14 @@ int main() {
       "platform execution identity stays outside tenant Worker names");
   KJ_REQUIRE(alpha.definitionHash == beta.definitionHash && alpha.contentHash == beta.contentHash);
   KJ_REQUIRE(alpha.definitionHash != changed.version("alpha").definitionHash);
+  KJ_REQUIRE(first.matchesCode(alpha) && first.matchesCode(beta));
+  KJ_REQUIRE(!first.matchesCode(changed.version("alpha")) && !first.matchesCode(upgrade.version("alpha")));
+  auto substituted = alpha;
+  substituted.contentHash = changed.version("alpha").contentHash;
+  KJ_REQUIRE(!first.matchesCode(substituted));
+  substituted = alpha;
+  substituted.definitionHash = changed.version("alpha").definitionHash;
+  KJ_REQUIRE(!first.matchesCode(substituted));
   const auto key = platformCopyKey("alpha", first.name, alpha, 500, 64);
   KJ_REQUIRE(key != platformCopyKey("beta", first.name, beta, 500, 64));
   KJ_REQUIRE(key != platformCopyKey("alpha", first.name, upgrade.version("alpha"), 500, 64));

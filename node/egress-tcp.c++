@@ -22,7 +22,6 @@ constexpr uint16_t SMTP_PORT = 25;
 // All tunnels of a node together: at most this part of the descriptors and of the memory that requests share.
 constexpr uint64_t NODE_SHARE = 4;
 constexpr uint64_t DESCRIPTORS = 2;  // the kernel's connection and the target's
-constexpr uint64_t BYTES = 2 * (MAX_RECORD_BYTES + RECORD_LENGTH_BYTES) + 4096;
 // An open tunnel is ended when this many looks one after another give the same reason.
 constexpr auto LOOK_INTERVAL = 250 * kj::MILLISECONDS;
 constexpr unsigned LOOKS = 2;
@@ -86,7 +85,6 @@ struct EgressTcp::Connection {
   std::function<std::optional<EgressStanding>()> standing;
   bool privateNetwork = false;
   // In the order of release, last to first: the tunnel (its target's descriptor), then what it counted against.
-  kj::Own<NativeExecutionByteCredit> memory;
   kj::Own<Slot> slot;
   kj::Own<Tunnel> tunnel;
   kj::Promise<void> watching = nullptr;
@@ -98,8 +96,9 @@ EgressTcp::EgressTcp(const EgressConfig& config, std::string serverId, kj::Timer
     std::function<void(const std::string& tenant, uint64_t bytes)> metered,
     std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets)
     : config(config), serverId(std::move(serverId)), timer(timer), headerTable(headerTable), destinations(destinations),
-      route(std::move(route)), metered(std::move(metered)), memory(std::move(memory)), sockets(std::move(sockets)),
-      finishing(*this) {}
+      route(std::move(route)), metered(std::move(metered)), memory(std::move(memory)),
+      recordShare(this->memory ? std::make_shared<NativeExecutionByteBudget>(this->memory->limit / NODE_SHARE) : nullptr),
+      sockets(std::move(sockets)), finishing(*this) {}
 EgressTcp::~EgressTcp() noexcept(false) {}
 
 void EgressTcp::taskFailed(kj::Exception&& error) {
@@ -167,6 +166,17 @@ void EgressTcp::refuse(kj::HttpService::ConnectResponse& response, Connection& c
       headers, uint64_t(0));
 }
 
+// Both limits apply to the same allocation. Give the two credits back with that
+// direction's buffer, even when the other direction is still draining.
+kj::Array<kj::byte> EgressTcp::tryRecordBuffer() const {
+  if (!memory) return kj::heapArray<kj::byte>(MAX_RECORD_BYTES);
+  auto share = kj::heap<NativeExecutionByteCredit>(recordShare, NativeExecutionBytes::EGRESS, MAX_RECORD_BYTES);
+  if (!share->isAcquired()) return nullptr;
+  auto credit = kj::heap<NativeExecutionByteCredit>(memory, NativeExecutionBytes::EGRESS, MAX_RECORD_BYTES);
+  if (!credit->isAcquired()) return nullptr;
+  return kj::heapArray<kj::byte>(MAX_RECORD_BYTES).attach(kj::mv(share), kj::mv(credit));
+}
+
 kj::Promise<void> EgressTcp::connect(kj::StringPtr authority, EgressCaller caller, kj::AsyncIoStream& connection,
     KernelConnection& socket, kj::HttpService::ConnectResponse& response) {
   auto c = kj::heap<Connection>(*this, std::move(caller));
@@ -194,11 +204,12 @@ kj::Promise<void> EgressTcp::connect(kj::StringPtr authority, EgressCaller calle
   // The node's share. `connections` holds this one already, and those that are still being opened or finished.
   if (sockets && (sockets->acceptedOverBudget() || connections.size() * DESCRIPTORS > sockets->limit / NODE_SHARE))
     co_return refuse(response, *c, {FAILED, "node descriptors", 502, "connection_limit_reached"});
-  if (memory) {
-    c->memory = kj::heap<NativeExecutionByteCredit>(memory, NativeExecutionBytes::EGRESS, BYTES);
-    if (!c->memory->isAcquired() || connections.size() * BYTES > memory->limit / NODE_SHARE)
-      co_return refuse(response, *c, {FAILED, "node egress memory", 502, "connection_limit_reached"});
-  }
+  // Cover concurrent lookups and dials too. No target sees a connection
+  // until we have both buffers, and a failed open releases them here.
+  auto fromScript = tryRecordBuffer();
+  auto fromTarget = fromScript.size() ? tryRecordBuffer() : kj::Array<kj::byte>(nullptr);
+  if (fromTarget.size() == 0)
+    co_return refuse(response, *c, {FAILED, "node egress memory", 502, "connection_limit_reached"});
   switch (plan.charge(c->caller.invocation).result) {
     case EgressDebit::charged: break;
     case EgressDebit::unknownSource:
@@ -238,7 +249,7 @@ kj::Promise<void> EgressTcp::connect(kj::StringPtr authority, EgressCaller calle
   ++c->ledger->opened;
   c->result = "allowed";
   c->status = 200;
-  c->tunnel = kj::heap<Tunnel>(kj::mv(opened.stream), timer,
+  c->tunnel = kj::heap<Tunnel>(kj::mv(opened.stream), kj::mv(fromTarget), timer,
       Tunnel::Times{config.tcpIdleMs * kj::MILLISECONDS, config.timeoutMs * kj::MILLISECONDS},
       [this, &c = *c](bool toTarget, size_t bytes) {
         (toTarget ? c.toTargetBytes : c.toScriptBytes) += bytes;
@@ -249,7 +260,7 @@ kj::Promise<void> EgressTcp::connect(kj::StringPtr authority, EgressCaller calle
   // Until here a kernel that hangs up ends this coroutine, and with it the lookup or the dialling.
   socket.startTunnel();
   response.accept(200, "OK", kj::HttpHeaders(headerTable));
-  co_await c->tunnel->relay(connection);
+  co_await c->tunnel->relay(connection, kj::mv(fromScript));
   // The kernel's connection closes with the return, and the target's when it has what was sent.
   finishing.add(finish(kj::mv(c)));
 }

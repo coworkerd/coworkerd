@@ -68,7 +68,8 @@ std::vector<std::string> rankPlacementMembers(const std::string& worker, const M
     if (id == selfId && lastResort) self = true;
     else if (id == selfId || member.state != "draining") ids.push_back(id);
   }
-  auto order = rendezvousOrder(worker, ids);
+  // No choice means no ranking. A draining local node still comes last.
+  auto order = ids.size() < 2 ? std::move(ids) : rendezvousOrder(worker, ids);
   if (self) order.push_back(selfId);
   return order;
 }
