@@ -73,8 +73,8 @@ public:
     missed = true;
     newest[CHANGES] = -1;
   }
-  // A renewal has just ended without all notices. One of them cannot be read,
-  // and the control plane takes up to an hour to remove it.
+  // A renewal ended without all notices. It establishes no progress
+  // past the failed read.
   void changesFailed() { failedChanges = clock(); }
   // That was at most `limitMs` ago, and the other rounds are no older. So
   // there is nothing that another renewal could add now.
@@ -92,12 +92,6 @@ public:
   // so the answer holds as long as the registration does and has no age.
   // Empty: nobody needs it, and nothing is read.
   std::function<kj::Promise<void>()> readOwnRetirement;
-
-  // What the control planes say of their notices, from a listing of the
-  // members that began at `listed`. Nothing if one of them does not count. The membership calls it after each listing, the
-  // catalog reads the notices when a count has changed. Empty: nobody asks.
-  using Counts = std::optional<ChangeCounts>;
-  std::function<void(Start listed, const Counts&)> announced;
 
   // Bring rounds up to now ahead of their timers: the membership its listing,
   // the catalog the poll of the notices to their end. Set once, before the

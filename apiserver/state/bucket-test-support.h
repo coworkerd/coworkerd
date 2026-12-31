@@ -140,6 +140,7 @@ struct Objects final: MarkerStore, ChangeStore {
   kj::Promise<ObjectListingPage> listPage(std::string p, uint32_t limit, std::string token,
       std::string delimiter = {}, std::string start = {}) {
     ObjectListingPage page;
+    page.dateUnixMs = date;
     const bool tenants = p.starts_with(nodesPrefix()) && p.ends_with("/usage-rows/");
     check(limit > 0 && (delimiter.empty() || (delimiter == "/" && ((p == nodesPrefix() && listing) || tenants))),
         "invalid listing");
@@ -214,13 +215,13 @@ struct Objects final: MarkerStore, ChangeStore {
     if (failPublication && k.starts_with(changesPrefix())) checkPublication(decodeChange(bytes).value());
     bool inserted = data.emplace(k, bytes).second;
     if (afterCreate) afterCreate(k);
-    if (publishing && k.starts_with(changesPrefix())) co_await *std::exchange(publishing, nullptr);
+    if (inserted && publishing && k.starts_with(changesPrefix())) co_await *std::exchange(publishing, nullptr);
     if (lostFirst && k == key(ManifestKey{"a", 1})) {
       auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("lost first revision"));
       markWriteOutcomeUnknown(error);
       kj::throwFatalException(kj::mv(error));
     }
-    co_return CreateResult{inserted, inserted ? 200u : 412u};
+    co_return CreateResult{inserted, inserted ? 200u : 412u, date};
   }
   void checkPublication(const Change& change) {
     if (failPublication && change.revisions == Cursor{{"a", failPublication}})

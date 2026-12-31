@@ -63,7 +63,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   const aggregate = [];
   const checkReceipt = (response, tenant, expected) => {
     const { writer, sequence } = response.body.change;
-    assert.match(writer, /^[0-9a-f]{16}$/);
+    assert.equal(writer, '0000000000000000');
     assert.match(sequence, /^[1-9][0-9]*$/);
     const entry = objects.get(`cluster/changes/${writer}/${sequence.padStart(10, '0')}`);
     assert.ok(entry, 'no change at the returned position');
@@ -130,7 +130,13 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
       if (revision && ['before', 'transient'].includes(fault.kind)) {
         ++fault.hits; return reply(response, fault.kind === 'before' ? 403 : 503);
       }
-      if (notice && applied && fault.kind === 'notice-contention') {
+      if (notice && applied && fault.kind === 'notice-rejected') {
+        ++fault.hits;
+        return reply(response, 403);
+      }
+      if (notice && applied && fault.kind === 'notice-contention' && !fault.hits) {
+        assert.ok(!objects.has(key), 'contender requires a free slot');
+        fault.claimed = key;
         const other = JSON.parse(body);
         other.revisions[fault.tenant] = '1';
         objects.set(key, Buffer.from(JSON.stringify(other)));
@@ -266,7 +272,7 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     return readFile(join(root, 'package.tar'));
   };
   const archive = await archiveFor('v1');
-  for (const kind of ['definition', 'before', 'transient', 'confirmed', 'unreadable', 'notice', 'notice-contention']) {
+  for (const kind of ['definition', 'before', 'transient', 'confirmed', 'unreadable', 'notice', 'notice-rejected', 'notice-contention']) {
     const tenant = `outcome-${kind}`;
     const created = await request('tenants', 'POST', JSON.stringify({ id: tenant }));
     assert.equal(created.status, 200, JSON.stringify(created));
@@ -274,16 +280,26 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     const path = `tenants/${tenant}/workers/app/versions/v1?activate=false`;
     const first = await request(path, 'PUT', archive);
     assert(fault.hits > 0, `${kind}: the deployment must reach the fault`);
-    assert.equal(first.status, kind === 'confirmed' ? 200 : 503, JSON.stringify(first));
-    if (kind !== 'confirmed') assert.equal(first.body.code,
+    const confirmed = kind === 'confirmed' || kind === 'notice-contention';
+    assert.equal(first.status, confirmed ? 200 : 503, JSON.stringify(first));
+    if (!confirmed) assert.equal(first.body.code,
       ['before', 'definition'].includes(kind) ? 'STORAGE_UNAVAILABLE' : 'DEPLOYMENT_OUTCOME_UNKNOWN', JSON.stringify(first));
     assert.equal(objects.has(`tenants/${tenant}/manifest/${'2'.padStart(10, '0')}`), !['before', 'definition', 'transient'].includes(kind));
     const unknown = first.body.code === 'DEPLOYMENT_OUTCOME_UNKNOWN';
     assert.equal(first.body.tenantId, unknown ? tenant : undefined, kind);
     assert.equal(first.body.attemptedRevision, unknown ? '2' : undefined, kind);
-    if (kind === 'confirmed') checkReceipt(first, tenant, 2);
+    if (confirmed) checkReceipt(first, tenant, 2);
     else assert.equal(first.body.change, undefined, 'a failed write supplied a wait position');
-    if (kind === 'notice-contention') assert.equal(fault.hits, 1, 'never overwrite an occupied position');
+    if (kind === 'notice-contention') {
+      assert.equal(fault.hits, 1);
+      assert.equal(JSON.parse(objects.get(fault.claimed)).revisions[tenant], '1');
+      assert.equal(Number(first.body.change.sequence), Number(fault.claimed.split('/').at(-1)) + 1);
+    }
+    if (kind === 'notice-rejected') {
+      assert.equal(fault.hits, 1);
+      assert.ok(![...objects.entries()].some(([name, bytes]) =>
+        name.startsWith('cluster/changes/') && JSON.parse(bytes).revisions[tenant] === '2'));
+    }
     const module = [...objects.keys()].find(key => key.startsWith(`tenants/${tenant}/modules/`));
     const savedBytes = module && objects.get(module);
     // The same package again brings back a file that the bucket has lost.

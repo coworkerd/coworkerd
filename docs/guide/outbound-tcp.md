@@ -582,7 +582,8 @@ field identifies the failed lookup.
 - **Name without a port.** Until the first successful lookup, the node
   refuses new raw TCP connections for every tenant on every port. Look
   for `"tcpPortsRefused":"all"`. The log's `source` identifies
-  `egress.clusterAddresses` or `a control plane's registration`.
+  `egress.clusterAddresses` or, for an unexpired legacy record,
+  `a control plane's registration`.
   The state field `egress.cluster.tcpClosedBy` lists each name and source
   responsible for closing all ports.
 - **Name with a port.** While the name fails to resolve, the node refuses

@@ -1016,10 +1016,6 @@ std::string controlPlaneRecordJson(const ControlPlaneRecord& record) {
   std::string out = "{\"instance\":" + quote(record.instance) + ",\"addresses\":[";
   for (size_t i = 0; i < record.addresses.size(); ++i) out += (i ? "," : "") + quote(record.addresses[i]);
   out += "]";
-  if (record.changes) {
-    out += ",\"changes\":\"" + std::to_string(record.changes->published) + "\",\"abandoned\":\"" +
-        std::to_string(record.changes->abandoned) + "\"";
-  }
   return out + "}";
 }
 
@@ -1047,20 +1043,6 @@ std::optional<ControlPlaneRecord> parseControlPlaneRecord(const std::string& byt
       if (value.find(':') != std::string::npos && !value.starts_with('[')) value = "[" + value + "]";
       record.addresses.push_back(std::move(value));
     }
-    auto count = [&](const char* name) -> std::optional<uint64_t> {
-      for (auto entry : reader.getObject()) {
-        if (entry.getName() != name) continue;
-        KJ_REQUIRE(entry.getValue().isString(), "invalid control plane change count");
-        std::string_view digits(entry.getValue().getString().cStr());
-        uint64_t value = 0;
-        auto end = digits.data() + digits.size();
-        auto parsed = std::from_chars(digits.data(), end, value);
-        KJ_REQUIRE(parsed.ec == std::errc{} && parsed.ptr == end, "invalid control plane change count");
-        return value;
-      }
-      return std::nullopt;
-    };
-    if (auto published = count("changes")) record.changes = ChangeCount{*published, count("abandoned").value_or(0)};
     return record;
   } catch (const kj::Exception& exception) {
     if (error) *error = exception.getDescription().cStr();
@@ -1094,12 +1076,8 @@ kj::Promise<uint64_t> ControlPlaneDirectory::apply(const ObjectListing& listing,
   });
   std::map<std::string, ControlPlaneEntry> next;
   uint64_t cycleReadFailures = 0;
-  bool skipped = false;
   for (const auto& candidate : candidates) {
-    if (next.size() >= maxInstances) {
-      skipped = true;
-      break;
-    }
+    if (next.size() >= maxInstances) break;
     const auto& item = candidate.item;
     auto existing = current.find(item.id);
     if (existing != current.end() && !item.etag.empty() && existing->second.etag == item.etag) {
@@ -1134,7 +1112,6 @@ kj::Promise<uint64_t> ControlPlaneDirectory::apply(const ObjectListing& listing,
     auto record = parseControlPlaneRecord(fetched.bytes);
     if (!record) {
       ++refused;
-      skipped = true;
       if (existing != current.end()) {
         auto kept = existing->second;
         kept.lastModifiedUnixMs = item.lastModifiedUnixMs;
@@ -1145,28 +1122,16 @@ kj::Promise<uint64_t> ControlPlaneDirectory::apply(const ObjectListing& listing,
       continue;
     }
     next.emplace(item.id, ControlPlaneEntry{
-        item.id, item.key, item.etag, std::move(record->instance), std::move(record->addresses), record->changes,
+        item.id, item.key, item.etag, std::move(record->instance), std::move(record->addresses),
         item.lastModifiedUnixMs, candidate.ageMs, nowMonotonicMs});
   }
   current.swap(next);
-  incomplete = skipped || cycleReadFailures;
   co_return cycleReadFailures;
 }
 
 std::vector<std::string> ControlPlaneDirectory::endpoints() const {
   std::vector<std::string> out;
   for (const auto& [id, entry] : current) out.insert(out.end(), entry.addresses.begin(), entry.addresses.end());
-  return out;
-}
-
-std::optional<ChangeCounts> ControlPlaneDirectory::changes() const {
-  if (incomplete) return std::nullopt;
-  ChangeCounts out;
-  for (const auto& [id, entry] : current) {
-    if (entry.ageAtListMs > CONTROL_PLANE_SILENT_MS) continue;
-    if (!entry.changes) return std::nullopt;
-    out.emplace(id, *entry.changes);
-  }
   return out;
 }
 
@@ -1183,9 +1148,6 @@ std::string ControlPlaneDirectory::json(double nowMonotonicMs) const {
         << ",\"addresses\":[";
     for (size_t i = 0; i < entry.addresses.size(); ++i) out << (i ? "," : "") << quote(entry.addresses[i]);
     out << "],\"ageMs\":" << (entry.ageAtListMs + elapsed);
-    if (entry.changes) {
-      out << ",\"changes\":\"" << entry.changes->published << "\",\"abandoned\":\"" << entry.changes->abandoned << "\"";
-    }
     out << "}";
   }
   out << "]}";

@@ -1053,15 +1053,6 @@ struct TenantCatalog::State {
   }
 
   kj::Promise<void> refresh(Changes changes) {
-    if (changes.retirement) {
-      KJ_REQUIRE(changes.observedHeads.has_value() && changes.through.empty() && changes.entries.empty());
-      std::erase_if(progress, [&](const auto& item) { return !changes.observedHeads->contains(item.first); });
-      co_return;
-    }
-    if (changes.recovered) {
-      KJ_REQUIRE(changes.through.empty() && changes.entryKeys.empty() && !changes.observedHeads);
-      co_return co_await apply(std::move(changes), ++delivery);
-    }
     const auto& keys = changes.entryKeys;
     bool single = changes.through.size() == 1 && keys.empty();
     KJ_REQUIRE(single || keys.size() == changes.entries.size(), "missing change writer");

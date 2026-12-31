@@ -131,10 +131,14 @@ by its credential. Store credentials used by the policy in that Worker's secret 
 ### Deployment confirmation in 0.7
 
 A published change has a `change` object with a 16-digit lowercase hexadecimal `writer` and a positive
-decimal string `sequence`. Keep both strings intact. A tenant manifest revision identifies the tenant's
+decimal string `sequence`. The shared stream uses `0000000000000000` for
+`writer`. Keep both strings intact. A tenant manifest revision identifies the tenant's
 state and cannot tell whether a node processed that change.
 
-A deployment that returns `503 DEPLOYMENT_OUTCOME_UNKNOWN` can have committed. When the manifest
+A deployment that returns `503 DEPLOYMENT_OUTCOME_UNKNOWN` can have committed.
+A confirmed manifest is visible immediately, even when the notification failed.
+Cold and cached lookups can disagree until a subsequent publication. The server
+leaves the visible revision in place. When the manifest
 attempt is known, the response includes `tenantId` and `attemptedRevision`, a decimal string.
 For example, `{"code":"DEPLOYMENT_OUTCOME_UNKNOWN","tenantId":"shop","attemptedRevision":"42"}`
 identifies the revision the writer tried to create. Another writer may have won that revision.
@@ -313,7 +317,7 @@ the inherited trial budget stale, activation answers `409 CONFLICT`; retry again
 - **Versions are immutable.** A version id that already has a different definition is refused (`409 VERSION_EXISTS`); uploading the same content again keeps the definition; an activating upload may still change Worker limits. `cowctl deploy` names versions `v1`, `v2`, ... by itself and takes the next number on a conflict.
 - **Upload and activate** (`?activate=true`) is checked before anything is published: the Worker must be valid afterwards -- every declared secret has a value, every Binding target is valid and has Worker code, the closure has at most 64 Workers -- and the activation must not invalidate any other active Worker. A violation returns `422 DEPLOYMENT_REFUSED`. A failure of the object store is `503 STORAGE_UNAVAILABLE`, told by the failure's kind rather than by the words of its reason, so a refusal whose reason mentions the store is 422 like any other. An upload without it publishes the version without a trial load and checks none of this -- its activation does both (the answer's `record.trial` is `{"enabled":false,"atActivation":true}`) -- and lists no routes: one whose manifest lists routes or Worker limits is refused with `400 INVALID_REQUEST`, since routes are written by an activating upload or `PUT .../routes`.
 - **Activate** (`:activate`) moves the active pointer to a version uploaded before and keeps the Worker's routes; it is validated like an activating upload and trial-loads the version again unless it is already active with unchanged limits, or has only static assets. A rollback is activating an older version.
-- **Deployment visibility.** Each node follows the writers' change streams. Until it processes a change, it may still serve the previous version or return `404 ROUTE_NOT_FOUND` for a new route. Check the [writer position](#deployment-confirmation-in-07) returned by this operation.
+- **Deployment visibility.** Each node follows the shared change sequence. Until it processes a change, it may still serve the previous version or return `404 ROUTE_NOT_FOUND` for a new route. Check the [writer position](#deployment-confirmation-in-07) returned by this operation.
 
 An upload (including `?activate=false`), activation or `PUT …/routes` can answer
 `503 DEPLOYMENT_OUTCOME_UNKNOWN` if the manifest write may have applied but the writer

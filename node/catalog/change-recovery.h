@@ -1,201 +1,127 @@
 #pragma once
 
 #include "manifest-recovery.h"
-#include "state/bucket-marker.h"
-#include "state/fresh-bucket.h"
 
 #include <kj/timer.h>
 #include <algorithm>
-#include <exception>
-#include <set>
 
 namespace coworkerd::catalog {
 
 struct RecoveryOptions {
   std::filesystem::path directory;
   uint64_t maxBytes = 512ull << 20;
-  kj::Timer* timer = nullptr;
-  uint32_t timeoutMs = 2000;
+  uint64_t windowMs = state::CHANGE_RETENTION_MS / 2;
 };
 
-// Counts wake a reader quickly, but a writer can start, write and disappear
-// between two membership listings. Independently walk the durable outbox
-// and the ordinary streams. Nobody lists the tenant directory.
-template <typename Objects>
+// The checkpoint is a cursor, never a copy of the log. An exact GET of
+// the next absent key is the only ordinary end-of-round observation.
 class ChangeRecovery final {
 public:
-  static constexpr uint64_t INTERVAL_MS = 15000;
-  explicit ChangeRecovery(Objects& objects): objects(objects) {}
+  ChangeRecovery(state::GlobalChangeLog& log, const kj::MonotonicClock& clock, uint64_t window)
+      : log(log), clock(clock), window(window), remaining(window), last(clock.now()) {}
 
   void observe(uint64_t date) {
-    if (date < latest) reversed = true;
+    // Keep every boundary, including failures and a clock reversal in a
+    // later response. Sleeping machines can advance only the store clock.
+    const auto now = clock.now();
+    if (now < last || (latest && date < latest)) expired = true;
+    uint64_t elapsed = std::max<uint64_t>((now - last) / kj::MILLISECONDS,
+        latest && date >= latest ? date - latest : 0);
+    if (elapsed >= remaining) expired = true;
+    remaining -= std::min(remaining, elapsed);
     latest = date;
-  }
-
-  kj::Promise<state::Cursor> open(state::ChangeStore& changes, RecoveryOptions options,
-      std::string clusterId, uint64_t now) {
-    state::Feature feature{state::RECOVERY_FEATURE, state::Feature::MAY_IGNORE, state::integration::FORMAT};
-    auto name = state::key(state::FeatureKey{feature.name});
-    auto response = co_await objects.get(name);
-    if (response.status == 200) {
-      requireStorage(state::decodeFeature(response.bytes) == feature, "incompatible change recovery feature");
-      protectedWrites = true;
-    } else {
-      requireStorage(response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey",
-          "change recovery capability unavailable");
-    }
-    coveredAt = last = now;
-    coveredFrom = latest = response.dateUnixMs;
-    bool persist = protectedWrites && !options.directory.empty() && options.maxBytes;
-    ManifestRecovery::Floors pending;
-    if (persist) {
-      try {
-        ListingProgress progress;
-        std::string token;
-        do {
-          auto page = co_await state::pendingPage(objects, std::move(token));
-          observe(page.dateUnixMs);
-          progress.advance(page.nextToken);
-          for (const auto& item: page.objects)
-            ManifestRecovery::collect(pending, state::checkedPendingChange(item.key));
-          if (pending.size() > 65536) { coveredFrom = 0; break; }
-          token = std::move(page.nextToken);
-        } while (!token.empty());
-      } catch (const kj::Exception& error) {
-        if (!isStorageFailure(error)) throw;
-        // The extra listing is needed only for reusing disk rows. Current
-        // heads and a fresh load of default still allow a cold start.
-        persist = false;
-        KJ_LOG(WARNING, "skipping manifest recovery", error);
-      }
-    }
-
-    auto heads = co_await state::startAtHeads(changes);
-    if (persist && coveredFrom && !reversed) {
-      try {
-        auto disk = std::make_unique<ManifestRecovery>(std::move(options.directory), std::move(clusterId), options.maxBytes);
-        auto end = co_await objects.get(name);
-        requireStorage(end.status == 200 && state::decodeFeature(end.bytes) == feature,
-            "change recovery capability changed");
-        observe(end.dateUnixMs);
-        if (!reversed && ManifestRecovery::covered(coveredFrom, end.dateUnixMs)) {
-          auto replay = disk->resume(changes, heads, std::move(pending), coveredFrom, end.dateUnixMs);
-          if (options.timer) {
-            replay = options.timer->timeoutAfter(options.timeoutMs * kj::MILLISECONDS, kj::mv(replay));
-          }
-          co_await replay;
-          manifests = std::move(disk);
-        }
-      } catch (const kj::Exception& error) {
-        // No resumed rows are visible. Normal cold reads start at heads.
-        KJ_LOG(WARNING, "skipping manifest recovery", error);
-      }
-    }
-    co_return std::move(heads);
-  }
-
-  bool due(uint64_t now) const { return now - last >= INTERVAL_MS; }
-  bool reliable() const { return protectedWrites; }
-  ManifestRecovery* disk() const { return manifests.get(); }
-
-  // Run before starting a fresh discovery. A fact may be committed long
-  // after its intent. Check it by name on every pass until confirmed. A
-  // repair carries no writer position and grants no acknowledgement.
-  template <typename Deliver>
-  kj::Promise<void> inspect(uint64_t now, Deliver deliver) {
-    // A failed walk must not leave a previous sample available for a
-    // later continuation to checkpoint.
-    checkpoint = false;
-    std::exception_ptr failure;
-    ListingProgress progress;
-    std::string token;
-    std::set<std::string> seen;
-    do {
-      bool first = token.empty();
-      auto page = co_await state::pendingPage(objects, std::move(token));
-      observe(page.dateUnixMs);
-      if (first) co_await checkWindow(now, true, deliver);
-      progress.advance(page.nextToken);
-      state::Changes recovered;
-      for (auto& item: page.objects) {
-        if (!confirmed.contains(item.key)) {
-          try {
-            auto change = state::checkedPendingChange(item.key);
-            auto fact = item.key.substr(state::pendingPrefix().size());
-            if (!(co_await state::confirmedChange(objects, fact))) continue;
-            recovered.entries.push_back(std::move(change));
-          } catch (const kj::Exception& error) {
-            // Keep the unread fact eligible for retry while delivering
-            // independent facts on this page and the following pages.
-            if (!isStorageFailure(error)) throw;
-            if (!failure) failure = std::current_exception();
-            continue;
-          }
-        }
-        // This is only duplicate suppression. Overflow can recheck a
-        // named tenant, never discard an outstanding change.
-        if (seen.size() < 65536) seen.insert(std::move(item.key));
-      }
-      if (!recovered.entries.empty()) co_await deliver(std::move(recovered));
-      token = std::move(page.nextToken);
-    } while (!token.empty());
-    confirmed = std::move(seen);
-    if (failure) std::rethrow_exception(failure);
-    checkpoint = true;
     last = now;
   }
 
-  // Check every discovery step, even a count-triggered walk between
-  // inspections or a poll with a failed pending LIST. The store clock
-  // can advance while this machine is suspended. Reuse the LIST Date.
-  template <typename Deliver>
-  kj::Promise<void> afterDiscovery(uint64_t now, Deliver deliver) {
-    co_await checkWindow(now, false, deliver);
+  kj::Promise<state::Cursor> open(RecoveryOptions options, std::string clusterId) {
+    if (options.maxBytes && !options.directory.empty()) {
+      try {
+        manifests = std::make_unique<ManifestRecovery>(options.directory, std::move(clusterId), options.maxBytes);
+        auto old = co_await manifests->checkpoint();
+        latest = old.dateUnixMs;
+        if (latest && (old.cursor.empty() ||
+            (old.cursor.size() == 1 && old.cursor.contains(state::GLOBAL_WRITER)))) {
+          for (;;) {
+            auto batch = co_await log.readBatch(old.cursor, 128);
+            if (expired || !latest || batch.changes.recheckLoaded) break;
+            if (!batch.changes.entries.empty()) {
+              co_await manifests->replay(batch.changes, old.dateUnixMs);
+              old.cursor = std::move(batch.changes.through);
+            }
+            if (batch.failure) kj::throwFatalException(kj::mv(*batch.failure));
+            if (batch.caughtUp) {
+              co_await completed(old.cursor);
+              co_return std::move(old.cursor);
+            }
+          }
+        }
+      } catch (const kj::Exception& error) {
+        // Never serve an unverified row. A fresh baseline remains possible.
+        manifests.reset();
+        KJ_LOG(WARNING, "skipping manifest recovery", error);
+      }
+    }
+    auto heads = co_await log.heads();
+    if (manifests) {
+      try {
+        if (latest) co_await manifests->reset(heads, latest);
+        else manifests.reset();
+      } catch (const kj::Exception& error) {
+        manifests.reset();
+        KJ_LOG(WARNING, "cannot reset manifest cache", error);
+      }
+    }
+    remaining = window;
+    expired = false;
+    co_return std::move(heads);
   }
 
-  kj::Promise<void> completed(const state::Cursor& cursor) {
-    if (!std::exchange(checkpoint, false) || !coveredFrom) co_return;
-    remaining = state::RECOVERY_WINDOW_MS;
-    if (manifests) co_await manifests->advance(cursor, coveredFrom);
+  kj::Promise<void> poll(state::ChangeReader& reader, uint32_t limit) {
+    std::exception_ptr failure;
+    try {
+      co_await reader.consume(log, limit);
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    if (clock.now() - last >= remaining * kj::MILLISECONDS) expired = true;
+    if (expired) {
+      // A 404 outside the window may be a pruned prefix. Drop mutable
+      // state and re-establish the tail before certifying another round.
+      std::optional<state::Cursor> fresh;
+      try {
+        fresh = co_await log.heads();
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      // A failed baseline search must still fence unverified rows.
+      // Keep the old position and retry the baseline at the next poll.
+      if (fresh) {
+        co_await reader.reset(std::move(*fresh));
+        expired = false;
+        remaining = window;
+      } else {
+        co_await reader.reset(reader.applied());
+      }
+    }
+    if (failure) std::rethrow_exception(failure);
+    if (reader.reach().complete) co_await completed(reader.applied());
   }
+
+  ManifestRecovery* disk() const { return manifests.get(); }
 
 private:
-  template <typename Deliver>
-  kj::Promise<void> checkWindow(uint64_t now, bool firstPage, Deliver& deliver) {
-    // Charge the larger clock delta before and during inspection. The
-    // first page establishes the new timing boundary even if a later
-    // fact fails. Only a complete walk can replenish the time budget.
-    auto elapsed = std::max(now - coveredAt, latest - coveredFrom);
-    if (!reversed && now >= coveredAt && latest >= coveredFrom && elapsed < remaining) {
-      if (firstPage) {
-        remaining -= elapsed;
-        coveredAt = now;
-        coveredFrom = latest;
-      }
-      co_return;
-    }
-
-    // The gap clears disk rows and fences old in-flight reads. Remember
-    // that local boundary even if a fact is still unreadable. Repeating
-    // the same gap every tick would keep cancelling healthy refreshes.
-    // The disk checkpoint stays empty until a later complete inspection.
-    checkpoint = false;
-    state::Changes gap;
-    gap.recheckLoaded = true;
-    co_await deliver(std::move(gap));
-    coveredAt = now;
-    coveredFrom = latest;
-    reversed = false;
-    remaining = state::RECOVERY_WINDOW_MS;
-  }
-
-  Objects& objects;
+  state::GlobalChangeLog& log;
+  const kj::MonotonicClock& clock;
+  const uint64_t window;
+  uint64_t remaining, latest = 0;
+  kj::TimePoint last;
+  bool expired = false;
   std::unique_ptr<ManifestRecovery> manifests;
-  bool protectedWrites = false;
-  bool reversed = false, checkpoint = false;
-  uint64_t last = 0, latest = 0, coveredFrom = 0, coveredAt = 0;
-  uint64_t remaining = state::RECOVERY_WINDOW_MS;
-  std::set<std::string> confirmed;
+
+  kj::Promise<void> completed(const state::Cursor& cursor) {
+    remaining = window;
+    if (manifests) co_await manifests->advance(cursor, latest);
+  }
 };
 
 }  // namespace coworkerd::catalog

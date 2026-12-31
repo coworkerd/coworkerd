@@ -237,23 +237,12 @@ test('confirmed tenant objects keep their keys and bytes through cold readback',
     client: 'api', method: 'PUT', key, start, end: start + 1, status: 200, conditional: true, digest: hash(body),
   });
   const cold = put('tenants/cold/packages/' + hash('cold'), 'cold', 1);
-  const manifest = put('tenants/cold/manifest/0000000003', 'cold manifest', 5);
-  const intent = { ...put('cluster/changes/pending/' + manifest.key, '1', 3), conditional: false };
-  const cleanup = { client: 'api', key: intent.key, method: 'DELETE', status: 204, start: 9, end: 10 };
+  const manifest = put('tenants/cold/manifest/0000000003', 'cold manifest', 3);
   const position = put('cluster/changes/0123456789abcdef/0000000007',
     '{"format":2,"revisions":{"cold":"3"},"deletedNamespaces":[],"claimedHostnames":[]}', 7);
-  const confirm = (object, pending = intent, removed = cleanup, ...extra) =>
-    publication([object, pending, manifest, position, removed, ...extra],
-      { tenant: 'cold', revision: '3', change, code: { packages: hash('cold') } });
+  const confirm = object => publication([object, manifest, position],
+    { tenant: 'cold', revision: '3', change, code: { packages: hash('cold') } });
   const result = confirm(cold);
-  assert.throws(() => confirm(cold, { ...intent, key: intent.key + '0' }), /expected one write/);
-  assert.throws(() => confirm(cold, { ...intent, digest: hash('2') }), /wrong bytes/);
-  assert.throws(() => confirm(cold, { ...intent, end: manifest.start }), /preceded its intent/);
-  assert.throws(() => confirm(cold, intent, { ...cleanup, key: manifest.key }), /expected one intent cleanup/);
-  assert.throws(() => confirm(cold, intent, { ...cleanup, start: position.end }), /premature intent cleanup/);
-  assert.throws(() => confirm(cold, intent, { ...cleanup, status: 503 }), /unconfirmed/);
-  assert.throws(() => confirm(cold, intent, cleanup, cleanup), /expected one intent cleanup/);
-  assert.throws(() => confirm(cold, intent, cleanup, { ...intent, key: 'unexpected' }), /unexpected bucket mutation/);
   assert.throws(() => confirm({ ...cold, digest: hash('warm') }), /wrong bytes/);
   assert.throws(() => confirm({ ...cold, key: 'tenants/warm/packages/' + cold.digest }), /expected one write/);
 

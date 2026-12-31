@@ -1,5 +1,8 @@
 # Installing and running Coworkerd
 
+> **Upgrading to the shared change sequence after 0.7.17 requires a coordinated stop.**
+> Follow [Upgrading an existing bucket](#upgrading-an-existing-bucket) before the first restart.
+
 > For release 0.7.17. A cluster on 0.7.4 to 0.7.16 is upgraded in place, one node at a time (section 9). A cluster on 0.7.3 goes
 > to 0.7.4 first, one on 0.7.2 to 0.7.3 before that. 0.7.17 cannot read or convert a 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1: from
 > those versions it starts on a fresh bucket with fresh node directories, and data kept in them does not carry over.
@@ -246,7 +249,7 @@ docker compose --profile cluster down -v      # stops all three nodes and delete
 
 Each node registers an epoch below `members/<nodeId>/`, writes its heartbeat every 5 seconds and lists
 `members/` every 5 seconds. Nodes connect by their aliases on the internal network (`node-N-peer:8934`).
-That listing also tells each node of a new deployment. After activation, `cowctl deploy` waits up to
+A separate GET checks for the next deployment every 5 seconds. After activation, `cowctl deploy` waits up to
 15 seconds for confirmation of the tenant's writer and sequence. A warning means publication succeeded
 but confirmation is incomplete. `--no-wait` prints the published position and skips the confirmation check.
 A node that stops is dropped by the others at their next listing, one that crashed about half a minute after its last heartbeat; a fourth node joins as "Adding a node" in section 2 describes.
@@ -496,7 +499,7 @@ cleanup. See [restart and leaving](../durable-data-format.md#64-restart-and-leav
 Preserve the separate membership and data grants.
 Read and list `members/` and `nodes/` across nodes. Restrict writes there to `members/<nodeId>/`
 and `nodes/<nodeId>/`, including deletion of the node's own expired usage. Keep the final slash
-so `node-1` cannot write for `node-10`. The flat control-plane advertisement
+so `node-1` cannot write for `node-10`. The legacy control-plane advertisement
 `members/control-plane-<id>` is outside those write grants. The name `members/tool-<id>` is
 reserved for feature registration.
 
@@ -718,17 +721,30 @@ before setup when both `cluster/` and `do/` are empty. On an initialized bucket 
 checks the marker and feature registry before writing probe objects and again before
 reporting success.
 
-**Upgrading an existing bucket.** New buckets enable `change-recovery` at setup.
-An ordinary restart of an older bucket leaves its feature registry unchanged.
-Upgraded writers already record intents, and nodes keep the existing resident
-checks while older writers can participate. To enable disk reuse, stop all nodes,
-control planes and tools, wait for outstanding writes to settle, and upgrade the
-writers including the deployment tool. Under the same exclusive setup conditions,
-repeat the original `tool init` command with its original `--setup-file` and add
-`--enable-change-recovery`. Restart only after success. This is a permanent writer
-requirement. Older writers will refuse edits. Never remove the feature to roll back,
-or apply an external expiration rule to `cluster/changes/`. See the
-[recovery protocol](../bucket-format.md#71-the-change-list).
+#### Upgrading an existing bucket
+
+The shared sequence changes the meaning of a deployment receipt. A rolling upgrade
+with old writers can silently miss invalidations. Stop deployments and tools,
+stop control planes and nodes, and let outstanding writes settle. Upgrade
+every node, API server and deployment tool together. Exclude `cluster/changes/`
+from bucket lifecycle deletion. Leave the old per-writer entries alone. A
+fresh global sequence uses the reserved writer `0000000000000000`. Stored
+tenants, code and packages need no conversion. The first start discards
+incompatible manifest checkpoints and loads tenants on demand.
+
+Before restarting, configure `egress.clusterAddresses` on every node with
+all control-plane endpoints. Compose includes `apiserver:8940` by default.
+The control plane no longer registers itself in the bucket. Check network
+policies and test isolation from a tenant with private-network access.
+
+Buckets from 0.7.17 need no feature flag or repeat initialization. If testing
+a development build that installed `cluster/features/change-recovery`,
+do not mix it with this build or remove the marker on a running bucket.
+Use a clean test bucket or restore a pre-test backup. Rollback also requires
+a coordinated stop. Before a rollback, a subsequent forward switch or a
+change of retention, remove only the stopped nodes' `cache/manifests.sqlite`
+and its SQLite sidecars. Preserve node identity, durable data and hash caches.
+See the [change protocol](../bucket-format.md#71-the-change-list).
 
 Move a node's directory with its id only after stopping that node. Never clone or roll back
 the directory or reuse a retired id. See the [marker and node identity rules](../bucket-format.md#11-the-marker-the-cluster-id-features).
@@ -876,7 +892,8 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `membership.ttlSeconds` / `membership.heartbeatIntervalMs` / `membership.listIntervalMs` / `membership.livenessGraceMs` | `15` / `5000` / `5000` / `10000` | Membership on the object store: a heartbeat every interval (less than half the TTL), a listing of the members every interval, which also tells the node of deployments, and a member whose heartbeat is older than the TTL plus the grace is dropped; the grace must be more than the heartbeat interval plus 2,150 ms (a node refuses to start otherwise and names the values); a node that wrote none for the TTL considers its epoch expired and confirms no Durable Object write of it from then on (cluster-state section 3); after this node could not list the store for longer than the TTL, the members whose heartbeat objects still exist are kept for the TTL plus the grace from its first listing again. **Every node must use the same TTL, interval and grace**: nothing checks this across nodes |
 | `membership.clockSkewToleranceMs` / `membership.createSettleMs` | `2000` / `1000` | How far this machine's clock may be from the store's `Date` (more refuses the start, and is only warned of while running); how long a new epoch's registration settles before it is read back |
 | `membership.backend` / `desiredState.backend` | `objectStore` with the `storage` block | Where the members and the desired state are kept: a node started with `--config` requires `objectStore` for both, and `file` is only the command line's test form (a 0.3 `etcd` backend is refused, section 9) |
-| `desiredState.pollIntervalMs` | `5000` | Poll timer in milliseconds (50 to 3600000). Membership counts can wake it sooner. Independent discovery runs on the first tick after 15 seconds, with the timer capped at 15 seconds. |
+| `desiredState.pollIntervalMs` | `5000` | Milliseconds between change checks (50 to 3600000). A present entry immediately leads to the next GET. |
+| `desiredState.changeRetentionHours` | `24` | Minimum notice retention (1 to 168 hours). Use the same value on every node and control plane. Keep the poll interval below half this duration. A local checkpoint expires at half the retention period. |
 | `desiredState.startupTimeoutMs` | `15000` | The node loads the `default` tenant before it becomes ready. Each completed metadata or code object read during this load renews the timeout. The node logs both counts about every five seconds. Individual storage requests can time out sooner. |
 | `control.pathRouting` | `true` | Controls submission of ordinary tenants' default-host routes. Turning it off leaves stored routes in service. See [tenant routes](#tenant-state-and-routes-in-07). |
 | `placement.subcalls` | `local` | Stateless Service Binding fetch / method placement: `local` tries the caller's node first and falls back to the normal warm/home policy on refusal. Select `home` to use that policy directly for memory-first deployments or large caller fan-out. Object calls follow their shard owner |
@@ -1547,9 +1564,9 @@ For `CACHE_FULL`, inspect the following fields in the state endpoint’s `deploy
   reads at most 16 resident tenants concurrently, separately from foreground loads.
 - `manifestCache` shows `enabled`, `hits`, `misses`, notices `replayed` at startup
   and `resets`. On a short restart the node invalidates only changed manifests before
-  reusing other rows. After 50 minutes without coverage or a gap in the log, the
-  node discards the rows and fills them on demand. The replay limit is 4,096 notices
-  and the timeout is the lesser of two seconds and half the startup timeout.
+  reusing other rows. After half the configured retention period without coverage,
+  the node discards the rows and fills them on demand. Replay uses bounded batches
+  with no total entry limit. Completed reads renew the startup timeout.
   A cache failure leaves the object store as the source for cold reads.
 
 See
@@ -1557,6 +1574,10 @@ See
 [deployment confirmation](../control-plane-api.md#deployment-confirmation-in-07).
 
 ## 9. Upgrades and draining
+
+**Shared change sequence.** The rolling instructions for previous releases
+do not cover the change from per-writer sequences. Follow the
+[coordinated upgrade and rollback steps](#upgrading-an-existing-bucket).
 
 Before restarting a 0.7.2 node, [check for an unfinished usage write](usage-recovery.md).
 
@@ -2476,7 +2497,7 @@ counts the bytes, and hands the answer back. When refused or unable to connect, 
 The egress service strips connection headers and `x-coworkerd-egress*`, sets `Host` to the destination, and regenerates WebSocket handshake headers (preserving the subprotocol); it adds no tenant-identifying header; redirects are followed by `fetch` and each hop is checked again; HTTP, HTTPS and WebSocket are supported. Raw TCP connections have [rules of their own](#outbound-tcp).
 
 **Refusals no rule can open**: loopback, link-local, the clouds' metadata addresses (169.254.169.254 and others), `0.0.0.0`, reserved and multicast addresses, and **the cluster's own addresses** --
-all of this node's interface addresses, the advertised address of every node in the membership table, the object storage endpoint, the addresses every control plane registers in object storage, and those listed in `egress.clusterAddresses` (load balancers and others the node cannot see itself),
+all of this node's interface addresses, the advertised address of every node in the membership table, the object storage endpoint, and those listed in `egress.clusterAddresses` (load balancers and others the node cannot see itself),
 on any port. Private addresses are also refused on ports 8930 and 8934, the default ports of the nodes, for a tenant with the grant too (`EGRESS_DENIED: cluster`).
 [The cluster's own addresses](#the-clusters-own-addresses) below says what you have to list yourself.
 
@@ -2571,8 +2592,7 @@ entry stops the start. Easy to miss:
 - **Do not list a name that resolves to shared public addresses,** such as a CDN or the host name of a public object store.
   Tenants' connections to the same addresses are then refused. The node looks a name up every 5 seconds, and open raw
   connections to a new address of it are reset.
-- A name that does not resolve closes raw TCP ([below](#outbound-tcp)). This also holds for a control plane that listens on a
-  host name, because it registers that name. When it is gone, its registration counts for about 10 more minutes.
+- A name that does not resolve closes raw TCP ([below](#outbound-tcp)). This includes a configured control-plane name.
 
 **The port between the nodes:** raw TCP to it is refused for every tenant and at every address. So do not set it to a common
 port such as 443.

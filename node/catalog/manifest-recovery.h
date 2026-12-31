@@ -1,7 +1,7 @@
 #pragma once
 
 #include "manifest-cache.h"
-#include "state/change-recovery.h"
+#include "state/change-list.h"
 #include "state/manifest.h"
 
 #include <kj/debug.h>
@@ -17,42 +17,26 @@ public:
   ManifestRecovery(std::filesystem::path directory, std::string clusterId, uint64_t maxBytes)
       : cache(std::move(directory), std::move(clusterId), maxBytes) {}
 
-  // The first pending LIST preceded discovery of heads. An intent gone
-  // before that LIST must already have a notice in the following walk.
-  // Any other pending revision can conservatively displace an older row.
-  kj::Promise<void> resume(state::ChangeStore& changes, const state::Cursor& heads, Floors pending,
-      uint64_t startMs, uint64_t endMs) {
-    auto old = co_await cache.checkpoint();
-    bool reset = !covered(old.dateUnixMs, startMs) || !covered(old.dateUnixMs, endMs) || endMs < startMs;
-    if (!reset) {
-      // Bound startup even on a busy cluster. A reset never enumerates or
-      // fetches tenants. The first request fills each missing row.
-      size_t left = 4096;
-      for (auto& [writer, head]: heads) {
-        auto& last = old.cursor[writer];
-        if (last > head || head - last > left) { reset = true; break; }
-        while (last < head) {
-          auto entry = co_await changes.lookup({writer, ++last});
-          if (!entry.change || entry.unsupported || entry.damaged) { reset = true; break; }
-          --left;
-          ++replayed;
-          collect(pending, *entry.change);
-          if (pending.size() > 65536) { reset = true; break; }
-        }
-        if (reset) break;
-      }
-    }
-    if (!reset && !pending.empty()) {
-      KJ_REQUIRE(co_await cache.invalidate(std::move(pending)));
-    }
-    KJ_REQUIRE(co_await cache.advance({heads, startMs}, reset));
-    if (reset) ++resets;
+  kj::Promise<ManifestCache::Checkpoint> checkpoint() {
+    auto current = co_await cache.checkpoint();
     enabled = true;
+    co_return std::move(current);
   }
 
-  static bool covered(uint64_t start, uint64_t end) {
-    return start && end >= start && end - start < state::RECOVERY_WINDOW_MS;
+  kj::Promise<void> reset(state::Cursor heads, uint64_t date) {
+    KJ_REQUIRE(co_await cache.advance({std::move(heads), date}, true));
+    ++resets;
   }
+
+  // Keep the old time until we actually reach the end. A restart in
+  // mid-replay may repeat a batch, never skip an invalidation.
+  kj::Promise<void> replay(const state::Changes& part, uint64_t date) {
+    co_await invalidate(part);
+    KJ_REQUIRE(enabled);
+    KJ_REQUIRE(co_await cache.advance({part.through, date}, false));
+    replayed += part.entries.size();
+  }
+
   static void collect(Floors& floors, const state::Change& change) {
     for (const auto& [id, revision]: change.revisions) floors[id] = std::max(floors[id], revision);
   }

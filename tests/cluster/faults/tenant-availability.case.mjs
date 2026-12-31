@@ -50,9 +50,6 @@ const write = e => e.method === 'PUT' || e.method === 'POST';
 // Every deletion needs a newer committed manifest for that same tenant.
 function checkPruning(events, commits) {
   for (const e of events.filter(e => e.method === 'DELETE')) {
-    // The relay's start number identifies the exact cleanup already
-    // checked in publication(), even across trace snapshots.
-    if (commits.some(({ cleanup }) => cleanup.start === e.start)) continue;
     assert.ok(e.client === 'api' && commits.some(({ tenant, revision, manifest }) =>
       manifest.end < e.start && BigInt(revision) > 2n &&
       e.key === keys.manifest(String(BigInt(revision) - 2n), tenant)), 'unexpected delete ' + e.key);
@@ -73,25 +70,18 @@ export function publication(events, { tenant, revision, change, code }) {
   }
   const prefix = 'tenants/' + tenant + '/';
   const manifest = put(keys.manifest(revision, tenant));
-  const intent = put(keys.pending(manifest.key), hash('1'));
-  assert.ok(intent.end < manifest.start, 'manifest preceded its intent');
   const position = put(keys.position(change.writer, change.sequence), digest({
     format: 2, revisions: { [tenant]: revision }, deletedNamespaces: [], claimedHostnames: [],
   }));
   assert.ok(manifest.conditional && position.conditional, 'unconditional publication');
   assert.ok(manifest.end < position.start, 'out of order publication');
-  const removed = events.filter(e => e.method === 'DELETE' && e.key === intent.key);
-  assert.equal(removed.length, 1, 'expected one intent cleanup');
-  const [cleanup] = removed;
-  assert.ok(cleanup.client === 'api' && [200, 204].includes(cleanup.status) && position.end < cleanup.start,
-    'unconfirmed or premature intent cleanup');
   const objects = Object.entries(code ?? {}).map(([kind, sha]) => {
     const object = put(prefix + kind + '/' + sha, sha);
     assert.ok(object.end < manifest.start, 'content staged after manifest');
     return object;
   });
-  assert.equal(writes.length, objects.length + 3, 'unexpected bucket mutation during ' + tenant + ' publication');
-  return { manifest, objects, cleanup };
+  assert.equal(writes.length, objects.length + 2, 'unexpected bucket mutation during ' + tenant + ' publication');
+  return { manifest, objects };
 }
 
 // Each caller must load its own bytes. Only the policy is deliberately shared.
@@ -193,7 +183,7 @@ export default {
     async function published(receipt) {
       const snapshot = await trace(cluster);
       const result = publication(snapshot.events.filter(e => e.start > order), receipt);
-      commits.push({ ...receipt, manifest: result.manifest, cleanup: result.cleanup });
+      commits.push({ ...receipt, manifest: result.manifest });
       order = snapshot.order;
       return result;
     }

@@ -659,8 +659,7 @@ void interruptedLimits(kj::WaitScope& wait) {
     auto notices = [&] {
       size_t found = 0;
       for (auto& [name, data]: objects.data)
-        if (name.starts_with(changesPrefix()) && !pendingChange(name) &&
-            decodeChange(data).value().revisions == Cursor{{"a", 3}}) ++found;
+        if (name.starts_with(changesPrefix()) && decodeChange(data)->revisions == Cursor{{"a", 3}}) ++found;
       return found;
     };
     {
@@ -691,7 +690,7 @@ void interruptedLimits(kj::WaitScope& wait) {
     };
     auto noticeCount = [&] {
       return std::ranges::count_if(objects.data, [](const auto& item) {
-        return item.first.starts_with(changesPrefix()) && !pendingChange(item.first);
+        return item.first.starts_with(changesPrefix());
       });
     };
     if (scenario == PRUNED_BEFORE_RETRY) {
@@ -730,7 +729,7 @@ void interruptedLimits(kj::WaitScope& wait) {
     objects.beforeHead = {};
     objects.writerAllowed = true;
     auto resumed = patch().wait(wait);
-    check(resumed.change && resumed.change->writer != again.change->writer && notices() == 3,
+    check(resumed.change && resumed.change->writer == GLOBAL_WRITER && resumed.change->sequence == again.change->sequence + 1 && notices() == 3,
         "recycled uncertain replay stream");
     check(!objects.data.contains(key(ManifestKey{"a", 4})) && objects.revision(3) == committed,
         "retry created a new revision");

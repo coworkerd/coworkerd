@@ -174,8 +174,7 @@ private:
     if (!announcement) announcement = namespaces.position();
     state::Change change;
     change.revisions.emplace(key.tenantId, 1);
-    co_await state::appendChange(namespaces.changes, *announcement, std::move(change));
-    co_await storage.settled(state::key(key));
+    co_await namespaces.changes.publish(*announcement, std::move(change));
   }
 
   kj::Promise<void> markDeleting(std::string id) override {

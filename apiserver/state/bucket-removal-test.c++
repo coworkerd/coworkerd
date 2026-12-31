@@ -229,8 +229,7 @@ void quotaAfterPurge(kj::WaitScope& wait) {
       }
     } else {
       r.remove.resumeNamespace(cls).wait(wait);
-      auto release = o.revision(3);
-      auto notice = decodeChange(o.data.at(key(ChangeKey{release.writer, 1})));
+      auto notice = decodeChange(o.data.at(key(ChangeKey{GLOBAL_WRITER, 5})));
       check(notice && notice->revisions == Cursor{{"a", 3}}, "missing step 5 change");
     }
     // A separate tenant reader catches up by listing even after a
@@ -641,9 +640,15 @@ void interruptedOrphan(kj::WaitScope& wait) {
         "lost pending id on incomplete read or admitted another orphan");
     o.beforeRead = {};
     auto reads = o.count("get " + firstKey);
+    auto noticeCount = [&] {
+      return std::count_if(o.data.begin(), o.data.end(), [](const auto& entry) {
+        return entry.first.starts_with(changesPrefix());
+      });
+    };
+    const auto before = noticeCount();
     r.remove.resumePending().wait(wait);
     check(!r.remove.pendingNamespace() && o.count("get " + firstKey) > reads &&
-        o.count("write " + notice) == (retired ? 1 : 2) && o.count("stop " + other) == 1 &&
+        o.count("write " + notice) == 1 && noticeCount() == before + (retired ? 0 : 1) && o.count("stop " + other) == 1 &&
         o.data.contains(firstKey) == !retired && o.data.contains(firstMark) == !retired,
         "failed to settle the original binding or repeated an expired notice");
     check(run(second, y).wait(wait) && o.count("stop " + second) == 1 && announced(o, second) &&
@@ -675,8 +680,10 @@ void prunedNotice(kj::EventLoop& loop, kj::WaitScope& wait) {
     }
     if (!r.remove.pendingNamespace() || o.count("stop " + other)) continue;
     std::string notice;
-    for (auto& [k, v]: o.data) if (k.starts_with(changesPrefix()) && !pendingChange(k)) notice = k;
+    for (auto& [k, v]: o.data) if (k.starts_with(changesPrefix())) notice = k;
     check(!notice.empty(), "no orphan notice");
+    // Pruning always leaves a higher position behind.
+    o.data[key(ChangeKey{GLOBAL_WRITER, 2})] = encodeChange({{{"a", 2}}, {}, {}});
     o.data.erase(notice);
     auto reads = o.count("get " + notice);
     r.remove.resumePending().wait(wait);

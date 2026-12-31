@@ -1,5 +1,20 @@
 # Changelog
 
+## Next release
+
+- **Coordinate the upgrade of all API servers, deployment tools and nodes.**
+  [#1204](https://github.com/coworkerd/coworkerd/issues/1204) now uses one
+  global change sequence. Old writers publish to streams that new nodes do
+  not follow. Set `egress.clusterAddresses` for the control plane before
+  restarting. See the [upgrade and rollback steps](docs/guide/install.md#upgrading-an-existing-bucket).
+- By default each node checks one change key every five seconds. Control
+  planes no longer write member records. After a short restart a node replays
+  the changes it missed and reuses unaffected cached manifests. The default
+  retention is 24 hours and the local recovery window is 12 hours.
+- A manifest can be visible before its change notice. If publication is
+  uncertain, check the tenant and republish as needed. See
+  [deployment confirmation](docs/control-plane-api.md#deployment-confirmation-in-07).
+
 ## 0.7.17 (unreleased)
 
 - [#1200](https://github.com/coworkerd/coworkerd/issues/1200) removes live process rotation.

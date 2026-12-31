@@ -40,9 +40,29 @@ A create-if-absent reads the key after an eligible HTTP failure or a lost reply.
 
 1. **Stateless calls use cached state.** Every node keeps what it reads -- the members, the deployment state, the tenants -- in memory and its code in a verified cache, and serves calls from those; code, an asset's bytes or a locked definition it does not have yet is fetched while the call waits.
 2. **Static stability.** When the store cannot be reached, nodes keep serving with the last state they read: stateless calls, at the ingress and from other nodes, are served even once a node's own epoch has expired. Joining, deploying and sharing new suspects wait for the store. Object ownership must remain live: a node whose own epoch expires stops owning shards; recovery and uploading also need the store (sections 11–12).
-3. **Keep idle discovery independent of tenant count.** A node writes a heartbeat and lists members every 5 s. A changed control-plane registration wakes the change reader. A separate 15 s discovery checks the pending prefix and change streams for writers missed between listings. With the recovery feature an idle walk needs no per-tenant reads.
+3. **Keep idle discovery independent of tenant count.** A node writes a heartbeat and lists members every 5 s. It separately gets the next global change key. There are no extra lists or writes for idle notification polling.
 
 Stateless placement tolerates an inaccurate membership view because rerouting requires proof that a call did not execute. Durable Objects need the stronger ownership fence of section 11; a placement preference cannot establish ownership.
+
+### Idle object storage requests
+
+With the default five-second timers, one page of members and an empty change
+tail, the following requests repeat even without traffic. Multiply the table
+by the node count divided by three for a different cluster size.
+
+| Request | Purpose | Three nodes per minute | Three nodes per 30 days |
+| --- | --- | ---: | ---: |
+| PUT heartbeat | Keep the node lease | 36 | 1,555,200 |
+| LIST `members/` | Observe peers and their leases | 36 | 1,555,200 |
+| GET next change | Discover an update from any publisher | 36 | 1,555,200 |
+
+For example, at $5 per million PUT and LIST requests and $0.40 per million
+GET requests including misses, the three timers cost **$16.17 per 30 days**.
+The GETs account for $0.62. The total excludes traffic, storage, retries,
+initialization, alarm scans, change pruning after edits and other maintenance.
+A new change adds one successful GET per following node. There is still a
+single miss at the end of the round. Publisher costs include the notice PUT,
+write compatibility checks and any contention or tail discovery.
 
 ## 2. The layout and who writes it
 
@@ -58,7 +78,7 @@ term record's nonce in 32 lowercase hexadecimal digits.
 | Key | Content | Written by |
 | --- | --- | --- |
 | `cluster/bucket`, `cluster/features/<feature>` | Bucket identity, format and registered features ([bucket format §11](bucket-format.md#11-the-marker-the-cluster-id-features)) | The setup tool creates the marker once. Feature registration requires a compatible membership |
-| `tenant-ids/<tenant>`, `tenant-ids/<tenant>.deleted`, `hostnames/<hostname>/<sequence:10 decimal>`, `hostnames/<hostname>/current`, `namespaces/<namespace>`, `namespaces/<namespace>.deleted`, `cluster/changes/<writer>/<sequence:10 decimal>`, `cluster/changes/pending/tenants/<tenant>/manifest/<revision:10 decimal>`, `cluster/changes/pending/hostnames/<hostname>/<sequence:10 decimal>`, `cluster/changes/pending/namespaces/<namespace>.deleted` | Registrations, hostname claims, namespace owners, retained notices and write intents ([bucket format §4](bucket-format.md#4-layout)) | The control plane and the operations tool |
+| `tenant-ids/<tenant>`, `tenant-ids/<tenant>.deleted`, `hostnames/<hostname>/<sequence:10 decimal>`, `hostnames/<hostname>/current`, `namespaces/<namespace>`, `namespaces/<namespace>.deleted`, `cluster/changes/<writer>/<sequence:10 decimal>` | Registrations, hostname claims, namespace owners, retained notices ([bucket format §4](bucket-format.md#4-layout)) | The control plane and the operations tool |
 | `credentials/<tenant>/<key>`, `credentials/<tenant>/<key>.revoked` | One credential and its independent revocation | The control plane |
 | `tenants/<tenant>/manifest/<revision:10 decimal>` | The tenant's manifest -- its record (state, quotas, hostnames, default limits, deletion progress), its generation, and for each Worker the active version with its definition hash and limits, the versions, the routes, sealed secrets, class namespaces and tenant databases | The control plane, and the operations tool (its default tenant, or the tenant its `--tenant` names) |
 | `tenants/<tenant>/definitions/<hash>` | A version definition, created once. An existing key must hold the same bytes | The control plane and the operations tool |
@@ -70,7 +90,6 @@ term record's nonce in 32 lowercase hexadecimal digits.
 | `members/<node>/<epoch:10 decimal>.suspects` | The suspects this node identified (section 9) | That node |
 | `members/<node>/<epoch:10 decimal>.summary` | Bounded node state summary (version, deployment progress, drain state, deployment counts, processes, configuration, sandbox, legacy empty `rotation` field; no per-tenant maps), written on change and refreshed every 30 s | That node |
 | `nodes/<node>/probe/<run:12>-<round>` | Startup measurement of create-if-absent and node policy check (round 0), removed afterwards | That node |
-| `members/control-plane-<id>` | A control plane's own addresses (`instance` and `addresses`) and how many change notices it has published (`changes`) or given up (`abandoned`), renewed every 10 s, written at once when a count changes and removed on clean shutdown; single-segment so no node's `members/<nodeId>/` write policy covers it, while nodes read it in their existing listing of `members/` | That control plane (`deploy` identity) |
 | `do/<namespace>/shards/<shard>/terms/<term:8>` | Immutable owner and membership epoch, partners and confirmation count | The winner of a conditional create |
 | `do/<namespace>/shards/<shard>/terms/<term:8>.end` | Immutable end of this term, its kind and writer | The owner or a node taking over under section 11 |
 | `do/<namespace>/shards/<shard>/alarms/<object>/<term>-<commit>-<due>` | Immutable hint to check the root database for a due alarm | The owner, a partner uploading a log or the successor at takeover |
@@ -170,14 +189,9 @@ supported. File-backed static development membership has no object-store admissi
   For example, if the rest occupies 240 KiB and the long ids sort before `default`, 246 fit.
   Concurrent first loads also share that space. The write has succeeded even if the
   [deployment wait](control-plane-api.md#deployment-confirmation-in-07) reports the node as unconfirmed.
-- **Control-plane addresses.** Each control plane writes its addresses to `members/control-plane-<id>` before serving,
-  renews the object every 10 s, and at once after each change notice it has published, and removes it on graceful shutdown. At startup and one hour after each pass,
-  it lists `members/control-plane-` once. The cost depends on the number of address records. The pass skips
-  its own registration and keys with a nested path. For another registration older than 24 hours by the store's
-  clock, it checks the key's metadata again. It skips deletion if the ETag changed or the age no longer exceeds
-  24 hours, even if a renewal wrote the same bytes. It rechecks the bucket before deletion. These checks do
-  not exclude a renewal after the metadata read.
-  Nodes read the 16 most recently renewed valid registrations in the `members/` listing they already make (before opening tenant ingress), cache each body by ETag, keep the last set across listing or read failures, and drop an entry once it is more than 10 minutes old by the store's clock and listings have succeeded continuously for at least 30 s.
+- **Control-plane addresses.** Set `egress.clusterAddresses` on the nodes.
+  Compose includes the control-plane service. Nodes still honor unexpired
+  legacy registrations. Current control writers leave membership untouched.
 
 A node also measures, in the background at startup, whether the store's create-if-absent holds under concurrency -- 4 writers on one key in each of 5 rounds, below its own `nodes/<nodeId>/probe/` -- and reports it in a `[membership] {"event":"conditional-put",...}` line and the state endpoint's `storage.conditionalPutAtomic`. Membership does not rely on it; more than one control plane on a bucket does (section 8).
 
@@ -235,7 +249,7 @@ A deployment publishes immutable objects under the target tenant’s prefix firs
 
 **Routes.** Normalize the hostname to lowercase and remove its port and trailing dot. A held hostname selects only the active tenant whose manifest agrees with the highest claim on both the sequence and the random claim number. A route miss there is final. Otherwise consider the first path segment’s tenant and the system tenant `default`. Ignore the query. The longest matching path prefix wins at a segment boundary, so `/acme` matches `/acme/a` but never `/acme-corp`. Break ties by exact host before `*`, then by the system tenant. Disabling `control.pathRouting` blocks an ordinary tenant’s submitted wildcard and default-host path routes on a route change or activation, including unchanged submissions. Existing routes still serve. See [bucket format §7.2](bucket-format.md#72-loading-on-demand).
 
-**Applying.** A node checks the bucket marker and feature registry. It reconciles cached manifests and takes a starting position per writer before loading `default`. Other tenants load on demand. Membership counts accelerate change discovery. Independent discovery also finds short-lived writers and confirmed facts awaiting publication. The [recovery protocol](bucket-format.md#71-the-change-list) covers gaps and mixed writers. A failed recheck can leave a verified resident serving while a cold read fails. The node reports `watchConnected`, `watchLastError`, `pollFailures` and `failedRefreshes`. Deployment confirmation checks writer positions and pending refreshes. A running request retains its selected versions while a new request may see the next revision.
+**Applying.** A node checks the bucket marker and feature registry. It replays a valid local checkpoint or takes a fresh global change position before loading `default`. Other tenants load on demand. Every ordinary poll reads the next position by name until the first missing key. The [recovery protocol](bucket-format.md#71-the-change-list) describes retention and failed publication. A failed recheck can leave a verified resident serving while a cold read fails. The node reports `watchConnected`, `watchLastError`, `pollFailures` and `failedRefreshes`. Deployment confirmation checks writer positions and pending refreshes. A running request retains its selected versions while a new request may see the next revision.
 
 ## 5. One call tree sees one deployment state
 
@@ -256,7 +270,7 @@ Resolving versions lazily, the first time each Worker is called, would not work:
 
 **Decoded directories.** Asset routing and cold Worker loads share an in-memory cache keyed by tenant and package hash. Visits to one site do not keep other sites of the same tenant in memory. The node evicts the least recently used directories within `desiredState.packageCacheMaxBytes` (32 MiB by default), counting the decoded entries and both lookup indexes. A request that already holds a directory may finish using it. Zero disables retention, and a directory larger than the budget is used for the request alone.
 
-**Local manifests.** On buckets with `change-recovery`, a dedicated I/O thread owns `cache/manifests.sqlite`. The node stores the encoded manifest, including sealed secrets, and removes the oldest writes in batches to reuse pages. The file has a separate budget. A restart replays the retained tail before serving cached rows, without preloading tenants. The in-memory catalog, immutable package files and manifest database evict independently.
+**Local manifests.** A dedicated I/O thread owns `cache/manifests.sqlite`. The node stores the encoded manifest, including sealed secrets, and removes the oldest writes in batches to reuse pages. The file has a separate budget. A restart replays the retained tail before serving cached rows, without preloading tenants. The in-memory catalog, immutable package files and manifest database evict independently.
 
 **Immutable files on disk.** Under `storage.cacheDirectory` (by default `cache/` in the stack directory) the node keeps definitions as `files/<tenant id>.d.<hash>`, package directories as `files/<tenant id>.p.<hash>` and code modules and static assets as `files/<tenant id>.<hash>`. A new package has a new hash. The old directory and unchanged files can continue to serve requests without invalidation. On a miss the node fetches that exact object from the bucket.
 

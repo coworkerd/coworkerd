@@ -69,7 +69,7 @@ void accepted(kj::WaitScope& wait) {
   check(m.quotas.workers == 77 && m.quotas.secretBytes == 9007199254740993ull && m.defaultLimits.cpuMs == 31 &&
       m.privateNetwork && m.outbound == base.outbound && m.note == base.note && m.updatedAtUnixMs == now,
       "changed omitted fields or rounded quota");
-  check(result.body.find(R"("revision":"2","change":{"writer":")" + m.writer + "\"") != result.body.npos &&
+  check(result.body.find(R"("revision":"2","change":{"writer":")" + std::string(GLOBAL_WRITER) + "\"") != result.body.npos &&
       result.body.find(R"("secretBytes":9007199254740993)") != result.body.npos &&
       !o.count("list " + manifestsPrefix("p")) && !o.count("list " + tenantIdsPrefix()),
       "wrong receipt or scanned unrelated state");

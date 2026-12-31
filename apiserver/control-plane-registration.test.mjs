@@ -84,7 +84,7 @@ async function stopChild(child, exited, timeoutMs = 4000) {
   }
 }
 
-test('control plane registers, prunes stale registrations, and removes its registration on stop',
+test('control writers leave membership untouched and nodes still respect legacy addresses',
     { timeout: 45000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-cp-reg-'));
   // key -> { bytes: Buffer, lastModifiedMs: number, etag: string }
@@ -92,7 +92,7 @@ test('control plane registers, prunes stale registrations, and removes its regis
   let failListings = false;
   let announcePosts = 0;
   const heads = [], removals = [];
-  let switchAfterHead = false;
+  const registrations = [];
   const staleKey = 'members/control-plane-stale25h';
   const renewedKey = 'members/control-plane-renewed';
   const replacedKey = 'members/control-plane-replaced';
@@ -137,28 +137,18 @@ test('control plane registers, prunes stale registrations, and removes its regis
           `<ETag>${xmlEscape(entry.etag)}</ETag>` +
           `<LastModified>${new Date(entry.lastModifiedMs).toISOString()}</LastModified></Contents>`)
         .join('');
-      if (prefix === 'members/control-plane-') {
-        // The page is already fixed. A renewal preserves the ETag, and
-        // replacement can change the ETag without advancing the clock.
-        putObject(renewedKey, objects.get(renewedKey).bytes);
-        putObject(replacedKey, '{}', objects.get(replacedKey).lastModifiedMs);
-      }
       return reply(response, 200, `<ListBucketResult><IsTruncated>false</IsTruncated>${entries}</ListBucketResult>`, {
         'content-type': 'application/xml',
       });
     }
     if (request.method === 'PUT') {
+      if (key.startsWith('members/control-plane-')) registrations.push(key);
       if (request.headers['if-none-match'] === '*' && objects.has(key)) return reply(response, 412);
       putObject(key, body, Date.now());
       return reply(response, 200, '', { etag: objects.get(key).etag });
     }
     if (request.method === 'HEAD') {
       heads.push(key);
-      if (key === staleKey && switchAfterHead) {
-        switchAfterHead = false;
-        const old = JSON.parse(objects.get('cluster/bucket').bytes);
-        putObject('cluster/bucket', JSON.stringify({ ...old, clusterId: randomBytes(16).toString('hex') }));
-      }
       const entry = objects.get(key);
       if (!entry) return reply(response, 404);
       return reply(response, 200, '', {
@@ -207,7 +197,7 @@ test('control plane registers, prunes stale registrations, and removes its regis
     ['tool', 'init', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd',
       '--setup-file', join(directory, 'proposal')], { env });
 
-  // Seed a 25-hour-old leftover registration (must be pruned) and a 1-hour-old one (must stay).
+  // Old records are left alone regardless of age.
   const now = Date.now();
   const recentKey = 'members/control-plane-recent1h';
   putObject(staleKey, JSON.stringify({ instance: 'old:1', addresses: ['198.51.100.1'] }), now - 25 * 3600 * 1000);
@@ -248,28 +238,11 @@ test('control plane registers, prunes stale registrations, and removes its regis
   await waitForOutput(apiserver, /\[control\] ready http=127\.0\.0\.1:(\d+)/, () => apiserverLog);
   assert.deepEqual((await readdir(uploads)).sort(), ['coworkerd-control-bbbbbb', 'other']);
 
-  // Registration must already exist in the store when `ready` is printed.
-  const ownKeys = [...objects.keys()].filter(k =>
-    /^members\/control-plane-[0-9a-f]{32}$/.test(k));
-  assert.equal(ownKeys.length, 1, `expected one control-plane registration, got ${JSON.stringify(ownKeys)}`);
-  const ownKey = ownKeys[0];
-  const ownBody = JSON.parse(objects.get(ownKey).bytes.toString('utf8'));
-  assert.ok(typeof ownBody.instance === 'string' && ownBody.instance.length > 0);
-  assert.deepEqual(ownBody.addresses, ['127.0.0.1']);
-  assert.equal(ownBody.clusterId, JSON.parse(objects.get('cluster/bucket').bytes).clusterId);
-  assert.equal(ownBody.memberId, ownKey.slice('members/control-plane-'.length));
-  assert.equal(ownBody.role, 'control-plane');
-  assert.deepEqual(ownBody.knownFeatures, ['change-recovery']);
-
-  // Wait briefly for the startup prune pass to remove the >24h object while keeping the 1h-old one.
-  const pruneDeadline = Date.now() + 5000;
-  while (objects.has(staleKey) && Date.now() < pruneDeadline) {
-    await new Promise(r => setTimeout(r, 50));
-  }
-  assert.equal(objects.has(staleKey), false, 'stale (>24h) control-plane registration must be pruned');
-  assert.equal(objects.has(recentKey), true, 'recent (1h) control-plane registration must not be pruned');
-  for (const kept of [ownKey, renewedKey, replacedKey, sibling, tool]) assert.ok(objects.has(kept), kept);
-  assert.deepEqual(heads.filter(k => k.startsWith('members/')).sort(), [renewedKey, replacedKey, staleKey]);
+  for (const kept of [staleKey, recentKey, renewedKey, replacedKey, sibling, tool]) assert.ok(objects.has(kept), kept);
+  assert.deepEqual(heads.filter(k => k.startsWith('members/')), []);
+  assert.deepEqual(registrations, []);
+  const ownKey = 'members/control-plane-' + 'a'.repeat(32);
+  putObject(ownKey, JSON.stringify({ instance: 'legacy:1', addresses: ['127.0.0.1'] }));
   assert.equal(announcePosts, 0, 'control plane must not send POST /__coworkerd/control-plane');
 
   // On Linux with the threaded kernel binary, also start a real coworkerd node and verify it reads the registration
@@ -372,27 +345,17 @@ test('control plane registers, prunes stale registrations, and removes its regis
     failListings = false;
   }
 
-  // Graceful stop must delete the control plane's registration object and exit cleanly.
+  // Graceful stop also leaves old registrations alone.
   const [code, signal] = await stopChild(apiserver, apiserverExit);
   assert.equal(signal, null, `apiserver signal=${signal}\n${apiserverLog}`);
   assert.equal(code, 0, `apiserver code=${code}\n${apiserverLog}`);
   assert.match(apiserverLog, /^\[control\] \{"event":"stopped"\}/m);
-  assert.equal(objects.has(ownKey), false, 'graceful stop must remove the control plane registration object');
+  assert.ok(objects.has(ownKey));
+  assert.deepEqual(registrations, []);
+  assert.deepEqual(removals.filter(k => k.startsWith('members/')), []);
   assert.equal(announcePosts, 0);
 
-  if (!nodeBin) {
-    // Change the cluster after the stale address has been listed and
-    // inspected. Neither pruning nor shutdown may remove a key there.
-    putObject(staleKey, '{}', now - 25 * 3600 * 1000);
-    putObject(replacedKey, '{}');
-    switchAfterHead = true;
-    const before = removals.length;
-    await assert.rejects(runCommand(apiserverBin, ['--config', apiConfig], { env }), error =>
-      /\[control\] ready/.test(error.message) && /incompatible control bucket/.test(error.message));
-    assert.equal(switchAfterHead, false);
-    assert.equal(removals.length, before);
-    assert.ok(objects.has(staleKey));
-  }
+  objects.delete(ownKey);
   if (nodeProc && nodeIngressPort) {
     const auth = { authorization: 'Bearer fixture-mgmt-token' };
     const regId = ownKey.slice('members/control-plane-'.length);

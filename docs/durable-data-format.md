@@ -686,11 +686,11 @@ through the last page. The end key for N itself fails this check.
 
 An owner that only goes on serving does not repeat these reads at every step.
 While its lease holds beyond doubt, nobody else can hold a later term (6.3,
-6.5). Every 5 s the node lists the members. The same listing says whether there
-are new change notices, which it then reads (bucket-format.md, 7.1). It read the
+6.5). Every 5 s the node lists the members and independently checks the
+next change key (bucket-format.md, 7.1). It read the
 bucket marker and its own retirement when its registration began: the marker does
 not change, and a node can be declared lost only after its lease has run out,
-which ends the registration. While the last listing and the notices it told of
+which ends the registration. While the last listing and change check
 are at most 15 s old, the owner goes by what they found and by its own record of
 the term. With one of them older or a notice lost, the node lists the members
 and reads the notices once more, for all its shards together. No shard reads them
@@ -924,7 +924,7 @@ An append under a grant does not wait for the store.
   run out (6.4).
 - Anything else that is old or has changed does not hold up the append. One
   complete verification runs beside it. This applies when a listing of the
-  members or the change notices it tells of have not been read
+  members or the shared change sequence has not been read
   for 15 seconds, when a notice was missing, unreadable or of an unknown kind,
   when a notice named the tenant or it has another revision or computation than
   the one verified, and 45 seconds after a tenant that is not loaded was last
