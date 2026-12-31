@@ -359,10 +359,11 @@ async function run(name) {
     }
     // Enter ordinary code first. Hold the upload until the desired band,
     // then invoke a previously unused object from inside that same call.
-    for (const level of [0, 1, 2, 3]) {
+    for (const scenario of [0, 1, 2, 3, 'stale']) {
+      const level = scenario === 'stale' ? 2 : scenario;
       await setLevel(0);
       let finish;
-      const pending = fetch(base + path + 'later/new-' + level, {
+      const pending = fetch(base + path + 'later/new-' + scenario, {
         method: 'POST', duplex: 'half', signal: AbortSignal.timeout(12000),
         body: new ReadableStream({ start(controller) {
           controller.enqueue(new Uint8Array([1]));
@@ -377,7 +378,24 @@ async function run(name) {
           assert.ok(performance.now() < until, 'handler never started');
           await delay(25);
         }
-        await setLevel(level);
+        if (scenario === 'stale') {
+          // Stale measurements pause ordinary admission without blocking the
+          // object required by the running call or evicting the active copy.
+          await writeFile(daemonSample, '0');
+          const expires = performance.now() + 4000;
+          for (;;) {
+            const { memory: current } = await state();
+            if (current.sampleAgeMs > current.sampleMaxAgeMs) {
+              assert.equal(current.serviceBytes, samples[0]);
+              assert.equal(current.pressureLevel, level);
+              break;
+            }
+            assert.ok(performance.now() < expires, 'service measurement never expired');
+            await delay(30);
+          }
+        } else {
+          await setLevel(level);
+        }
         await ordinary(path + 'probe/warm', level < 2);
         if (level) await ordinary('/unused/cold', false);
         await pin.check('echo');
@@ -399,7 +417,7 @@ async function run(name) {
       }
       const last = (await state()).memory;
       assert.equal(last.pressureLevel, level);
-      console.log('pressure', level, result.status);
+      console.log('pressure', scenario, result.status);
     }
     await setLevel(0);
     await ordinary('/unused/cold', true);

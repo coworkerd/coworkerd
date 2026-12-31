@@ -3380,10 +3380,9 @@ public:
 
   kj::Promise<void> watchProcessRss() {
     auto& timer = provider.getTimer();
-    // Keep sampling during drain. Admitted work can still invoke local services.
+    // Boot can take longer than a sampling interval. Refresh immediately when
+    // the pool starts and keep sampling while admitted work drains.
     while (!closingAll) {
-      co_await timer.afterDelay(500 * kj::MILLISECONDS);
-      if (closingAll) break;
       std::vector<std::shared_ptr<ProcessGeneration>> processes;
       std::vector<int> pids;
       std::vector<size_t> pages;
@@ -3395,15 +3394,17 @@ public:
         pages.push_back(usagePage(slot));
       }
       auto covered = executionUsage->committed();
-      auto sampledAt = std::chrono::steady_clock::now().time_since_epoch();
-      const auto sampledAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(sampledAt).count();
       struct Sample {
+        uint64_t sampledAtNs;
         std::vector<uint64_t> rss;
         uint64_t daemon;
         std::optional<uint64_t> service;
       };
       auto sample = co_await backgroundValue([pids, source = pressure.source()] {
         Sample result;
+        // Timestamp the measurement, excluding the wait for a background thread.
+        const auto start = std::chrono::steady_clock::now().time_since_epoch();
+        result.sampledAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(start).count();
         result.rss.reserve(pids.size());
         for (int pid : pids) result.rss.push_back(MemoryWatermark::residentBytes(pid));
         result.daemon = MemoryWatermark::residentBytes(getpid());
@@ -3440,9 +3441,10 @@ public:
       executionRssBytes = total;
       const auto bytes = sample.service.value_or(daemon ? daemon + std::min(total, UINT64_MAX - daemon) : 0);
       if (bytes) {
-        pressure.observe(bytes, sampledAtNs);
+        pressure.observe(bytes, sample.sampledAtNs);
         executionUsage->publish(pressure, covered);
       }
+      co_await timer.afterDelay(500 * kj::MILLISECONDS);
     }
   }
   // The close of every generation of the slots `which` picks: the Server's connections first, then SIGTERM, then SIGKILL
