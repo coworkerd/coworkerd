@@ -24,7 +24,7 @@ Every request carries `Authorization: Bearer <credential>`. Answers are JSON, ap
 | Method and path | Scope | Purpose |
 | --- | --- | --- |
 | `GET /v1/status` | Any credential | The answering control plane, the caller and each node's latest summary, reduced for tenants |
-| `GET /v1/nodes`, `GET /v1/nodes/{node}` | Administrator | Each node's stored state summary: processes, sandbox, restart counts and suspects. For compatibility, 0.7.17 reports `rotation: {}` and `rotationCount: 0`. Older nodes can report historical counts |
+| `GET /v1/nodes`, `GET /v1/nodes/{node}` | Administrator | Each node's stored state summary: processes, sandbox, restart counts and suspects. For compatibility, 0.7.17 and later report `rotation: {}` and `rotationCount: 0`. Older nodes can report historical counts |
 | `GET /v1/usage` | Administrator | Hourly usage of every tenant |
 | `POST /v1/tenants`, `GET /v1/tenants` | Administrator | Create, list tenants |
 | `GET /v1/tenants/{t}` | The tenant or the administrator | The tenant's record, its counts and its usage of the last 24 hours |
