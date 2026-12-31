@@ -1969,6 +1969,7 @@ struct TempDir {
 
 void durableHomePlan() {
   constexpr uint64_t MiB = 1ull << 20;
+  KJ_REQUIRE(planDurableHomes(327 * MiB, 0, 200, true).ceiling == 200);
   const auto smallHomes = planDurableHomes(327 * MiB, 0, 200);
   KJ_REQUIRE(smallHomes.requested == 512 && smallHomes.ceiling == 512 && smallHomes.threadsPerGeneration == 163);
   const auto taskLimitedHomes = planDurableHomes(2621 * MiB, 0, 400);
@@ -1982,10 +1983,9 @@ void durableHomePlan() {
 
 void durableAdmissionBudget() {
   constexpr ExecutionSlots defaults{3, 1}, constrained{1, 1}, empty{0, 0}, onlyDurable{0, 1};
-  static_assert(defaults.memoryShare(10ull << 30) == 2ull << 30 && defaults.fixedThreads() == 145);
-  static_assert(constrained.memoryShare(1280ull << 20) == 512ull << 20 && constrained.fixedThreads() == 91);
-  static_assert(empty.memoryShare(UINT64_MAX) == 0 && poolDescriptors(0, 0) == 256);
-  static_assert(onlyDurable.memoryShare(100) == 80 && onlyDurable.fixedThreads() == 64);
+  static_assert(defaults.fixedThreads() == 145 && constrained.fixedThreads() == 91);
+  static_assert(empty.count() == 0 && poolDescriptors(0, 0) == 256);
+  static_assert(onlyDurable.fixedThreads() == 64);
   static_assert(poolDescriptors(3, 1) == 770 && poolDescriptors(1, 1) == 514);
   const auto descriptors = poolDescriptors(0, 1);
   KJ_REQUIRE(descriptors == 256 + 128 + 2);
@@ -3217,10 +3217,27 @@ void nativeConfig() {
 }
 
 void processRssWarning() {
-  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(343597383) == 309237645);
-  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(64ull << 20) == 60397978);
-  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(1ull << 30) == 966367642);
-  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(8ull << 30) == (7680ull << 20));
+  using Pressure = MemoryWatermark;
+  Pressure::Policy policy(1000, {});
+  KJ_REQUIRE(policy.update(799) == Pressure::NORMAL);
+  KJ_REQUIRE(policy.update(800) == Pressure::NO_EXPANSION);
+  KJ_REQUIRE(policy.update(900) == Pressure::NO_ORDINARY);
+  KJ_REQUIRE(policy.update(950) == Pressure::NO_OBJECTS);
+  KJ_REQUIRE(policy.update(899) == Pressure::NO_OBJECTS);
+  KJ_REQUIRE(policy.update(949) == Pressure::NO_ORDINARY);
+  KJ_REQUIRE(policy.update(899) == Pressure::NO_ORDINARY);
+  KJ_REQUIRE(policy.update(899) == Pressure::NO_EXPANSION);
+  KJ_REQUIRE(policy.update(700) == Pressure::NO_EXPANSION);
+  KJ_REQUIRE(policy.update(700) == Pressure::NORMAL);
+  Pressure::Policy large(64ull << 30, {93.75, 96.875, 98.4375});
+  KJ_REQUIRE(large.expansion == (60ull << 30) && large.ordinary == (62ull << 30) &&
+      large.objects == (63ull << 30));
+  KJ_REQUIRE(large.update(63ull << 30) == Pressure::NO_OBJECTS);
+  KJ_REQUIRE(large.update(0) == Pressure::NO_OBJECTS && large.update(0) == Pressure::NORMAL);
+  Pressure::Source fallback;
+  KJ_REQUIRE(!fallback.read().has_value());
+  Pressure::Source missing{"/dev/null", {}};
+  KJ_REQUIRE(missing.read().value_or(1) == 0);
 
   ProcessRssWarning ordinary;
   for (int ms = 0; ms <= 5000; ms += 1000)
@@ -3285,23 +3302,20 @@ void ordinaryResourceAdmission() {
   KJ_REQUIRE((sql->snapshot() == NativeExecutionByteBudget::Totals{}));
 
   constexpr uint64_t MiB = 1ull << 20;
-  constexpr uint64_t budget = 200 * MiB;
-  using DaemonRefusal = const char* (*)(uint64_t, uint64_t, bool);
-  for (const auto& [size, ordinaryHeadroom, socketHeadroom, margin] : {
-      std::array{budget, 20 * MiB, 40 * MiB, 10 * MiB},
-      std::array{8192 * MiB, 512 * MiB, 1024 * MiB, 256 * MiB}}) {
-    for (const auto& [refusal, headroom] : {
-        std::pair<DaemonRefusal, uint64_t>{MemoryWatermark::ordinaryDaemonRefusal, ordinaryHeadroom},
-        std::pair<DaemonRefusal, uint64_t>{MemoryWatermark::webSocketDaemonRefusal, socketHeadroom}}) {
-      const auto claim = size - headroom;
-      const auto resume = claim - margin;
-      KJ_REQUIRE(refusal(claim, size, false) == nullptr);
-      KJ_REQUIRE(kj::StringPtr(refusal(claim + 1, size, false)) == "node memory");
-      KJ_REQUIRE(kj::StringPtr(refusal(resume + 1, size, true)) == "node memory");
-      KJ_REQUIRE(refusal(resume, size, true) == nullptr);
-      KJ_REQUIRE(kj::StringPtr(refusal(0, size, false)) == "node memory sample unavailable");
-    }
+  auto measured = std::make_shared<NativeExecutionByteBudget>(200 * MiB);
+  uint64_t live = 0;
+  measured->grow = [&](uint64_t before, uint64_t after) {
+    KJ_REQUIRE(before == live);
+    if (after > MiB) return false;
+    live = after;
+    return true;
+  };
+  {
+    NativeExecutionByteCredit first(measured, NativeExecutionBytes::INGRESS, MiB);
+    NativeExecutionByteCredit second(measured, NativeExecutionBytes::EGRESS, 1);
+    KJ_REQUIRE(first.isAcquired() && !second.isAcquired() && live == MiB);
   }
+  KJ_REQUIRE(live == 0);
 
   KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "socket()", strerror(EMFILE))));
   KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "accept()", strerror(ENFILE))));

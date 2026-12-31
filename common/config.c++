@@ -230,6 +230,12 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.processPool.ordinaryServer = pool.getOrdinaryServer().cStr();
   result.processPool.threadedExecutable = pool.getThreadedExecutable().cStr();
   result.processPool.threadedMemoryBytes = pool.getThreadedMemoryBytes();
+  auto pressure = pool.getMemoryPressure();
+  auto& thresholds = result.processPool.memoryPressure;
+  thresholds = {pressure.getStopExpansionPercent(), pressure.getStopOrdinaryPercent(), pressure.getStopObjectsPercent()};
+  KJ_REQUIRE(0 < thresholds.stopExpansionPercent && thresholds.stopExpansionPercent < thresholds.stopOrdinaryPercent &&
+      thresholds.stopOrdinaryPercent < thresholds.stopObjectsPercent && thresholds.stopObjectsPercent < 100,
+      "processPool.memoryPressure requires 0 < stopExpansionPercent < stopOrdinaryPercent < stopObjectsPercent < 100");
   result.processPool.threadedResidentLimit = pool.getThreadedResidentLimit();
   result.processPool.ordinaryCopyLingerMs = pool.getOrdinaryCopyLingerMs();
   result.processPool.cpuLimitMs = root.getCpuLimitMs();

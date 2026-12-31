@@ -197,7 +197,8 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
 # one NativeRegistrationUnavailableCause ordinal, or refuses with L followed
 # by one NativeResource ordinal. U proves that no execution was claimed,
 # regardless of whether the node recognizes the cause.
-const nativeExecutionSessionProtocol :UInt16 = 10;
+# Version 11 pairs the node pressure page with its execution owners.
+const nativeExecutionSessionProtocol :UInt16 = 11;
 # A zero length prefix on the inherited parent socket starts generation drain.
 const nativeExecutionDrainControl :UInt64 = 0;
 # A prefix of one says that the next message on that socket, with its own
@@ -1054,7 +1055,7 @@ struct ProcessPoolConfig {
   # Empty: coworkerd-threaded beside the node executable.
   threadedExecutable @13 :Text;
   unused14 @14 :Void;
-  # 0 derives a safe share from the node's cgroup/configured memory budget.
+  # 0 uses the service limit across all execution slots.
   threadedMemoryBytes @15 :UInt64 = 0;
   # Shared-pointer-space budget, below the measured fatal boundary.
   threadedResidentLimit @16 :UInt32 = 1840;
@@ -1062,6 +1063,13 @@ struct ProcessPoolConfig {
   unused18 @18 :Void;
   # How long a stateless execution thread remains available after its last task drains.
   ordinaryCopyLingerMs @19 :UInt32 = 1000;
+  memoryPressure @20 :MemoryPressure;
+}
+
+struct MemoryPressure {
+  stopExpansionPercent @0 :Float64 = 80;
+  stopOrdinaryPercent @1 :Float64 = 90;
+  stopObjectsPercent @2 :Float64 = 95;
 }
 
 # Written by workerd resource enforcement, then matched against live invocations.

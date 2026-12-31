@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <mutex>
 #include <utility>
 
@@ -15,14 +16,9 @@ inline constexpr uint64_t remainingBudget(uint64_t budget, uint64_t used) {
   return budget - std::min(budget, used);
 }
 
-// Keep the daemon's fifth. Automatic sizing derives the per-slot limit
-// from the rest. Pool-aware ordinary processes can use spare capacity.
 struct ExecutionSlots {
   uint64_t ordinary, durable;  // ordinary includes quarantine
   constexpr uint64_t count() const { return ordinary + durable; }
-  constexpr uint64_t memoryShare(uint64_t nodeBytes) const {
-    return count() ? (nodeBytes - nodeBytes / 5) / count() : 0;
-  }
   constexpr uint64_t fixedThreads() const { return 32 + ordinary * 27 + durable * 32; }
 };
 
@@ -30,14 +26,15 @@ struct DurableHomePlan {
   uint32_t requested, ceiling, threadsPerGeneration;
 };
 
-// Match the child's one-eighth admission pool and 256 KiB home reservation.
-// Memory already bounds the count in the child. Only a smaller task budget
-// needs to lower its ceiling.
+// Explicitly capped children dedicate one eighth to admission metadata.
+// In automatic mode the node pressure policy leaves the full shared service
+// ceiling available. The task limit still bounds how many homes can run.
 inline constexpr DurableHomePlan planDurableHomes(uint64_t processMemory,
-    uint32_t configured, uint64_t tasksPerGeneration) {
+    uint32_t configured, uint64_t tasksPerGeneration, bool sharedService = false) {
   const auto requested = configured != 0 ? configured : static_cast<uint32_t>(
       std::clamp<uint64_t>(processMemory >> 20, 512, 16384));
-  const auto reachable = std::min<uint64_t>(requested, processMemory / 8 / (256u << 10));
+  const auto auxiliary = sharedService ? processMemory : processMemory / 8;
+  const auto reachable = std::min<uint64_t>(requested, auxiliary / (256u << 10));
   if (tasksPerGeneration < reachable) {
     const auto ceiling = static_cast<uint32_t>(tasksPerGeneration);
     return {requested, ceiling, ceiling};
@@ -216,11 +213,14 @@ public:
   using Totals = std::array<uint64_t, static_cast<size_t>(NativeExecutionBytes::COUNT)>;
   explicit NativeExecutionByteBudget(uint64_t limit): limit(limit) {}
 
+  // Installed once before any transport starts. A charge is visible to
+  // execution owners before a competing allocation can claim the same space.
+  std::function<bool(uint64_t, uint64_t)> grow;
   Totals snapshot() const { std::lock_guard lock(mutex); return byKind; }
   Totals peak() const { std::lock_guard lock(mutex); return peakByKind; }
   bool reserve(NativeExecutionBytes kind, uint64_t bytes) {
     std::lock_guard lock(mutex);
-    if (bytes > limit - used) return false;
+    if (bytes > limit - used || (grow && !grow(used, used + bytes))) return false;
     used += bytes;
     byKind[static_cast<size_t>(kind)] += bytes;
     peakByKind[static_cast<size_t>(kind)] =
@@ -231,6 +231,7 @@ public:
     std::lock_guard lock(mutex);
     auto& reserved = byKind[static_cast<size_t>(kind)];
     KJ_ASSERT(bytes <= reserved && bytes <= used);
+    if (grow) grow(used, used - bytes);
     reserved -= bytes;
     used -= bytes;
   }

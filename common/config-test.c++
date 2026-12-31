@@ -109,6 +109,21 @@ void memoryConfiguration(Fixture& fixture) {
   const auto config = fixture.load(R"({"memoryBudgetBytes":2147483648,"processPool":{"count":4}})");
   KJ_REQUIRE(config.memoryBudgetBytes == 2147483648ULL && config.processPool.count == 4,
       "explicit memory budget and pool size must be preserved");
+  const auto& defaults = config.processPool.memoryPressure;
+  KJ_REQUIRE(defaults.stopExpansionPercent == 80 && defaults.stopOrdinaryPercent == 90 &&
+      defaults.stopObjectsPercent == 95);
+  const auto custom = fixture.load(R"({"processPool":{"memoryPressure":{
+      "stopExpansionPercent":91.5,"stopOrdinaryPercent":95,"stopObjectsPercent":99.25}}})");
+  KJ_REQUIRE(custom.processPool.memoryPressure.stopExpansionPercent == 91.5 &&
+      custom.processPool.memoryPressure.stopOrdinaryPercent == 95 &&
+      custom.processPool.memoryPressure.stopObjectsPercent == 99.25);
+  for (const char* field : {R"("stopExpansionPercent":0)", R"("stopExpansionPercent":90)",
+       R"("stopOrdinaryPercent":96)", R"("stopObjectsPercent":100)"}) {
+    std::string error;
+    try { fixture.load(std::string(R"({"processPool":{"memoryPressure":{)") + field + "}}}"); }
+    catch (const kj::Exception& e) { error = e.getDescription().cStr(); }
+    KJ_REQUIRE(error.find("memoryPressure") != std::string::npos, field);
+  }
   KJ_REQUIRE(config.processPool.memoryLimitMiB == 128, "default limit must be 128 MiB");
   KJ_REQUIRE(fixture.load(R"({"memoryLimitMiB":64})").processPool.memoryLimitMiB == 64, "explicit limit must be 64 MiB");
   std::string refusal;

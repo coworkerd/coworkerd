@@ -689,6 +689,10 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
       "${CMAKE_CURRENT_SOURCE_DIR}/node/ordinary-endpoint.test.mjs" "$<TARGET_FILE:coworkerd-platform-test>"
       "${COWORKERD_TEST_THREADED_PATH}" --admission)
     set_tests_properties(node-ordinary-admission-after-load PROPERTIES TIMEOUT 30)
+    add_test(NAME node-memory-pressure-bands COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/ordinary-endpoint.test.mjs" "$<TARGET_FILE:coworkerd-platform-test>"
+      "${COWORKERD_TEST_THREADED_PATH}" --pressure)
+    set_tests_properties(node-memory-pressure-bands PROPERTIES TIMEOUT 45)
     add_test(NAME node-ordinary-binding-during-drain COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/ordinary-endpoint.test.mjs" "$<TARGET_FILE:coworkerd-platform-test>"
       "${COWORKERD_TEST_THREADED_PATH}" --drain)

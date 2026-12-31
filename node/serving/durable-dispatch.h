@@ -675,6 +675,7 @@ private:
     // rebuilding as well as after an independent restart, before admission or opening the event.
     const auto waitUntil = std::min(deadline, monotonicTimeMs() + DURABLE_WAIT_MS);
     while (!target.alarmAtUnixMs && !server.durableReady(objectKey) && monotonicTimeMs() < waitUntil) {
+      if (auto pressure = server.nodeMemoryRefusal(ServerCore::MemoryWork::OBJECT)) co_return refused(*pressure);
       if (auto recovering = server.durableCloseRecoveryRefusal(objectKey)) co_return refused(*recovering);
       co_await server.clock().afterDelay(10 * kj::MILLISECONDS);
     }

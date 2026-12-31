@@ -837,7 +837,10 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `processPool.inFlightLimit` | obsolete | Accepted for compatibility with existing files. Durable calls use memory and descriptor budgets. See [waiting-call admission](#waiting-call-admission). |
 | `processPool.ordinaryServer` | `threaded` | The execution backend for ordinary and quarantine processes. Use `threaded` when specifying this field |
 | `processPool.threadedExecutable` | `coworkerd-threaded` beside `coworkerd` | Executable for ordinary, quarantine and durable processes. Build it with `//src/workerd/threaded:coworkerd-threaded` in the matching workerd fork |
-| `processPool.threadedMemoryBytes` | `0` | Native process memory budget in bytes. With `0`, ordinary Workers may use spare capacity within the execution pool (80% of node memory). Quarantine and durable processes keep an equal slot limit each. An explicit value sets the per-process limit and cannot exceed an equal share of the pool. |
+| `processPool.threadedMemoryBytes` | `0` | Automatic sharing of the service memory limit. A positive value sets an explicit local process ceiling in bytes. |
+| `processPool.memoryPressure.stopExpansionPercent` | `80` | Stop creating ordinary instances and reclaim idle ones. |
+| `processPool.memoryPressure.stopOrdinaryPercent` | `90` | Stop new local ordinary work, including new ordinary WebSocket upgrades. |
+| `processPool.memoryPressure.stopObjectsPercent` | `95` | Stop new object work and new forwarding. |
 | `processPool.threadedResidentLimit` | `1840` | Maximum resident Worker versions in a native process, from `1` to `1840` for this shared pointer-space build. Memory and address budgets can refuse earlier. Idle versions are evicted before a new version is admitted |
 | `processPool.ordinaryCopyLingerMs` | `1000` | How long a quiet stateless copy keeps its execution thread after its last task drains. `0` releases the thread when work drains. The warm isolate stays eligible for reuse under the existing idle and memory rules. `COWORKERD_ORDINARY_COPY_LINGER_MS` overrides this setting |
 | `quarantineProcesses` | `2` | The number of quarantine processes. A **tenant** identified as the culprit (all its Workers) is kept here for an observation period, assigned to one of them by the tenant's hash, so that a tenant crashing a quarantine process does not affect the tenants in another shard; deployment **trial loads** run here too (in the target tenant's shard), so that a new version crashing a process does not take the in-flight requests of the ordinary processes with it. `0`: no quarantine processes; suspects and trial loads both fall back to the ordinary processes (not recommended) |
@@ -845,7 +848,7 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `suspectProbation` | `true` | After the deadline, keep stateless calls in quarantine until one invocation dispatched there after expiry fully completes without killing or crashing the process. Each node releases independently; probation is local and lost on restart. `false` restores release at expiry; no effect with `quarantineProcesses: 0`. See [process isolation](https://github.com/coworkerd/coworkerd/blob/main/docs/process-isolation.md), section 7 |
 | `cpuLimitMs` | `30000` | Default CPU milliseconds per Worker request, Durable Object event or database event, with Worker and tenant limits taking precedence for the invocation and `COWORKERD_CPU_LIMIT_MS` overriding the file, while values above 30,000 ms raise only the stateless Worker default up to 300,000 ms |
 | `memoryLimitMiB` | `128` | Memory MiB per isolate by default. Worker or tenant limits take precedence |
-| `hostCheck.intervalMs` | `60000` | Independent first-touch check at startup and once per interval; `0` disables it, otherwise `1000` to `86400000` ms. The daemon's own memory refusal skips the round. No measurement process or sample mapping remains between rounds |
+| `hostCheck.intervalMs` | `60000` | Independent first-touch check at startup and once per interval; `0` disables it, otherwise `1000` to `86400000` ms. The node skips the round under memory pressure. No measurement process or sample mapping remains between rounds |
 | `hostCheck.sampleMiB` | `16` | Fresh anonymous memory touched per round, `1` to `4096` MiB; larger samples increase both detection probability and cost. A failed helper is reported in `state.host` and retried at the next interval; service continues |
 | `idleEvictMs` | `300000` | How long a Worker may stay idle before it is evicted |
 | `drainTimeoutMs` | `30000` | How long to wait for in-flight calls when exiting; `0` turns the drain off (a drain closes the node's WebSocket connections with `1001` at its start) |
@@ -887,14 +890,13 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 With dynamic ingress placement, a candidate can decline a new stateless root at 95% of available
 node CPU over about three seconds. Linux cgroup v2 usage covers the node's own cgroup and its
 descendants. If the first pass finds no candidate, ingress may revisit explicit CPU refusals once,
-rotating equally healthy candidates without sorting by in-flight counts. Each process still checks
-its own memory, descriptors and readiness. There is no isolate-saturation or whole-node memory-band
-gate. [Cluster placement](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#7-placement)
+rotating equally healthy candidates without sorting by in-flight counts. Each process checks
+descriptors and readiness. The execution owner knows whether an actual expansion is required.
+See [cluster placement](../cluster-state.md#7-placement).
 
 Remove the retired `memoryWatermarkEnabled`, `placement.loadBandForTest` and
 `COWORKERD_MEMORY_WATERMARK_ENABLED` settings. `memoryBudgetBytes` remains the fallback node
-budget; daemon memory admission and allocator trimming remain enabled. The old load-band test
-endpoint is removed. The host diagnostic skips a round when the daemon refuses memory.
+budget. The host diagnostic skips a round when the node is under memory pressure.
 
 Remove `placement.rootLimit`, `placement.nestedLimit`, `placement.tenantRootLimit`, `placement.tenantNestedLimit`, `placement.tenantBorrowBelowPercent`, `processPool.tenantInFlightLimit`, `processPool.tenantAdmissionWaitMs` and `processPool.threadedThreadIdleMs` from existing configurations. Remove `COWORKERD_TENANT_IN_FLIGHT_LIMIT`, `COWORKERD_THREADED_TENANT_IN_FLIGHT_LIMIT` and `COWORKERD_THREADED_THREAD_IDLE_MS` from service environments. Startup names any retired setting it finds. Set `processPool.ordinaryCopyLingerMs` to control how long a quiet execution owner stays attached. Ordinary and quarantine admission uses measured memory and descriptors.
 
@@ -1063,7 +1065,53 @@ grep -hE '^cow-ingress-[0-9]+$' /proc/"$pid"/task/*/comm | wc -l
 
 Ordinary and quarantine processes start execution threads on demand for stateless Worker copies. Calls waiting for upstream I/O, streaming or WebSocket events keep their contexts and can share a copy with other calls. The last task starts the thread's linger interval. The evaluated isolate remains available for a new owner according to its idle and memory rules.
 
-The node and native process budget their own socket descriptors. Ordinary admission leaves 10% of the applicable budget as headroom, capped at 512 MiB. With automatic sizing and multiple execution slots, the ordinary runtime adds its measured RSS to the latest RSS of the other execution processes. The samples refresh about every 500 ms. A missing or stale sample (over 1.5 seconds) refuses admission as unavailable. Above the memory admission line the child refuses new work. With automatic pooling, the ordinary processes also reclaim idle copies on their sampling tick, including processes that receive no new traffic. Admitted work continues within its limits. Each generation's RSS remains visible in `/__coworkerd/state`, and `[process-rss]` logs sustained RSS pressure. Each active ordinary copy has its own OS thread and holds its descriptors until join. Touched stack and event-loop pages contribute to measured RSS. The virtual stack limit carries no separate memory charge. A pre-dispatch resource refusal names the limiting resource when known. CPU headroom governs growth to additional copies, and per-invocation limits continue to apply. [Execution model](../execution-model.md)
+The node and native processes check socket descriptors independently. Active ordinary copies
+have their own OS threads. Stack and event-loop pages count as they become resident.
+CPU headroom and per-invocation limits still apply. See the [execution model](../execution-model.md).
+
+#### Node memory pressure
+
+Set the three percentages together in the node configuration and restart the node.
+They accept fractions, must be strictly increasing and must fall between 0 and 100,
+exclusive. Omitted fields keep their defaults. There is no fixed byte cap on the margin.
+
+```json
+{
+  "processPool": {
+    "memoryPressure": {
+      "stopExpansionPercent": 80,
+      "stopOrdinaryPercent": 90,
+      "stopObjectsPercent": 95
+    }
+  }
+}
+```
+
+At the first threshold, an ordinary request can still use an existing instance.
+A new object can start where it belongs. At the second, dynamic placement can
+choose another eligible execution node for ordinary work before dispatch.
+Bindings to object owners still work, subject to their other limits. A new
+ordinary handler must itself gain admission before it can call an object.
+At the third, new object calls and forwarding can also be refused. Cleanup and
+existing connections keep their own lifetimes. Growth remains subject to
+available memory. A pre-execution capacity refusal is retryable. An interrupted
+call may have produced effects, so do not replay it automatically.
+
+The node samples about every 500 ms. Pressure rises on one reading and falls
+after two lower readings. A finite cgroup v2 limit uses `memory.current` at
+the same level as the tightest visible `memory.max`. That reading includes
+file cache and other members of the group. Use a dedicated service cgroup.
+Without a finite cgroup limit, the node uses `memoryBudgetBytes` or physical
+memory and estimates usage from daemon and child RSS. Shared mappings can
+count more than once in this fallback. An unreadable process retains its last
+reading for that generation. A missing service sample retains the last level.
+After 1.5 seconds the node also stops ordinary admission until readings resume.
+
+Inspect `memory.serviceBytes`, `budgetBytes`, `usageSource`, `sampleAgeMs`,
+`pressureLevel` (0 through 3), `stopExpansionBytes`, `stopOrdinaryBytes` and
+`stopObjectsBytes` in `/__coworkerd/state`. The daemon allocator and process
+RSS readings are diagnostic. Higher percentages leave less space for sudden
+growth between samples. Test peak growth and recovery before raising them.
 
 #### Measured cost of a waiting call
 
@@ -1146,15 +1194,18 @@ Ordinary and Durable Object calls use shared sessions on the execution owner. A 
 
 ### Inbound WebSocket capacity
 
-The ingress node counts pending upgrades and open WebSockets together across all tenants. The default admission limits follow memory and descriptors. A positive `ingress.webSocketsPerNode` adds an operator ceiling. Before dispatch, a descriptor or configured ceiling returns `503 WEBSOCKET_NODE_CAPACITY`. Descriptor exhaustion reports `node descriptors`. The daemon reports `503 OVERLOADED` with reason `node memory` when the WebSocket memory line has been reached.
-
-A forwarded upgrade also meets the WebSocket memory line at its execution node and at a separate Durable Object home. Each node reserves room for short requests where it will keep socket state.
+The ingress node counts pending upgrades and open WebSockets together across all tenants.
+A positive `ingress.webSocketsPerNode` adds an operator ceiling. Before dispatch, a descriptor
+or configured ceiling returns `503 WEBSOCKET_NODE_CAPACITY`. Descriptor exhaustion reports
+`node descriptors`. A new upgrade follows the same [node pressure policy](#node-memory-pressure)
+as other work of its execution class.
 
 The node reserves fixed descriptors for configured processes, listeners, storage and other files. The rest form the shared descriptor budget for ingress, Binding, egress and native execution sessions. Part of the fixed reserve covers accepted ingress, Binding and egress streams. The node raises its soft `RLIMIT_NOFILE` as needed for the effective WebSocket ceiling and fixed infrastructure, subject to the hard limit. The node refuses to start when the hard limit does not cover its fixed descriptors, one native session for each ordinary and quarantine process and one WebSocket. If a listener hits the OS descriptor limit, it retries while established connections continue.
 
 The startup configuration and `webSockets.limitPerNode` on `/__coworkerd/state` show the effective ceiling. The same state section reports `inUse` for pending upgrades and open connections, plus `places` and `refused` by tenant. `processes.invocationDescriptors` reports descriptors by owner, including the accepted-stream reserve and remaining common budget. `processes.nativeExecutionMemory` reports retained bytes by use.
 
-The daemon samples memory every 500 ms. It uses live allocator bytes on glibc and RSS on other supported hosts. WebSocket upgrades leave 20% of the daemon budget as headroom, capped at 1,024 MiB. Ordinary requests leave 10%, capped at 512 MiB. After either line refuses work, admission at that line resumes once usage falls another 5% of budget, capped at 256 MiB. Both lines report `503 OVERLOADED` with reason `node memory`. A sample older than 1.5 seconds returns `node memory sample unavailable`. Existing WebSockets continue processing frames under their own budgets. In `/__coworkerd/state`, `memory.daemonSampleAgeMs` gives the age of the last usable reading and `memory.daemonOrdinaryRefusal` and `memory.daemonWebSocketRefusal` identify any active refusals.
+The daemon reports allocator and RSS diagnostics. New ordinary HTTP and WebSocket work
+use the same node decision. Existing sockets can still send, receive and close.
 
 Before upgrading, remove `ingress.webSocketsPerTenant` from any configuration file that sets it, including files that set it to zero.
 
@@ -2423,7 +2474,7 @@ same guest. Match `host.lastStallAtUnixMs` and `[host-check]`'s `observedAtUnixM
 chunk's `systemMs` close to its `wallMs` is consistent with the host first-touch stalls we measured; a long wall time
 with little CPU can instead be a scheduling or explicit process pause. These measurements identify evidence, not a
 universal diagnosis. Check the host's reclaim/reservation policy with its operator (section 1); do not solve this by
-raising tenants' CPU limits. The periodic check uses its own process, releases each sample, and skips a round while the daemon's own memory budget refuses new work. It logs its first outcome even when disabled, and later only rounds with chunks at least 20 ms.
+raising tenants' CPU limits. The periodic check uses its own process, releases each sample, and skips a round under node memory pressure. It logs its first outcome even when disabled, and later only rounds with chunks at least 20 ms.
 
 For a tenant that exhausts memory, the process may be ended by the watchdog or may crash itself with a V8 OOM.
 `[process-kill]` and `[process-memory-crash]` can identify the same culprit; both carry the full `inFlight` list,

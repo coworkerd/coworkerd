@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -45,22 +46,12 @@ int daemonThpDisableErrno = 0;
 #endif
 constexpr int DAEMON_SAMPLE_INTERVAL_MS = 500;
 constexpr int DAEMON_SAMPLE_MAX_AGE_MS = 3 * DAEMON_SAMPLE_INTERVAL_MS;
-constexpr uint64_t DAEMON_RESUME_MARGIN_CAP = 256ull << 20;
-struct DaemonAdmissionLine {
-  uint64_t divisor, cap;
-  uint64_t headroom(uint64_t budget) const { return std::min(budget / divisor, cap); }
-  uint64_t claim(uint64_t budget) const { return budget - headroom(budget); }
-  uint64_t resume(uint64_t budget) const {
-    return claim(budget) - std::min(budget / 20, DAEMON_RESUME_MARGIN_CAP);
-  }
-};
-constexpr DaemonAdmissionLine ORDINARY_LINE{10, 512ull << 20};
-constexpr DaemonAdmissionLine WEBSOCKET_LINE{5, 1024ull << 20};
-constexpr auto SAMPLE_UNAVAILABLE = "node memory sample unavailable";
-const char* daemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing, DaemonAdmissionLine rule) {
-  if (liveBytes == 0 || budgetBytes == 0) return SAMPLE_UNAVAILABLE;
-  const auto line = alreadyRefusing ? rule.resume(budgetBytes) : rule.claim(budgetBytes);
-  return liveBytes > line ? "node memory" : nullptr;
+uint64_t monotonicNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+uint64_t threshold(uint64_t budget, double percent) {
+  return uint64_t(std::ceil(static_cast<long double>(budget) * percent / 100));
 }
 bool readNumber(const std::string& path, uint64_t& value) {
   std::ifstream input(path);
@@ -79,6 +70,18 @@ std::string cgroupDirectory() {
   }
   return cgroup;
 }
+// The usage and maximum must refer to the same visible cgroup. An
+// ancestor can impose a tighter ceiling than this service's own group.
+std::pair<uint64_t, std::string> cgroupLimit() {
+  std::pair<uint64_t, std::string> best;
+  for (auto dir = std::filesystem::path(cgroupDirectory()).lexically_normal();
+       dir.string().starts_with("/sys/fs/cgroup"); dir = dir.parent_path()) {
+    uint64_t limit;
+    if (readNumber(dir / "memory.max", limit) && limit && (!best.first || limit < best.first))
+      best = {limit, (dir / "memory.current").string()};
+  }
+  return best;
+}
 #endif
 }
 
@@ -86,22 +89,12 @@ class MemoryWatermark::Impl {
 public:
   uint64_t budget = 0;
   std::string source;
-  uint64_t daemonBudget = 0;
+  Policy policy;
+  Source measurement;
+  std::atomic<uint64_t> published{0}, serviceBytes{0};
   struct DaemonReading {
     uint64_t rss = 0, live = 0;
-    double sampledAt = 0;
-    const char* ordinaryRefusal = nullptr;
-    const char* webSocketRefusal = nullptr;
     DaemonAllocatorSample allocator;
-
-    std::optional<double> ageMs() const {
-      if (sampledAt == 0) return std::nullopt;
-      return nowMs() - sampledAt;
-    }
-    bool stale() const {
-      const auto age = ageMs();
-      return !age || *age > DAEMON_SAMPLE_MAX_AGE_MS;
-    }
   };
   mutable std::mutex daemonMutex;
   DaemonReading daemonReading;
@@ -109,13 +102,15 @@ public:
   std::mutex daemonSamplerMutex;
   std::condition_variable daemonSamplerWake;
   bool stopping = false;
-  const std::string testSamplePath;
-  Impl(uint64_t configuredBudget, std::string testSamplePath)
-      : testSamplePath(std::move(testSamplePath)) {
-    auto node = MemoryWatermark::nodeMemory(configuredBudget);
+  Impl(uint64_t configuredBudget, MemoryPressureConfig config, std::string testSamplePath)
+      : policy(0, config) {
+    auto node = MemoryWatermark::nodeMemory(configuredBudget, &measurement.currentFile);
     budget = node.first;
     source = std::move(node.second);
-    daemonBudget = budget / 5;
+    policy = Policy(budget, config);
+    KJ_REQUIRE(policy.expansion && policy.expansion < policy.ordinary && policy.ordinary < policy.objects &&
+        policy.objects < budget, "memoryPressure thresholds must be distinct within the node budget");
+    measurement.fixture = std::move(testSamplePath);
     sampleDaemon();
   }
   ~Impl() {
@@ -126,7 +121,7 @@ public:
     daemonSamplerWake.notify_one();
     if (daemonSampler.joinable()) daemonSampler.join();
   }
-  DaemonReading sampleDaemon() {
+  void sampleDaemon() {
     DaemonReading reading;
     reading.rss = MemoryWatermark::residentBytes(getpid());
 #ifdef __GLIBC__
@@ -137,19 +132,8 @@ public:
 #else
     reading.live = reading.rss;
 #endif
-    if (!testSamplePath.empty()) {
-      uint64_t injected;
-      if (readNumber(testSamplePath, injected)) reading.live = injected;
-    }
     std::lock_guard lock(daemonMutex);
-    if (reading.live == 0) return daemonReading;
-    reading.sampledAt = nowMs();
-    reading.ordinaryRefusal = MemoryWatermark::ordinaryDaemonRefusal(
-        reading.live, daemonBudget, daemonReading.ordinaryRefusal != nullptr);
-    reading.webSocketRefusal = MemoryWatermark::webSocketDaemonRefusal(
-        reading.live, daemonBudget, daemonReading.webSocketRefusal != nullptr);
     daemonReading = reading;
-    return reading;
   }
   DaemonReading currentDaemonReading() const {
     std::lock_guard lock(daemonMutex);
@@ -164,11 +148,10 @@ public:
       while (!daemonSamplerWake.wait_for(lock, std::chrono::milliseconds(DAEMON_SAMPLE_INTERVAL_MS),
           [this] { return stopping; })) {
         lock.unlock();
-        const auto reading = sampleDaemon();
+        sampleDaemon();
 #ifdef __GLIBC__
         const auto now = nowMs();
-        const bool underPressure = daemonBudget > 0 &&
-            reading.rss > WEBSOCKET_LINE.claim(daemonBudget);
+        const bool underPressure = (published.load() & 3) != NORMAL;
         if (!underPressure) pressureBackoff = DAEMON_PRESSURE_TRIM_MS;
         const bool idle = now - daemonLastAppendMs.load(std::memory_order_relaxed) >= DAEMON_IDLE_TRIM_MS &&
             now - lastTrim >= DAEMON_IDLE_TRIM_MS;
@@ -178,8 +161,6 @@ public:
               ? DAEMON_PRESSURE_TRIM_MS : std::min(2 * pressureBackoff, DAEMON_MAX_PRESSURE_TRIM_MS);
           daemonTrims.fetch_add(1, std::memory_order_relaxed);
         }
-#else
-        (void)reading;
 #endif
         lock.lock();
       }
@@ -196,8 +177,49 @@ void MemoryWatermark::initializeDaemonThp() {
 #endif
 }
 
-MemoryWatermark::MemoryWatermark(uint64_t budget, std::string testSamplePath)
-    : impl(std::make_unique<Impl>(budget, std::move(testSamplePath))) {
+MemoryWatermark::Policy::Policy(uint64_t budget, MemoryPressureConfig config)
+    : expansion(threshold(budget, config.stopExpansionPercent)),
+      ordinary(threshold(budget, config.stopOrdinaryPercent)),
+      objects(threshold(budget, config.stopObjectsPercent)) {}
+MemoryWatermark::Level MemoryWatermark::Policy::classify(uint64_t bytes) const {
+  if (bytes >= objects) return NO_OBJECTS;
+  if (bytes >= ordinary) return NO_ORDINARY;
+  if (bytes >= expansion) return NO_EXPANSION;
+  return NORMAL;
+}
+MemoryWatermark::Level MemoryWatermark::Policy::update(uint64_t bytes) {
+  auto next = classify(bytes);
+  level = std::max(next, std::min(level, last));
+  last = next;
+  return level;
+}
+std::optional<uint64_t> MemoryWatermark::Source::read() const {
+  uint64_t value;
+  if (!fixture.empty() && readNumber(fixture, value)) return value;
+  if (currentFile.empty()) return std::nullopt;
+  return readNumber(currentFile, value) ? value : 0;
+}
+MemoryWatermark::Source MemoryWatermark::source() const { return impl->measurement; }
+uint64_t MemoryWatermark::limit() const { return impl->budget; }
+void MemoryWatermark::observe(uint64_t bytes, uint64_t sampledAtNs) {
+  if (!bytes) return;
+  impl->serviceBytes.store(bytes);
+  impl->published.store((sampledAtNs & ~uint64_t(3)) | impl->policy.update(bytes));
+}
+uint64_t MemoryWatermark::stamp() const { return impl->published.load(); }
+uint64_t MemoryWatermark::remaining() const { return limit() - std::min(limit(), impl->serviceBytes.load()); }
+bool MemoryWatermark::stale() const {
+  auto at = stamp() & ~uint64_t(3);
+  return !at || monotonicNs() - at > DAEMON_SAMPLE_MAX_AGE_MS * 1000000ull;
+}
+MemoryWatermark::Level MemoryWatermark::level() const {
+  const auto current = Level(stamp() & 3);
+  return stale() ? std::max(current, NO_ORDINARY) : current;
+}
+MemoryWatermark::MemoryWatermark(uint64_t budget, MemoryPressureConfig config, std::string testSamplePath)
+    : impl(std::make_unique<Impl>(budget, config, std::move(testSamplePath))) {
+  const auto now = monotonicNs();
+  observe(impl->measurement.read().value_or(impl->daemonReading.rss), now);
 #ifdef __linux__
   if (daemonThpDisableResult) {
     std::cout << "[memory-policy] {\"thpDisableResult\":" << *daemonThpDisableResult
@@ -221,41 +243,22 @@ void MemoryWatermark::noteDaemonAppend() {
   daemonLastAppendMs.store(nowMs(), std::memory_order_relaxed);
 #endif
 }
-const char* MemoryWatermark::ordinaryDaemonRefusal() {
-  const auto reading = impl->currentDaemonReading();
-  return reading.stale() ? SAMPLE_UNAVAILABLE : reading.ordinaryRefusal;
-}
-const char* MemoryWatermark::webSocketDaemonRefusal() {
-  const auto reading = impl->currentDaemonReading();
-  return reading.stale() ? SAMPLE_UNAVAILABLE : reading.webSocketRefusal;
-}
-const char* MemoryWatermark::ordinaryDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing) {
-  return daemonRefusal(liveBytes, budgetBytes, alreadyRefusing, ORDINARY_LINE);
-}
-const char* MemoryWatermark::webSocketDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing) {
-  return daemonRefusal(liveBytes, budgetBytes, alreadyRefusing, WEBSOCKET_LINE);
-}
 std::string MemoryWatermark::json() const {
   const auto& s = *impl;
   const auto daemon = s.currentDaemonReading();
-  const auto daemonAge = daemon.ageMs();
-  const bool stale = !daemonAge || *daemonAge > DAEMON_SAMPLE_MAX_AGE_MS;
-  auto refusalJson = [stale](const char* reason) {
-    if (stale) reason = SAMPLE_UNAVAILABLE;
-    return reason == nullptr ? std::string("null") : "\"" + std::string(reason) + "\"";
-  };
+  const auto at = stamp() & ~uint64_t(3);
+  const auto reason = stale() ? "\"node memory sample unavailable\"" :
+      level() >= NO_ORDINARY ? "\"node memory\"" : "null";
   std::ostringstream out;
-  out << "{\"daemonRssBytes\":" << daemon.rss << ",\"daemonAdmissionBytes\":" << daemon.live
-    << ",\"daemonBudgetBytes\":" << s.daemonBudget
-    << ",\"daemonClaimHeadroomBytes\":" << ORDINARY_LINE.headroom(s.daemonBudget)
-    << ",\"daemonResumeBytes\":" << ORDINARY_LINE.resume(s.daemonBudget)
-    << ",\"daemonOrdinaryRefusal\":" << refusalJson(daemon.ordinaryRefusal)
-    << ",\"daemonWebSocketClaimHeadroomBytes\":" << WEBSOCKET_LINE.headroom(s.daemonBudget)
-    << ",\"daemonWebSocketResumeBytes\":" << WEBSOCKET_LINE.resume(s.daemonBudget)
-    << ",\"daemonWebSocketRefusal\":" << refusalJson(daemon.webSocketRefusal)
-    << ",\"daemonSampleIntervalMs\":" << DAEMON_SAMPLE_INTERVAL_MS
-    << ",\"daemonSampleMaxAgeMs\":" << DAEMON_SAMPLE_MAX_AGE_MS
-    << ",\"daemonSampleAgeMs\":" << (daemonAge ? std::to_string(*daemonAge) : "null")
+  out << "{\"daemonRssBytes\":" << daemon.rss << ",\"daemonLiveBytes\":" << daemon.live
+    << ",\"serviceBytes\":" << s.serviceBytes.load()
+    << ",\"usageSource\":\"" << (s.measurement.currentFile.empty() ? "process RSS" : "memory.current") << "\""
+    << ",\"pressureLevel\":" << level() << ",\"stopExpansionBytes\":" << s.policy.expansion
+    << ",\"stopOrdinaryBytes\":" << s.policy.ordinary << ",\"stopObjectsBytes\":" << s.policy.objects
+    << ",\"daemonOrdinaryRefusal\":" << reason << ",\"daemonWebSocketRefusal\":" << reason
+    << ",\"sampleIntervalMs\":" << DAEMON_SAMPLE_INTERVAL_MS
+    << ",\"sampleMaxAgeMs\":" << DAEMON_SAMPLE_MAX_AGE_MS
+    << ",\"sampleAgeMs\":" << (at ? std::to_string((monotonicNs() - at) / 1000000) : "null")
     << ",\"budgetBytes\":" << s.budget << ",\"budgetSource\":\"" << s.source << "\"}";
   return out.str();
 }
@@ -273,10 +276,6 @@ uint64_t MemoryWatermark::residentBytes(int pid) {
 #endif
   return 0;
 }
-uint64_t ordinaryProcessRssAdmissionLine(uint64_t processBudget) {
-  return processBudget - std::min<uint64_t>(processBudget / 10, 512ull << 20);
-}
-
 std::optional<double> ProcessRssWarning::observe(double now, uint64_t rss, uint64_t limit, bool requiresRefusal) {
   if (rss <= limit) {
     *this = {};
@@ -293,11 +292,15 @@ std::optional<double> ProcessRssWarning::observe(double now, uint64_t rss, uint6
   reported = true;
   return elapsed;
 }
-std::pair<uint64_t, std::string> MemoryWatermark::nodeMemory(uint64_t configuredBudget) {
+std::pair<uint64_t, std::string> MemoryWatermark::nodeMemory(uint64_t configuredBudget, std::string* currentFile) {
+  if (currentFile) currentFile->clear();
   uint64_t bytes = 0;
 #ifdef __linux__
   // memory.max reads "max" without a limit, which is not a number.
-  if (readNumber(cgroupDirectory() + "/memory.max", bytes) && bytes > 0) return {bytes, "memory.max"};
+  if (auto limit = cgroupLimit(); limit.first) {
+    if (currentFile) *currentFile = std::move(limit.second);
+    return {limit.first, "memory.max"};
+  }
 #endif
   if (configuredBudget) return {configuredBudget, "memoryBudgetBytes"};
   const auto pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);

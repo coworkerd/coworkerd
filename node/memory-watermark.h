@@ -1,5 +1,6 @@
 #pragma once
 
+#include "config.h"
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -7,9 +8,6 @@
 #include <utility>
 
 namespace coworkerd {
-
-// Mirrors the native ordinary and quarantine RSS guard.
-uint64_t ordinaryProcessRssAdmissionLine(uint64_t processBudget);
 
 class ProcessRssWarning {
 public:
@@ -24,17 +22,34 @@ private:
   bool refused = false, reported = false;
 };
 
-// Samples the daemon against its own budget; each runtime process owns its admission guard.
+// One service pressure decision. Allocator diagnostics do not gate admission.
 class MemoryWatermark final {
 public:
   // Called at main entry, before configuration, large allocations, or drainer forks.
   static void initializeDaemonThp();
-  MemoryWatermark(uint64_t configuredBudget, std::string testSamplePath = {});
+  enum Level : uint64_t { NORMAL, NO_EXPANSION, NO_ORDINARY, NO_OBJECTS };
+  struct Policy {
+    uint64_t expansion, ordinary, objects;
+    explicit Policy(uint64_t budget, MemoryPressureConfig config);
+    Level classify(uint64_t current) const;
+    // Move up immediately. Require two consecutive lower readings before resuming.
+    Level update(uint64_t current);
+    Level level = NORMAL, last = NORMAL;
+  };
+  struct Source {
+    std::string currentFile, fixture;
+    // Empty selects the RSS fallback. A zero reading means no fresh sample.
+    std::optional<uint64_t> read() const;
+  };
+  MemoryWatermark(uint64_t configuredBudget, MemoryPressureConfig config, std::string testSamplePath = {});
   ~MemoryWatermark();
-  const char* ordinaryDaemonRefusal();
-  const char* webSocketDaemonRefusal();
-  static const char* ordinaryDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing = false);
-  static const char* webSocketDaemonRefusal(uint64_t liveBytes, uint64_t budgetBytes, bool alreadyRefusing = false);
+  Source source() const;
+  uint64_t limit() const;
+  void observe(uint64_t bytes, uint64_t sampledAtNs);
+  uint64_t stamp() const;
+  uint64_t remaining() const;
+  Level level() const;
+  bool stale() const;
   std::string json() const;
   struct DaemonAllocatorSample {
     uint64_t arena = 0, inUse = 0, free = 0, mapped = 0, top = 0;
@@ -66,7 +81,7 @@ public:
   static uint64_t residentBytes(int pid);
   // The memory this node may use, and where that came from: its cgroup's memory.max (a container's limit), else the
   // configured budget, else the machine's physical memory.
-  static std::pair<uint64_t, std::string> nodeMemory(uint64_t configuredBudget);
+  static std::pair<uint64_t, std::string> nodeMemory(uint64_t configuredBudget, std::string* currentFile = nullptr);
 private:
   class Impl;
   std::unique_ptr<Impl> impl;
