@@ -192,7 +192,7 @@ export async function statelessColdCancel(cluster) {
     }, { timeout: 3500, interval: 25 });
     client.abort();
     await assert.rejects(cancelled, { name: 'AbortError' });
-    await eventually('the cancelled bootstrap released its call and owner charge', async () => {
+    await eventually('the cancelled bootstrap released its call and owner descriptors', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.equal(lifecycle.copyThreads, 0);
       assert.equal(lifecycle.resourceBudget.descriptors, 0);
@@ -383,6 +383,10 @@ export async function statelessWaits(cluster) {
 
 export async function statelessRecovery(cluster) {
   const url = cluster.urls[cluster.nodes[0]];
+  const { memory, processes } = await cluster.state(cluster.nodes[0]);
+  const executionBytes = memory.budgetBytes - Math.floor(memory.budgetBytes / 5);
+  assert.equal(processes.configuration.threadedMemoryBytes, Math.floor(executionBytes / processes.entries.length));
+  assert.equal(processes.configuration.executionPoolBytes, processes.entries.length > 1 ? executionBytes : 0);
   const tenant = await cluster.tenant('stateless-recovery');
   const path = `/${tenant.name}/worker`;
   await cluster.deploy(tenant, 'worker', 'export default { fetch() { return new Response("ready"); } };');
@@ -450,12 +454,12 @@ export async function statelessCopyGrowth(cluster) {
       assert.equal(lifecycle.copyThreadStarts, before.copyThreadStarts + 1);
       assert.equal(lifecycle.copyThreads, 2);
       assert.equal(lifecycle.residentWorkers.filter(copy => copy.workerId === workerId).length, 2);
-      assert.ok(lifecycle.resourceBudget.copyThreadChargeBytes > 0);
-      assert.equal(lifecycle.resourceBudget.copyThreadReservedBytes,
-        2 * lifecycle.resourceBudget.copyThreadChargeBytes);
+      assert.equal(lifecycle.resourceBudget.copyThreadChargeBytes, 0);
+      assert.equal(lifecycle.resourceBudget.copyThreadReservedBytes, 0);
+      assert.ok(lifecycle.resourceBudget.processRssBytes > 0);
     }, { timeout: 5000, interval: 50 });
     assert.equal((await busy).status, 200);
-    const quiet = await eventually('both quiet owners return their descriptors and stack reserves', async () => {
+    const quiet = await eventually('both quiet owners return their descriptors', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.equal(lifecycle.copyThreads, 0);
       assert.equal(lifecycle.resourceBudget.descriptors, 0);

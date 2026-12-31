@@ -142,6 +142,7 @@ public:
         ingressRouting(desiredState.ingressRoutingReader()),
         runtime(runtime),
         memory(memory),
+        leases(timer),
         leaseConfig(leaseConfig),
         serverConfig(std::move(serverConfig)),
         membership(membership), factory(factory), headers(headers), timer(timer) {
@@ -319,6 +320,8 @@ public:
 
   // Common to direct roots and every local placement attempt. An admitted
   // catalog closure already owns the verified bytes, including private pins.
+  bool prepareResidentCode(const VersionDefinition& version, AdmissionSlot& slot,
+      const std::shared_ptr<const WorkerSource>& source);
   kj::Promise<std::string> prepareWorkerCode(const VersionDefinition& version, double deadline,
       AdmissionSlot& slot, const std::shared_ptr<const WorkerSource>& source);
 
@@ -405,9 +408,10 @@ public:
     return !alreadyPlaced && targetServer(workerId) != serverConfig.serverId;
   }
 
-  bool hot(const std::string& hash) const {
-    auto found = desiredState.byHash(hash);
-    return found && runtime.hot(found->workerId, hash, serverConfig.idleMs);
+  // Placement already holds the selected definition. Catalog definitions
+  // belong to that immutable tenant revision and have no global hash index.
+  bool hot(const VersionDefinition& version) const {
+    return runtime.hot(version.workerId, version.definitionHash, serverConfig.idleMs);
   }
 
   std::vector<std::string> candidates(const std::string& workerId) const {
@@ -442,9 +446,9 @@ public:
   std::vector<std::string> subcallOrder(const SubcallHint& hint, std::vector<std::string> ordered);
 
   // ---- JS RPC (docs/compatibility.md, section 7) ----
-  std::shared_ptr<coworkerd::RequestLease> requestLeaseFor(const std::string& invocationId) const {
+  std::shared_ptr<coworkerd::RequestLease> requestLeaseFor(const std::string& invocationId) {
     auto* found = leases.find(invocationId);
-    return found ? found->requestLease : nullptr;
+    return found ? leases.shareTaskLease(*found) : nullptr;
   }
 
   // The call tree's lease, as a promise that fails when it runs out: a capability this node handed a caller for a
@@ -470,8 +474,7 @@ public:
   // balances; overlapping callbacks charge the current balance. Every Binding
   // call has a fresh preparation bound and presents the original descriptor.
   void holdLease(const std::string& invocationId, InvocationLeaseGeneration generation) {
-    leases.holdSocket(invocationId, generation, monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs),
-        std::make_shared<coworkerd::RequestLease>(timer));
+    leases.holdSocket(invocationId, generation, monotonicTimeMs() + static_cast<double>(leaseConfig.ttlMs));
   }
   void receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation,
       coworkerd::WebSocketFrameObservation frame, bool coalesced = false);
@@ -485,25 +488,30 @@ public:
     return lease != nullptr && lease->generation == generation && lease->held;
   }
   void registerSocketReports(const std::string& id,
-      const coworkerd::WebSocketPolicyReports& source, InvocationLeaseGeneration generation) {
-    KJ_REQUIRE(socketReports.emplace(id, SocketReportSource{&source, generation}).second,
-        "duplicate accepting WebSocket reports");
+      const std::shared_ptr<coworkerd::WebSocketPolicyReports>& source, InvocationLeaseGeneration generation) {
+    auto* lease = leases.find(id);
+    KJ_REQUIRE(lease && lease->generation == generation && lease->held && lease->socketReports.expired());
+    if (!leaseConfig.naive()) {
+      source->bindAccount(lease->budget, lease->treeId, lease->presentedExpiresAtMonotonicMs,
+          lease->depth < MAX_BINDING_DEPTH);
+    }
+    lease->socketReports = source;
   }
-  void unregisterSocketReports(const std::string& id) { socketReports.erase(id); }
-  bool applyPublishedSocketEnd(const std::string& id);
+  bool applyPublishedSocketEnd(const std::string& id, InvocationLeaseGeneration expected = {});
+  void recordSocketMessage(const std::string& id, InvocationLeaseGeneration generation,
+      coworkerd::WebSocketFrameObservation frame, bool coalesced);
   void applySocketBindingObservation(const std::string& id, const coworkerd::WebSocketBindingObservation& observation) {
-    auto found = socketReports.find(id);
-    if (found != socketReports.end() && found->second.source == observation.source.get()) {
-      receiveSocketMessage(id, found->second.generation, observation.through, true);
+    auto* lease = leases.find(id);
+    if (lease && lease->held && observation.source && lease->socketReports.lock() == observation.source) {
+      receiveSocketMessage(id, lease->generation, observation.through, true);
     }
   }
 
   void observeSocketLogEvents(const std::string& id);
   void advanceSocketLogEvent(const std::string& id, InvocationLeaseGeneration generation, uint64_t through) {
-    auto found = socketReports.find(id);
-    if (found == socketReports.end() || generation != found->second.generation || through <= found->second.logThrough) return;
-    found->second.logThrough = through;
-    nextLogEvent(id);
+    auto* lease = leases.find(id);
+    if (!lease || !lease->held || generation != lease->generation) return;
+    if (auto reports = lease->socketReports.lock(); reports && reports->advanceLog(through)) nextLogEvent(id);
   }
 
   // ---- A Worker's log lines: 256 KB an event ----
@@ -674,6 +682,11 @@ public:
     std::optional<InvocationRejection> refused;
     std::shared_ptr<AdmissionSlot> slot;
   };
+  Admission reserveLocal(const std::string& worker, bool root, double deadline, bool preferIdle);
+  std::optional<Admission> tryAdmitResident(const VersionDefinition& version, const std::string& entrypoint,
+      bool root, double deadline, const std::shared_ptr<AdmissionSlot>& slot, bool preferIdle);
+  Admission finishAdmission(const std::string& worker, bool root, bool record, bool forwardedRoot,
+      std::shared_ptr<AdmissionSlot> slot, std::optional<InvocationRejection> failure);
   kj::Promise<Admission> admit(const std::string& worker, bool root, double deadline,
       bool record = true, bool forwardedRoot = false, const DurableTarget* durable = nullptr,
       std::shared_ptr<AdmissionSlot> slot = {}, bool preferIdle = false);
@@ -755,8 +768,8 @@ public:
     return evict > 0 ? std::min<double>(evict, serverConfig.idleMs) : serverConfig.idleMs;
   }
   std::string loadRevision(const VersionDefinition& version, const WorkerSource* source = nullptr) const {
-    if (source) return source->loadRevision();
-    return version.definitionHash + ":" + coworkerd::plainEnvironmentRevision(desiredState.state(), version);
+    if (source) return source->loadRevision(plainPlanCache);
+    return plainPlanCache.loadRevision(desiredState.state(), version);
   }
   static std::string loadKey(const std::string& processId, uint64_t generation, const std::string& hash, const std::string& entrypoint) {
     return processId + ":" + std::to_string(generation) + ":" + hash + "#" + (entrypoint.empty() ? "default" : entrypoint);
@@ -780,11 +793,14 @@ public:
     std::string notSent;  // why the probe was not sent (nothing reached the process)
     uint64_t generation = 0;
     bool timedOut = false, exited = false, cpuExceeded = false, memoryExceeded = false;
+    bool capacityRejected = false;
     double elapsedMs = 0;
   };
   kj::Promise<LoadProbe> loadProbe(const VersionDefinition& version, std::shared_ptr<coworkerd::ProcessCall> process,
       const std::string& entrypoint, double deadline, const std::string& forInvocation,
       std::shared_ptr<const WorkerSource> source);
+  bool loadConfirmedNow(const VersionDefinition& version, const std::string& entrypoint,
+      const WorkerSource* source);
   kj::Promise<LoadCheck> loadCheck(std::shared_ptr<const VersionDefinition> version, std::string entrypoint,
       double deadline, bool root, std::optional<uint64_t> replacementSequence = std::nullopt,
       std::shared_ptr<const WorkerSource> source = {});
@@ -925,7 +941,8 @@ public:
       std::string parentInvocationId,
       uint64_t callSequence,
       uint64_t orderSequence,
-      double presentedExpiresAtMonotonicMs, SubrequestKind kind = SubrequestKind::worker);
+      double presentedExpiresAtMonotonicMs, SubrequestKind kind = SubrequestKind::worker,
+      const coworkerd::EnqueuedDebit* queued = nullptr);
 
   std::optional<ChildAllocation> allocateActorChild(const std::string& treeId, const std::string& invocationId,
       double presentedDeadline, bool database, const VersionPin& caller, const std::string& callerNamespace,
@@ -1223,7 +1240,7 @@ public:
 
 private:
   const coworkerd::PlatformDefinitions platformDefinitions = coworkerd::loadPlatformDefinitions();
-  kj::String encodeDescriptor(
+  std::string encodeDescriptor(
       const VersionDefinition& version,
       const std::string& invocationId,
       const std::string& treeId,
@@ -1236,10 +1253,12 @@ private:
       bool loadCheck = false, const std::string& sourceInvocationId = {}, bool coldLoaded = false,
       const DurableTarget* durable = nullptr, const coworkerd::RootDispatch* root = nullptr,
       const std::string& dispatchReceipt = {}, const coworkerd::DurableLogPort* durableLog = nullptr,
-      const coworkerd::WorkerLimits* trialLimits = nullptr, const WorkerSource* source = nullptr) const;
+      const coworkerd::WorkerLimits* trialLimits = nullptr, const WorkerSource* source = nullptr,
+      coworkerd::ExecutionLoad* load = nullptr) const;
 
   void debitBinding(coworkerd::InvocationBudget& budget, bool database,
-      const std::string& treeId, const std::string& invocationId);
+      const std::string& treeId, const std::string& invocationId,
+      const coworkerd::EnqueuedDebit* queued = nullptr, uint32_t* after = nullptr);
 
   void releaseExecutionBudget(const std::string& invocation, InvocationLeaseGeneration generation, double now) {
     if (leases.releaseBudget(invocation, generation, now)) ++expiredLeases;
@@ -1268,6 +1287,7 @@ private:
   struct PreparationBytes { uint64_t bytes, used; };
   std::map<std::string, PreparationBytes> preparationBytes;
   mutable coworkerd::PlainPlanCache plainPlanCache;
+  mutable coworkerd::OrdinaryDefinitions ordinaryDefinitions;
   uint64_t preparationByteSequence = 0, preparationByteComputations = 0;
   std::map<std::string, std::shared_ptr<kj::ForkedPromise<std::string>>> preparationByteFlights;
   struct PreparationErrors final: kj::TaskSet::ErrorHandler { void taskFailed(kj::Exception&&) override {} } preparationErrors;
@@ -1277,12 +1297,6 @@ private:
   coworkerd::InvocationLeases leases;
   std::optional<WorkerLoads> workerLoads;
   coworkerd::catalog::GatewayIngress* tenantCatalog = nullptr;
-  struct SocketReportSource {
-    const coworkerd::WebSocketPolicyReports* source;
-    InvocationLeaseGeneration generation;
-    uint64_t logThrough = 0;
-  };
-  std::map<std::string, SocketReportSource> socketReports;
   coworkerd::ExecutionBudgetReturns executionBudgetReturns{runtime.invocationMemoryBudget()};
   std::map<std::string, uint64_t> nextArrivalOrder;
   LeaseConfig leaseConfig;
@@ -1318,8 +1332,6 @@ private:
   std::map<std::string, double> loadConfirmed;
   std::map<std::string, std::shared_ptr<PendingThreadedLoad>> threadedLoads;
   std::map<std::string, uint> threadedColdRoutes;
-  std::pair<uint64_t, uint64_t> threadedHintRevision{0, 0};
-  std::map<std::string, std::string> threadedHintLoads;
   // Durable Objects: each object's requests in flight here and how many calls led to them (objectHops), by its key.
   std::map<std::string, ObjectActivity> objects;
   std::set<std::string> rootNamespaces;
@@ -1347,7 +1359,13 @@ private:
     counters.observe(category, target, code, monotonicTimeMs());
   }
   std::string countersJson() const { return counters.json(monotonicTimeMs()); }
-  std::map<std::string, double> lastExecution;
+  // The hash identifies one Worker version. Keep only its Worker ID for
+  // selecting the correct process pool in reports, never the catalog revision.
+  struct LastExecution {
+    std::string workerId;
+    double when;
+  };
+  std::map<std::string, LastExecution> lastExecution;
   std::map<std::string, uint64_t> placementDecisions, placementReroutes, placementRejections, placementRejectionReasons;
   std::deque<double> decisionTimes;
   std::mt19937_64 random{std::random_device{}()};

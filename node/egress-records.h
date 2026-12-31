@@ -1,6 +1,7 @@
 #pragma once
 
 #include <kj/async-io.h>
+#include <kj/debug.h>
 
 #include <cstdint>
 
@@ -15,7 +16,11 @@ constexpr size_t RECORD_LENGTH_BYTES = 4;
 
 class RecordReader {
 public:
-  explicit RecordReader(kj::AsyncInputStream& input): input(input) {}
+  explicit RecordReader(kj::AsyncInputStream& input,
+      kj::Array<kj::byte> buffer = kj::heapArray<kj::byte>(MAX_RECORD_BYTES))
+      : input(input), buffer(kj::mv(buffer)) {
+    KJ_REQUIRE(this->buffer.size() == MAX_RECORD_BYTES);
+  }
   KJ_DISALLOW_COPY_AND_MOVE(RecordReader);
 
   enum class Kind {
@@ -34,7 +39,7 @@ public:
 private:
   kj::AsyncInputStream& input;
   bool reading = false, ended = false, invalid = false;
-  kj::Array<kj::byte> buffer = kj::heapArray<kj::byte>(MAX_RECORD_BYTES);
+  kj::Array<kj::byte> buffer;
 };
 
 class RecordWriter {

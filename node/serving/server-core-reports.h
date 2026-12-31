@@ -242,9 +242,13 @@ std::string ServerCore::placementJson() const {
       << ",\"p\":" << serverConfig.homeProbability
       << ",\"idleMs\":" << serverConfig.idleMs << ",\"hotVersions\":[";
   size_t n = 0;
-  for (const auto& [hash, when] : lastExecution) if (hot(hash)) {
+  for (const auto& [hash, last] : lastExecution) {
+    // File deployments filter out removed versions. Catalog deployments
+    // have no global version list. Report recent use in the eligible pool.
+    if (!catalogIngress() && !desiredState.byHash(hash)) continue;
+    if (!runtime.hot(last.workerId, hash, serverConfig.idleMs)) continue;
     if (n++) out << ',';
-    out << "{\"definitionHash\":\"" << hash << "\",\"lastExecutionMonotonicMs\":" << when << "}";
+    out << "{\"definitionHash\":\"" << hash << "\",\"lastExecutionMonotonicMs\":" << last.when << "}";
   }
   out << "],\"hotVersionCount\":" << n << ",\"lastExecutionSize\":" << lastExecution.size();
   auto counts = [&out](const char* key, const auto& values) {
@@ -290,12 +294,15 @@ kj::Promise<std::string> ServerCore::sourceJson(
       coworkerd::workerNameOf(workerId) == coworkerd::DATABASE_WORKER_NAME) {
     const auto* found = leases.find(invocationId);
     const VersionPin requested{workerId, versionId, expectedHash, definitionHash};
-    KJ_REQUIRE(found && found->platformSource, "platform source requires an admitted event");
-    const auto& authority = *found->platformSource;
-    KJ_REQUIRE(authority.pin == requested && authority.processId == processId && authority.generation == generation,
-        "platform source authority mismatch");
+    KJ_REQUIRE(found && found->platformSource && found->executionSource, "platform source requires an admitted event");
+    const auto& owner = *found->executionSource;
+    KJ_REQUIRE(owner.worker == workerId && owner.version == versionId && owner.processId == processId &&
+        std::to_string(owner.processGeneration) == generation, "platform source authority mismatch");
+    // The admitted definition checks the version and both hashes, including
+    // when two platform definitions use the same release name.
+    auto source = found->platformSource->sourceJson(requested);
     ++sourceFetches;
-    co_return authority.definition->sourceJson(requested);
+    co_return source;
   }
   KJ_REQUIRE(coworkerd::workerFullName(workerId), "invalid source workerId");
   KJ_REQUIRE(safeName(versionId), "invalid source versionId");
@@ -354,6 +361,14 @@ kj::Promise<std::string> ServerCore::stateJson(std::string peerConnectionsJson, 
   std::vector<std::pair<std::string, InvocationLeaseState>> stateLeases;
   stateLeases.reserve(leases.records().size());
   for (const auto& [id, lease] : leases.records()) {
+    // Sample a shared account's published position before copying its row.
+    // A closing socket is handled by the terminal path outside this traversal.
+    if (lease.held) {
+      if (auto source = lease.socketReports.lock(); source && source->sharedProgress() &&
+          source->publishedThrough() > lease.socketMessageSequence && !source->publishedEnd()) {
+        recordSocketMessage(id, lease.generation, source->publishedFrame(), true);
+      }
+    }
     pinTables.insert(lease.pins.get());
     pinReferences += lease.pins->size();
     stateLeases.emplace_back(id, lease);
@@ -473,12 +488,13 @@ kj::Promise<std::string> ServerCore::stateJson(std::string peerConnectionsJson, 
     coworkerd::eventLoopTrace::Span span(coworkerd::eventLoopTrace::STATE_SLICE);
     for (size_t index = begin; index < std::min(stateLeases.size(), begin + RECORD_SLICE); ++index) {
       const auto& [invocationId, lease] = stateLeases[index];
+      const auto remaining = lease.budget.balance();
       if (index > 0) output << ',';
       output << "{\"treeId\":\"" << jsonEscape(lease.treeId)
            << "\",\"invocationId\":\"" << jsonEscape(invocationId)
            << "\",\"subrequestLimit\":" << lease.budget.subrequestLimit
-           << ",\"remainingSubrequests\":" << lease.budget.remaining
-           << ",\"remainingD1Queries\":" << lease.budget.d1Remaining
+           << ",\"remainingSubrequests\":" << remaining.subrequests
+           << ",\"remainingD1Queries\":" << remaining.d1
            << ",\"depth\":" << lease.depth
            << ",\"expiresAtMonotonicMs\":" << lease.expiresAtMonotonicMs << "}";
     }
@@ -603,7 +619,7 @@ std::string ServerCore::retainedMemoryJson() const {
   out.count("decisionTimes", decisionTimes.size());  // Latest MAX_EXECUTION_RECORDS (1024) placement timings.
   out.count("recentTrials", recentTrials.size());  // Latest 32 trial records.
   out.count("leases", leases.records().size());  // Held connections, or unheld invocations until their lease deadline.
-  out.count("leaseExpiries", leases.expiryCount());  // Deadline queue, including stale renewals until their deadline.
+  out.count("leaseExpiries", leases.expiryCount());  // Only live deadlines, removed on renewal or early release.
   out.count("nextArrivalOrder", nextArrivalOrder.size());  // Naive-order mode only; retained for the daemon lifetime.
   out.count("loadConfirmed", loadConfirmed.size());  // Old process/version confirmations reaped every 50 reaper runs.
   out.count("objects", objects.size());  // Recent object activity; objectBegin prunes quiet, inactive entries after ten minutes.

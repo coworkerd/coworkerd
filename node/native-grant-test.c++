@@ -146,11 +146,14 @@ void ownerCacheBudget() {
 struct ChildState {
   unsigned registrations = 0, opens = 0, calls = 0;
   bool durable = false;
+  uint64_t resident = 0, session = 5;
+  bool fence = false;
+  std::vector<std::pair<uint64_t, std::string>>* received = nullptr;
   uint64_t budgetTicket = 0;
   bool holdOpen = false, failOpen = false;
   unsigned cancels = 0;
   kj::Own<kj::PromiseFulfiller<void>> openGate;
-  bool staleReuse = false;
+  bool staleReuse = false, sameSession = false, controlLocal = false;
   bool holdRegistration = false;
   kj::Own<kj::PromiseFulfiller<void>> registrationGate;
   bool refuseFreshRegistration = false;
@@ -161,6 +164,7 @@ struct ChildState {
   std::string upload;
   kj::Own<kj::PromiseFulfiller<void>> httpFinished, socketArrived;
   unsigned httpCalls = 0;
+  bool expectHttp = false, legacyReply = false;
   std::shared_ptr<native::BulkTransport> bulk;
 };
 class ChildHttp final: public kj::HttpService {
@@ -215,12 +219,16 @@ public:
     if (state.durable) {
       KJ_REQUIRE(!params.getOrdinaryCpuHeadroom() && !params.hasBudgetLifetime() && !params.hasLease());
       state.budgetTicket = params.getBudgetTicket(); KJ_REQUIRE(state.budgetTicket != 0);
+    } else if (state.controlLocal) {
+      KJ_REQUIRE(endpoint.nodeOwner == 0 && !params.hasBudgetLifetime() && !params.hasLease());
     } else {
       KJ_REQUIRE((params.getOrdinaryCpuHeadroom() == (endpoint.nodeOwner == 1)) && params.hasBudgetLifetime() && params.hasLease());
     }
-    KJ_REQUIRE(params.getAttempt().getInvocationId() == "grant-test" && params.getAttempt().getSequence() == 1);
+    KJ_REQUIRE(params.getAttempt().getInvocationId() == "grant-test" &&
+        params.getAttempt().getSequence() == (state.sameSession ? state.opens + 1 : 1));
     ++state.opens;
-    if (!state.durable) { state.budget = params.getBudgetLifetime(); state.lease = params.getLease(); }
+    if (state.received) state.received->emplace_back(params.getResidentInstance(), params.getCfBlobJson().cStr());
+    if (!state.durable && !state.controlLocal) { state.budget = params.getBudgetLifetime(); state.lease = params.getLease(); }
     if (state.holdOpen) {
       auto gate = kj::newPromiseAndFulfiller<void>(); state.openGate = kj::mv(gate.fulfiller);
       co_await gate.promise;
@@ -228,7 +236,19 @@ public:
     if (state.failOpen) throw KJ_EXCEPTION(DISCONNECTED, "held open reply lost");
     auto result = context.getResults().initResult();
     result.setAttempt(params.getAttempt());
+    if (state.fence) {
+      result.initRefused().setReason(rpc::NativeExecutionRefusal::FENCED);
+      co_return;
+    }
     auto prepared = result.initPrepared();
+    if (state.resident) prepared.setResidentInstance(state.resident);
+    KJ_REQUIRE(params.getIngressHttp() == state.expectHttp);
+    if (params.getIngressHttp() && !state.legacyReply) {
+      capnp::HttpService::Client http = kj::heap<native::HttpBridge>(
+          state.factory->kjToCapnp(kj::heap<ChildHttp>(state)), state.bulk, native::HttpSide::EXECUTOR);
+      prepared.setHttp(capnp::membrane(kj::mv(http), kj::refcounted<native::ValueMembrane>(state.bulk)));
+      co_return;
+    }
     rpc::EventDispatcher::Client dispatcher = kj::heap<Dispatcher>(state);
     if (state.bulk) dispatcher = capnp::membrane(kj::mv(dispatcher),
         kj::refcounted<native::ValueMembrane>(state.bulk));
@@ -269,7 +289,7 @@ kj::Promise<void> serve(kj::ConnectionReceiver& listener, ChildState& state, uin
       : offer.isOrdinaryRoute() && offer.getOrdinaryRoute().size() > 0);
   auto endpoint = NativeExecutionEndpoint::read(offer.getEndpoint());
   KJ_REQUIRE(endpoint.nodeOwner == owner && endpoint.nodeIncarnation == "epoch" && endpoint.processGeneration == 9);
-  endpoint.executionOwner = 3; endpoint.executionIncarnation = 4; endpoint.sessionIncarnation = 5;
+  endpoint.executionOwner = 3; endpoint.executionIncarnation = 4; endpoint.sessionIncarnation = state.session;
   const bool stale = state.staleReuse && state.registrations == 2;
   if (state.staleReuse) {
     KJ_REQUIRE(offer.getReuseRegisteredSession() == (state.registrations != 3));
@@ -374,7 +394,27 @@ private:
   PolicyState& state;
 };
 
-void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http = false, bool binding = false, bool durable = false) {
+enum class SocketReceipt { NONE, FINISH, DROP, REFUSE };
+
+struct AdoptedEndpoint final: NativeSocketEndpoint {
+  explicit AdoptedEndpoint(SocketReceipt receipt): receipt(receipt) {}
+  kj::Promise<bool> adoptSocket(Lease::SocketOwner::Client owner) override {
+    if (receipt == SocketReceipt::REFUSE) return false;
+    held = kj::mv(owner);
+    return true;
+  }
+  void endSocket(Lease::SocketEnd end) override {
+    ++ended;
+    KJ_REQUIRE(end == (receipt == SocketReceipt::DROP ? Lease::SocketEnd::DISCONNECTED
+                                                     : Lease::SocketEnd::COMPLETED));
+  }
+  SocketReceipt receipt;
+  Lease::SocketOwner::Client held = nullptr;
+  uint ended = 0;
+};
+
+void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http = false, bool binding = false,
+    bool durable = false, SocketReceipt socketReceipt = SocketReceipt::NONE) {
   auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
   auto sockets = std::make_shared<InvocationSocketBudget>(64);
   NativeStartReports reports(memory);
@@ -415,7 +455,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
         capnp::HttpOverCapnpFactory factory(bytes, builder, capnp::HttpOverCapnpFactory::LEVEL_2);
         auto headers = builder.build();
         ChildState child; child.durable = durable;
-        if (http) { child.factory = &factory; child.headers = headers.get(); }
+        if (http || socketReceipt != SocketReceipt::NONE) { child.factory = &factory; child.headers = headers.get(); }
         auto serving = serve(*listener, child, owner).eagerlyEvaluate(nullptr);
         kj::TimerImpl leaseClock(timer.now());
         auto lease = std::make_shared<RequestLease>(binding ? static_cast<kj::Timer&>(leaseClock) : timer);
@@ -427,7 +467,14 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
         {
           // No ProcessPool, ProcessCall, control callback or foreign KJ object
           // is available to this owner. The grant alone authorizes the open.
-          auto opened = transport->openGranted(std::move(grant), {}, lease);
+          using Delivery = NativeExecutionState::Delivery;
+          const bool offerSocket = socketReceipt != SocketReceipt::NONE;
+          child.expectHttp = (http && !binding) || offerSocket;
+          // Owner four emulates a pre-extension child. The same open must
+          // still deliver the HTTP request without a second submission.
+          child.legacyReply = owner == 4;
+          auto opened = transport->openGranted(std::move(grant), {}, lease, {},
+              offerSocket ? Delivery::PUBLIC_UPGRADE : child.expectHttp ? Delivery::PUBLIC_HTTP : Delivery::EVENT);
           if (http) opened.ready = policy->watchOpening(kj::mv(opened.ready));
           if (retire) {
             bool denied = false;
@@ -437,8 +484,7 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
           } else {
             timer.timeoutAfter(3 * kj::SECONDS, kj::mv(opened.ready)).wait(io.waitScope);
             if (http) {
-              auto request = opened.dispatcher.getHttpServiceRequest().send();
-              auto service = factory.capnpToKj(request.getHttp()).attach(kj::mv(request));
+              auto service = takeExecutionHttp(factory, opened);
               const std::string payload(64 * 1024, static_cast<char>('a' + owner));
               HttpInput input(payload); HttpBytes received; HttpResponse response(received);
               service = policy->wrapNative(kj::mv(service), opened, lease);
@@ -464,11 +510,12 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
               while (policyState.ended == 0 && timer.now() < policyEnd)
                 timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
               KJ_REQUIRE(policyState.ended == 1, "finished native HTTP must release its policy watch");
-            } else {
+            } else if (!offerSocket) {
               timer.timeoutAfter(3 * kj::SECONDS, opened.dispatcher.getHttpServiceRequest().send())
                   .wait(io.waitScope);
             }
-            KJ_REQUIRE(child.opens == 1 && child.calls == 1);
+            const auto lookups = child.expectHttp && !child.legacyReply ? 0u : 1u;
+            KJ_REQUIRE(child.opens == 1 && child.calls == lookups, "unexpected event lookup or replay");
             if (!http) {
             if (releaseFirst) opened.httpEvents.requestFinished();
             opened.httpEvents.responseStarted();
@@ -488,6 +535,36 @@ void runGrant(uint64_t owner, bool retire, bool releaseFirst = false, bool http 
               KJ_REQUIRE(lease->remainingMs() <= 30000 && lease->wasAbandoned() == releaseFirst && !lease->isClosed(),
                   "local lease must advance while CONTROL consumption is paused");
             }
+            }
+          }
+          if (offerSocket) {
+            using Wire = rpc::NativeLeaseControl;
+            struct Token final: Wire::SocketOwner::Server {};
+            auto endpoint = std::make_shared<AdoptedEndpoint>(socketReceipt);
+            KJ_REQUIRE(!opened.ordinary.expired());
+            opened.ordinary.lock()->socket = endpoint;
+            auto offer = child.lease.adoptWebSocketRequest();
+            offer.setOwner(kj::heap<Token>());
+            const bool accepted = offer.send().wait(io.waitScope).getAccepted();
+            KJ_REQUIRE(accepted == (socketReceipt != SocketReceipt::REFUSE));
+            lease->close();
+            const auto by = timer.now() + 2 * kj::SECONDS;
+            if (accepted) {
+              while (!opened.ordinary.expired() && timer.now() < by)
+                timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+              KJ_REQUIRE(opened.ordinary.expired() && child.cancels == 0 && endpoint->ended == 0,
+                  "the socket kept the HTTP execution alive or lost the handoff race");
+              if (socketReceipt == SocketReceipt::FINISH) {
+                auto finish = child.lease.finishWebSocketRequest();
+                finish.setEnd(Wire::SocketEnd::COMPLETED);
+                finish.send().wait(io.waitScope);
+              }
+              child.lease = nullptr;
+              while (!endpoint->ended && timer.now() < by) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+              KJ_REQUIRE(endpoint->ended == 1 && child.cancels == 0);
+            } else {
+              while (child.cancels == 0 && timer.now() < by) timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+              KJ_REQUIRE(child.cancels == 1 && !endpoint->ended, "declining must retain HTTP cancellation");
             }
           }
           parentTicket.set_value(child.budgetTicket);
@@ -697,6 +774,78 @@ void durableSqlGrant(unsigned mode) {
       sockets->snapshot().owned(InvocationSocket::NATIVE) == 0);
 }
 
+// Exercise the real grant transport, including registration, the pre-entry
+// fence and the single complete retry on a new session.
+void durableResidentGrant() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto memory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
+  auto sockets = std::make_shared<InvocationSocketBudget>(64);
+  auto parent = std::make_shared<DurableParentControl>();
+  auto epoch = std::make_shared<ExecutionIncarnationPublication>();
+  epoch->publish("epoch");
+  auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+  auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
+      "127.0.0.1:" + std::to_string(listener->getPort()), parent);
+  Errors errors;
+  kj::TaskSet deletes(errors);
+  NativeExecutionOwner owner(io.provider->getNetwork(), timer, deletes, 2, sockets, memory);
+  auto transport = owner.get(destination, epoch).wait(io.waitScope);
+  NativeStartReports reports(memory);
+  ExecutionBudgetReturns budgets(memory);
+  using Received = std::vector<std::pair<uint64_t, std::string>>;
+  Received received;
+  ChildState first, second;
+  first.durable = second.durable = first.sameSession = second.sameSession = true;
+  first.received = second.received = &received;
+  second.session = 6;
+  auto serving = serve(*listener, first, 2).eagerlyEvaluate(nullptr);
+  const auto expiry = monotonicTimeMs() + 15000;
+  const std::string prefix = R"({"invocationId":"grant-test","lease":{"expiresAtMonotonicMs":)" +
+      std::to_string(expiry) + R"(},"rootSelection":{},"rootPlan":{"versionFingerprint":"hash"})";
+  const std::string marker = R"(,"hasNodeSockets":true,"durableTestRoute":)";
+  const std::string route = R"({"namespaceId":"ns","objectId":"obj","queuedBytes":")";
+  const std::string end = R"(","definition":"hash"}})";
+  const auto count = std::to_string(prefix.size() + 1);
+  const auto definition = std::make_shared<const std::string>(
+      R"(,"variables":[{"name":"TEST","type":"text","value":")" + std::string(4096, 'x') + R"("}])");
+  const auto small = prefix + marker + route + count + end;
+  const auto full = prefix + *definition + marker + route + std::to_string(prefix.size() + 1 + definition->size()) + end;
+  uint64_t sequence = 0;
+  auto open = [&] {
+    ++sequence;
+    auto start = reports.reserve(sequence, sequence, 9);
+    KJ_REQUIRE(start.has_value());
+    ExecutionGrant grant("grant-test", sequence, sequence, "ordinary", 9, "hash", small, false);
+    const auto begin = prefix.size() + marker.size();
+    const auto queued = begin + route.size();
+    grant.load = DurableOpen{"ns\nobj\n1\n1\n1\nhash", begin, expiry, false, false,
+        {definition, {}, prefix.size(), queued, queued + count.size()}};
+    grant.destination = destination;
+    grant.nodeIncarnation = epoch;
+    grant.clientState = ExecutionClientState::reserve(memory, start->identity());
+    grant.nativeStart = std::move(start);
+    grant.budgetReturn = budgets.reserve("grant-test", sequence, sequence, 9);
+    KJ_REQUIRE(grant.budgetReturn.has_value());
+    auto call = transport->openGranted(std::move(grant), {}, std::make_shared<RequestLease>(timer));
+    timer.timeoutAfter(3 * kj::SECONDS, kj::mv(call.ready)).wait(io.waitScope);
+  };
+  open();  // An old peer confirms nothing.
+  parent->finish(first.budgetTicket);
+  first.resident = 81;
+  open();
+  parent->finish(first.budgetTicket);
+  open();
+  parent->finish(first.budgetTicket);
+  first.fence = true;
+  auto replacement = serve(*listener, second, 2).eagerlyEvaluate(nullptr);
+  open();
+  parent->finish(second.budgetTicket);
+  const Received expected{{0, full}, {0, full}, {81, small}, {81, small}, {0, full}};
+  KJ_REQUIRE(received == expected && first.registrations == 1 && second.registrations == 1,
+      "only an exact prepared receipt permits abbreviation, never a reselected attempt");
+}
+
 void durableRegistrationDeadline() {
   auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
@@ -817,7 +966,90 @@ void bindingDrainDuringOpen() {
       "a drained Binding open returns every reservation exactly once");
 }
 
-void evictedRegistration(bool refuseFresh) {
+// Mirror loadProbe: CONTROL, no budget token or lease. A different named
+// entry point on the same version can reuse the same probe session. Once
+// ordinary work uses it, a later check cannot make it evictable again.
+void controlProbeReuse() {
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  class TransportTimer final: public kj::Timer {
+  public:
+    explicit TransportTimer(kj::Timer& timer): timer(timer) {}
+    kj::TimePoint now() const override { return timer.now(); }
+    kj::Promise<void> atTime(kj::TimePoint at) override { ++deadlines; return timer.atTime(at); }
+    kj::Promise<void> afterDelay(kj::Duration delay) override { return timer.afterDelay(delay); }
+    unsigned deadlines = 0;
+  private:
+    kj::Timer& timer;
+  } clock(timer);
+  Errors errors; kj::TaskSet deletes(errors), children(errors);
+  auto epoch = std::make_shared<ExecutionIncarnationPublication>(); epoch->publish("epoch");
+  auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
+  auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
+      "127.0.0.1:" + std::to_string(listener->getPort()));
+  ChildState child; child.controlLocal = true; child.sameSession = true;
+  auto transport = std::make_shared<NativeExecutionTransport>();
+  transport->destination = destination; transport->executionIncarnation = epoch;
+  transport->nativeSockets = std::make_shared<InvocationSocketBudget>(64);
+  transport->sharedMemory = std::make_shared<NativeExecutionByteBudget>(64ull << 20);
+  transport->timer = &clock; transport->deferredDeletes = &deletes;
+  transport->address = io.provider->getNetwork().parseAddress(destination->address.c_str()).wait(io.waitScope);
+  transport->idleSessions = std::make_shared<NativeSessionIdleBudget>(1);
+  children.add(serve(*listener, child, 0));
+  for (unsigned i = 0; i < 4; ++i) {
+    auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto descriptor = std::string(i == 2 ? "{" : "{\"trial\":true,\"loadCheck\":true,") +
+        "\"workerId\":\"tenant/app\",\"versionId\":\"v1\",\"definitionHash\":\"hash\","
+        "\"invocationId\":\"grant-test\",\"rootSelection\":{},\"rootPlan\":{\"versionFingerprint\":\"revision\"},"
+        "\"entrypoint\":\"" + (i == 1 ? "named" : "default") + "\","
+        "\"lease\":{\"expiresAtMonotonicMs\":" + std::to_string(ms + 30000) + "}}";
+    if (i == 2) {
+      // A cached route never authorizes a withdrawn caller to submit.
+      auto closed = std::make_shared<RequestLease>(timer);
+      closed->close();
+      auto op = std::make_shared<NativeExecutionState>("grant-test", 9,
+          std::make_shared<NativeInvocationOutcomes>(), false, std::make_shared<NativeExecutionLifetime>(),
+          [] { KJ_FAIL_REQUIRE("closed call was admitted"); });
+      auto refused = PreExecutionRefusal::NONE;
+      auto rejected = transport->open(descriptor, {}, kj::none, [] { KJ_FAIL_REQUIRE("closed call submitted"); },
+          [&](PreExecutionRefusal reason, kj::StringPtr) { refused = reason; }, false, closed, std::move(op), {});
+      const auto error = kj::runCatchingExceptions([&] {
+        timer.timeoutAfter(3 * kj::SECONDS, kj::mv(rejected.ready)).wait(io.waitScope);
+      });
+      KJ_REQUIRE(error != kj::none && refused == PreExecutionRefusal::LEASE_EXPIRED && child.opens == i);
+    }
+    const auto before = clock.deadlines;
+    bool submitted = false, admitted = false;
+    {
+      auto op = std::make_shared<NativeExecutionState>("grant-test", 9,
+          std::make_shared<NativeInvocationOutcomes>(), false, std::make_shared<NativeExecutionLifetime>(),
+          [&] { admitted = true; });
+      auto opened = transport->open(std::move(descriptor), {}, kj::none, [&] { submitted = true; },
+          [](PreExecutionRefusal, kj::StringPtr) { KJ_FAIL_REQUIRE("unexpected refusal"); },
+          false, {}, std::move(op), {});
+      timer.timeoutAfter(3 * kj::SECONDS, kj::mv(opened.ready)).wait(io.waitScope);
+      timer.timeoutAfter(3 * kj::SECONDS, opened.dispatcher.getHttpServiceRequest().send().ignoreResult())
+          .wait(io.waitScope);
+      KJ_REQUIRE(admitted && submitted && !transport->idleSessions->used());
+      // Registration has no wait on a hit. The actual Open receipt still has its deadline.
+      if (i == 0) { KJ_REQUIRE(clock.deadlines > before + 1); }
+      else { KJ_REQUIRE(clock.deadlines == before + 1); }
+    }
+    auto end = timer.now() + 3 * kj::SECONDS;
+    while (i < 2 && !transport->idleSessions->used() && timer.now() < end)
+      timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+    KJ_REQUIRE(transport->idleSessions->used() == (i < 2 ? 1u : 0u));
+  }
+  KJ_REQUIRE(child.registrations == 1 && child.opens == 4 && child.calls == 4);
+  transport.reset();
+  timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
+}
+
+enum class RegistrationUse { INGRESS, LOAD_ONLY, ALSO_APPLICATION };
+void evictedRegistration(bool refuseFresh, RegistrationUse usage = RegistrationUse::INGRESS) {
+  const bool ingress = usage == RegistrationUse::INGRESS;
+  const bool shared = usage == RegistrationUse::ALSO_APPLICATION;
+  const unsigned owner = ingress ? 1 : 0;
   auto io = kj::setupAsyncIo();
   auto& timer = io.provider->getTimer();
   Errors errors; kj::TaskSet deletes(errors), children(errors);
@@ -828,26 +1060,28 @@ void evictedRegistration(bool refuseFresh) {
   auto destination = std::make_shared<ExecutionDestination>("ordinary", 9,
       "127.0.0.1:" + std::to_string(listener->getPort()));
   NativeStartReports reports(memory); ExecutionBudgetReturns budgets(memory);
-  ChildState child; child.staleReuse = true; child.refuseFreshRegistration = refuseFresh;
+  ChildState child; child.staleReuse = !shared; child.sameSession = shared; child.refuseFreshRegistration = refuseFresh;
 
   auto transport = std::make_shared<NativeExecutionTransport>();
   transport->destination = destination; transport->executionIncarnation = epoch;
-  transport->nodeOwner = 1; transport->nativeSockets = sockets; transport->sharedMemory = memory;
+  transport->nodeOwner = owner; transport->nativeSockets = sockets; transport->sharedMemory = memory;
   transport->timer = &timer; transport->deferredDeletes = &deletes;
   transport->address = io.provider->getNetwork().parseAddress(destination->address.c_str()).wait(io.waitScope);
   transport->idleSessions = std::make_shared<NativeSessionIdleBudget>(0);
   for (unsigned i = 0; i < 2; ++i) {
-    children.add(serve(*listener, child, 1));
+    if (!shared || i == 0) children.add(serve(*listener, child, owner));
     auto start = reports.reserve(7 + i, 80 + i, 9); KJ_REQUIRE(start.has_value());
     const auto id = start->identity();
     auto client = ExecutionClientState::reserve(memory, start->identity());
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    const auto descriptor = "{\"workerId\":\"tenant/app\",\"versionId\":\"v1\",\"definitionHash\":\"hash\","
+    const bool probe = !ingress && (!shared || i == 0);
+    const auto descriptor = std::string(probe ? "{\"loadCheck\":true,\"trial\":true," : "{") +
+        "\"workerId\":\"tenant/app\",\"versionId\":\"v1\",\"definitionHash\":\"hash\","
         "\"invocationId\":\"grant-test\",\"rootSelection\":{},\"rootPlan\":{\"versionFingerprint\":\"revision\"},"
         "\"lease\":{\"expiresAtMonotonicMs\":" + std::to_string(ms + 30000) + "}}";
     {
       ExecutionGrant grant("grant-test", 7 + i, 80 + i, "ordinary", 9, "hash", descriptor, false);
-      grant.ordinaryCpuHeadroom = true; grant.destination = destination; grant.nodeIncarnation = epoch;
+      grant.ordinaryCpuHeadroom = ingress; grant.destination = destination; grant.nodeIncarnation = epoch;
       grant.nativeStart = std::move(start); grant.clientState = client;
       grant.budgetReturn = budgets.reserve("grant-test", 7 + i, 80 + i, 9);
       auto opened = transport->openGranted(std::move(grant), {}, std::make_shared<RequestLease>(timer));
@@ -869,14 +1103,32 @@ void evictedRegistration(bool refuseFresh) {
             "a refused fresh registration must not become an uncertain native open");
       }
     }
+    // The first peer still owns both capabilities even after the local
+    // reply is dropped. An ordinary Open can reuse and promote this session.
+    if (shared && i == 0) {
+      timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+      KJ_REQUIRE(transport->awaitingSharedDrain());
+      continue;
+    }
     child.budget = nullptr; child.lease = nullptr;
+    if (shared) {
+      auto end = timer.now() + 3 * kj::SECONDS;
+      unsigned returned = 0;
+      while (returned < 2 && timer.now() < end) {
+        timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
+        while (budgets.take()) ++returned;
+      }
+      KJ_REQUIRE(returned == 2 && transport->awaitingSharedDrain(),
+          "the application must retain its normal cache after both budget capabilities return");
+      continue;
+    }
     auto end = timer.now() + 3 * kj::SECONDS;
     while (transport->awaitingSharedDrain() && timer.now() < end)
       timer.afterDelay(kj::MILLISECONDS).wait(io.waitScope);
     KJ_REQUIRE(!transport->awaitingSharedDrain(), "idle session must actually be evicted");
     while (reports.take()) {} while (budgets.take()) {}
   }
-  KJ_REQUIRE(child.registrations == 3 && child.opens == (refuseFresh ? 1 : 2),
+  KJ_REQUIRE(child.registrations == (shared ? 1u : 3u) && child.opens == (refuseFresh ? 1 : 2),
       "a stale reuse answer permits exactly one fresh retry and no open for a refused registration");
   transport.reset();
   timer.timeoutAfter(3 * kj::SECONDS, deletes.onEmpty()).wait(io.waitScope);
@@ -1558,13 +1810,20 @@ int main(int argc, char** argv) {
     durableSqlGrant(0); durableSqlGrant(1); durableSqlGrant(2); durableSqlGrant(3); durableSqlGrant(4); durableSqlGrant(5); return 0;
   }
   if (argc == 2 && kj::StringPtr(argv[1]) == "durable") {
+    durableResidentGrant();
     runGrant(1, false, false, false, true, true);
     runGrant(2, false, true, false, true, true);
     runGrant(3, true, false, false, true, true); return 0;
   }
   KJ_REQUIRE(argc == 1);
+  controlProbeReuse();
   evictedRegistration(false); evictedRegistration(true);
+  evictedRegistration(false, RegistrationUse::LOAD_ONLY);
+  evictedRegistration(true, RegistrationUse::LOAD_ONLY);
+  evictedRegistration(false, RegistrationUse::ALSO_APPLICATION);
   ownerCaches(1); ownerCaches(2); ownerCaches(4); ownerCacheBudget();
+  for (auto receipt: {SocketReceipt::FINISH, SocketReceipt::DROP, SocketReceipt::REFUSE})
+    runGrant(1, false, false, false, false, false, receipt);
   runGrant(1, false); runGrant(2, false, true); runGrant(3, true);
   runGrant(1, false, false, false, true); runGrant(2, false, true, false, true);
   runGrant(1, false, false, true, true);

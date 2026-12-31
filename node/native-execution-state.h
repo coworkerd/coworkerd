@@ -2,6 +2,7 @@
 
 #include "coworkerd.capnp.h"
 #include "execution-client-state.h"
+#include <kj/async.h>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -36,6 +37,15 @@ struct NativeInvocationOutcomes: NativeOpenSnapshot {
   bool resultUncertain = false;
 };
 
+// Reverse edge for one prepared attempt. It carries no request, dispatcher,
+// admission object, or URL. The socket owns the cancellation capability and the
+// lease observes this interface weakly so that neither can keep the other alive.
+struct NativeSocketEndpoint {
+  using Lease = v1::rpc::NativeLeaseControl;
+  virtual kj::Promise<bool> adoptSocket(Lease::SocketOwner::Client owner) = 0;
+  virtual void endSocket(Lease::SocketEnd end) = 0;
+};
+
 // Owned by one event loop, including when a prepared send has returned but
 // cancellation is still waiting. A foreign ordinary transport reads synchronized
 // client state; CONTROL ordinary execution shares its accounting owner's local
@@ -46,6 +56,9 @@ struct NativeExecutionLifetime {
   bool isWebSocketUpgraded() const {
     return clientState ? clientState->isWebSocketUpgraded() : upgradedToWebSocket;
   }
+  std::weak_ptr<NativeSocketEndpoint> socket;
+  // Adoption commits ownership even if a later handoff clears the client flag.
+  bool socketAdopted = false;
   bool upgradedToWebSocket = false;
   bool sqlClientGone = false;
   std::function<void()> closeSqlInput;
@@ -79,6 +92,8 @@ struct NativeExecutionState {
   const uint64_t generation;
   const std::shared_ptr<NativeInvocationOutcomes> nativeOutcomes;
   const bool ordinaryCpuHeadroom;
+  enum class Delivery { EVENT, PUBLIC_HTTP, PUBLIC_UPGRADE };
+  Delivery delivery = Delivery::EVENT;
   const std::shared_ptr<NativeExecutionLifetime> lifetime;
   // Only CONTROL adapters install this. true is an explicit coroutine
   // completion/error boundary; false is frame cancellation and may only enqueue

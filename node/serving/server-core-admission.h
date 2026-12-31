@@ -165,14 +165,22 @@ coworkerd::EgressCharge ServerCore::chargeEgress(const coworkerd::EgressInvocati
     return result;
   }
   const auto* current = leases.find(invocation.invocationId);
+  std::optional<coworkerd::EnqueuedDebit> submitted;
   if (current && current->held && current->matchesExecution(invocation.execution)) {
-    if (auto found = socketReports.find(invocation.invocationId); found != socketReports.end()) {
-      const auto& report = found->second;
-      receiveSocketMessage(invocation.invocationId, report.generation, report.source->publishedFrame(), true);
+    if (auto source = current->socketReports.lock()) {
+      // HTTP and CONNECT already acquired node capacity. Reserve a live
+      // ordinary call before log/progress callbacks can admit a new frame.
+      // A closed endpoint must go through the retained-budget checks below.
+      if (!invocation.durable && !context.unavailable && current->budget.account &&
+          source->publishedEnd() == nullptr &&
+          !(current->requestLease && current->requestLease->isClosed())) {
+        submitted.emplace(current->budget.account, false);
+      }
+      receiveSocketMessage(invocation.invocationId, current->generation, source->publishedFrame(), true);
     }
   }
   const auto result = coworkerd::debitEgressEvent(invocation, leases.find(invocation.invocationId),
-      attached, context.unavailable, monotonicTimeMs());
+      attached, context.unavailable, monotonicTimeMs(), submitted ? &*submitted : nullptr);
   if (result == coworkerd::EgressDebit::expired) ++expiredLeaseRejections;
   if (result == coworkerd::EgressDebit::exhausted) ++budgetRejections;
   return result;
@@ -227,7 +235,7 @@ ServerCore::OutboundSelection ServerCore::allocateOutbound(const coworkerd::Egre
       if (!lifetime.expired()) leases.discard(parentId, generation);
     };
   }
-  const auto* parent = leases.find(parentId);
+  auto* parent = leases.find(parentId);
   if (!parent || !parent->matchesExecution(invocation.execution) || !parent->hasActiveBudget(now) ||
       (parent->requestLease && parent->requestLease->isClosed())) unavailable("the outbound caller has ended");
   if (parent->depth >= MAX_BINDING_DEPTH) {
@@ -257,7 +265,7 @@ ServerCore::OutboundSelection ServerCore::allocateOutbound(const coworkerd::Egre
   if (coworkerd::outboundBindingCollision(attachment->environmentNames, *version))
     unavailable("the active outbound policy bindings conflict with its parameters");
   const auto depth = static_cast<uint16_t>(parent->depth + 1);
-  const auto parentRequest = invocation.actorOwned ? nullptr : parent->requestLease;
+  const auto parentRequest = invocation.actorOwned ? nullptr : leases.shareTaskLease(*parent);
   const auto ingress = parent->ingressServerId;
   const auto deadlines = coworkerd::outboundDeadlines(invocation, *parent, now, leaseConfig.ttlMs, egressDeadline);
   deadline = deadlines.preparation;
@@ -279,9 +287,11 @@ ServerCore::OutboundSelection ServerCore::allocateOutbound(const coworkerd::Egre
       if (auto child = weak.lock()) child->abandon(
           static_cast<int64_t>(std::min(30'000.0, parentRequest->remainingMs())) * kj::MILLISECONDS);
     });
+    // The HTTP preparation can disappear at upgrade. Keep its original
+    // deadline until this child is gone or the parent actually closes.
     auto closed = parentRequest->whenClosed().then([weak] {
       if (auto child = weak.lock()) child->close();
-    });
+    }).attach(kj::cp(parentRequest));
     childRequest->watchCaller(kj::joinPromises(kj::arr(kj::mv(closing), kj::mv(closed))));
   }
   // A fixed event's deadline bounds admission and response headers. Once
@@ -329,14 +339,24 @@ std::optional<coworkerd::catalog::BoundTarget> ServerCore::loopbackTarget(
       std::shared_ptr<const VersionDefinition>(source, &source->version()), source, nullptr};
 }
 
+bool ServerCore::prepareResidentCode(const VersionDefinition& version, AdmissionSlot& slot,
+    const std::shared_ptr<const WorkerSource>& source) {
+  if (!workerLoads) {
+    KJ_REQUIRE(!source, "catalog source on file deployment");
+    return desiredState.hasResidentCode(version);
+  }
+  if (!source || &source->version() != &version) return false;
+  slot.workerSource = source;
+  return true;
+}
+
 kj::Promise<std::string> ServerCore::prepareWorkerCode(const VersionDefinition& version, double deadline,
     AdmissionSlot& slot, const std::shared_ptr<const WorkerSource>& source) {
   if (!workerLoads) {
     KJ_REQUIRE(!source, "catalog source on file deployment");
     return ensureCode(version, deadline);
   }
-  if (!source || &source->version() != &version) return std::string("missing admitted Worker source");
-  slot.workerSource = source;
+  if (!prepareResidentCode(version, slot, source)) return std::string("missing admitted Worker source");
   return std::string();
 }
 
@@ -579,23 +599,45 @@ kj::Promise<ServerCore::Admission> ServerCore::admit(const std::string& worker, 
     bool record, bool forwardedRoot, const DurableTarget* durable,
     std::shared_ptr<AdmissionSlot> slot, bool preferIdle) {
   auto failure = admission(worker, root, deadline, false, forwardedRoot, durable, true, preferIdle);
+  co_return finishAdmission(worker, root, record, forwardedRoot, std::move(slot), std::move(failure));
+}
+
+ServerCore::Admission ServerCore::reserveLocal(const std::string& worker, bool root, double deadline,
+    bool preferIdle) {
+  return finishAdmission(worker, root, false, false, {},
+      admission(worker, root, deadline, false, false, nullptr, true, preferIdle));
+}
+
+std::optional<ServerCore::Admission> ServerCore::tryAdmitResident(const VersionDefinition& version,
+    const std::string& entrypoint, bool root, double deadline, const std::shared_ptr<AdmissionSlot>& slot,
+    bool preferIdle) {
+  const auto* source = slot->workerSource.get();
+  if (!loadConfirmedNow(version, entrypoint, source)) return std::nullopt;
+  // No event-loop turn separates this cache hit from dispatch. Keep the final
+  // pressure and lease checks.
+  auto failure = admission(version.workerId, root, deadline, false, false, nullptr, true, preferIdle);
+  return finishAdmission(version.workerId, root, false, false, slot, std::move(failure));
+}
+
+ServerCore::Admission ServerCore::finishAdmission(const std::string& worker, bool root, bool record,
+    bool forwardedRoot, std::shared_ptr<AdmissionSlot> slot, std::optional<InvocationRejection> failure) {
   if (!failure) {
-    if (slot) co_return Admission{std::nullopt, std::move(slot)};
+    if (slot) return Admission{std::nullopt, std::move(slot)};
     auto reserved = reserve(root, worker);
-    if (reserved.slot) co_return reserved;
+    if (reserved.slot) return reserved;
     failure = std::move(reserved.refused);
   }
   if (coworkerd::placementSaturationRefusal(failure->code)) failure->avoidMs = 0;
   else if (failure->category != "process-capacity") failure->category.clear();
   if (record) observeRefusal(*failure, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
-  co_return Admission{std::move(failure), {}};
+  return Admission{std::move(failure), {}};
 }
 
 ServerCore::Admission ServerCore::reserve(bool root, const std::string& worker) {
   if (requestDescriptorsOverBudget()) return {nodeResourceRefusal("node descriptors", root), {}};
   // Keep a dispatch's metadata for the lifetime of its slot, even after the
   // foreground response returns its active admission counter.
-  auto memory = reserveRequestMemory(root, 4096 + worker.size());
+  auto memory = reserveRequestMemory(root, sizeof(AdmissionSlot) + worker.size());
   if (memory.get() == nullptr) return {nodeResourceRefusal("node invocation memory", root), {}};
   auto slot = std::make_shared<AdmissionSlot>(
       admissionCredits.reserve(root), kj::mv(memory));
@@ -621,20 +663,7 @@ std::string ServerCore::beginThreadedColdRoute(const VersionDefinition& version,
   if (!process) return {};
   // A scheduling hint only. Actual confirmation and admission select and
   // validate again; the hint itself consumes no process ticket.
-  std::string key;
-  if (source) {
-    key = loadKey(process->first, process->second, source->loadRevision(), "");
-  } else {
-    const auto& catalog = desiredState.state();
-    auto revision = std::pair{catalog.generation(), catalog.revision()};
-    if (threadedHintRevision != revision) {
-      threadedHintRevision = revision;
-      threadedHintLoads.clear();
-    }
-    auto [hint, inserted] = threadedHintLoads.try_emplace(version.definitionHash);
-    if (inserted) hint->second = loadRevision(version);
-    key = loadKey(process->first, process->second, hint->second, "");
-  }
+  auto key = loadKey(process->first, process->second, loadRevision(version, source), "");
   auto found = loadConfirmed.find(key);
   if (!threadedColdRoutes.contains(key) && found != loadConfirmed.end() &&
       monotonicTimeMs() - found->second <= loadCheckFreshMs()) return {};
@@ -657,7 +686,7 @@ kj::Promise<ServerCore::LoadProbe> ServerCore::loadProbe(const VersionDefinition
     KJ_REQUIRE(workerLoads.has_value(), "missing Worker catalog");
     load.emplace(*workerLoads, probe.checkId, forInvocation, probe.processId, probe.generation, deadline, source);
   }
-  kj::String descriptor;
+  std::string descriptor;
   try {
     descriptor = encodeDescriptor(version, probe.checkId, probe.checkId, 0, 0, 0, deadline, std::make_shared<const VersionPins>(),
         *process, serverConfig.serverId, entrypoint, true, true, source ? std::string() : forInvocation,
@@ -669,7 +698,7 @@ kj::Promise<ServerCore::LoadProbe> ServerCore::loadProbe(const VersionDefinition
     co_return probe;
   }
   const auto started = monotonicTimeMs();
-  auto opened = runtime.open(process, descriptor, version.definitionHash);
+  auto opened = runtime.open(process, descriptor.c_str(), version.definitionHash);
   // Kept until the probe ends: dropping it would cancel the dispatch.
   auto ready = kj::mv(opened.ready);
   auto remaining = [deadline]() { return static_cast<int64_t>(std::max(0.0, deadline - monotonicTimeMs()) * 1000) * kj::MICROSECONDS; };
@@ -687,8 +716,17 @@ kj::Promise<ServerCore::LoadProbe> ServerCore::loadProbe(const VersionDefinition
   } catch (const kj::Exception& error) {
     probe.failure = error.getDescription().cStr();
     probe.timedOut = monotonicTimeMs() >= deadline;
+    // Only the native pre-execution receipt proves a capacity refusal. A
+    // generic transport exception (including OVERLOADED) is not proof.
+    probe.capacityRejected = process->preExecutionRefusal == coworkerd::PreExecutionRefusal::CAPACITY;
+    // A confirmed registration refusal before the first Open has no
+    // execution to wait for. A lost reply or an earlier submission is not
+    // sufficient evidence, even when the transport reports the same error.
+    if (!probe.timedOut && !process->dispatched &&
+        process->preExecutionRefusal == coworkerd::PreExecutionRefusal::UNAVAILABLE)
+      probe.notSent = "load check registration unavailable";
   }
-  if (!probe.failure.empty() && !probe.timedOut) {
+  if (!probe.failure.empty() && !probe.timedOut && !probe.capacityRejected && probe.notSent.empty()) {
     // The connection to workerd failed: let the pool observe the exit (it reads the culprit then), bounded.
     std::string ended;
     try { co_await timer.timeoutAfter(1000 * kj::MILLISECONDS, process->onExit()); }
@@ -704,17 +742,23 @@ kj::Promise<ServerCore::LoadProbe> ServerCore::loadProbe(const VersionDefinition
   co_return probe;
 }
 
-kj::Promise<LoadCheck> ServerCore::loadCheck(std::shared_ptr<const VersionDefinition> version, std::string entrypoint,
-    double deadline, bool root, std::optional<uint64_t> replacementSequence,
-    std::shared_ptr<const WorkerSource> source) {
-  if (!serverConfig.loadCheck || !version->hasCode()) co_return LoadCheck{};
-  if (const auto hint = runtime.threadedGenerationHint(version->workerId)) {
-    const auto key = loadKey(hint->first, hint->second, loadRevision(*version, source.get()), entrypoint);
+bool ServerCore::loadConfirmedNow(const VersionDefinition& version, const std::string& entrypoint,
+    const WorkerSource* source) {
+  if (!serverConfig.loadCheck || !version.hasCode()) return true;
+  if (const auto hint = runtime.threadedGenerationHint(version.workerId)) {
+    const auto key = loadKey(hint->first, hint->second, loadRevision(version, source), entrypoint);
     // A cached check sends nothing to the process. It must not acquire and
     // immediately release a call ticket, which would wake its tenant queue.
     if (const auto found = loadConfirmed.find(key); found != loadConfirmed.end() &&
-        monotonicTimeMs() - found->second <= loadCheckFreshMs()) co_return LoadCheck{};
+        monotonicTimeMs() - found->second <= loadCheckFreshMs()) return true;
   }
+  return false;
+}
+
+kj::Promise<LoadCheck> ServerCore::loadCheck(std::shared_ptr<const VersionDefinition> version, std::string entrypoint,
+    double deadline, bool root, std::optional<uint64_t> replacementSequence,
+    std::shared_ptr<const WorkerSource> source) {
+  if (loadConfirmedNow(*version, entrypoint, source.get())) co_return LoadCheck{};
   // The process the dispatch will select (the same selection, made again there); none: the
   // dispatch refuses.
   auto process = runtime.select(version->workerId);
@@ -774,6 +818,11 @@ kj::Promise<LoadCheck> ServerCore::loadCheck(std::shared_ptr<const VersionDefini
   const std::string entrypointName = entrypoint.empty() ? "default" : entrypoint;
   std::string category, detail, message;
   bool coldLoad = false;
+  auto capacityRefusal = [&]() {
+    auto value = refusal("OVERLOADED", "process admission budget is full", 503, root);
+    value.notExecuted = value.retryable = true;
+    return value;
+  };
   LoadProbe probe;
   for (int attempt = 0;; ++attempt) {
     probe = co_await loadProbe(*version, std::move(process), entrypoint, deadline, forInvocation, source);
@@ -783,6 +832,8 @@ kj::Promise<LoadCheck> ServerCore::loadCheck(std::shared_ptr<const VersionDefini
       result.refusal = processRefusal(ProcessUnavailable{false, probe.notSent}, root);
     } else if (probe.timedOut) {
       result.refusal = refusal("LEASE_EXPIRED", "lease expired during the load check", 410, root);
+    } else if (probe.capacityRejected) {
+      result.refusal = capacityRefusal();
     } else if (probe.culprit == "fatal") {
       category = "evaluation"; detail = "V8_FATAL";
       message = "the workerd process ended with a V8 fatal error attributed to this load";
@@ -810,8 +861,7 @@ kj::Promise<LoadCheck> ServerCore::loadCheck(std::shared_ptr<const VersionDefini
               : "the entrypoint " + entrypointName + " is missing or has no fetch handler";
         }
       } else if (flag("capacityRejected")) {
-        result.refusal = refusal("OVERLOADED", "process admission budget is full", 503, root);
-        result.refusal->notExecuted = result.refusal->retryable = true;
+        result.refusal = capacityRefusal();
       } else if (string("stage") == "code") {
         const auto codeStage = string("codeStage"), text = string("message");
         if (codeStage == "secrets") { category = "secret-missing"; detail = "SECRET_MISSING"; message = text; }
@@ -887,7 +937,7 @@ ChildAllocation ServerCore::allocateChild(
     std::string parentInvocationId,
     uint64_t callSequence,
     uint64_t orderSequence,
-    double presentedExpiresAtMonotonicMs, SubrequestKind kind) {
+    double presentedExpiresAtMonotonicMs, SubrequestKind kind, const coworkerd::EnqueuedDebit* queued) {
   const auto nowMonotonicMs = monotonicTimeMs();
   expireLeases(nowMonotonicMs);
   // Coworkerd Servers are assumed to share one trust domain. The trusted runtime
@@ -915,7 +965,7 @@ ChildAllocation ServerCore::allocateChild(
     KJ_FAIL_REQUIRE("Binding call depth exceeds the hop limit");
   }
   auto& budget = parent->budget;
-  const auto parentRemainingBefore = budget.remaining;
+  uint32_t after;
   uint64_t* nextOrder = nullptr;
   if (leaseConfig.naive()) {
     auto orderKey = treeId + "#" + std::to_string(depth);
@@ -932,7 +982,7 @@ ChildAllocation ServerCore::allocateChild(
     }
     nextOrder = &expected;
   }
-  debitBinding(budget, kind == SubrequestKind::d1, treeId, parentInvocationId);
+  debitBinding(budget, kind == SubrequestKind::d1, treeId, parentInvocationId, queued, &after);
   if (nextOrder) ++*nextOrder;
 
   ChildAllocation allocation{
@@ -940,15 +990,15 @@ ChildAllocation ServerCore::allocateChild(
     std::move(parentInvocationId),
     callSequence,
     orderSequence,
-    parentRemainingBefore - budget.remaining,
-    budget.remaining,
+    leaseConfig.naive() ? 0u : 1u,
+    after,
     depth,
     parent->childDeadline(nowMonotonicMs, leaseConfig.ttlMs),
     parent->pins,
     false,
     inherited.ingressServerId,
   };
-  allocation.requestLease = parent->requestLease;
+  allocation.requestLease = leases.shareTaskLease(*parent);
   if (kind == SubrequestKind::object || kind == SubrequestKind::d1)
     allocation.workerSource = parent->workerSource;
   return allocation;
@@ -974,7 +1024,7 @@ std::optional<ChildAllocation> ServerCore::allocateActorChild(const std::string&
     KJ_FAIL_REQUIRE(lastRejection.c_str());
   }
   debitBinding(parent.budget, database, treeId, invocationId);
-  if (!parent.live(now) || !parent.requestLease) {
+  if (!parent.live(now) || (!parent.held && !parent.requestLease)) {
     // A finished event can still own the budget for a timer, and a
     // socket event can have a budget without an ingress lease. Keep
     // their admitted pins, but never inherit an expired tree.
@@ -984,10 +1034,10 @@ std::optional<ChildAllocation> ServerCore::allocateActorChild(const std::string&
     }
     return std::nullopt;
   }
-  ChildAllocation allocation{parent.treeId, invocationId, 0, 0, 0, parent.budget.remaining,
+  ChildAllocation allocation{parent.treeId, invocationId, 0, 0, 0, parent.budget.balance().subrequests,
       static_cast<uint16_t>(parent.depth + 1), parent.childDeadline(now, leaseConfig.ttlMs), nullptr, false,
       parent.ingressServerId};
-  allocation.requestLease = parent.requestLease;
+  allocation.requestLease = leases.shareTaskLease(parent);
   // A live actor's namespace call belongs to the same admitted Worker
   // as its budget debit. Keep its stored pins for nested bindings.
   allocation.workerSource = parent.workerSource;
@@ -1033,7 +1083,7 @@ OpenEvent ServerCore::openTrial(const VersionDefinition& version, const std::sha
       false, {}, false, nullptr, nullptr, {}, nullptr, limits, source.get());
   process->workerId = version.workerId; process->versionId = version.versionId;
   process->invocationId = invocationId; process->treeId = invocationId;
-  return runtime.open(process, descriptor, version.definitionHash);
+  return runtime.open(process, descriptor.c_str(), version.definitionHash);
 }
 
 void ServerCore::recordTrial(const std::string& category, bool dispatched, bool coldLoad, std::string record) {
@@ -1046,8 +1096,22 @@ void ServerCore::recordTrial(const std::string& category, bool dispatched, bool 
 }
 
 void ServerCore::debitBinding(coworkerd::InvocationBudget& budget, bool database,
-    const std::string& treeId, const std::string& invocationId) {
-  const auto debit = budget.debit(database, !leaseConfig.naive());
+    const std::string& treeId, const std::string& invocationId,
+    const coworkerd::EnqueuedDebit* queued, uint32_t* after) {
+  coworkerd::BudgetDebit debit;
+  if (queued) {
+    auto decision = queued->take(budget.account.get(), database);
+    KJ_REQUIRE(decision.has_value(), "lease expired before execution: stale or reused Binding debit");
+    debit = decision->result;
+    if (after) *after = decision->remaining;
+  } else if (budget.account) {
+    auto decision = budget.account->debit(database, !leaseConfig.naive());
+    debit = decision.result;
+    if (after) *after = decision.remaining;
+  } else {
+    debit = budget.debit(database, !leaseConfig.naive());
+    if (after) *after = budget.remaining;
+  }
   if (debit == coworkerd::BudgetDebit::d1Exhausted) {
     lastRejection = "D1 query budget exhausted before execution (limit " + std::to_string(budget.d1Limit) + ")";
     KJ_FAIL_REQUIRE(lastRejection.c_str());

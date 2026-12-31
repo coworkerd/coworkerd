@@ -67,7 +67,10 @@ kernel for these roles. Durable children retain protocol 3.
 ## Descriptors
 
 - **0–6 are workerd's and are never touched**: 1, 2 output pipes; 3 the limit event pipe; 4 the listening Unix
-  socket; 5 the lifecycle shared memory; 6 the memory band shared memory (the numbers of `process-pool.h`).
+  socket; 5 the lifecycle shared memory; 6 the optional execution usage mapping
+  for ordinary processes in the automatic pool (the numbers in `process-pool.h`).
+  Each ordinary process maps one page for writing and reads the other pages.
+  It closes the descriptor after mapping it. The only value per page is a byte count.
 - **7 and 8 are the launcher's own** (the numbers are the Server's choice, given with `--status-fd` and
   `--program-fd`): the launcher marks both close-on-exec before anything else, so the `execv` closes them and
   workerd's descriptor table is the one it has without the launcher. The observe mode's notification listener

@@ -66,6 +66,7 @@ private:
   void taskFailed(kj::Exception&& error) override;
   egress::Rule rule(uint16_t port, bool privateNetwork) const;
   std::string limit(Ledger& ledger);
+  kj::Array<kj::byte> tryRecordBuffer() const;
   void refuse(kj::HttpService::ConnectResponse& response, Connection& connection, Refusal refusal);
   void log(Connection& connection);
   std::string objection(const Connection& connection) const;
@@ -79,7 +80,7 @@ private:
   egress::EgressDestinations& destinations;
   std::function<EgressRoute(const EgressInvocation&)> route;
   std::function<void(const std::string&, uint64_t)> metered;
-  std::shared_ptr<NativeExecutionByteBudget> memory;
+  std::shared_ptr<NativeExecutionByteBudget> memory, recordShare;
   std::shared_ptr<InvocationSocketBudget> sockets;
   std::map<std::string, std::shared_ptr<Ledger>> ledgers;
   std::list<Connection*> connections;

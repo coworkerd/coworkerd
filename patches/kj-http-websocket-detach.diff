@@ -1,0 +1,298 @@
+diff --git a/c++/src/kj/compat/http.h b/c++/src/kj/compat/http.h
+--- a/c++/src/kj/compat/http.h
++++ b/c++/src/kj/compat/http.h
+@@ -949,6 +949,18 @@
+     // `send()` may only be called a single time. Calling it a second time will cause an exception
+     // to be thrown.
+
++    virtual kj::Maybe<kj::Promise<kj::Own<WebSocket>>> tryDetachWebSocket(const HttpHeaders&) {
++      return kj::none;
++    }
++    // Like acceptWebSocket(), but the resulting socket owns its stream independently of HTTP.
++    // None means unsupported and leaves the response untouched. Otherwise the response has been
++    // committed: await the promise inside request() and never send a second response on failure.
++    // Success means the 101 has flushed. The caller now owns shutdown and cancellation, including
++    // during HttpServer::drain(). Dropping the socket closes the connection.
++    //
++    // Only an owning listener can transfer a connection. Borrowed streams, unfinished requests,
++    // custom WebSocket error handlers and compression use the existing acceptWebSocket() path.
++
+     virtual kj::Own<WebSocket> acceptWebSocket(const HttpHeaders& headers) = 0;
+     // If headers.isWebSocket() is true then you can call acceptWebSocket() instead of send().
+     //
+@@ -1345,6 +1357,8 @@
+   // a complete response, and the client closed the connection gracefully or drain() was called.
+   // The promise throws if an unparsable request is received or if some I/O error occurs. Dropping
+   // the returned promise will cancel all I/O on the connection and cancel any in-flight requests.
++  // After tryDetachWebSocket() succeeds, only the remaining HTTP handler is covered by this
++  // promise. The WebSocket can outlive this server and does not block HTTP drain.
+
+   kj::Promise<bool> listenHttpCleanDrain(kj::AsyncIoStream& connection);
+   // Like listenHttp(), but allows you to potentially drain the server without closing connections.
+@@ -1429,11 +1443,12 @@
+
+   void taskFailed(kj::Exception&& exception) override;
+
+-  kj::Promise<bool> listenHttpImpl(kj::AsyncIoStream& connection, bool wantCleanDrain);
++  kj::Promise<bool> listenHttpImpl(kj::AsyncIoStream& connection, bool wantCleanDrain,
++      kj::Own<kj::AsyncIoStream> owner = {});
+   kj::Promise<bool> listenHttpImpl(kj::AsyncIoStream& connection,
+       SuspendableHttpServiceFactory factory,
+       kj::Maybe<SuspendedRequest> suspendedRequest,
+-      bool wantCleanDrain);
++      bool wantCleanDrain, kj::Own<kj::AsyncIoStream> owner = {});
+ };
+
+ class HttpServer::SuspendableRequest {
+diff --git a/c++/src/kj/compat/http.c++ b/c++/src/kj/compat/http.c++
+--- a/c++/src/kj/compat/http.c++
++++ b/c++/src/kj/compat/http.c++
+@@ -1796,6 +1796,11 @@
+     kj::ArrayPtr<byte> leftover;
+   };
+
++  kj::ArrayPtr<const byte> bufferedInput() const {
++    // Unlike releaseBuffer(), leave the borrowed request headers and URL intact.
++    return leftover.asBytes();
++  }
++
+   // Used when suspending a request, or when switching protocols (e.g. WebSocket, CONNENCT).
+   // HttpinputStream can no longer be used after this.
+   ReleasedBuffer releaseBuffer() {
+@@ -2857,6 +2862,19 @@
+
+ class WebSocketImpl final: public WebSocket, private WebSocketErrorHandler {
+ public:
++  static kj::Own<WebSocket> fromOwnedUpgrade(
++      kj::Own<kj::AsyncIoStream> stream, kj::ArrayPtr<const byte> prefix) {
++    // Keep only the post-header bytes. Reads of payloads larger than the frame staging buffer
++    // already go straight into the allocated message, independent of the message size limit.
++    auto buffer = kj::heapArray<byte>(kj::max(UPGRADE_BUFFER_SIZE, prefix.size()));
++    auto data = buffer.first(prefix.size());
++    data.copyFrom(prefix);
++    auto result = kj::heap<WebSocketImpl>(
++        kj::mv(stream), kj::none, kj::none, kj::none, kj::mv(buffer), data);
++    result->shrinkOnRefill = prefix.size() > UPGRADE_BUFFER_SIZE;
++    return result;
++  }
++
+   WebSocketImpl(kj::Own<kj::AsyncIoStream> stream,
+                 kj::Maybe<EntropySource&> maskKeyGenerator,
+                 kj::Maybe<CompressionParameters> compressionConfigParam = kj::none,
+@@ -2935,7 +2953,15 @@
+       size_t headerSize = Header::headerSize(recvData.begin(), recvData.size());
+
+       if (headerSize > recvData.size()) {
+-        if (recvData.begin() != recvBuffer.begin()) {
++        if (shrinkOnRefill) {
++          // An unusually large pre-read has been consumed except for a partial frame header.
++          auto buffer = kj::heapArray<byte>(UPGRADE_BUFFER_SIZE);
++          auto partial = buffer.first(recvData.size());
++          partial.copyFrom(recvData);
++          recvData = partial;
++          recvBuffer = kj::mv(buffer);
++          shrinkOnRefill = false;
++        } else if (recvData.begin() != recvBuffer.begin()) {
+           // Move existing data to front of buffer.
+           if (recvData.size() > 0) {
+             memmove(recvBuffer.begin(), recvData.begin(), recvData.size());
+@@ -3744,6 +3770,9 @@
+   kj::Maybe<ZlibContext> decompressionContext;
+ #endif // KJ_HAS_ZLIB
+
++  static constexpr size_t UPGRADE_BUFFER_SIZE = 256;
++  static_assert(UPGRADE_BUFFER_SIZE >= sizeof(Header));
++  bool shrinkOnRefill = false;
+   bool hasSentClose = false;
+   bool disconnected = false;
+   bool currentlySending = false;
+@@ -7805,9 +7834,10 @@
+ public:
+   Connection(HttpServer& server, kj::AsyncIoStream& stream,
+              SuspendableHttpServiceFactory factory, kj::Maybe<SuspendedRequest> suspendedRequest,
+-             bool wantCleanDrain)
++             bool wantCleanDrain, kj::Own<kj::AsyncIoStream> owner)
+       : server(server),
+         stream(stream),
++        owner(kj::mv(owner)),
+         factory(kj::mv(factory)),
+         httpInput(makeHttpInput(stream, server.requestHeaderTable, kj::mv(suspendedRequest))),
+         httpOutput(stream),
+@@ -7829,6 +7859,8 @@
+     BREAK_LOOP_CONN_OK,
+     BREAK_LOOP_CONN_ERR,
+   };
++
++  bool detached = false;
+
+   kj::Promise<bool> startLoop() {
+     auto result = co_await startLoopImpl();
+@@ -7878,6 +7910,8 @@
+ private:
+   HttpServer& server;
+   kj::AsyncIoStream& stream;
++  // Destroy after the HTTP wrappers, service and outstanding disconnect observers.
++  kj::Own<kj::AsyncIoStream> owner;
+
+   SuspendableHttpServiceFactory factory;
+   // Creates a new kj::Own<HttpService> for each request we handle on this connection.
+@@ -7895,6 +7929,7 @@
+   kj::Maybe<kj::Promise<LoopResult>> webSocketError;
+   kj::Maybe<kj::Promise<LoopResult>> tunnelRejected;
+   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> tunnelWriteGuard;
++  kj::Maybe<kj::Canceler> detaching;
+
+   static HttpInputStreamImpl makeHttpInput(
+       kj::AsyncIoStream& stream,
+@@ -8198,6 +8233,11 @@
+       co_return co_await promise;
+     }
+
++    if (detaching != kj::none) {
++      // Neither a successful upgrade nor a canceled flush permits another HTTP request.
++      co_return BREAK_LOOP_CONN_ERR;
++    }
++
+     if (upgraded) {
+       // We've upgraded to WebSocket, and by now we should have closed the WebSocket.
+       if (!webSocketOrConnectClosed) {
+@@ -8380,7 +8420,41 @@
+     }
+   }
+
++  kj::Maybe<kj::Promise<kj::Own<WebSocket>>> tryDetachWebSocket(
++      const HttpHeaders& headers) override {
++    // The HTTP error handler and a compression configuration may be tied to the server.
++    // Do not transfer a connection with a live body reader or chunk framing either.
++    if (owner.get() == nullptr || server.settings.webSocketErrorHandler != kj::none ||
++        server.settings.webSocketCompressionMode != HttpServerSettings::NO_COMPRESSION ||
++        !httpInput.canReuse() ||
++        httpInput.getHeaders().get(HttpHeaderId::TRANSFER_ENCODING) != kj::none) {
++      return kj::none;
++    }
++
++    beginWebSocket(headers);
++    // A handler could drop the wait or finish early. Cancel any callback borrowing this
++    // Connection before its HTTP buffers are destroyed.
++    return detaching.emplace().wrap(httpOutput.flush().then([this]() {
++      // The request (including its disconnect observers) can still borrow the stream until
++      // it unwinds, even if the caller drops the socket immediately upon receiving it.
++      auto holder = kj::refcountedWrapper(kj::mv(owner));
++      owner = holder->addWrappedRef();
++      auto socket = WebSocketImpl::fromOwnedUpgrade(holder->addWrappedRef(), httpInput.bufferedInput());
++      detached = true;
++      return socket;
++    }));
++  }
++
+   kj::Own<WebSocket> acceptWebSocket(const HttpHeaders& headers) override {
++    auto acceptedParameters = beginWebSocket(headers);
++    auto deferNoteClosed = kj::defer([this]() { webSocketOrConnectClosed = true; });
++    kj::Own<kj::AsyncIoStream> ownStream(&stream, kj::NullDisposer::instance);
++    return upgradeToWebSocket(ownStream.attach(kj::mv(deferNoteClosed)),
++                              httpInput, httpOutput, kj::none, kj::mv(acceptedParameters),
++                              server.settings.webSocketErrorHandler);
++  }
++
++  kj::Maybe<CompressionParameters> beginWebSocket(const HttpHeaders& headers) {
+     auto& requestHeaders = httpInput.getHeaders();
+     KJ_REQUIRE(requestHeaders.isWebSocket(),
+         "can't call acceptWebSocket() if the request headers didn't have Upgrade: WebSocket");
+@@ -8391,14 +8465,14 @@
+     }).orDefault(false), "WebSocket must be initiated with a GET request.");
+
+     if (requestHeaders.get(HttpHeaderId::SEC_WEBSOCKET_VERSION).orDefault(nullptr) != "13") {
+-      return sendWebSocketError("The requested WebSocket version is not supported.");
++      sendWebSocketError("The requested WebSocket version is not supported.");
+     }
+
+     kj::String key;
+     KJ_IF_SOME(k, requestHeaders.get(HttpHeaderId::SEC_WEBSOCKET_KEY)) {
+       key = kj::str(k);
+     } else {
+-      return sendWebSocketError("Missing Sec-WebSocket-Key");
++      sendWebSocketError("Missing Sec-WebSocket-Key");
+     }
+
+     kj::Maybe<CompressionParameters> acceptedParameters;
+@@ -8450,15 +8524,7 @@
+         101, "Switching Protocols", connectionHeaders));
+
+     upgraded = true;
+-    // We need to give the WebSocket an Own<AsyncIoStream>, but we only have a reference. This is
+-    // safe because the application is expected to drop the WebSocket object before returning
+-    // from the request handler. For some extra safety, we check that webSocketOrConnectClosed has
+-    // been set true when the handler returns.
+-    auto deferNoteClosed = kj::defer([this]() { webSocketOrConnectClosed = true; });
+-    kj::Own<kj::AsyncIoStream> ownStream(&stream, kj::NullDisposer::instance);
+-    return upgradeToWebSocket(ownStream.attach(kj::mv(deferNoteClosed)),
+-                              httpInput, httpOutput, kj::none, kj::mv(acceptedParameters),
+-                             server.settings.webSocketErrorHandler);
++    return acceptedParameters;
+   }
+
+   kj::Promise<LoopResult> sendError(HttpHeaders::ProtocolError protocolError) {
+@@ -8498,7 +8564,7 @@
+     co_return BREAK_LOOP_CONN_ERR;
+   }
+
+-  kj::Own<WebSocket> sendWebSocketError(StringPtr errorMessage) {
++  [[noreturn]] void sendWebSocketError(StringPtr errorMessage) {
+     // The client committed a protocol error during a WebSocket handshake. We will send an error
+     // response back to them, and throw an exception from `acceptWebSocket()` to our app. We'll
+     // label this as a DISCONNECTED exception, as if the client had simply closed the connection
+@@ -8607,18 +8673,20 @@
+ }
+
+ kj::Promise<void> HttpServer::listenHttp(kj::Own<kj::AsyncIoStream> connection) {
+-  auto promise = listenHttpImpl(*connection, false /* wantCleanDrain */).ignoreResult();
++  auto& stream = *connection;
++  auto promise = listenHttpImpl(stream, false /* wantCleanDrain */, kj::mv(connection)).ignoreResult();
+
+   // eagerlyEvaluate() to maintain historical guarantee that this method eagerly closes the
+   // connection when done.
+-  return promise.attach(kj::mv(connection)).eagerlyEvaluate(nullptr);
++  return promise.eagerlyEvaluate(nullptr);
+ }
+
+ kj::Promise<bool> HttpServer::listenHttpCleanDrain(kj::AsyncIoStream& connection) {
+   return listenHttpImpl(connection, true /* wantCleanDrain */);
+ }
+
+-kj::Promise<bool> HttpServer::listenHttpImpl(kj::AsyncIoStream& connection, bool wantCleanDrain) {
++kj::Promise<bool> HttpServer::listenHttpImpl(kj::AsyncIoStream& connection, bool wantCleanDrain,
++    kj::Own<kj::AsyncIoStream> owner) {
+   kj::Own<HttpService> srv;
+
+   KJ_SWITCH_ONEOF(service) {
+@@ -8643,7 +8711,7 @@
+     // meaning this factory function will outlive all Owns we return. So, it's safe to return a fake
+     // Own.
+     return kj::Own<HttpService>(srv.get(), kj::NullDisposer::instance);
+-  }, kj::none /* suspendedRequest */, wantCleanDrain);
++  }, kj::none /* suspendedRequest */, wantCleanDrain, kj::mv(owner));
+ }
+
+ kj::Promise<bool> HttpServer::listenHttpCleanDrain(kj::AsyncIoStream& connection,
+@@ -8659,14 +8727,18 @@
+ kj::Promise<bool> HttpServer::listenHttpImpl(kj::AsyncIoStream& connection,
+     SuspendableHttpServiceFactory factory,
+     kj::Maybe<SuspendedRequest> suspendedRequest,
+-    bool wantCleanDrain) {
+-  Connection obj(*this, connection, kj::mv(factory), kj::mv(suspendedRequest), wantCleanDrain);
++    bool wantCleanDrain, kj::Own<kj::AsyncIoStream> owner) {
++  Connection obj(*this, connection, kj::mv(factory), kj::mv(suspendedRequest), wantCleanDrain,
++                 kj::mv(owner));
+
+   // Start reading requests and responding to them, but immediately cancel processing if the client
+   // disconnects.
+   co_return co_await obj
+       .startLoop()
+-      .exclusiveJoin(connection.whenWriteDisconnected().then([]() {return false;}))
++      .exclusiveJoin(connection.whenWriteDisconnected().then([&obj]() -> kj::Promise<bool> {
++        if (obj.detached) return kj::NEVER_DONE;
++        return false;
++      }))
+       // Eagerly evaluate so that we drop the connection when the promise resolves, even if the caller
+       // doesn't eagerly evaluate.
+       .eagerlyEvaluate(nullptr);

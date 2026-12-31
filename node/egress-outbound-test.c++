@@ -2,6 +2,7 @@
 #include "egress-address-table.h"
 #include "egress-lease.h"
 #include "log-cleaning.h"
+#include "native-resource-plan.h"
 #include "rpc-error.h"
 
 #include <capnp/compat/http-over-capnp.h>
@@ -391,6 +392,7 @@ class OneDestination final: public kj::Network {
   };
 public:
   explicit OneDestination(kj::Own<kj::AsyncIoStream> connection): connection(kj::mv(connection)) {}
+  bool dialled() const { return connection.get() == nullptr; }
   kj::Promise<kj::Own<kj::NetworkAddress>> parseAddress(kj::StringPtr, uint) override { KJ_UNREACHABLE; }
   kj::Own<kj::NetworkAddress> getSockaddr(const void*, uint) override { return kj::heap<Address>(*this); }
   kj::Own<kj::Network> restrictPeers(kj::ArrayPtr<const kj::StringPtr>,
@@ -447,13 +449,13 @@ struct BodyRelay {
   // cases that wait for it get the short one.
   static constexpr auto LIMIT = 500 * kj::MILLISECONDS;
   explicit BodyRelay(bool reachesLimit, Policy::Handler answer = {}, bool overRpc = false,
-      TargetIdentity* identity = nullptr)
+      TargetIdentity* identity = nullptr, std::shared_ptr<NativeExecutionByteBudget> memory = {})
       : answer(std::move(answer)), overRpc(overRpc), identity(identity), timer(io.provider->getTimer()),
         runtime(io.provider->newTwoWayPipe()), outbound(io.provider->newTwoWayPipe()),
         script(kj::mv(runtime.ends[0])), target(kj::mv(outbound.ends[0])), network(kj::mv(outbound.ends[1])),
         factory(streams, builder, capnp::HttpOverCapnpFactory::LEVEL_2), table(builder.build()),
         service(configuration(reachesLimit, identity), "fixture", network, timer, *table, [] { return std::vector<std::string>{}; }, process,
-            [this](const EgressInvocation&) { return route(); }),
+            [this](const EgressInvocation&) { return route(); }, {}, std::move(memory)),
         updates(service.run().eagerlyEvaluate(nullptr)), server(timer, *table, service) {
     if (identity) unlink(identity->path);  // the service has read it
   }
@@ -568,9 +570,12 @@ void check(const BodyCase& test, const Message& message) {
   KJ_REQUIRE(message.closed != test.whole, test.name, "a cut body's connection closes, a whole one's stays");
 }
 
+constexpr size_t EGRESS = static_cast<size_t>(NativeExecutionBytes::EGRESS);
+
 // The target's answer to the script; `upgrade`: an ordinary answer to a WebSocket handshake.
 void responseBody(const BodyCase& test, bool upgrade, TargetIdentity* identity = nullptr) {
-  BodyRelay relay(reachesLimit(test), {}, false, identity);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(65536);
+  BodyRelay relay(reachesLimit(test), {}, false, identity, memory);
   auto& wait = relay.io.waitScope;
   relay.serve();
   relay.sendRequest("GET", upgrade ? "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
@@ -582,13 +587,16 @@ void responseBody(const BodyCase& test, bool upgrade, TargetIdentity* identity =
   receive(*relay.script, script).wait(wait);
   KJ_REQUIRE(script.head.starts_with("HTTP/1.1 200 "), script.head.c_str());
   check(test, script);
+  if (std::string(test.name) == "whole-length") KJ_REQUIRE(memory->peak()[EGRESS] == 10);
+  if (std::string(test.name) == "empty-length") KJ_REQUIRE(memory->peak()[EGRESS] == 0);
 }
 
 // The script's body on its way to the target. The node sees only the runtime's connection: it ends for writing, is
 // lost (`cut-connection`) or falls silent in the middle of the body. When the script's own body stream fails, the
 // runtime itself sends the end mark, which is a whole body to the node; no case here stands for that.
 void uploadBody(const BodyCase& test, TargetIdentity* identity = nullptr) {
-  BodyRelay relay(reachesLimit(test), {}, false, identity);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(2 * 65536);
+  BodyRelay relay(reachesLimit(test), {}, false, identity, memory);
   auto& wait = relay.io.waitScope;
   relay.serve();
   relay.sendRequest("POST", kj::str(test.header, "\r\n\r\n", test.sent));
@@ -615,6 +623,8 @@ void uploadBody(const BodyCase& test, TargetIdentity* identity = nullptr) {
   received.wait(wait);
   KJ_REQUIRE(target.head.starts_with("POST / "), target.head.c_str());
   check(test, target);
+  if (std::string(test.name) == "pause") KJ_REQUIRE(memory->peak()[EGRESS] == 2 * 65536);
+  if (std::string(test.name) == "pause-length") KJ_REQUIRE(memory->peak()[EGRESS] == 65536 + 20);
   if (!test.whole && relay.script.get() != nullptr) {
     // The end of the upload's direction leaves the other one open: the target's answer still reaches the script.
     if (std::string(test.name).starts_with("cut"))
@@ -668,12 +678,13 @@ void outboundBody(const BodyCase& test, bool overRpc) {
 
 // The exchange is dropped in the middle of a body: no error passes through the relay, only its destruction.
 void cancelledBody(const std::string& path) {
+  auto memory = std::make_shared<NativeExecutionByteBudget>(2 * 65536);
   BodyRelay relay(false, path == "outbound" ? Policy::Handler([&relay](const kj::HttpHeaders&, kj::HttpService::Response& response)
       -> kj::Promise<void> {
     auto output = response.send(200, "OK", kj::HttpHeaders(*relay.table), kj::none);
     co_await output->write("0123456789"_kjb);
     co_await kj::Promise<void>(kj::NEVER_DONE);
-  }) : Policy::Handler());
+  }) : Policy::Handler(), false, nullptr, memory);
   class Upload final: public kj::AsyncInputStream {
   public:
     kj::Promise<size_t> tryRead(void* buffer, size_t, size_t) override {
@@ -698,7 +709,9 @@ void cancelledBody(const std::string& path) {
     relay.target->write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n"_kjb).wait(wait);
   while (uploads ? target.body.empty() : response.bytes.empty()) relay.timer.afterDelay(kj::MILLISECONDS).wait(wait);
   KJ_REQUIRE(!response.ended && !response.aborted && !target.closed);
+  KJ_REQUIRE(memory->snapshot()[EGRESS] == 65536);
   exchange = nullptr;
+  KJ_REQUIRE(memory->snapshot()[EGRESS] == 0);
   if (uploads) {
     received.wait(wait);
     KJ_REQUIRE(target.closed && target.body == "a\r\n0123456789\r\n", target.body.c_str());
@@ -719,26 +732,168 @@ void relayedBody(const std::string& path, const std::string& name) {
   else KJ_FAIL_REQUIRE("unknown relay path", path.c_str());
 }
 
+// A bodyless request can reach the origin without allocating a relay
+// buffer. An upload that needs a buffer must still fail before the dial.
+void pendingHeaders() {
+  enum End { HOST_ONLY, EXTRA, REFUSED_UPLOAD, FAILED, CANCELLED };
+  for (auto end : {HOST_ONLY, EXTRA, REFUSED_UPLOAD, FAILED, CANCELLED}) {
+    auto memory = std::make_shared<NativeExecutionByteBudget>(0);
+    BodyRelay relay(false, {}, false, nullptr, memory);
+    auto& wait = relay.io.waitScope;
+    auto headers = sourceHeaders(*relay.table, false);
+    headers.setPtr(kj::HttpHeaderId::HOST, "ignored.example");
+    if (end != HOST_ONLY) headers.addPtrPtr("X-Test", "forwarded");
+    kj::NullStream empty;
+    auto upload = kj::newOneWayPipe(uint64_t{1});
+    Capture response;
+    Message target;
+    auto reading = receive(*relay.target, target).eagerlyEvaluate(nullptr);
+    auto exchange = relay.service.request(end == REFUSED_UPLOAD ? kj::HttpMethod::POST : kj::HttpMethod::GET,
+        "http://1.1.1.1/", headers, end == REFUSED_UPLOAD ? *upload.in : static_cast<kj::AsyncInputStream&>(empty),
+        response).eagerlyEvaluate(nullptr);
+    if (end == REFUSED_UPLOAD) {
+      relay.timer.timeoutAfter(3 * kj::SECONDS, kj::mv(exchange)).wait(wait);
+      KJ_REQUIRE(!relay.network.dialled() && response.status == 502);
+      KJ_REQUIRE(response.error == "EGRESS_FAILED: node egress memory", response.error.c_str());
+      KJ_REQUIRE(memory->peak()[EGRESS] == 0);
+    } else {
+      const auto until = relay.timer.now() + 3 * kj::SECONDS;
+      while (target.head.empty()) {
+        KJ_REQUIRE(relay.timer.now() < until && !target.closed);
+        relay.timer.afterDelay(kj::MILLISECONDS).wait(wait);
+      }
+      KJ_REQUIRE(target.head.find("Host: 1.1.1.1\r\n") != std::string::npos, target.head.c_str());
+      KJ_REQUIRE(target.head.find("ignored.example") == std::string::npos);
+      KJ_REQUIRE(target.head.find("x-coworkerd-egress") == std::string::npos);
+      if (end != HOST_ONLY) KJ_REQUIRE(target.head.find("X-Test: forwarded\r\n") != std::string::npos);
+      KJ_REQUIRE(response.status == 0 && memory->snapshot()[EGRESS] == 0);
+      if (end == CANCELLED) {
+        exchange = nullptr;
+      } else {
+        if (end == FAILED) relay.target->shutdownWrite();
+        else relay.target->write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"_kjb).wait(wait);
+        relay.timer.timeoutAfter(3 * kj::SECONDS, kj::mv(exchange)).wait(wait);
+        KJ_REQUIRE(response.status == (end == FAILED ? 502u : 200u));
+      }
+    }
+    KJ_REQUIRE(memory->snapshot()[EGRESS] == 0);
+  }
+}
+
+// A non-101 response still needs an ordinary HTTP body. Decline before
+// forwarding headers if the actual buffer would exceed the shared capacity.
+void refusedBodyCapacity() {
+  auto memory = std::make_shared<NativeExecutionByteBudget>(9);
+  BodyRelay relay(false, {}, false, nullptr, memory);
+  auto& wait = relay.io.waitScope;
+  relay.serve();
+  relay.sendRequest("GET", "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+      "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n");
+  relay.target->write("HTTP/1.1 400 Bad Request\r\nContent-Length: 10\r\n\r\n0123456789"_kjb).wait(wait);
+  Message script;
+  relay.timer.timeoutAfter(5 * kj::SECONDS, receive(*relay.script, script)).wait(wait);
+  KJ_REQUIRE(script.head.starts_with("HTTP/1.1 502 "), script.head.c_str());
+  KJ_REQUIRE(script.head.find("EGRESS_FAILED: node egress memory") != std::string::npos, script.head.c_str());
+  KJ_REQUIRE(memory->snapshot()[EGRESS] == 0);
+}
+
+void policyBodyCapacity() {
+  for (bool overRpc : {false, true}) {
+    auto memory = std::make_shared<NativeExecutionByteBudget>(9);
+    BodyRelay relay(false, [&relay](const kj::HttpHeaders&, kj::HttpService::Response& response)
+        -> kj::Promise<void> {
+      auto output = response.send(200, "OK", kj::HttpHeaders(*relay.table), uint64_t(10));
+      co_await output->write("0123456789"_kjb);
+    }, overRpc, nullptr, memory);
+    Capture response;
+    kj::NullStream body;
+    auto headers = sourceHeaders(*relay.table, false);
+    relay.timer.timeoutAfter(3 * kj::SECONDS,
+        relay.service.request(kj::HttpMethod::GET, "http://1.1.1.1/", headers, body, response)).wait(relay.io.waitScope);
+    KJ_REQUIRE(response.status == 502 && response.error == "EGRESS_FAILED: node egress memory", response.error.c_str());
+    KJ_REQUIRE(memory->snapshot()[EGRESS] == 0);
+  }
+}
+
+void upgradedCapacity() {
+  auto memory = std::make_shared<NativeExecutionByteBudget>(4096);
+  BodyRelay relay(false, {}, false, nullptr, memory);
+  auto& wait = relay.io.waitScope;
+  Policy echo([&](const kj::HttpHeaders&, kj::HttpService::Response& response) -> kj::Promise<void> {
+    auto socket = response.acceptWebSocket(kj::HttpHeaders(*relay.table));
+    auto message = co_await socket->receive();
+    co_await socket->send(message.get<kj::String>().asArray());
+    co_await kj::Promise<void>(kj::NEVER_DONE);
+  });
+  kj::HttpServer target(relay.timer, *relay.table, echo);
+  auto serving = target.listenHttp(kj::mv(relay.target)).eagerlyEvaluate(nullptr);
+  relay.serve();
+  class Entropy final: public kj::EntropySource {
+    void generate(kj::ArrayPtr<kj::byte> buffer) override { std::memset(buffer.begin(), 7, buffer.size()); }
+  } entropy;
+  auto client = kj::newHttpClient(*relay.table, *relay.script, {.entropySource = entropy});
+  auto headers = sourceHeaders(*relay.table, false);
+  headers.set(kj::HttpHeaderId::HOST, kj::str("1.1.1.1"));
+  auto response = relay.timer.timeoutAfter(5 * kj::SECONDS,
+      client->openWebSocket("http://1.1.1.1/", headers)).wait(wait);
+  KJ_REQUIRE(response.statusCode == 101 && memory->snapshot()[EGRESS] == 0);
+  const auto handshake = memory->peak()[EGRESS];
+  KJ_REQUIRE(handshake == 0);
+  auto& socket = *response.webSocketOrBody.get<kj::Own<kj::WebSocket>>();
+  socket.send(kj::StringPtr("echo").asArray()).wait(wait);
+  auto message = relay.timer.timeoutAfter(5 * kj::SECONDS, socket.receive()).wait(wait);
+  KJ_REQUIRE(message.get<kj::String>() == "echo");
+  KJ_REQUIRE(memory->peak()[EGRESS] > handshake);
+  // Masked binary frame, 1024 bytes declared, only its first byte sent. The
+  // decoder must hold its buffer while stalled and release it on cancellation.
+  relay.script->write("\x82\xfe\x04\x00\x01\x02\x03\x04x"_kjb).wait(wait);
+  auto until = relay.timer.now() + 5 * kj::SECONDS;
+  while (memory->snapshot()[EGRESS] < 1024) {
+    KJ_REQUIRE(relay.timer.now() < until);
+    relay.timer.afterDelay(kj::MILLISECONDS).wait(wait);
+  }
+  relay.serving = nullptr;
+  KJ_REQUIRE(memory->snapshot()[EGRESS] == 0);
+}
+
 void heldSocket() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  for (bool before: {false, true}) {
+    InvocationLeaseState lease{"tree", {1, 1}, 0, 30000, {}, "fixture"};
+    lease.executionSource = InvocationExecutionSource{"customer/api", "v2", "copy", 1};
+    const EgressInvocation event{*lease.executionSource, "socket", false, false};
+    auto account = lease.budget.share();
+    account->onMessage();
+    if (before) { KJ_REQUIRE(lease.budget.debit(false) == BudgetDebit::charged); }
+    EnqueuedDebit submitted(account, false);
+    account->onMessage();
+    InvocationLeaseState other{"tree", {1, 1}, 0, 30000, {}, "fixture"};
+    other.executionSource = lease.executionSource;
+    other.budget.share();
+    KJ_REQUIRE(debitEgressEvent(event, &other, false, false, 1, &submitted) == EgressDebit::expired);
+    KJ_REQUIRE(debitEgressEvent(event, &lease, false, true, 1, &submitted) == EgressDebit::outboundUnavailable);
+    const auto decision = before ? EgressDebit::exhausted : EgressDebit::charged;
+    KJ_REQUIRE(debitEgressEvent(event, &lease, false, false, 1, &submitted) == decision);
+    KJ_REQUIRE(debitEgressEvent(event, &lease, false, false, 1, &submitted) == EgressDebit::expired);
+    KJ_REQUIRE(account->balance().subrequests == 1 && other.budget.balance().subrequests == 1);
+  }
   for (const bool abandoned: {false, true}) {
-    InvocationLeases leases;
+    InvocationLeases leases(timer);
     InvocationLeaseState original{"tree", {5, 1}, 2, 30'000, {}, "fixture"};
     original.executionSource = InvocationExecutionSource{"customer/api", "v2", "copy", 1};
     auto http = std::make_shared<RequestLease>(timer);
     original.requestLease = http;
     const auto generation = leases.add("socket", std::move(original));
     leases.holdBudget("socket", generation);
-    auto connection = std::make_shared<RequestLease>(timer);
-    leases.holdSocket("socket", generation, 30'000, connection);
+    leases.holdSocket("socket", generation, 30'000);
     auto* lease = leases.find("socket");
     const EgressInvocation event{*lease->executionSource, "socket", false, false};
     http->beginDrain();
     timer.advanceTo(timer.now() + 40 * kj::SECONDS);
     KJ_REQUIRE(http->whenClosed().poll(wait));
-    KJ_REQUIRE(lease->held && lease->requestLease == connection && lease->live(40'000));
+    KJ_REQUIRE(lease->held && !lease->requestLease && lease->live(40'000));
     for (bool attached : {false, true}) {
       KJ_REQUIRE(debitEgressEvent(event, lease, attached, false, 40'000) == EgressDebit::charged);
     }
@@ -762,6 +917,8 @@ void heldSocket() {
     const auto limits = outboundDeadlines(event, *lease, 40'000, 30'000, 100'000);
     KJ_REQUIRE(limits.preparation == 70'000 && limits.headers == 100'000);
 
+    KJ_REQUIRE(!lease->requestLease, "accounting alone does not own a socket task");
+    auto connection = leases.shareTaskLease(*lease);
     leases.releaseSocket("socket", generation, timer.now(), 40'000, abandoned);
     KJ_REQUIRE(!lease->held && lease->socketDraining && connection->wasAbandoned() == abandoned);
     for (bool attached : {false, true}) {
@@ -1284,7 +1441,13 @@ int main(int argc, char** argv) {
   else if (mode == "short-forms") shortForms();
   else if (mode == "expired-event") expiredEvent();
   else if (mode == "actor-budget") actorBudget();
-  else if (mode == "held-socket") heldSocket();
+  else if (mode == "held-socket") {
+    heldSocket();
+    pendingHeaders();
+    refusedBodyCapacity();
+    policyBodyCapacity();
+    upgradedCapacity();
+  }
   else if (mode == "deadlines") deadlines();
   else if (mode.ends_with("-wire")) intercept(mode.substr(0, mode.size() - 5), true);
   else intercept(mode);

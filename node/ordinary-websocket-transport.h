@@ -1,6 +1,7 @@
 #pragma once
 
 #include "websocket-transport.h"
+#include "ingress-worker-socket.h"
 #include "websocket-policy-reports.h"
 #include "websocket-handoff-progress.h"
 #include <functional>
@@ -39,7 +40,7 @@ inline kj::Promise<void> holdHandoffWriteForTest(kj::Timer& timer, bool towardWo
 // must be represented by an owner-local client, never by a borrowed registry.
 // Managed/parked handoff keeps its separate transport until it can provide the
 // same ownership contract.
-class OrdinaryWebSocketTransport final {
+class OrdinaryWebSocketTransport final: private IngressWorkerSocket::Sink {
 public:
   static constexpr size_t MAX_MESSAGE_BYTES = WebSocketReadSlot::MAX_MESSAGE_BYTES;
   static constexpr uint32_t CLOSE_GRACE_MS = 2000;
@@ -62,6 +63,9 @@ public:
   struct State {
     bool closing = false, outerClosed = false, innerClosed = false, outerBroken = false,
         innerBroken = false, innerFailed = false, closeGraceExpired = false;
+    // A received Worker Close is not a completed public write. In particular
+    // a repeated Writer::close() after a drain has not sent a new frame.
+    bool publicCloseWritten = false;
     uint64_t toWorker = 0, toClient = 0;
     std::string direction, cause, failure, firstReason;
     uint16_t firstCode = 0;
@@ -76,19 +80,68 @@ public:
         KJ_REQUIRE(inner->setReceiveAllocator(webSocketReceiveAllocator(this->hooks.receiveBudget)),
             "native WebSocket lacks a budgeted pipe");
       }
-      KJ_REQUIRE(outer->setReceiveAllocator(webSocketReceiveAllocator(this->hooks.receiveBudget)),
+      // Only the decoders need the budget after installation. Credits for
+      // already decoded frames retain it independently through each write.
+      KJ_REQUIRE(outer->setReceiveAllocator(webSocketReceiveAllocator(std::move(this->hooks.receiveBudget))),
           "accepting WebSocket lacks a budgeted decoder");
       this->hooks.clientReceiveBudgeted = true;
+    } else {
+      this->hooks.budgetWorkerReceive = false;
     }
   }
   OrdinaryWebSocketTransport(const OrdinaryWebSocketTransport&) = delete;
   OrdinaryWebSocketTransport& operator=(const OrdinaryWebSocketTransport&) = delete;
 
+  // After the 101 flush the HTTP listener no longer watches the public
+  // stream. A blocked send stops the pump before its next receive, so only
+  // the socket can tell us that the peer also stopped accepting writes.
+  kj::Promise<void> runOwned() {
+    KJ_REQUIRE(execution && !forwarded && !handoff && !resumedReads);
+    return run().exclusiveJoin(watchClientDisconnect());
+  }
+
+  kj::Promise<void> watchClientDisconnect() {
+    return outer->whenAborted().then([this]() -> kj::Promise<void> {
+      // A Close or node shutdown already has its own bounded drain. A read
+      // half-close alone leaves the last delivery in progress until EOF.
+      if (progress.closing) return kj::NEVER_DONE;
+      return sideFailed(false);
+    });
+  }
+
+  struct Completion {
+    // Called at most once. Defer destruction beyond the current event.
+    virtual void transportEnded() = 0;
+  };
+  void startOwned(IngressWorkerSocket& endpoint, Completion& owner) {
+    KJ_REQUIRE(!started && &endpoint == inner);
+    started = true;
+    completion = &owner;
+    // A data header can be parked behind an unacknowledged delivery. Neither
+    // the read gate nor a read half-close proves that the client has gone.
+    tasks.add(watchClientDisconnect());
+    startDirect(endpoint);
+  }
+  kj::Promise<void> drainOwned() { return drainPumps(); }
+  void stopOwned() {
+    completion = nullptr;
+    stopPumps();
+    fenceHandoff();
+  }
   kj::Promise<void> run() {
     KJ_REQUIRE(!started, "WebSocket transport already started"); started = true;
-    KJ_DEFER(fenceHandoff());
-    co_await kj::joinPromises(kj::arr(pump(true), pump(false))).exclusiveJoin(end.addBranch());
+    auto stop = kj::defer([this] { stopOwned(); });
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    end = kj::mv(pair.fulfiller);
+    KJ_IF_SOME(endpoint, kj::dynamicDowncastIfAvailable<IngressWorkerSocket>(*inner)) {
+      startDirect(endpoint);
+    } else {
+      toClient = pump(false);
+      toWorker = pump(true);
+    }
+    return pair.promise.then([this] { return drainPumps(); }).attach(kj::mv(stop));
   }
+
   void goAway(const std::string& why) {
     if (progress.closing || (handoff && handoff->committed)) return;
     nodeClose(1001, why == "drain" ? "the node is draining" : why == "owner-expired" ? "the node no longer owns this object"
@@ -100,7 +153,8 @@ public:
   void innerSettled(bool failed) {
     progress.innerFailed = failed;
     if (failed) fenceHandoff();
-    if (innerDoneFulfiller->isWaiting()) innerDoneFulfiller->fulfill();
+    settled = true;
+    if (innerDoneFulfiller.get() && innerDoneFulfiller->isWaiting()) innerDoneFulfiller->fulfill();
   }
   const State& state() const { return progress; }
   std::optional<WebSocketHandoffWatermark> handoffWatermark() const {
@@ -141,9 +195,11 @@ public:
     auto resume = kj::newPromiseAndFulfiller<void>();
     handoff->lastToken = token;
     handoff->offer.emplace(Offer{kj::mv(ready.fulfiller), resume.promise.fork(), kj::mv(resume.fulfiller)});
-    handoff->receivers.cancel(KJ_EXCEPTION(DISCONNECTED, "WebSocket read paused for handoff"));
     tasks.add(handoff->deadline.wrap(timer.afterDelay(WEBSOCKET_HANDOFF_OFFER_LIFETIME))
         .then([this, token] { cancelHandoff(token); }).catch_([](kj::Exception&&) {}));
+    // A pump already waiting for its next frame is at a safe boundary. The original read
+    // stays subscribed so a terminal frame can still cancel the offer.
+    notifyHandoffBoundary();
     return kj::mv(ready.promise);
   }
 
@@ -153,7 +209,6 @@ public:
     handoff->offer.reset();
     const auto ended = KJ_EXCEPTION(DISCONNECTED, "WebSocket handoff ended");
     handoff->deadline.cancel(ended.clone());
-    handoff->terminalWatches.cancel(ended.clone());
     if (offer.ready->isWaiting()) offer.ready->fulfill(std::optional<WebSocketHandoffWatermark>{});
     offer.resume->fulfill();
     return true;
@@ -164,7 +219,7 @@ public:
   // is called only once registry approval names this offer and exact watermark.
   std::optional<HandoffReads> commitHandoff(uint64_t token, WebSocketHandoffWatermark approved,
       Retire retire = Retire::NEITHER) {
-    if (!handoff || !handoff->offer || token != handoff->lastToken || !handoff->offer->bothPaused()) return {};
+    if (!handoff || !handoff->offer || token != handoff->lastToken || !handoff->bothReading()) return {};
     if (handoff->reads.terminalPending()) {
       fenceHandoff();
       return {};
@@ -174,11 +229,13 @@ public:
     if ((retire == Retire::WORKER && handoff->reads.fromWorker->messagePending()) ||
         (retire == Retire::CLIENT && handoff->reads.fromClient->messagePending())) return {};
     if (handoffWatermark() != approved) return {};
-    auto reads = std::move(handoff->reads);
     handoff->committed = true;
+    // Both pumps are suspended on a slot or an offer. Drop their subscriptions synchronously
+    // before the recipient can destroy a slot. Its underlying receive belongs to the slot.
+    stopPumps();
     fenceHandoff();
     finish();
-    return reads;
+    return std::move(handoff->reads);
   }
   uint16_t closeCode() const {
     auto code = progress.direction == "client" && progress.outerClosed ? progress.firstCode : outerWriter.hasClosed() ? outerWriter.sentCode() : 1006;
@@ -192,13 +249,12 @@ private:
     kj::Own<kj::PromiseFulfiller<std::optional<WebSocketHandoffWatermark>>> ready;
     kj::ForkedPromise<void> resumed;
     kj::Own<kj::PromiseFulfiller<void>> resume;
-    bool clientPaused = false, workerPaused = false;
-
-    bool bothPaused() const { return clientPaused && workerPaused; }
   };
   struct Handoff {
     HandoffReads reads;
-    kj::Canceler receivers, deadline, terminalWatches;
+    kj::Canceler deadline;
+    bool readingClient = false, readingWorker = false;
+    bool bothReading() const { return readingClient && readingWorker; }
     std::optional<Offer> offer;
     uint64_t lastToken = 0;
     bool committed = false;
@@ -209,54 +265,202 @@ private:
     if (handoff) cancelHandoff(handoff->lastToken);
   }
 
-  void watchPausedRead(bool towardWorker, uint64_t token) {
-    auto& slot = *(towardWorker ? handoff->reads.fromClient : handoff->reads.fromWorker);
-    auto& source = towardWorker ? *outer : *inner;
-    // A pump that just drained a write may not have started its next read.
-    // Retain one read in either case so a terminal frame can cancel the offer.
-    tasks.add(handoff->terminalWatches.wrap(slot.wait(source)).then([this, token, towardWorker] {
-      if (!handoff->offer || token != handoff->lastToken) return;
-      auto& read = *(towardWorker ? handoff->reads.fromClient : handoff->reads.fromWorker);
-      if (read.terminalPending()) fenceHandoff();
-    }).catch_([](kj::Exception&&) {}));
+  void notifyHandoffBoundary() {
+    if (!handoff->offer || !handoff->bothReading()) return;
+    auto& ready = handoff->offer->ready;
+    if (handoff->reads.terminalPending()) fenceHandoff();
+    else if (ready->isWaiting()) ready->fulfill(handoffWatermark());
   }
 
-  kj::Promise<void> pauseAtHandoff(bool towardWorker) {
-    auto& offer = *handoff->offer;
-    auto resumed = offer.resumed.addBranch();
-    (towardWorker ? offer.clientPaused : offer.workerPaused) = true;
-    watchPausedRead(towardWorker, handoff->lastToken);
-    if (offer.bothPaused() && offer.ready->isWaiting()) {
-      if (handoff->reads.terminalPending()) fenceHandoff();
-      else offer.ready->fulfill(handoffWatermark());
+  kj::Promise<void> deliver(kj::WebSocket::Message message) override {
+    ++progress.toClient;
+    handoffProgress.beganWrite();
+    return outerWriter.send(*outer, kj::mv(message), true)
+        .attach(kj::defer([this] { handoffProgress.finishedWrite(); }));
+  }
+
+  using End = IngressWorkerSocket::End;
+  void ended(End reason, uint16_t code, std::string detail) override {
+    // Return from the RPC before any close can release its own receiver.
+    toClient = kj::evalLater([this, reason, code, detail = std::move(detail)]() mutable {
+      return endWorker(reason, code, std::move(detail));
+    }).eagerlyEvaluate(nullptr);
+  }
+  kj::Promise<void> endWorker(End reason, uint16_t code, std::string detail) {
+    KJ_DEFER(if (--activePumps == 0) finish());
+    switch (reason) {
+      case End::CLOSE: co_return co_await closeFrom(false, code, std::move(detail));
+      case End::LOST: co_return co_await sideFailed(true);
+      case End::WRITE_FAILED: co_return co_await sideFailed(false);
+      case End::CAPACITY: nodeClose(1013, FRAME_CAPACITY_REASON, "frame-capacity"); co_return;
     }
-    return resumed;
   }
 
-  using Writer = WebSocketWriter;
+  // A local endpoint never pauses for handoff or ownership checks. Keep only
+  // the readable event between messages when the decoder can park its input.
+  enum class ReadState: uint8_t { READING, SENDING, READ_FAILED, CAPACITY, ENDED };
+  struct ClientRead final: kj::ReadReadyEvent {
+    explicit ClientRead(OrdinaryWebSocketTransport& owner): owner(owner) {}
+    void readable() override {
+      if (state == ReadState::READING || state == ReadState::SENDING) owner.readClient();
+    }
+    kj::WebSocket::ReadGate gate;
+    ReadState state = ReadState::READING;
+    OrdinaryWebSocketTransport& owner;
+  } clientRead{*this};
+  void failClientRead(ReadState failure) {
+    if (failure == ReadState::CAPACITY) {
+      nodeClose(1013, FRAME_CAPACITY_REASON, "frame-capacity");
+      toWorker = endClient(kj::READY_NOW);
+    } else {
+      KJ_ASSERT(failure == ReadState::READ_FAILED);
+      toWorker = endClient(sideFailed(false));
+    }
+  }
+  void readClient() {
+    auto read = kj::evalNow([this] { return outer->receiveOrPark(MAX_MESSAGE_BYTES, clientRead, &clientRead.gate); });
+    tasks.add(read.then([this](kj::WebSocket::Message message) {
+      if (clientRead.state == ReadState::ENDED || message == nullptr) return;  // The fd or the gate will wake us.
+      KJ_ASSERT(clientRead.state == ReadState::READING);
+      KJ_IF_SOME(close, message.tryGet<kj::WebSocket::Close>()) {
+        toWorker = endClient(closeFrom(true, close.code, std::string(close.reason.begin(), close.reason.size())));
+        return;
+      }
+      ++progress.toWorker;
+      handoffProgress.beganWrite();
+      auto written = kj::defer([this] { handoffProgress.finishedWrite(); });
+      if (hooks.message) hooks.message({progress.toWorker, timer.now()});
+      auto send = kj::evalNow([&] { return innerWriter.send(*inner, kj::mv(message), true); });
+      // The writer owns the frame until the Worker accepts it. Keep the
+      // single decoder live for Ping/Pong. The next data or Close header
+      // parks on this gate instead of starting a second delivery.
+      clientRead.state = ReadState::SENDING;
+      clientRead.gate.hold();
+      tasks.add(send.attach(kj::mv(written)).then([this] {
+        if (clientRead.state == ReadState::SENDING) {
+          clientRead.state = ReadState::READING;
+          clientRead.gate.release();
+        } else if (clientRead.state != ReadState::ENDED) {
+          failClientRead(clientRead.state);
+        }
+      }, [this](kj::Exception&&) {
+        if (clientRead.state != ReadState::ENDED) toWorker = endClient(sideFailed(true));
+      }));
+      readClient();
+    }, [this](kj::Exception&& error) {
+      if (clientRead.state == ReadState::ENDED) return;
+      auto failure = hooks.clientReceiveBudgeted && webSocketFrameCapacityExceeded(error)
+          ? ReadState::CAPACITY : ReadState::READ_FAILED;
+      // Reading controls can expose EOF ahead of the preceding delivery.
+      // Settle that write first, as for a Close header. A failed write wins.
+      if (clientRead.state == ReadState::SENDING) {
+        clientRead.state = failure;
+        clientRead.cancel();
+      } else {
+        failClientRead(failure);
+      }
+    }).catch_([this](kj::Exception&& error) {
+      if (clientRead.state == ReadState::ENDED) return;
+      // Preserve a throwing observation hook for the same two-sided join
+      // as the transferable relay. It isn't a read or write failure.
+      toWorker = endClient(kj::mv(error));
+    }));
+  }
+  kj::Promise<void> endClient(kj::Promise<void> terminal) {
+    // An EOF and an outstanding write failure may now arrive together.
+    KJ_ASSERT(clientRead.state != ReadState::ENDED);
+    clientRead.state = ReadState::ENDED;
+    clientRead.cancel();
+    KJ_DEFER(if (--activePumps == 0) finish());
+    co_await terminal;
+  }
+  void stopPumps() {
+    if (direct) {
+      clientRead.state = ReadState::ENDED;
+      clientRead.cancel();
+      direct->detach();
+      tasks.clear();
+    }
+    toWorker = nullptr;
+    toClient = nullptr;
+  }
+
+  // Only one pump writes data in each direction. A close may race that write, but a second
+  // data frame cannot: the pump awaits delivery before it reads again. Retain a fork only
+  // while the write can still be needed by a close or a canceled pump.
+  class Writer {
+  public:
+    kj::Promise<void> send(kj::WebSocket& socket, kj::WebSocket::Message message, bool direct = false) {
+      if (closed) return kj::READY_NOW;
+      KJ_ASSERT(!pending);
+      auto write = [&socket, message = kj::mv(message)]() mutable {
+        KJ_IF_SOME(text, message.tryGet<kj::String>()) {
+          return socket.send(text).attach(kj::mv(text));
+        }
+        auto& bytes = message.get<kj::Array<kj::byte>>();
+        return socket.send(bytes).attach(kj::mv(bytes));
+      };
+      // A subscribed direct socket cannot hand off its reads. Start on its
+      // owner loop now. A racing close still joins this same operation.
+      pending.emplace((direct ? kj::evalNow(kj::mv(write)) : kj::evalLater(kj::mv(write))).fork());
+      return pending->addBranch().then([this] {
+        // A concurrent close has already installed its own operation.
+        if (!closed) pending.reset();
+      });
+    }
+
+    kj::Promise<void> close(kj::WebSocket& socket, uint16_t code, const std::string& reason) {
+      if (closed) return kj::READY_NOW;
+      closed = true;
+      closeCode = code;
+      closeReason = reason;
+      auto write = [this, &socket] {
+        return socket.close(closeCode, kj::StringPtr(closeReason.c_str(), closeReason.size()));
+      };
+      auto closing = pending ? pending->addBranch().then(kj::mv(write)) : kj::evalLater(kj::mv(write));
+      pending.emplace(closing.fork());
+      return pending->addBranch();
+    }
+
+    bool hasClosed() const { return closed; }
+    uint16_t sentCode() const { return closeCode; }
+    const std::string& sentReason() const { return closeReason; }
+
+  private:
+    bool closed = false;
+    uint16_t closeCode = 0;
+    std::string closeReason;
+    std::optional<kj::ForkedPromise<void>> pending;
+  };
+
   kj::Promise<void> pump(bool towardWorker) {
+    KJ_DEFER(if (--activePumps == 0) finish());
     auto& from = towardWorker ? *outer : *inner;
     auto& to = towardWorker ? innerWriter : outerWriter;
     auto& destination = towardWorker ? *inner : *outer;
     while (true) {
-      if (handoff && handoff->committed) co_return;
-      if (handoff && handoff->offer) {
-        co_await pauseAtHandoff(towardWorker);
-        continue;
-      }
       kj::Maybe<kj::WebSocket::Message> received;
       bool failed = false;
       bool capacity = false;
       try {
         if (handoff) {
           auto& slot = *(towardWorker ? handoff->reads.fromClient : handoff->reads.fromWorker);
-          const auto readToken = handoff->lastToken;
-          try { co_await handoff->receivers.wrap(slot.wait(from)); }
-          catch (const kj::Exception&) {
-            if (readToken != handoff->lastToken) continue;
-            throw;
+          auto next = slot.wait(from);
+          auto& reading = towardWorker ? handoff->readingClient : handoff->readingWorker;
+          reading = true;
+          KJ_DEFER(reading = false);
+          notifyHandoffBoundary();
+          co_await next;
+          if (handoff->offer) {
+            if (slot.terminalPending()) {
+              fenceHandoff();
+            } else {
+              // Leave the decoded frame in its transferable slot. Cancellation rechecks the
+              // current offer rather than assuming that the previous token is still current.
+              co_await handoff->offer->resumed.addBranch();
+              continue;
+            }
           }
-          if (handoff->offer) continue;
           received = slot.take();
         } else if (resumedReads) {
           auto& pending = towardWorker ? resumedReads->fromClient : resumedReads->fromWorker;
@@ -272,7 +476,7 @@ private:
         }
       } catch (const kj::Exception& error) {
         failed = true;
-        capacity = (towardWorker ? hooks.clientReceiveBudgeted : hooks.receiveBudget && hooks.budgetWorkerReceive) &&
+        capacity = (towardWorker ? hooks.clientReceiveBudgeted : hooks.budgetWorkerReceive) &&
             webSocketFrameCapacityExceeded(error);
       }
       if (failed) {
@@ -325,8 +529,28 @@ private:
     beginClosing();
     try {
       auto& destination = towardWorker ? *inner : *outer;
-      co_await (towardWorker ? innerWriter : outerWriter).close(destination, code, reason);
+      auto& writer = towardWorker ? innerWriter : outerWriter;
+      const bool publicWrite = completion && !towardWorker && !writer.hasClosed();
+      if (towardWorker) finishPublicWrite();
+      co_await writer.close(destination, code, reason);
+      if (publicWrite) {
+        progress.publicCloseWritten = true;
+        finishPublicWrite();
+      }
     } catch (const kj::Exception&) {}
+  }
+
+  // Only for an owned, detached public stream. One side of this join is the
+  // client's Close, the other is the completed write of the Worker's Close.
+  // Whichever happens last can send FIN. The private RPC receipt and handler
+  // result still have their own lifetimes. No data or close write is pending
+  // on the public stream, and the read pump cannot request another message.
+  void finishPublicWrite() {
+    if (progress.outerClosed && progress.publicCloseWritten && progress.cause.empty() &&
+        !progress.outerBroken && !progress.innerBroken) {
+      // A failed shutdown must not suppress delivery of the client's Close.
+      try { outer->disconnect(); } catch (const kj::Exception&) {}
+    }
   }
 
   // A side ended without a close frame (its socket failed). The other ends abruptly, except at the executing node, where a
@@ -377,7 +601,15 @@ private:
     };
     auto code = co_await lookup();
     if (code.empty()) {
-      if (timer.now() < deadline) co_await innerDone.addBranch().exclusiveJoin(timer.atTime(deadline));
+      if (!settled && timer.now() < deadline) {
+        // A worker close and an overlapping send failure can both need the same settlement.
+        if (!innerDone) {
+          auto pair = kj::newPromiseAndFulfiller<void>();
+          innerDoneFulfiller = kj::mv(pair.fulfiller);
+          innerDone.emplace(pair.promise.fork());
+        }
+        co_await innerDone->addBranch().exclusiveJoin(timer.atTime(deadline));
+      }
       code = co_await lookup();
     }
     if (code.empty() && (failed || progress.innerFailed)) code = "RESULT_UNCERTAIN";
@@ -413,7 +645,20 @@ private:
       finish();
     }).eagerlyEvaluate(nullptr);
   }
-  void finish() { if (endFulfiller->isWaiting()) endFulfiller->fulfill(); }
+  void startDirect(IngressWorkerSocket& endpoint) {
+    KJ_REQUIRE(!handoff && !resumedReads && !hooks.beforeFrame && execution && !forwarded);
+    direct = &endpoint;
+    direct->subscribe(*this);
+    readClient();
+  }
+  kj::Promise<void> drainPumps() {
+    if (activePumps != 0 || (handoff && handoff->committed)) return kj::READY_NOW;
+    return kj::joinPromises(kj::arr(kj::mv(toWorker), kj::mv(toClient)));
+  }
+  void finish() {
+    if (auto* owner = std::exchange(completion, nullptr)) owner->transportEnded();
+    else if (end.get() && end->isWaiting()) end->fulfill();
+  }
 
   kj::Timer& timer;
   kj::WebSocket* const outer;
@@ -426,13 +671,14 @@ private:
   std::optional<HandoffReads> resumedReads;
   Writer outerWriter;
   Writer innerWriter;
-  static kj::ForkedPromise<void> fulfilledBy(kj::Own<kj::PromiseFulfiller<void>>& fulfiller) {
-    auto pair = kj::newPromiseAndFulfiller<void>();
-    fulfiller = kj::mv(pair.fulfiller);
-    return pair.promise.fork();
-  }
-  kj::Own<kj::PromiseFulfiller<void>> endFulfiller, innerDoneFulfiller;
-  kj::ForkedPromise<void> end = fulfilledBy(endFulfiller), innerDone = fulfilledBy(innerDoneFulfiller);
+  kj::Promise<void> toWorker = nullptr, toClient = nullptr;
+  IngressWorkerSocket* direct = nullptr;
+  unsigned activePumps = 2;
+  Completion* completion = nullptr;
+  kj::Own<kj::PromiseFulfiller<void>> end;
+  bool settled = false;
+  kj::Own<kj::PromiseFulfiller<void>> innerDoneFulfiller;
+  std::optional<kj::ForkedPromise<void>> innerDone;
   kj::Promise<void> grace = nullptr;
   struct Errors final: kj::TaskSet::ErrorHandler { void taskFailed(kj::Exception&&) override {} } errors;
   kj::TaskSet tasks{errors};

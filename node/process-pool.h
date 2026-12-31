@@ -33,9 +33,23 @@ struct DurableAttemptMemoryRefused {};
 class ProcessPool;
 class RequestLease;
 
+// Once a local socket is admitted it needs to observe the original
+// generation, but not the finished call's admission and dispatch state.
+class SocketGeneration final {
+public:
+  kj::Promise<void> onExit() const;
+  std::string limitAfterFailure(const std::string& invocationId,
+      const std::string& workerId, const std::string& versionId) const;
+private:
+  friend class ProcessCall;
+  explicit SocketGeneration(std::shared_ptr<ProcessGeneration> process): process(std::move(process)) {}
+  std::shared_ptr<ProcessGeneration> process;
+};
+
 class ProcessCall final {
 public:
   ~ProcessCall();
+  SocketGeneration socketGeneration() const { return SocketGeneration(process); }
   void finish();
   void markDurableResponseComplete();
   // Exceptional completion only: capture a dying generation before its calls are released.
@@ -97,7 +111,8 @@ private:
 // The Server and its workerd processes talk only over descriptors the Server creates. Each
 // generation inherits, under fixed numbers: 1 and 2, its output pipes; 3, the write end of
 // its limit event pipe; 4, its listening Unix socket <stack>/run/<slot>-<generation>.sock (probes
-// and the runtime RPC); 5, shared memory for its lifecycle snapshot. Descriptor 6 is unused.
+// and the runtime RPC); 5, shared memory for its lifecycle snapshot. An ordinary process using the
+// shared execution pool maps the usage counters from 6 and closes it at startup.
 // The runtime calls back over <stack>/run/binding.sock and
 // source.sock, which `bindingAddress` and `sourceAddress` name. With the sandbox the launcher
 // also gets 7 (its status socket) and 8 (the workerd file); it closes both before workerd runs. For
@@ -313,7 +328,8 @@ private:
   OpenEvent openOwned(std::shared_ptr<ProcessCall> call, std::string descriptor,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps,
       kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
-      std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission);
+      std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission,
+      ExecutionLoad load = {});
 
   std::shared_ptr<ProcessGeneration> ordinaryProcess(
       const std::string& worker, bool quarantine) const;

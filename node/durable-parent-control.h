@@ -76,7 +76,7 @@ public:
   uint64_t retain(Budget budget, std::shared_ptr<NativeExecutionByteBudget> memory) {
     KJ_REQUIRE(budget != nullptr);
     auto charge = std::make_unique<NativeExecutionByteCredit>(std::move(memory),
-        NativeExecutionBytes::ATTEMPT, sizeof(Returned) + 256);
+        NativeExecutionBytes::ATTEMPT, sizeof(Returned));
     if (!charge->isAcquired())
       kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "durable budget transfer memory"));
     std::lock_guard lock(mutex);
@@ -95,7 +95,7 @@ public:
     if (size > 512) return false;
     auto credit = std::make_unique<NativeExecutionByteCredit>(pool, NativeExecutionBytes::SQL_CANCEL,
         size + sizeof(size) + sizeof(SqlAttempt) + sizeof(SqlFrame) +
-        attempt.endpoint.nodeIncarnation.size() + 256);
+        attempt.endpoint.nodeIncarnation.size());
     if (!credit->isAcquired()) return false;
     auto buffer = kj::heapArray<capnp::word>(payload.size() + 1);
     memcpy(buffer.asBytes().begin(), &size, sizeof(size));

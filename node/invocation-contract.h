@@ -1,6 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <memory>
+#include <optional>
 #include <cstdint>
 #include <iomanip>
 #include <ostream>
@@ -36,24 +40,140 @@ inline std::string invocationName(const std::string& node, const std::string& ep
 
 enum class BudgetDebit { charged, subrequestsExhausted, d1Exhausted };
 
+// Both counters must change together. A failed D1 reservation never spends
+// a subrequest, even if a message starts concurrently.
+struct ExecutionBalance {
+  uint32_t subrequests, d1;
+  BudgetDebit debit(bool database, bool count) {
+    if (database && d1 == 0) return BudgetDebit::d1Exhausted;
+    if (count && subrequests == 0) return BudgetDebit::subrequestsExhausted;
+    if (count) --subrequests;
+    if (database) --d1;
+    return BudgetDebit::charged;
+  }
+};
+
+struct ExecutionDebit {
+  BudgetDebit result;
+  uint32_t remaining;
+};
+
+// One account per live endpoint. Publication, reservation and cancellation
+// only touch this endpoint's counters. No callbacks, allocation or I/O under
+// this lock. Ordinary HTTP without a shared endpoint keeps its inline budget.
+class ExecutionAccount {
+public:
+  ExecutionAccount(ExecutionBalance limits, ExecutionBalance initial)
+      : limits(limits), current(initial) {}
+  ExecutionBalance balance() const {
+    std::lock_guard lock(mutex);
+    return window == published.load(std::memory_order_relaxed) ? current : limits;
+  }
+
+  // The accepting loop is the only publisher. It never waits on a lock
+  // held by CONTROL. No per-message allocation, and an echo-only connection
+  // never enters the counters below. Consumers linearize at their load.
+  void onMessage() {
+    published.store(published.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  }
+
+  ExecutionDebit debit(bool database, bool count = true) {
+    std::lock_guard lock(mutex);
+    refresh();
+    return {current.debit(database, count), current.subrequests};
+  }
+
+private:
+  friend class EnqueuedDebit;
+  const ExecutionBalance limits;
+  std::atomic<uint64_t> published{0};
+  mutable std::mutex mutex;
+  uint64_t window = 0;
+  ExecutionBalance current;
+
+  void refresh() {
+    const auto latest = published.load(std::memory_order_relaxed);
+    if (window != latest) {
+      current = limits;
+      window = latest;
+    }
+  }
+
+  ExecutionDebit reserve(bool database, uint64_t& at) {
+    std::lock_guard lock(mutex);
+    refresh();
+    at = window;
+    return {current.debit(database, true), current.subrequests};
+  }
+
+  void release(bool database, uint64_t at) {
+    std::lock_guard lock(mutex);
+    if (at != published.load(std::memory_order_relaxed)) return;
+    ++current.subrequests;
+    if (database) ++current.d1;
+  }
+};
+
+// Reserve at submission, commit exactly once at the original admission
+// point. Dropping an unclaimed ticket releases its reservation. A late
+// refusal can never credit a later message, even if both balances match.
+class EnqueuedDebit {
+public:
+  EnqueuedDebit(std::shared_ptr<ExecutionAccount> account, bool database)
+      : account(std::move(account)), database(database), decision(this->account->reserve(database, window)) {}
+  EnqueuedDebit(const EnqueuedDebit&) = delete;
+  EnqueuedDebit& operator=(const EnqueuedDebit&) = delete;
+  ~EnqueuedDebit() { cancel(); }
+
+  std::optional<ExecutionDebit> take(const ExecutionAccount* expected, bool isDatabase) const {
+    if (account.get() != expected || database != isDatabase || settled) return {};
+    settled = true;  // CONTROL is the single consumer.
+    return decision;
+  }
+
+  void cancel() const {
+    if (settled) return;
+    settled = true;
+    if (decision.result == BudgetDebit::charged) account->release(database, window);
+  }
+
+private:
+  std::shared_ptr<ExecutionAccount> account;
+  uint64_t window = 0;
+  bool database;
+  ExecutionDebit decision;
+  mutable bool settled = false;
+};
+
 struct InvocationBudget {
   uint32_t subrequestLimit, remaining;
   uint32_t d1Limit, d1Remaining;
+  std::shared_ptr<ExecutionAccount> account;
+
+  ExecutionBalance balance() const {
+    return account ? account->balance() : ExecutionBalance{remaining, d1Remaining};
+  }
+  std::shared_ptr<ExecutionAccount> share() {
+    if (!account) account = std::make_shared<ExecutionAccount>(ExecutionBalance{subrequestLimit, d1Limit}, balance());
+    return account;
+  }
 
   InvocationBudget(uint32_t subrequestLimit, uint32_t d1Limit)
       : subrequestLimit(subrequestLimit), remaining(subrequestLimit), d1Limit(d1Limit), d1Remaining(d1Limit) {}
 
   BudgetDebit debit(bool database, bool countSubrequest = true) {
-    if (database && d1Remaining == 0) return BudgetDebit::d1Exhausted;
-    if (countSubrequest) {
-      if (remaining == 0) return BudgetDebit::subrequestsExhausted;
-      --remaining;
-    }
-    if (database) --d1Remaining;
-    return BudgetDebit::charged;
+    if (account) return account->debit(database, countSubrequest).result;
+    ExecutionBalance next{remaining, d1Remaining};
+    auto result = next.debit(database, countSubrequest);
+    remaining = next.subrequests;
+    d1Remaining = next.d1;
+    return result;
   }
 
   void refill() {
+    // For shared accounts a delayed progress notification only advances
+    // lease and log cursors. The publisher already refilled the account.
+    if (account) return;
     remaining = subrequestLimit;
     d1Remaining = d1Limit;
   }

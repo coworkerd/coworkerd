@@ -22,9 +22,16 @@ public:
   kj::Promise<void> close(uint16_t code, kj::StringPtr reason) override {
     codes.push_back(code); return record("close", reason);
   }
-  kj::Promise<Message> receive(size_t) override { return kj::NEVER_DONE; }
+  bool reading = false;
+  kj::Promise<Message> receive(size_t) override {
+    KJ_REQUIRE(!reading, "overlapping reads on one socket");
+    reading = true;
+    return kj::Promise<Message>(kj::NEVER_DONE).attach(kj::defer([this] { reading = false; }));
+  }
   void disconnect() override {}
-  void abort() override {}
+  void abort() override { ++aborts; }
+  unsigned aborts = 0;
+  bool writing() { return gate.get() != nullptr && gate->isWaiting(); }
   kj::Promise<void> whenAborted() override { return kj::NEVER_DONE; }
   kj::Maybe<kj::String> getPreferredExtensions(ExtensionsContext) override { return kj::none; }
   uint64_t sentByteCount() override { return 0; }
@@ -396,11 +403,36 @@ void relayDuplex(kj::WaitScope& wait) {
 }
 
 void relayClose(kj::WaitScope& wait) {
-  for (bool drain: {false, true}) {
+  {
+    // Canceling the caller after drain must not free a borrowed payload or let the
+    // close overtake it. The transport continues to own both writes until destruction.
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe();
+    GatedSocket worker;
+    OrdinaryWebSocketTransport relay(timer, *client.ends[1], worker, false, true, {});
+    {
+      auto running = relay.run();
+      client.ends[0]->send("borrowed payload"_kj).wait(wait);
+      worker.waitForWrite().wait(wait);
+      relay.goAway("drain");
+      auto close = client.ends[0]->receive().wait(wait);
+      KJ_REQUIRE(close.get<kj::WebSocket::Close>().code == 1001 && !running.poll(wait));
+    }
+    KJ_REQUIRE(worker.started.size() == 1 && worker.finished.empty());
+    worker.release();
+    worker.waitForWrite().wait(wait);
+    KJ_REQUIRE(worker.finished.size() == 1 && worker.finished[0] == "borrowed payload");
+    KJ_REQUIRE(worker.codes.size() == 1 && worker.codes[0] == 1001);
+    worker.release();
+    kj::evalLater([] {}).wait(wait);
+    KJ_REQUIRE(worker.finished.size() == 2 && worker.finished[1] == "the node is draining");
+  }
+  for (bool owned: {false, true}) for (bool drain: {false, true}) {
     kj::TimerImpl timer(kj::origin<kj::TimePoint>());
     auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
     OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], true, false, {});
-    auto running = transport.run(); KJ_REQUIRE(!running.poll(wait));
+    auto running = owned ? transport.runOwned() : transport.run();
+    KJ_REQUIRE(!running.poll(wait));
     if (drain) {
       auto buffered = client.ends[0]->send(kj::StringPtr("before drain")); buffered.wait(wait);
       KJ_REQUIRE(!running.poll(wait) && transport.state().toWorker == 1);
@@ -510,6 +542,43 @@ void relayHandoffTerminal(kj::WaitScope& wait) {
 }
 
 void relayHandoffPause(kj::WaitScope& wait) {
+  {
+    // The recipient can drop a transferred slot before the old run() promise unwinds.
+    // No subscription in the old transport may retain a callback into that slot.
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    GatedSocket client, worker;
+    OrdinaryWebSocketTransport relay(timer, client, worker, true, false,
+        {.preserveHandoffReads = true});
+    auto running = relay.run();
+    KJ_REQUIRE(!running.poll(wait));
+    auto paused = relay.prepareHandoff(1);
+    KJ_REQUIRE(paused.has_value() && paused->wait(wait) == WebSocketHandoffWatermark{});
+    auto reads = relay.commitHandoff(1, {});
+    KJ_REQUIRE(reads.has_value() && client.reading && worker.reading);
+    reads.reset();
+    KJ_REQUIRE(!client.reading && !worker.reading);
+    running.wait(wait);
+  }
+  {
+    // Replace a canceled offer in the same turn while a frame is held.
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+    OrdinaryWebSocketTransport relay(timer, *client.ends[1], *worker.ends[0], true, false,
+        {.preserveHandoffReads = true});
+    auto running = relay.run();
+    auto paused = relay.prepareHandoff(1);
+    KJ_REQUIRE(paused.has_value() && paused->wait(wait) == WebSocketHandoffWatermark{});
+    client.ends[0]->send("held"_kj).wait(wait);
+    auto downstream = worker.ends[1]->receive();
+    KJ_REQUIRE(!downstream.poll(wait));
+    KJ_REQUIRE(relay.cancelHandoff(1));
+    auto again = relay.prepareHandoff(2);
+    KJ_REQUIRE(again.has_value() && again->wait(wait) == WebSocketHandoffWatermark{});
+    KJ_REQUIRE(!downstream.poll(wait));
+    KJ_REQUIRE(relay.cancelHandoff(2));
+    KJ_REQUIRE(downstream.wait(wait).get<kj::String>() == "held");
+    KJ_REQUIRE(!running.poll(wait) && relay.state().toWorker == 1);
+  }
   {
     kj::TimerImpl timer(kj::origin<kj::TimePoint>());
     auto client = kj::newWebSocketPipe(), home = kj::newWebSocketPipe();
@@ -690,8 +759,13 @@ void relayHandoffPause(kj::WaitScope& wait) {
 }
 
 void concurrentPolicyReports() {
-  auto reports = WebSocketPolicyReports::reserve(std::make_shared<NativeExecutionByteBudget>(4096));
+  auto budget = std::make_shared<NativeExecutionByteBudget>(4096);
+  auto reports = WebSocketPolicyReports::reserve(budget);
   KJ_REQUIRE(reports != nullptr);
+  const auto reserved = budget->snapshot()[size_t(NativeExecutionBytes::INGRESS)];
+  KJ_REQUIRE(reserved >= sizeof(WebSocketPolicyReports) + sizeof(WebSocketPolicyReports::Terminal));
+  NativeExecutionByteCredit rest(budget, NativeExecutionBytes::INGRESS, budget->limit - reserved);
+  KJ_REQUIRE(rest.isAcquired(), "close must work even with no remaining admission space");
   constexpr uint64_t count = 4096;
   const auto origin = kj::origin<kj::TimePoint>();
   std::promise<void> ready;
@@ -712,11 +786,17 @@ void concurrentPolicyReports() {
   for (uint64_t i = 1; i <= count; ++i) {
     KJ_REQUIRE(reports->publish({i, origin + i * kj::NANOSECONDS}));
   }
-  KJ_REQUIRE(reports->close({origin + count * kj::NANOSECONDS, false, 1000, count}));
+  WebSocketPolicyReports::Terminal final{origin + count * kj::NANOSECONDS, false, 1000, count};
+  final.reason.fill('z');
+  final.reason.back() = 0;
+  KJ_REQUIRE(reports->close(final));
   reader.get();
+  const auto* snapshot = reports->publishedEnd();
+  KJ_REQUIRE(snapshot != nullptr && snapshot->reason == final.reason);
   auto terminal = reports->takeTerminal();
   KJ_REQUIRE(terminal.has_value() && terminal->toWorker == count);
-  KJ_REQUIRE(reports->publishedEnd() != nullptr && reports->publishedEnd()->code == 1000);
+  KJ_REQUIRE(!reports->close({origin, true}) && !reports->takeTerminal());
+  KJ_REQUIRE(reports->publishedEnd() == snapshot && snapshot->code == 1000 && snapshot->reason == final.reason);
 }
 
 void relayCoalescedObservation(kj::WaitScope& wait) {
@@ -810,6 +890,87 @@ void relayReceiveBudget(kj::AsyncIoContext& io) {
       firstWorker.finished[0] == std::string(payload.size(), '%'));
 }
 
+// Finish the real 101 and destroy the HTTP server before blocking the Worker.
+kj::Own<kj::WebSocket> detachClient(kj::AsyncIoContext& io, kj::TwoWayPipe& wire) {
+  struct Service final: kj::HttpService {
+    kj::Own<kj::WebSocket> socket;
+    kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+        kj::AsyncInputStream&, Response& response) override {
+      kj::HttpHeaderTable table;
+      auto handoff = KJ_REQUIRE_NONNULL(response.tryDetachWebSocket(kj::HttpHeaders(table)));
+      socket = co_await handoff;
+    }
+  } service;
+  kj::HttpHeaderTable table;
+  kj::HttpServerSettings settings;
+  settings.cancelHttpOnClientDisconnect = true;
+  kj::HttpServer server(io.provider->getTimer(), table, service, settings);
+  auto listening = server.listenHttp(kj::mv(wire.ends[1]));
+  auto request = "GET /socket HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"_kj;
+  auto& peer = *wire.ends[0];
+  peer.write(request.asBytes()).wait(io.waitScope);
+  std::string reply;
+  while (!reply.ends_with("\r\n\r\n")) {
+    kj::byte data[512];
+    auto size = peer.tryRead(data, 1, sizeof(data)).wait(io.waitScope);
+    KJ_REQUIRE(size > 0 && reply.size() + size <= sizeof(data));
+    reply.append(reinterpret_cast<const char*>(data), size);
+  }
+  listening.wait(io.waitScope);
+  KJ_REQUIRE(reply.starts_with("HTTP/1.1 101 ") && service.socket.get() != nullptr);
+  return kj::mv(service.socket);
+}
+
+void relayDetachedDisconnect(kj::AsyncIoContext& io) {
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  for (bool native: {false, true}) {
+    for (bool full: {false, true}) {
+      auto wire = native ? io.provider->newTwoWayPipe() : kj::newTwoWayPipe();
+      auto client = detachClient(io, wire);
+      GatedSocket worker;
+      auto budget = std::make_shared<NativeExecutionByteBudget>(4096);
+      unsigned observed = 0, ended = 0;
+      {
+        OrdinaryWebSocketTransport relay(timer, *client, worker, true, false,
+            {.message = [&](WebSocketFrameObservation) { ++observed; },
+              .propagateAbruptClose = true, .receiveBudget = budget});
+        auto running = relay.runOwned().then([&] { ++ended; });
+        // A has reached the Worker. On full abort B is queued behind A in
+        // the same input buffer and has never been offered to the Worker.
+        const kj::byte frames[] = {0x81, 0x81, 1, 2, 3, 4, 'A' ^ 1, 0x81, 0x81, 5, 6, 7, 8, 'B' ^ 5};
+        wire.ends[0]->write(kj::arrayPtr(frames, full ? sizeof(frames) : sizeof(frames) / 2)).wait(wait);
+        timer.timeoutAfter(kj::SECONDS, worker.waitForWrite()).wait(wait);
+        KJ_REQUIRE(worker.writing() && observed == 1 && !running.poll(wait));
+        KJ_REQUIRE(budget->snapshot()[size_t(NativeExecutionBytes::INGRESS)] > 0);
+        if (full) {
+          wire.ends[0] = nullptr;
+          timer.timeoutAfter(kj::SECONDS, client->whenAborted()).wait(wait);
+        } else {
+          wire.ends[0]->shutdownWrite();
+          KJ_REQUIRE(!running.poll(wait) && worker.writing() && !relay.state().outerBroken,
+              "read EOF overtook the final Worker delivery");
+          worker.release();
+        }
+        timer.timeoutAfter(kj::SECONDS, kj::mv(running)).wait(wait);
+        KJ_REQUIRE(relay.state().toWorker == 1 && relay.state().outerBroken && relay.closeCode() == 1006);
+        KJ_REQUIRE(relay.state().cause == "ingress-lost" && !relay.state().innerBroken);
+      }
+      KJ_REQUIRE(!worker.writing() && !worker.reading);
+      if (full) {
+        worker.release();  // A late acknowledgement must not admit B.
+        kj::evalLater([] {}).wait(wait);
+        KJ_REQUIRE(worker.finished.empty());
+      } else {
+        KJ_REQUIRE(worker.finished.size() == 1 && worker.finished[0] == "A");
+      }
+      KJ_REQUIRE(worker.aborts == 1 && ended == 1 && observed == 1 && worker.started.size() == 1);
+      KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+    }
+  }
+}
+
 void relayFragmentBudget(kj::AsyncIoContext& io) {
   auto wire = io.provider->newTwoWayPipe();
   auto connection = kj::newWebSocket(kj::mv(wire.ends[1]), kj::none);
@@ -896,7 +1057,386 @@ void relayNativePipeBudget(kj::WaitScope& wait) {
   }
 }
 
+// Use the real native framing on both sides. A locally resolved offer
+// must bypass the extra pair of complete-message RPCs, exactly once.
+IngressWorkerSocket::Call::Endpoint localPair(kj::HttpHeaderTable& table, capnp::WebSocket::Client worker,
+    bool paired) {
+  if (!paired) return KJ_ASSERT_NONNULL(IngressWorkerSocket::bind(kj::HttpHeaders(table), kj::mv(worker)));
+  auto transport = std::make_shared<native::BulkTransport>(kj::none,
+      [](size_t size, bool) -> kj::Own<void> { return kj::heap<size_t>(size); });
+  native::WireSocket::Client up = kj::heap<native::SocketReceiver>(kj::mv(worker), transport);
+  auto sender = kj::refcounted<native::SocketSender>(kj::mv(up), transport);
+  auto offer = sender->offer();
+  auto endpoint = KJ_ASSERT_NONNULL(IngressWorkerSocket::bind(kj::HttpHeaders(table), kj::cp(offer)));
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { native::SocketSender::claim(offer); }) != kj::none);
+  auto down = sender->finish(kj::mv(endpoint.receiver)).castAs<native::WireSocket>();
+  endpoint.receiver = kj::refcounted<native::SocketSender>(kj::mv(down), transport);
+  return endpoint;
+}
+
+void nativeIngressEvents(kj::WaitScope& wait, bool paired) {
+  using namespace coworkerd;
+  struct Up final: capnp::WebSocket::Server {
+    kj::Promise<void> close(CloseContext) override { return kj::READY_NOW; }
+  };
+  kj::HttpHeaderTable table;
+  kj::HttpHeaders managed(table);
+  managed.addPtrPtr("X-Coworkerd-Managed-Socket", "handoff:1");
+  KJ_REQUIRE(IngressWorkerSocket::bind(managed, kj::heap<Up>()) == kj::none);
+  enum Case { TEXT, BINARY, CANCELED, EARLY_CANCEL, LOST, REFUSED, WRITER_LOST, EARLY_CLOSE };
+  for (auto scenario: {TEXT, BINARY, CANCELED, EARLY_CANCEL, LOST, REFUSED, WRITER_LOST, EARLY_CLOSE}) {
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe();
+    auto budget = std::make_shared<NativeExecutionByteBudget>(scenario == REFUSED ? 1 : 4096);
+    auto endpoint = localPair(table, kj::heap<Up>(), paired);
+    auto& down = endpoint.receiver;
+    auto frame = [&]() -> kj::Promise<void> {
+      if (scenario == EARLY_CLOSE) {
+        auto req = down.closeRequest();
+        req.setCode(1000);
+        req.setReason("bye");
+        return req.sendIgnoringResult();
+      }
+      if (scenario == BINARY) {
+        auto req = down.sendDataRequest();
+        req.setData("test"_kj.asBytes());
+        return req.send();
+      }
+      auto req = down.sendTextRequest();
+      req.setText("test");
+      return req.send();
+    };
+    kj::Promise<void> writing = nullptr;
+    if (scenario == LOST) {
+      down = nullptr;
+    } else {
+      writing = frame();
+      KJ_REQUIRE(!writing.poll(wait), "an early frame must wait for the 101");
+    }
+    if (scenario == EARLY_CANCEL) {
+      endpoint.socket = nullptr;
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { writing.wait(wait); }) != kj::none);
+      continue;
+    }
+    {
+      OrdinaryWebSocketTransport relay(timer, *client.ends[1], *endpoint.socket, true, false,
+          {.propagateAbruptClose = true, .receiveBudget = budget, .budgetWorkerReceive = true});
+      if (scenario == LOST) relay.innerSettled(true);
+      auto running = relay.run();
+      if (scenario == TEXT || scenario == BINARY || scenario == CANCELED || scenario == WRITER_LOST) {
+        KJ_REQUIRE(!writing.poll(wait) && relay.state().toClient == 1,
+            "a slow public writer must withhold the worker's acknowledgement");
+        KJ_REQUIRE(budget->snapshot()[size_t(NativeExecutionBytes::INGRESS)] >= 8);
+        if (scenario == CANCELED) {
+          running = nullptr;
+          KJ_REQUIRE(kj::runCatchingExceptions([&] { writing.wait(wait); }) != kj::none);
+        } else if (scenario == WRITER_LOST) {
+          client.ends[0]->abort();
+          KJ_REQUIRE(kj::runCatchingExceptions([&] { writing.wait(wait); }) != kj::none);
+          running.wait(wait);
+          KJ_REQUIRE(relay.state().outerBroken);
+        } else {
+          {
+            auto data = client.ends[0]->receive().wait(wait);
+            if (scenario == TEXT) { KJ_REQUIRE(data.get<kj::String>() == "test"); }
+            else { KJ_REQUIRE(data.get<kj::Array<kj::byte>>().asPtr() == "test"_kj.asBytes()); }
+          }
+          writing.wait(wait);
+          KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+          auto req = down.closeRequest();
+          req.setCode(1000);
+          req.setReason("bye");
+          req.sendIgnoringResult().wait(wait);
+        }
+      } else if (scenario == REFUSED) {
+        auto failure = KJ_REQUIRE_NONNULL(kj::runCatchingExceptions([&] { writing.wait(wait); }));
+        KJ_REQUIRE(webSocketFrameCapacityExceeded(failure));
+      } else if (scenario == EARLY_CLOSE) {
+        writing.wait(wait);
+      }
+      if (scenario != CANCELED && scenario != WRITER_LOST) {
+        auto message = client.ends[0]->receive().wait(wait);
+        auto& close = message.get<kj::WebSocket::Close>();
+        if (scenario == LOST) { KJ_REQUIRE(close.code == 1011 && close.reason == "RESULT_UNCERTAIN"); }
+        else if (scenario == REFUSED) { KJ_REQUIRE(close.code == 1013 && close.reason == WEBSOCKET_FRAME_CAPACITY_REASON); }
+        else { KJ_REQUIRE(close.code == 1000 && close.reason == "bye"); }
+        client.ends[0]->close(close.code, close.reason).wait(wait);
+        running.wait(wait);
+        KJ_REQUIRE(relay.state().outerClosed);
+      }
+    }
+    KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+  }
+}
+
+void ownedRegistrations(kj::WaitScope& wait) {
+  AcceptingWebSocketReports registrations;
+  auto budget = std::make_shared<NativeExecutionByteBudget>(64u << 10);
+  for (auto id: {"one", "two", "other"}) {
+    registrations.open(id, WebSocketPolicyReports::reserve(budget));
+  }
+  unsigned released = 0;
+  auto owner = [&]() { return kj::heap(kj::defer([&] { ++released; })); };
+  auto& one = registrations.adopt("one", owner());
+  registrations.adopt("two", owner());
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { registrations.adopt("one", kj::heap<int>(0)); }) != kj::none);
+  auto drained = registrations.whenDrained();
+  KJ_REQUIRE(!drained.poll(wait));
+  registrations.close(one);
+  registrations.close("one");
+  KJ_REQUIRE(!registrations.capture("one") && registrations.capture("two"));
+  KJ_REQUIRE(released == 1 && !drained.poll(wait));
+  registrations.stopOwned();
+  drained.wait(wait);
+  KJ_REQUIRE(released == 2 && !registrations.capture("two") && registrations.capture("other"));
+  registrations.close("other");
+  KJ_REQUIRE(registrations.empty() && registrations.whenDrained().poll(wait));
+}
+
+void nativeIngressReads(kj::WaitScope& wait, bool owned, bool paired) {
+  struct LocalEnd final: OrdinaryWebSocketTransport::Completion {
+    kj::PromiseFulfillerPair<void> signal = kj::newPromiseAndFulfiller<void>();
+    unsigned calls = 0;
+    void transportEnded() override {
+      ++calls;
+      KJ_REQUIRE(calls == 1);
+      signal.fulfiller->fulfill();
+    }
+  };
+  struct Up final: capnp::WebSocket::Server {
+    Up(std::vector<std::string>& frames, kj::Promise<void> gate, kj::Promise<void> receipt)
+        : frames(frames), gate(kj::mv(gate)), receipt(kj::mv(receipt)) {}
+    kj::Promise<void> sendText(SendTextContext context) override {
+      auto text = context.getParams().getText();
+      frames.emplace_back(text.begin(), text.size());
+      if (frames.size() == 1) return kj::mv(gate);
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> sendData(SendDataContext context) override {
+      auto bytes = context.getParams().getData().asChars();
+      frames.emplace_back(bytes.begin(), bytes.size());
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> close(CloseContext context) override {
+      frames.push_back("close:" + std::to_string(context.getParams().getCode()));
+      return kj::mv(receipt);
+    }
+    std::vector<std::string>& frames;
+    kj::Promise<void> gate, receipt;
+  };
+  enum Case { DUPLEX, HELD_CLIENT_FIRST, HELD_WORKER_FIRST, DRAIN, CANCEL_READ, CANCEL_WRITE, READ_FAILED, WRITE_FAILED, POLICY_FAILED, CAPACITY };
+  kj::HttpHeaderTable table;
+  if (owned) for (bool fullDisconnect: {false, true}) {
+    // Use the real decoder. A WebSocket pipe parks the next read on the gate
+    // and cannot expose a transport EOF while a delivery is still pending.
+    auto wire = kj::newTwoWayPipe();
+    auto client = kj::newWebSocket(kj::mv(wire.ends[1]), kj::none);
+    auto budget = std::make_shared<NativeExecutionByteBudget>(4096);
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    std::vector<std::string> frames;
+    auto endpoint = localPair(table, kj::heap<Up>(frames, kj::mv(gate.promise), kj::READY_NOW), paired);
+    auto& worker = KJ_ASSERT_NONNULL(kj::dynamicDowncastIfAvailable<IngressWorkerSocket>(*endpoint.socket));
+    LocalEnd end;
+    OrdinaryWebSocketTransport relay(timer, *client, worker, true, false,
+        {.propagateAbruptClose = true, .receiveBudget = budget, .budgetWorkerReceive = true});
+    relay.startOwned(worker, end);
+    auto stop = kj::defer([&] { relay.stopOwned(); });
+    const kj::byte framesOnWire[] = {0x81, 0x81, 1, 2, 3, 4, 'A' ^ 1, 0x81, 0x81, 5, 6, 7, 8, 'B' ^ 5};
+    // With a full disconnect the decoder is parked on B, waiting for A's receipt.
+    wire.ends[0]->write(kj::arrayPtr(framesOnWire, fullDisconnect ? sizeof(framesOnWire)
+        : sizeof(framesOnWire) / 2)).wait(wait);
+    KJ_REQUIRE(!end.signal.promise.poll(wait) && frames.size() == 1 && frames[0] == "A");
+    KJ_REQUIRE(budget->snapshot()[size_t(NativeExecutionBytes::INGRESS)] > 0);
+    if (fullDisconnect) {
+      wire.ends[0] = nullptr;
+      KJ_REQUIRE(end.signal.promise.poll(wait), "a blocked delivery hid the full disconnect");
+    } else {
+      wire.ends[0]->shutdownWrite();  // No WebSocket Close.
+      KJ_REQUIRE(!end.signal.promise.poll(wait) && !relay.state().outerBroken && gate.fulfiller->isWaiting(),
+          "transport EOF overtook a pending Worker delivery");
+      gate.fulfiller->fulfill();
+      KJ_REQUIRE(end.signal.promise.poll(wait), "deferred EOF lost after successful delivery");
+    }
+    end.signal.promise.wait(wait);
+    relay.drainOwned().wait(wait);
+    if (fullDisconnect) {
+      relay.stopOwned();
+      gate.fulfiller->fulfill();
+      kj::evalLater([] {}).wait(wait);
+    }
+    KJ_REQUIRE(end.calls == 1 && frames.size() == 1 && relay.state().toWorker == 1);
+    KJ_REQUIRE(relay.state().outerBroken && !relay.state().innerBroken && relay.state().cause == "ingress-lost");
+    KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+  }
+  for (auto scenario: {DUPLEX, HELD_CLIENT_FIRST, HELD_WORKER_FIRST, DRAIN, CANCEL_READ, CANCEL_WRITE, READ_FAILED, WRITE_FAILED, POLICY_FAILED, CAPACITY}) {
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe();
+    auto budget = std::make_shared<NativeExecutionByteBudget>(scenario == CAPACITY ? 1 : 4096);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    std::vector<std::string> frames;
+    auto receipt = kj::newPromiseAndFulfiller<void>();
+    const bool held = scenario == HELD_CLIENT_FIRST || scenario == HELD_WORKER_FIRST;
+    if (!held) receipt.fulfiller->fulfill();
+    auto endpoint = localPair(table, kj::heap<Up>(frames, kj::mv(gate.promise), kj::mv(receipt.promise)), paired);
+    uint64_t observed = 0;
+    auto observe = [&](WebSocketFrameObservation frame) {
+      ++observed;
+      KJ_REQUIRE(frame.sequence == observed);
+      if (scenario == POLICY_FAILED) KJ_FAIL_REQUIRE("injected ingress observation error");
+    };
+    auto workerClose = [&] {
+      auto req = endpoint.receiver.closeRequest();
+      req.setCode(1000);
+      req.setReason("ack");
+      req.sendIgnoringResult().wait(wait);
+    };
+    {
+      // The public decoder can already hold a frame when the 101 commits.
+      auto first = client.ends[0]->send("first"_kj);
+      OrdinaryWebSocketTransport relay(timer, *client.ends[1], *endpoint.socket, true, false,
+          {.message = observe, .propagateAbruptClose = true, .receiveBudget = budget, .budgetWorkerReceive = true});
+      LocalEnd end;
+      auto run = [&]() -> kj::Promise<void> {
+        if (!owned) return relay.run();
+        auto& wire = KJ_ASSERT_NONNULL(kj::dynamicDowncastIfAvailable<IngressWorkerSocket>(*endpoint.socket));
+        relay.startOwned(wire, end);
+        return end.signal.promise.then([&] { return relay.drainOwned(); })
+            .attach(kj::defer([&] { relay.stopOwned(); }));
+      };
+      auto running = run();
+      if (scenario == CAPACITY) {
+        auto failure = KJ_REQUIRE_NONNULL(kj::runCatchingExceptions([&] { first.wait(wait); }));
+        KJ_REQUIRE(webSocketFrameCapacityExceeded(failure));
+        auto close = client.ends[0]->receive().wait(wait);
+        KJ_REQUIRE(close.get<kj::WebSocket::Close>().code == 1013 && observed == 0);
+        workerClose();
+        running.wait(wait);
+        KJ_REQUIRE(relay.state().cause == "frame-capacity");
+      } else if (scenario == POLICY_FAILED) {
+        first.wait(wait);
+        KJ_REQUIRE(!running.poll(wait) && observed == 1 && frames.empty());
+        workerClose();
+        client.ends[0]->receive().wait(wait);
+        auto failure = KJ_REQUIRE_NONNULL(kj::runCatchingExceptions([&] { running.wait(wait); }));
+        KJ_REQUIRE(failure.getDescription().contains("injected ingress observation error"));
+      } else {
+        first.wait(wait);
+        KJ_REQUIRE(!running.poll(wait) && frames.size() == 1 && frames[0] == "first" && observed == 1);
+        KJ_REQUIRE(budget->snapshot()[size_t(NativeExecutionBytes::INGRESS)] > 0);
+        if (held) {
+          gate.fulfiller->fulfill();
+          const bool workerFirst = scenario == HELD_WORKER_FIRST;
+          if (!workerFirst) client.ends[0]->close(1000, "done").wait(wait);
+          workerClose();
+          auto close = client.ends[0]->receive().wait(wait);
+          KJ_REQUIRE(close.get<kj::WebSocket::Close>().reason == "ack");
+          auto eof = client.ends[0]->receive();
+          if (workerFirst) {
+            KJ_REQUIRE(!eof.poll(wait), "FIN before the client's Close");
+            client.ends[0]->close(1000, "done").wait(wait);
+          }
+          KJ_REQUIRE(!running.poll(wait) && frames.back() == "close:1000");
+          KJ_REQUIRE(eof.poll(wait) == owned, "only an owned client's handshake is independent of the receipt");
+          if (owned) {
+            auto error = KJ_REQUIRE_NONNULL(kj::runCatchingExceptions([&] { eof.wait(wait); }));
+            KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED);
+          }
+          receipt.fulfiller->fulfill();
+          running.wait(wait);
+        } else if (scenario == WRITE_FAILED) {
+          relay.innerSettled(true);
+          gate.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "worker write failed"));
+          auto close = client.ends[0]->receive().wait(wait);
+          KJ_REQUIRE(close.get<kj::WebSocket::Close>().code == 1011 && relay.state().innerBroken);
+          endpoint.receiver = nullptr;
+          running.wait(wait);
+        } else if (scenario == DRAIN) {
+          relay.goAway("drain");
+          auto close = client.ends[0]->receive().wait(wait);
+          KJ_REQUIRE(close.get<kj::WebSocket::Close>().code == 1001 && frames.size() == 1);
+          gate.fulfiller->fulfill();
+          KJ_REQUIRE(!running.poll(wait) && frames.size() == 2 && frames[1] == "close:1001");
+          client.ends[0]->close(1001, "ack").wait(wait);
+          workerClose();
+          running.wait(wait);
+          KJ_REQUIRE(relay.state().cause == "drain" && frames.size() == 2);
+          KJ_REQUIRE(!relay.state().publicCloseWritten, "a repeated close did not write another frame");
+        } else if (scenario == READ_FAILED) {
+          gate.fulfiller->fulfill();
+          KJ_REQUIRE(!running.poll(wait));
+          client.ends[0]->disconnect();
+          running.wait(wait);
+          KJ_REQUIRE(relay.state().outerBroken && relay.state().cause == "ingress-lost");
+        } else if (scenario == CANCEL_READ || scenario == CANCEL_WRITE) {
+          if (scenario == CANCEL_READ) {
+            gate.fulfiller->fulfill();
+            KJ_REQUIRE(!running.poll(wait));
+          }
+          running = nullptr;
+          if (scenario == CANCEL_WRITE) gate.fulfiller->fulfill();
+          auto after = client.ends[0]->send("after"_kj);
+          KJ_REQUIRE(!after.poll(wait) && observed == 1, "a canceled reader was rearmed");
+        } else {
+          auto second = client.ends[0]->send("second"_kj.asBytes());
+          KJ_REQUIRE(!second.poll(wait) && observed == 1, "read past a blocked worker write");
+          auto reply = endpoint.receiver.sendTextRequest();
+          reply.setText("reverse");
+          auto writing = reply.send();
+          auto message = client.ends[0]->receive().wait(wait);
+          KJ_REQUIRE(message.get<kj::String>() == "reverse" && !second.poll(wait));
+          writing.wait(wait);
+          gate.fulfiller->fulfill();
+          second.wait(wait);
+          for (unsigned i = 0; i < 64; ++i) client.ends[0]->send("next"_kj).wait(wait);
+          client.ends[0]->close(1000, "done").wait(wait);
+          workerClose();
+          KJ_REQUIRE(!running.poll(wait) && !relay.state().publicCloseWritten,
+              "the public close is still blocked on its reader");
+          auto close = client.ends[0]->receive().wait(wait);
+          KJ_REQUIRE(close.get<kj::WebSocket::Close>().reason == "ack");
+          running.wait(wait);
+          KJ_REQUIRE(relay.state().publicCloseWritten == owned);
+          KJ_REQUIRE(observed == 66 && relay.state().toWorker == 66 && relay.state().toClient == 1);
+          KJ_REQUIRE(frames.size() == 67 && frames[1] == "second" && frames.back() == "close:1000");
+        }
+      }
+    }
+    KJ_REQUIRE(budget->snapshot() == NativeExecutionByteBudget::Totals{});
+  }
+}
+
 void relayFailure(kj::WaitScope& wait) {
+  {
+    // The worker can finish before the transport starts. No settlement waiter exists yet.
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+    OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], true, false, {});
+    transport.innerSettled(true);
+    auto running = transport.run();
+    worker.ends[1]->abort();
+    auto result = client.ends[0]->receive();
+    KJ_REQUIRE(result.poll(wait), "an earlier worker settlement should not wait for a deadline");
+    auto frame = result.wait(wait);
+    KJ_REQUIRE(frame.get<kj::WebSocket::Close>().reason == "RESULT_UNCERTAIN");
+    client.ends[0]->close(1011, "acknowledged").wait(wait);
+    running.wait(wait);
+  }
+  {
+    // A failing policy hook must reach run() once the other direction completes.
+    kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+    auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
+    OrdinaryWebSocketTransport transport(timer, *client.ends[1], *worker.ends[0], true, false,
+        {.message = [](WebSocketFrameObservation) { KJ_FAIL_REQUIRE("injected policy error"); }});
+    auto running = transport.run();
+    client.ends[0]->send("fail"_kj).wait(wait);
+    KJ_REQUIRE(!running.poll(wait));
+    auto close = worker.ends[1]->close(1000, "finish");
+    client.ends[0]->receive().wait(wait);
+    close.wait(wait);
+    auto error = KJ_REQUIRE_NONNULL(kj::runCatchingExceptions([&] { running.wait(wait); }));
+    KJ_REQUIRE(error.getDescription().contains("injected policy error"));
+  }
   for (bool limit: {false, true}) {
     kj::TimerImpl timer(kj::origin<kj::TimePoint>());
     auto client = kj::newWebSocketPipe(), worker = kj::newWebSocketPipe();
@@ -979,8 +1519,17 @@ int main(int argc, char** argv) {
   else if (mode == "relay-receive-budget") {
     relayReceiveBudget(io);
     relayFragmentBudget(io);
+    relayDetachedDisconnect(io);
   }
-  else if (mode == "relay-native-pipe-budget") relayNativePipeBudget(io.waitScope);
+  else if (mode == "relay-native-pipe-budget") {
+    relayNativePipeBudget(io.waitScope);
+    ownedRegistrations(io.waitScope);
+    for (bool paired: {false, true}) {
+      nativeIngressEvents(io.waitScope, paired);
+      nativeIngressReads(io.waitScope, false, paired);
+      nativeIngressReads(io.waitScope, true, paired);
+    }
+  }
   else if (mode == "relay-failure") relayFailure(io.waitScope);
   else if (mode == "relay-remote-limit") relayRemoteLimit(io.waitScope);
   else KJ_FAIL_REQUIRE("unknown case", mode.c_str());

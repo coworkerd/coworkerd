@@ -2170,6 +2170,24 @@ void pendingBounds(kj::WaitScope& wait) {
   first->fulfill();
   second->fulfill();
   for (auto request : {&x, &y, &same}) error(request->wait(wait), LookupError::NOT_FOUND);
+
+  // A negative hit finishes the route decision immediately, but the
+  // asynchronous recheck still holds a hostname read slot until it ends.
+  Fixture misses(wait, {64 * 4096, 8, 10, 10, 10, 100, 2, 2});
+  misses.start();
+  for (auto host : {"first.test", "second.test"}) error(misses.route(host, "/"), LookupError::NOT_FOUND);
+  misses.store.now += 10;
+  auto one = misses.store.delay("claim:first.test");
+  auto two = misses.store.delay("claim:second.test");
+  for (auto host : {"first.test", "second.test"}) error(misses.route(host, "/"), LookupError::NOT_FOUND);
+  wait.poll();
+  error(misses.route("third.test", "/"), LookupError::CACHE_FULL);
+  check(!misses.store.calls["claim:third.test"], "a cold hostname bypassed pending negative rechecks");
+  one->fulfill();
+  wait.poll();
+  error(misses.route("third.test", "/"), LookupError::NOT_FOUND);
+  two->fulfill();
+  wait.poll();
 }
 
 void failedRechecks(kj::WaitScope& wait) {

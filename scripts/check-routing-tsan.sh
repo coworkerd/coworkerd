@@ -85,6 +85,9 @@ ctest --test-dir "$build" --no-tests=error --output-on-failure -R \
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^node-(ingress-routing-|forwarding-loop-|asset-package-|peer-sessions-(binding-peer-attempt-races|peer-object-dispatch-races|published-peer-metrics)$)'
 # Directory reads on serving loops and the manifest cache's I/O owner.
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^catalog-(bucket-source|manifest-cache)$'
+# A grant can cross to the accepting loop as its caller disconnects or its session retires.
+ctest --test-dir "$build" --no-tests=error --output-on-failure -R \
+  '^node-((native|durable)-grant-owner|binding-(open-drain|upgrade-handoff)|ingress-execution-(control|http)|native-upgrade-response)$'
 # The registered partner journal, append and reassembly paths.
 ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 -R '^data-partner-files$'
 ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 -R '^data-partner-log$'

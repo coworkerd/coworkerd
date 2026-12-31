@@ -147,7 +147,7 @@ public:
   // publisher storage. Charged BEFORE handoff, including an abandoned grant or
   // a stalled consumer; the transport cannot need new capacity for a report.
   static constexpr uint64_t SOURCE_BYTES = sizeof(Source) + sizeof(NativeInvocationOutcomes) +
-      sizeof(ExecutionHttpCallbacks) + 576;
+      sizeof(ExecutionHttpCallbacks);
   static constexpr uint64_t RECORD_BYTES = Queue::RECORD_BYTES + SOURCE_BYTES;
   explicit NativeStartReports(std::shared_ptr<NativeExecutionByteBudget> memory)
       : queue(std::make_shared<Queue>(std::move(memory))) {}

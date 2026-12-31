@@ -1,0 +1,116 @@
+diff --git a/c++/src/capnp/compat/http-over-capnp.capnp b/c++/src/capnp/compat/http-over-capnp.capnp
+--- a/c++/src/capnp/compat/http-over-capnp.capnp
++++ b/c++/src/capnp/compat/http-over-capnp.capnp
+@@ -72,7 +72,11 @@
+   interface ClientRequestContext {
+     # Provides callbacks for the server to send the response.
+
+-    startResponse @0 (response :HttpResponse) -> (body :ByteStream);
++    startResponse @0 (response :HttpResponse, inlineBody :Data)
++        -> (body :ByteStream, inlineAccepted :Bool);
++    # The local adapter may consume a complete, nonempty fixed body with its
++    # headers. A successful inline reply acknowledges the actual write.
++    # A receiver unaware of this field returns its usual body stream instead.
+     # Server calls this method to send the response status and headers and to begin streaming the
+     # response body. `body` will be null in the case that response.bodySize.fixed == 0, which is
+     # required for HEAD responses and status codes 204, 205, and 304.
+diff --git a/c++/src/capnp/compat/http-over-capnp.h b/c++/src/capnp/compat/http-over-capnp.h
+--- a/c++/src/capnp/compat/http-over-capnp.h
++++ b/c++/src/capnp/compat/http-over-capnp.h
+@@ -78,7 +78,10 @@
+
+   kj::Own<kj::HttpService> capnpToKj(
+       capnp::HttpService::Client rpcService, kj::Own<void> nextRequestBodyOwner = {},
+-      kj::Maybe<kj::Function<void()>> nextResponseComplete = kj::none);
++      kj::Maybe<kj::Function<void()>> nextResponseComplete = kj::none,
++      bool acceptInlineResponse = false);
++  // Only an adapter terminating a local, bounded response opts in. Other
++  // callers always return a stream, even if a sender offered inline bytes.
+   // An optional owner for the next request's borrowed body. The upload holds
+   // it through the peer's ByteStream.end() acknowledgment or until canceled.
+   // nextResponseComplete observes successful body relay independently of the
+diff --git a/c++/src/capnp/compat/http-over-capnp.c++ b/c++/src/capnp/compat/http-over-capnp.c++
+--- a/c++/src/capnp/compat/http-over-capnp.c++
++++ b/c++/src/capnp/compat/http-over-capnp.c++
+@@ -336,8 +336,9 @@
+ public:
+   ClientRequestContextImpl(HttpOverCapnpFactory& factory,
+                            kj::HttpService::Response& kjResponse,
+-                           kj::Maybe<kj::Function<void()>> onResponseComplete)
+-      : factory(factory), kjResponse(kjResponse), onResponseComplete(kj::mv(onResponseComplete)) {}
++                           kj::Maybe<kj::Function<void()>> onResponseComplete, bool acceptInlineResponse)
++      : factory(factory), kjResponse(kjResponse), onResponseComplete(kj::mv(onResponseComplete)),
++        acceptInlineResponse(acceptInlineResponse) {}
+
+   ~ClientRequestContextImpl() noexcept(false) {
+     KJ_IF_SOME(ws, maybeWebSocket) {
+@@ -361,6 +362,23 @@
+       hasBody = size > 0;
+     }
+
++    if (acceptInlineResponse && params.hasInlineBody()) {
++      auto bytes = params.getInlineBody();
++      auto status = rpcResponse.getStatusCode();
++      KJ_REQUIRE(status >= 200 && status != 204 && status != 205 && status != 304 &&
++          bytes.size() > 0 && bytes.size() <= 65536 && bodySize.isFixed() &&
++          bytes.size() == bodySize.getFixed(), "invalid inline response");
++      auto stream = kjResponse.send(status, rpcResponse.getStatusText(),
++          factory.capnpToKj(rpcResponse.getHeaders()), expectedSize);
++      // Keep the input message and writer alive until the downstream write
++      // settles. Revocation or a failed write must never report completion.
++      auto writing = stream->write(bytes);
++      return writing.attach(kj::mv(stream)).then(
++          [context = kj::mv(context), complete = kj::mv(onResponseComplete)]() mutable {
++        context.getResults().setInlineAccepted(true);
++        KJ_IF_SOME(done, complete) done();
++      });
++    }
+     auto bodyStream = kjResponse.send(rpcResponse.getStatusCode(), rpcResponse.getStatusText(),
+         factory.capnpToKj(rpcResponse.getHeaders()), expectedSize);
+
+@@ -547,6 +565,7 @@
+
+   kj::HttpService::Response& kjResponse;
+   kj::Maybe<kj::Function<void()>> onResponseComplete;
++  bool acceptInlineResponse;
+   bool unknownLengthResponse = false;
+   bool sentResponse = false;
+   bool closingForOverload = false;
+@@ -617,9 +636,9 @@
+ class HttpOverCapnpFactory::KjToCapnpHttpServiceAdapter final: public kj::HttpService {
+ public:
+   KjToCapnpHttpServiceAdapter(HttpOverCapnpFactory& factory, capnp::HttpService::Client inner,
+-      kj::Own<void> nextRequestBodyOwner, kj::Maybe<kj::Function<void()>> nextResponseComplete)
++      kj::Own<void> nextRequestBodyOwner, kj::Maybe<kj::Function<void()>> nextResponseComplete, bool acceptInlineResponse)
+       : factory(factory), inner(kj::mv(inner)), nextRequestBodyOwner(kj::mv(nextRequestBodyOwner)),
+-        nextResponseComplete(kj::mv(nextResponseComplete)) {}
++        nextResponseComplete(kj::mv(nextResponseComplete)), acceptInlineResponse(acceptInlineResponse) {}
+
+   kj::Promise<void> request(
+       kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+@@ -651,7 +670,7 @@
+       maybeRequestBody = requestBody;
+     }
+
+-    ClientRequestContextImpl context(factory, kjResponse, kj::mv(nextResponseComplete));
++    ClientRequestContextImpl context(factory, kjResponse, kj::mv(nextResponseComplete), acceptInlineResponse);
+     RevocableServer<capnp::HttpService::ClientRequestContext> revocableContext(context);
+     KJ_DEFER({
+       if (!context.hasSentResponse()) {
+@@ -855,13 +874,14 @@
+   capnp::HttpService::Client inner;
+   kj::Own<void> nextRequestBodyOwner;
+   kj::Maybe<kj::Function<void()>> nextResponseComplete;
++  bool acceptInlineResponse;
+ };
+
+ kj::Own<kj::HttpService> HttpOverCapnpFactory::capnpToKj(
+     capnp::HttpService::Client rpcService, kj::Own<void> nextRequestBodyOwner,
+-    kj::Maybe<kj::Function<void()>> nextResponseComplete) {
++    kj::Maybe<kj::Function<void()>> nextResponseComplete, bool acceptInlineResponse) {
+   return kj::heap<KjToCapnpHttpServiceAdapter>(
+-      *this, kj::mv(rpcService), kj::mv(nextRequestBodyOwner), kj::mv(nextResponseComplete));
++      *this, kj::mv(rpcService), kj::mv(nextRequestBodyOwner), kj::mv(nextResponseComplete), acceptInlineResponse);
+ }
+
+ // =======================================================================================

@@ -2,6 +2,7 @@
 
 #include "execution-event.h"
 #include "http-relay.h"
+#include "ingress-execution-control.h"
 #include "request-lease.h"
 #include <capnp/compat/http-over-capnp.h>
 
@@ -39,8 +40,8 @@ void holdDurableHttpReleaseForTest(kj::Timer& timer, std::filesystem::path gate,
       .detach([](kj::Exception&&) {});
 }
 
-// Preserve the native response receiver through the HTTP policy and reporting
-// decorators. Only an explicitly upgrade-aware downstream may own the socket.
+// One status and one socket handoff for native accounting and ingress policy.
+// A refusal returned by policy is not another response from the worker.
 class NativeExecutionResponse final: public capnp::HttpOverCapnpFactory::WebSocketReceiver {
 public:
   NativeExecutionResponse(Response& downstream, bool requestedUpgrade,
@@ -48,7 +49,11 @@ public:
       : downstream(downstream), receiver(requestedUpgrade ? socketReceiver(downstream) : nullptr),
         responseStarted(responseStarted) {}
 
+  void stopReporting() { responseStarted = nullptr; }
   bool allowsUpgrade() const { return receiver != nullptr; }
+  WebSocketCall* webSocketCall() override {
+    return receiver ? receiver->webSocketCall() : nullptr;
+  }
   kj::Own<kj::AsyncOutputStream> send(uint code, kj::StringPtr text, const kj::HttpHeaders& headers,
       kj::Maybe<uint64_t> size) override {
     KJ_REQUIRE(code >= 100 && code <= 599, "invalid execution response status");
@@ -72,9 +77,6 @@ public:
   uint16_t status = 0;
 private:
   static WebSocketReceiver* socketReceiver(Response& response) {
-    KJ_IF_SOME(wrapper, kj::dynamicDowncastIfAvailable<NativeExecutionResponse>(response)) {
-      return wrapper.allowsUpgrade() ? &wrapper : nullptr;
-    }
     KJ_IF_SOME(relay, kj::dynamicDowncastIfAvailable<HttpRelayExchange>(response)) {
       return relay.supportsWebSocket() ? &relay : nullptr;
     }
@@ -95,41 +97,78 @@ private:
 // the reserved return channel; they must never capture CONTROL admission state.
 class ExecutionHttpService final: public kj::HttpService {
 public:
+  // Keep policy local to this request. Remote and native backends both use
+  // the same response receiver and wait for the same process-exit signal.
+  struct Policy {
+    virtual kj::Promise<void> whenExited() = 0;
+    virtual kj::Promise<IngressFailureResolution> resolveFailure(uint16_t status, const kj::Exception& error) = 0;
+  };
   ExecutionHttpService(kj::Own<kj::HttpService> inner, ExecutionHttpCallbacks events, kj::Timer& timer,
-      std::shared_ptr<RequestLease> lease, std::function<void()> sqlCanceled = {})
+      std::shared_ptr<RequestLease> lease, std::function<void()> sqlCanceled = {}, std::shared_ptr<Policy> policy = {})
       : inner(kj::mv(inner)), events(std::move(events)), timer(timer), lease(std::move(lease)),
-        sqlCanceled(std::move(sqlCanceled)) {}
+        sqlCanceled(std::move(sqlCanceled)), policy(std::move(policy)) {}
   ~ExecutionHttpService() noexcept(false) { if (!used && sqlCanceled) sqlCanceled(); }
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url,
       const kj::HttpHeaders& headers, kj::AsyncInputStream& body, Response& response) override {
     KJ_REQUIRE(!used, "execution HTTP service already consumed");
     used = true;
-    KJ_DEFER({
-      if (events.durable) {
-        if (auto gate = durableHttpReleaseGateForTest()) {
-          holdDurableHttpReleaseForTest(timer, std::move(*gate), kj::mv(inner),
-              [finish = events.requestFinished] { if (finish) finish(); });
-          return;
-        }
-      }
-      if (events.requestFinished) events.requestFinished();
-    });
-    bool answered = false;
-    KJ_DEFER(if (!answered && sqlCanceled) sqlCanceled());
     const auto upgrade = headers.isWebSocket();
     NativeExecutionResponse reported(response, method == kj::HttpMethod::GET && upgrade, &events.responseStarted);
-    KJ_REQUIRE(!upgrade || reported.allowsUpgrade(), "execution HTTP requires a native WebSocket owner");
-    SqlBody sqlBody(body);
-    auto request = inner->request(method, url, headers, sqlCanceled ? sqlBody : body, reported);
-    if (lease) request = kj::mv(request).exclusiveJoin(lease->whenClosed().then([&reported]() -> kj::Promise<void> {
-      if (reported.status == 101) return kj::NEVER_DONE;
-      return KJ_EXCEPTION(DISCONNECTED, "caller lease ended during execution");
-    }));
-    // Do not convert arbitrary failures into a platform result here. The caller
-    // retains the CONTROL classification/response policy and observes failures.
-    co_await kj::mv(request);
-    answered = true;
-    if (reported.status != 0 && events.outcome) events.outcome(reported.status, "");
+    kj::Maybe<kj::Exception> failure;
+    try {
+      KJ_DEFER({
+        if (events.durable) {
+          if (auto gate = durableHttpReleaseGateForTest()) {
+            holdDurableHttpReleaseForTest(timer, std::move(*gate), kj::mv(inner),
+                [finish = events.requestFinished] { if (finish) finish(); });
+            return;
+          }
+        }
+        if (events.requestFinished) events.requestFinished();
+      });
+      bool answered = false;
+      KJ_DEFER(if (!answered && sqlCanceled) sqlCanceled());
+      KJ_REQUIRE(!events.requestFinished || !upgrade || reported.allowsUpgrade(), "execution HTTP requires a native WebSocket owner");
+      SqlBody sqlBody(body);
+      auto request = inner->request(method, url, headers, sqlCanceled ? sqlBody : body, reported);
+      if (lease) request = kj::mv(request).exclusiveJoin(lease->whenClosed().then([&reported]() -> kj::Promise<void> {
+        if (reported.status == 101) return kj::NEVER_DONE;
+        return KJ_EXCEPTION(DISCONNECTED, "caller lease ended during execution");
+      }));
+      if (policy) request = kj::mv(request).exclusiveJoin(policy->whenExited());
+      co_await kj::mv(request);
+      answered = true;
+      if (reported.status == 101) {
+        if (auto* handoff = reported.webSocketCall()) {
+          KJ_IF_SOME(result, handoff->terminal) {
+            KJ_REQUIRE(!events.durable && !sqlCanceled);
+            // Publish the outcome on actual resolution only. Cancellation must
+            // still release the request, even if the terminal task never ran.
+            auto finish = kj::defer([done = std::exchange(events.requestFinished, {})] {
+              if (done) done();
+            });
+            result = kj::mv(result).then([outcome = std::move(events.outcome)] {
+              if (outcome) outcome(101, "");
+            }).attach(kj::mv(finish));
+            if (policy) result = kj::mv(result).exclusiveJoin(policy->whenExited());
+            co_return;
+          }
+        }
+      }
+      if (reported.status != 0 && events.outcome) events.outcome(reported.status, "");
+      co_return;
+    } catch (const kj::Exception& error) {
+      if (!policy || reported.status == 101) throw;
+      failure = error.clone();
+    }
+    // The native request is now finished, including SQL cancellation. Only
+    // CONTROL can classify this error. It cannot replace a started response.
+    reported.stopReporting();
+    auto& error = KJ_ASSERT_NONNULL(failure);
+    auto result = co_await policy->resolveFailure(reported.status, error);
+    if (result.refusal.get() && reported.status == 0)
+      co_return co_await result.refusal->request(method, url, headers, body, reported);
+    co_return co_await kj::Promise<void>(error.clone());
   }
 private:
   // Avoid shortening the SQL upload pipe past the response classifier. A
@@ -149,8 +188,19 @@ private:
   kj::Timer& timer;
   std::shared_ptr<RequestLease> lease;
   std::function<void()> sqlCanceled;
+  std::shared_ptr<Policy> policy;
   bool used = false;
 };
+
+inline kj::Own<kj::HttpService> takeExecutionHttp(capnp::HttpOverCapnpFactory& factory, OpenEvent& opened) {
+  KJ_IF_SOME(http, opened.http) {
+    // This single-use service terminates on the accepting loop. Peer and
+    // binding services continue to use the normal streaming interface.
+    return factory.capnpToKj(kj::cp(http), {}, kj::none, true);
+  }
+  auto service = opened.dispatcher.getHttpServiceRequest().send();
+  return factory.capnpToKj(service.getHttp()).attach(kj::mv(service));
+}
 
 // Forward native HTTP with the accepting loop's factory/service, timer, tasks
 // and lease. A completed response releases its client writer even when the
@@ -183,7 +233,13 @@ inline kj::Promise<void> relayExecutionHttp(kj::TaskSet& background,
   // even when waitUntil keeps the backend alive. A 101 releases it when
   // the original backend settles, independently of the adopted socket.
   kj::Own<void> upgradeDispatcher;
-  if (hooks.webSocket) upgradeDispatcher = kj::heap(kj::mv(opened.dispatcher));
+  if (hooks.webSocket) {
+    KJ_IF_SOME(http, opened.http) {
+      upgradeDispatcher = kj::heap(kj::mv(http));
+    } else {
+      upgradeDispatcher = kj::heap(kj::mv(opened.dispatcher));
+    }
+  }
   co_await relayHttp(background, kj::mv(service).attach(kj::mv(opened.ready)), method,
       kj::mv(url), kj::mv(headers), input, response, std::move(hooks), kj::mv(upgradeDispatcher));
 }

@@ -12,10 +12,12 @@
 #include "catalog/gateway-ingress.h"
 #include "data/active-root.h"
 #include "invocation-contract.h"
+#include "invocation-json.h"
 #include "invocation-leases.h"
 #include "request-counters.h"
 #include "trial-verdict.h"
 #include "node-cpu.h"
+#include "ordinary-routing.h"
 #include "coworkerd.capnp.h"
 #include "config.h"
 #include "native-resource-plan.h"
@@ -118,7 +120,13 @@ kj::Promise<void> ServerCore::whenLeaseExpires(double expiresAtMonotonicMs,
 
 void ServerCore::receiveSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation,
     coworkerd::WebSocketFrameObservation frame, bool coalesced) {
-  if (coalesced && applyPublishedSocketEnd(invocationId)) return;
+  if (coalesced && applyPublishedSocketEnd(invocationId, generation)) return;
+  recordSocketMessage(invocationId, generation, frame, coalesced);
+}
+
+// This step never erases leases and can also run during a state snapshot.
+void ServerCore::recordSocketMessage(const std::string& invocationId, InvocationLeaseGeneration generation,
+    coworkerd::WebSocketFrameObservation frame, bool coalesced) {
   const auto delay = kj::max(timer.now() - frame.observedAt, 0 * kj::NANOSECONDS);
   const auto deadline = monotonicTimeMs() - (delay / kj::NANOSECONDS) / 1'000'000.0 + leaseConfig.ttlMs;
   auto startLogEvent = [&] {
@@ -131,25 +139,24 @@ void ServerCore::receiveSocketMessage(const std::string& invocationId, Invocatio
   if (result == coworkerd::InvocationLeases::SocketMessage::RENEWED) ++renewedLeases;
 }
 
-bool ServerCore::applyPublishedSocketEnd(const std::string& id) {
-  auto found = socketReports.find(id);
-  if (found == socketReports.end()) return false;
-  return leases.applyPublishedSocketEnd(id, found->second.generation,
-      *found->second.source, monotonicTimeMs(), [&](uint64_t through) {
-    advanceSocketLogEvent(id, found->second.generation, through);
+bool ServerCore::applyPublishedSocketEnd(const std::string& id, InvocationLeaseGeneration expected) {
+  auto* lease = leases.find(id);
+  if (!lease || !lease->held || (expected != InvocationLeaseGeneration{} && lease->generation != expected)) return false;
+  auto reports = lease->socketReports.lock();
+  if (!reports) return false;
+  auto generation = lease->generation;
+  return leases.applyPublishedSocketEnd(id, generation, *reports, monotonicTimeMs(), [&](uint64_t through) {
+    advanceSocketLogEvent(id, generation, through);
   });
 }
 
 void ServerCore::observeSocketLogEvents(const std::string& id) {
-  auto found = socketReports.find(id);
-  if (found == socketReports.end()) return;
-  const auto& report = found->second;
   const auto* lease = leases.find(id);
-  if (lease == nullptr || lease->generation != report.generation || !lease->held || lease->requestLease->isClosed()) return;
-  // Source HTTP uses a different connection from Binding and progress RPCs.
-  // Advance only the log cursor here. The next Binding must still see the
-  // budget refill at the point where it was queued by the accepting loop.
-  advanceSocketLogEvent(id, report.generation, report.source->publishedThrough());
+  if (!lease || !lease->held || (lease->requestLease && lease->requestLease->isClosed())) return;
+  // A log line and a Binding can arrive on independent connections.
+  if (auto source = lease->socketReports.lock(); source && source->advanceLog(source->publishedThrough())) {
+    nextLogEvent(id);
+  }
 }
 
 void ServerCore::pruneLogEvents() {
@@ -492,9 +499,8 @@ coworkerd::RootDispatch ServerCore::durableRoot(const VersionDefinition& version
       ? std::optional{coworkerd::preparePlatformRootDispatch(*target.platformClass, version,
           std::min(limits.cpuMs, 30000u), limits.memoryMiB, target.namespaceId, target.objectId,
           target.dataEpoch, target.alarmAtUnixMs, target.alarmFacetId, target.isDatabase())}
-      : source ? source->rootDispatch(limits.cpuMs, limits.memoryMiB, target.namespaceId,
-          target.objectId, target.dataEpoch, target.alarmAtUnixMs, target.alarmFacetId)
-      : coworkerd::prepareRootDispatch(desiredState.state(), version, limits.cpuMs, limits.memoryMiB,
+      : coworkerd::selectRoot(source ? source->preparedRoot(plainPlanCache, limits.cpuMs, limits.memoryMiB)
+          : plainPlanCache.prepareRoot(desiredState.state(), version, limits.cpuMs, limits.memoryMiB),
           target.namespaceId, target.objectId, target.dataEpoch, target.alarmAtUnixMs, target.alarmFacetId);
   if (!root) throw DurableDispatchRefused{{false, 409, "DO_NAMESPACE_UNAVAILABLE",
       "the Durable Object namespace is unavailable or being deleted"}};
@@ -921,10 +927,10 @@ ServerCore::ExecutionPreparation ServerCore::prepareExecution(
   }
   if (durable && durable->platformClass) {
     const auto* definition = platformDefinition(durable->platformClass->definition);
-    KJ_REQUIRE(definition != nullptr, "the platform definition is unavailable");
-    lease->platformSource = InvocationLeaseState::PlatformSource{
-        definition, coworkerd::versionPin(*version), process->processId, std::to_string(process->generation)};
+    KJ_REQUIRE(definition != nullptr && definition->matchesCode(*version), "the platform definition is unavailable");
+    lease->platformSource = definition;
   }
+  coworkerd::ExecutionLoad load;
   auto descriptor = encodeDescriptor(
       *version,
       invocationId,
@@ -935,7 +941,7 @@ ServerCore::ExecutionPreparation ServerCore::prepareExecution(
       expiresAtMonotonicMs,
       pins, *process, ingressServerId, slot ? slot->entrypoint : "", false, false, {}, coldLoaded, durable, root,
       slot ? slot->dispatchReceipt : std::string(), slot ? slot->durableLog : nullptr,
-      nullptr, lease->workerSource.get());
+      nullptr, lease->workerSource.get(), &load);
   pathMark(timing, "descriptor");
   process->workerId = version->workerId; process->versionId = version->versionId;
   process->invocationId = invocationId; process->treeId = treeId;
@@ -1023,7 +1029,9 @@ ServerCore::ExecutionPreparation ServerCore::prepareExecution(
             << " kind=" << executions.back()->kind
             << " tree=" << executions.back()->treeId
             << " invocation=" << invocationId << std::endl;
-  lastExecution[version->definitionHash] = monotonicTimeMs();
+  auto& last = lastExecution[version->definitionHash];
+  if (last.workerId.empty()) last.workerId = version->workerId;
+  last.when = monotonicTimeMs();
   std::cout << "[execution] {\"nodeId\":\"" << serverConfig.serverId
             << "\",\"processId\":\"" << process->processId << "\",\"processGeneration\":" << process->generation
             << ",\"sequence\":" << sequence << ",\"treeId\":\"" << executions.back()->treeId
@@ -1075,8 +1083,9 @@ ServerCore::ExecutionPreparation ServerCore::prepareExecution(
   coworkerd::ExecutionGrant grant(direct ? std::string() : invocationId, sequence, static_cast<uint64_t>(generation),
       direct ? std::string() : process->processId, process->generation,
       direct ? std::string() : version->definitionHash,
-      std::string(descriptor.cStr(), descriptor.size()), threadedSql);
+      std::move(descriptor), threadedSql);
   if (slot) slot->objectHold.sent();
+  grant.load = std::move(load);
   grant.ordinaryCpuHeadroom = process->ordinaryCpuHeadroom;
   grant.destination = process->executionDestination();
   grant.nodeIncarnation = runtime.executionIncarnationPublication();
@@ -1194,11 +1203,12 @@ void ServerCore::reapExpiredLeases() {
   if (const auto now = monotonicTimeMs(); now - secretDictionaryCollectedMs >= 1000) {
     secretDictionaryCollectedMs = now;
     syncSecretDictionary();
-    secretDictionary.collect(now, runtime.residentPlans());
+    secretDictionary.collectFrom(now, [this] { return runtime.residentPlans(); });
   }
   pruneLogEvents();
   counters.prune(monotonicTimeMs());
-  std::erase_if(lastExecution, [&](const auto& entry) { return monotonicTimeMs() - entry.second > serverConfig.idleMs; });
+  const auto heatNow = monotonicTimeMs();
+  std::erase_if(lastExecution, [&](const auto& entry) { return heatNow - entry.second.when > serverConfig.idleMs; });
   if (leaseReaperRuns % 50 == 0) {
     const auto stale = 2 * loadCheckFreshMs();
     std::erase_if(loadConfirmed, [&](const auto& entry) { return monotonicTimeMs() - entry.second > stale; });
@@ -1206,7 +1216,7 @@ void ServerCore::reapExpiredLeases() {
   ++leaseReaperRuns;
 }
 
-kj::String ServerCore::encodeDescriptor(
+std::string ServerCore::encodeDescriptor(
     const VersionDefinition& version,
     const std::string& invocationId,
     const std::string& treeId,
@@ -1219,32 +1229,34 @@ kj::String ServerCore::encodeDescriptor(
     bool loadCheck, const std::string& sourceInvocationId, bool coldLoaded,
     const DurableTarget* durable, const coworkerd::RootDispatch* root,
     const std::string& dispatchReceipt, const coworkerd::DurableLogPort* durableLog,
-    const coworkerd::WorkerLimits* trialLimits, const WorkerSource* source) const {
+    const coworkerd::WorkerLimits* trialLimits, const WorkerSource* source,
+    coworkerd::ExecutionLoad* load) const {
+  auto* ordinaryLoad = load && !durable ? &load->emplace<coworkerd::OrdinaryLoad>() : nullptr;
+  const bool tenantObject = load && durable && root && root->durablePlan &&
+      process.threadedDurableRole() && !trial && !loadCheck && !durable->platformClass &&
+      !durable->isDatabase() && !durable->sqlDeadline && !durable->alarmAtUnixMs &&
+      !durable->clearAlarm && !durable->socket;
   // Warm execution can skip the source endpoint. Check the deployment
   // here as well, before reading any file-backed dispatch state.
   const bool tenantWorker = workerLoads.has_value() && !(durable && durable->platformClass);
   KJ_REQUIRE((source != nullptr) == tenantWorker, "wrong Worker deployment for descriptor");
-  auto encodeJson = [&](rpc::InvocationDescriptor::Reader descriptor) {
-    capnp::MallocMessageBuilder message(128);
-    auto json = message.initRoot<capnp::JsonValue>();
-    capnp::JsonCodec().encode(descriptor, json);
-    auto value = coworkerd::json::encodeCompact(json.asReader());
+  auto encodeJson = [&](rpc::InvocationDescriptor::Reader descriptor,
+                        const coworkerd::PlainPlanCache::Plan* plan = nullptr) {
+    auto value = coworkerd::encodeInvocation(descriptor);
     value.pop_back();
-    value += ",\"nativeNamespaces\":[";
-    bool first = true;
-    for (const auto& className: version.declaredClasses) {
-      std::string id;
-      if (source) {
-        id = source->namespaceId(className);
-      } else {
-        const auto* space = desiredState.state().durableNamespace(version.workerId, className);
-        if (space && space->status == "active") id = space->id;
-      }
-      value += (first ? "" : ",") + std::string("{\"className\":\"") + jsonEscape(className) +
-          "\",\"namespaceId\":\"" + jsonEscape(id) + "\"}";
-      first = false;
+    value += ",\"nativeNamespaces\":";
+    if (plan) {
+      value += plan->nativeNamespaces;
+    } else if (root && root->durablePlan) {
+      value += root->durablePlan->nativeNamespaces;
+    } else {
+      value += coworkerd::ordinaryNamespaceList(version.declaredClasses, [&](const std::string& name) {
+        if (source) return source->namespaceId(name);
+        const auto* space = desiredState.state().durableNamespace(version.workerId, name);
+        return space && space->status == "active" ? space->id : std::string();
+      });
     }
-    value += "]}";
+    value += '}';
     return value;
   };
   capnp::MallocMessageBuilder message;
@@ -1253,7 +1265,8 @@ kj::String ServerCore::encodeDescriptor(
   descriptor.setProcessId(process.processId.c_str());
   descriptor.setProcessGeneration(process.generation);
   descriptor.setIngressServerId(ingressServerId.c_str());
-  WorkerLoads::describe(descriptor, version, source, source ? nullptr : &desiredState.state());
+  WorkerLoads::describe(descriptor, version, source, source ? nullptr : &desiredState.state(),
+      ordinaryLoad || tenantObject ? WorkerLoads::Definition::REFERENCED : WorkerLoads::Definition::INLINE);
   descriptor.setEntrypoint(entrypoint.c_str());
   if (const auto* owned = leases.find(invocationId); owned && owned->outboundPolicy) {
     KJ_REQUIRE(!trial && !loadCheck && durable == nullptr,
@@ -1268,12 +1281,47 @@ kj::String ServerCore::encodeDescriptor(
     caller.setWorker(call.source.worker.c_str());
     caller.setVersion(call.source.version.c_str());
   }
-  auto flags = descriptor.initCompatibilityFlags(version.compatibilityFlags.size());
-  for (size_t i = 0; i < version.compatibilityFlags.size(); ++i) flags.set(i, version.compatibilityFlags[i].c_str());
-  auto variables = descriptor.initVariables(version.variables.size());
-  for (size_t i = 0; i < version.variables.size(); ++i) {
-    variables[i].setName(version.variables[i].name.c_str()); variables[i].setType(version.variables[i].type.c_str());
-    variables[i].setValue(version.variables[i].value.c_str());
+  auto setEnvironment = [&](rpc::InvocationDescriptor::Builder target) {
+    auto flags = target.initCompatibilityFlags(version.compatibilityFlags.size());
+    for (size_t i = 0; i < version.compatibilityFlags.size(); ++i) flags.set(i, version.compatibilityFlags[i].c_str());
+    auto variables = target.initVariables(version.variables.size());
+    for (size_t i = 0; i < version.variables.size(); ++i) {
+      variables[i].setName(version.variables[i].name.c_str());
+      variables[i].setType(version.variables[i].type.c_str());
+      variables[i].setValue(version.variables[i].value.c_str());
+    }
+  };
+  // Only the fallback for an ordinary Worker supplies rootPlan. The object
+  // plan participates in every event's trusted routing and stays inline.
+  auto staticFields = [&](const coworkerd::RootDispatch& dispatch) {
+    KJ_REQUIRE(!dispatch.fingerprint.empty(), "missing pinned execution definition");
+    auto build = [&] {
+      capnp::MallocMessageBuilder storage;
+      auto definition = storage.initRoot<rpc::InvocationDescriptor>();
+      setEnvironment(definition);
+      capnp::JsonCodec codec;
+      std::string result;
+      if (!tenantObject) result = ",\"rootPlan\":" + dispatch.encodedPlan();
+      return result +
+          ",\"compatibilityDate\":" + coworkerd::json::quote(version.compatibilityDate) +
+          ",\"mainModule\":" + coworkerd::json::quote(version.mainModule) +
+          ",\"compatibilityFlags\":" + codec.encode(definition.getCompatibilityFlags().asReader()).cStr() +
+          ",\"variables\":" + codec.encode(definition.getVariables().asReader()).cStr();
+    };
+    return tenantObject ? ordinaryDefinitions.get("durable\n" + dispatch.fingerprint, build)
+                        : ordinaryDefinitions.get(dispatch.fingerprint, build);
+  };
+  if (!ordinaryLoad && !tenantObject) {
+    setEnvironment(descriptor);
+  } else if (ordinaryLoad) {
+    KJ_REQUIRE(!trial && !durable);
+    // Keep the same secret source and dictionary admission on every call.
+    // Never memoize plaintext values. Only the full fallback consumes them.
+    if (descriptor.hasSecrets()) {
+      auto values = capnp::JsonCodec().encode(descriptor.getSecrets().asReader());
+      ordinaryLoad->secrets = std::string(",\"secrets\":") + values.cStr();
+      (void)descriptor.disownSecrets();
+    }
   }
   // The shared dictionary holds every value a descriptor carries before the descriptor is returned (and so before
   // it can reach a runtime), for as long as the process it goes to may hold them (node/secret-dictionary.h).
@@ -1319,14 +1367,14 @@ kj::String ServerCore::encodeDescriptor(
       for (size_t i = 0; i < version.declaredClasses.size(); ++i) classes.set(i, version.declaredClasses[i].c_str());
     }
     const coworkerd::VersionPins emptyPins;
-    const auto plain = source ? source->plainDispatch(limits.cpuMs, limits.memoryMiB) :
-        coworkerd::preparePlainDispatch(desiredState.state(), version, emptyPins, limits.cpuMs, limits.memoryMiB, &plainPlanCache);
-    auto encoded = encodeJson(descriptor.asReader());
+    const auto plain = source ? source->preparedDispatch(plainPlanCache, limits.cpuMs, limits.memoryMiB) :
+        plainPlanCache.prepare(desiredState.state(), version, emptyPins, limits.cpuMs, limits.memoryMiB);
+    auto encoded = encodeJson(descriptor.asReader(), plain.get());
     encoded.pop_back();
     if (!dispatchReceipt.empty()) encoded += ",\"dispatchReceipt\":\"" + dispatchReceipt + '"';
     encoded += '}';
-    holdSecrets(plain.plan);
-    return kj::str(plain.descriptor(std::move(encoded)).c_str());
+    holdSecrets(plain->plan);
+    return plain->descriptor(std::move(encoded));
   }
   if (durable) {
     auto target = descriptor.initDurableObject();
@@ -1335,7 +1383,7 @@ kj::String ServerCore::encodeDescriptor(
     if (const auto& name = durable->actorName) target.setActorName(kj::StringPtr(name->c_str(), name->size()));
     const auto& className = durable->platformClass ? durable->platformClass->name : durable->className;
     target.setDatabase(durable->database.c_str());
-    holdSecrets(root != nullptr ? root->plan : std::string());
+    if (root) holdSecrets(root->encodedPlan()); else holdSecrets({});
     if (root != nullptr) {
       auto encoded = root->descriptor(encodeJson(descriptor.asReader()));
       if (process.threadedDurableRole()) {
@@ -1344,14 +1392,22 @@ kj::String ServerCore::encodeDescriptor(
         KJ_REQUIRE(std::isfinite(expiresAtMonotonicMs) && expiresAtMonotonicMs > 0 &&
             expiresAtMonotonicMs < double(INT64_MAX) / 1000000, "invalid durable dispatch deadline");
         std::ostringstream route;
-        route << ",\"durableTestRoute\":{\"namespaceId\":\"" << jsonEscape(durable->namespaceId)
+        route << "{\"namespaceId\":\"" << jsonEscape(durable->namespaceId)
               << "\",\"objectId\":\"" << jsonEscape(durable->objectId) << "\",\"className\":\""
               << jsonEscape(className) << "\",\"definition\":\"" << jsonEscape(root->fingerprint)
               << "\",\"invocationId\":\"" << jsonEscape(invocationId) << "\",\"generation\":\"" << process.generation
               << "\",";
         storage.writeHomeFields(route, durable->shardEpoch);
-        route << ",\"queuedBytes\":\"" << encoded.size() + (durable->socket ? durable->socket->metadata.bytes : 0)
-              << "\",\"expiresMonotonicNs\":\""
+        coworkerd::LoadFallback fallback;
+        route << ",\"queuedBytes\":\"";
+        if (tenantObject) {
+          fallback.definition = staticFields(*root);
+          fallback.prefixBytes = encoded.size() - 1;
+          fallback.queuedBegin = static_cast<size_t>(route.tellp());
+        }
+        route << encoded.size() + (durable->socket ? durable->socket->metadata.bytes : 0);
+        if (tenantObject) fallback.queuedEnd = static_cast<size_t>(route.tellp());
+        route << "\",\"expiresMonotonicNs\":\""
               << uint64_t(expiresAtMonotonicMs * 1000000) << "\"}}";
         encoded.pop_back();
         if (durableLog && durable->isDatabase() && durable->platformClass) {
@@ -1385,11 +1441,26 @@ kj::String ServerCore::encodeDescriptor(
           }
           encoded += '}';
         }
+        encoded += ",\"durableTestRoute\":";
+        if (load) {
+          // The registration key uses the two immutable storage epochs from
+          // writeHomeFields(), never the mutable dispatch term.
+          const auto epoch = std::to_string(storage.dataEpoch);
+          auto key = "\"" + jsonEscape(storage.namespaceId) + "\"\n\"" + jsonEscape(storage.objectId) +
+              "\"\n\"" + epoch + "\"\n\"" + epoch + "\"\n\"1\"\n\"" + jsonEscape(root->fingerprint) + "\"";
+          if (tenantObject) {
+            fallback.queuedBegin += encoded.size();
+            fallback.queuedEnd += encoded.size();
+          }
+          load->emplace<coworkerd::DurableOpen>(coworkerd::DurableOpen{
+              std::move(key), encoded.size(), expiresAtMonotonicMs, durable->alarmAtUnixMs != 0,
+              bool(durable->socket), std::move(fallback)});
+        }
         encoded += route.str();
       }
-      return kj::str(encoded.c_str());
+      return encoded;
     }
-    return kj::str(encodeJson(descriptor.asReader()).c_str());
+    return encodeJson(descriptor.asReader());
   }
   auto bindingPins = pins;
   if (!source && perCallForTest()) {
@@ -1397,15 +1468,27 @@ kj::String ServerCore::encodeDescriptor(
     if (worker && worker->valid) bindingPins = worker->closure;
   }
   const coworkerd::VersionPins emptyPins;
-  const auto plain = source ? source->plainDispatch(limits.cpuMs, limits.memoryMiB) :
-      coworkerd::preparePlainDispatch(desiredState.state(), version, bindingPins ? *bindingPins : emptyPins,
-          limits.cpuMs, limits.memoryMiB, &plainPlanCache);
-  auto encoded = encodeJson(descriptor.asReader());
+  const auto plain = source ? source->preparedDispatch(plainPlanCache, limits.cpuMs, limits.memoryMiB) :
+      plainPlanCache.prepare(desiredState.state(), version, bindingPins ? *bindingPins : emptyPins,
+          limits.cpuMs, limits.memoryMiB);
+  auto encoded = encodeJson(descriptor.asReader(), plain.get());
   encoded.pop_back();
   if (!dispatchReceipt.empty()) encoded += ",\"dispatchReceipt\":\"" + dispatchReceipt + '"';
   encoded += '}';
-  holdSecrets(plain.plan);
-  return kj::str(plain.descriptor(std::move(encoded)).c_str());
+  holdSecrets(plain->plan);
+  if (ordinaryLoad != nullptr) {
+    const auto& revision = plain->fingerprint;
+    ordinaryLoad->definition = staticFields(*plain);
+    encoded.pop_back();
+    encoded += ",\"rootSelection\":";
+    encoded += plain->selection;
+    ordinaryLoad->route = plain->route;
+    ordinaryLoad->expiresAtMonotonicMs = expiresAtMonotonicMs;
+    ordinaryLoad->prefixBytes = encoded.size();
+    encoded += ",\"rootPlan\":{\"versionFingerprint\":" + coworkerd::json::quote(revision) + "}}";
+    return encoded;
+  }
+  return plain->descriptor(std::move(encoded));
 }
 
 void ServerCore::expireLeases(double nowMonotonicMs) {

@@ -1,0 +1,53 @@
+diff --git a/c++/src/capnp/compat/http-over-capnp.h b/c++/src/capnp/compat/http-over-capnp.h
+--- a/c++/src/capnp/compat/http-over-capnp.h
++++ b/c++/src/capnp/compat/http-over-capnp.h
+@@ -90,6 +90,16 @@
+   // of its relay and must settle them on a canceled or refused upgrade.
+   class WebSocketReceiver: public kj::HttpService::Response {
+   public:
++    // Optional for a bodyless WebSocket GET. The receiver resolves committed
++    // only after taking full ownership, never on a refused upgrade. The
++    // request handler may then return, leaving the original RPC (including
++    // its cancellation and failure) in terminal for the new owner to await.
++    struct WebSocketCall {
++      kj::Maybe<kj::Promise<void>> committed;
++      kj::Maybe<kj::Promise<void>> terminal;
++    };
++    virtual WebSocketCall* webSocketCall() { return nullptr; }
++
+     virtual bool retainsWebSocket(const kj::HttpHeaders& headers) = 0;
+     virtual void takeWebSocket(const kj::HttpHeaders& headers, kj::Own<kj::WebSocket> socket) = 0;
+   };
+diff --git a/c++/src/capnp/compat/http-over-capnp.c++ b/c++/src/capnp/compat/http-over-capnp.c++
+--- a/c++/src/capnp/compat/http-over-capnp.c++
++++ b/c++/src/capnp/compat/http-over-capnp.c++
+@@ -706,7 +706,28 @@
+     // Wait for the server to indicate completion. Meanwhile, if the
+     // promise is canceled from the client side, we propagate cancellation naturally.
+     KJ_TRY {
+-      co_await pipeline;
++      WebSocketReceiver::WebSocketCall* call = nullptr;
++      if (method == kj::HttpMethod::GET && maybeRequestBody == kj::none && headers.isWebSocket()) {
++        KJ_IF_SOME(receiver, kj::dynamicDowncastIfAvailable<WebSocketReceiver>(kjResponse)) {
++          call = receiver.webSocketCall();
++        }
++      }
++      if (call != nullptr && call->committed != kj::none) {
++        // Claim the signal once. A refusal service can reuse this receiver
++        // after the first RPC failed without starting a response.
++        auto signal = kj::mv(KJ_ASSERT_NONNULL(call->committed));
++        call->committed = kj::none;
++        auto result = pipeline.ignoreResult().fork();
++        bool committed = false;
++        co_await result.addBranch().exclusiveJoin(signal.then([&committed] { committed = true; }));
++        if (committed) {
++          KJ_REQUIRE(context.hasSentResponse(), "WebSocket was never started");
++          call->terminal = result.addBranch();
++          co_return;
++        }
++      } else {
++        co_await pipeline;
++      }
+     } KJ_CATCH(exception) {
+       if (exception.getType() == kj::Exception::Type::OVERLOADED &&
+           context.hasStartedWebSocket()) {

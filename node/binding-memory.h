@@ -34,7 +34,7 @@ inline kj::Promise<void> sendBindingMemoryRefusal(const BindingMemoryRefused& fa
 }
 
 inline std::shared_ptr<NativeExecutionByteCredit> reserveBindingMemory(
-    std::shared_ptr<NativeExecutionByteBudget> budget, uint64_t bytes = 4096) {
+    std::shared_ptr<NativeExecutionByteBudget> budget, uint64_t bytes) {
   auto credit = std::make_shared<NativeExecutionByteCredit>(std::move(budget), NativeExecutionBytes::BINDING, bytes);
   if (!credit->isAcquired()) throw BindingMemoryRefused{"node Binding capability memory"};
   return credit;
@@ -42,14 +42,14 @@ inline std::shared_ptr<NativeExecutionByteCredit> reserveBindingMemory(
 
 inline std::shared_ptr<NativeExecutionByteCredit> reserveBindingHttpMetadata(
     std::shared_ptr<NativeExecutionByteBudget> budget, kj::StringPtr url, const kj::HttpHeaders& headers) {
-  uint64_t bytes = 4096;
+  uint64_t bytes = sizeof(kj::HttpHeaders);
   const auto add = [&](uint64_t value) {
     KJ_REQUIRE(value <= UINT64_MAX - bytes, "Binding HTTP metadata size overflow");
     bytes += value;
   };
   add(url.size());
   headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-    add(name.size()); add(value.size()); add(256);
+    add(name.size()); add(value.size()); add(sizeof(std::pair<std::string, std::string>));
   });
   return reserveBindingMemory(std::move(budget), bytes);
 }
@@ -67,7 +67,7 @@ inline std::shared_ptr<capnp::MallocMessageBuilder> copyBindingProps(
   // segment unused when the payload is larger than it; neither fits a charge
   // based only on the serialized payload plus the metadata allowance.
   const auto words = static_cast<unsigned>(size.wordCount + 1);
-  auto credit = reserveBindingMemory(std::move(memory), 4096 + uint64_t(words) * 8 + caps);
+  auto credit = reserveBindingMemory(std::move(memory), sizeof(capnp::MallocMessageBuilder) + uint64_t(words) * sizeof(capnp::word) + caps);
   auto result = std::shared_ptr<capnp::MallocMessageBuilder>(
       new capnp::MallocMessageBuilder(words, capnp::AllocationStrategy::FIXED_SIZE),
       [credit = std::move(credit)](capnp::MallocMessageBuilder* message) { delete message; });

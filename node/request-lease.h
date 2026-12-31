@@ -32,12 +32,12 @@ public:
     return std::numeric_limits<double>::infinity();
   }
 
-  kj::Promise<void> whenClosing() { return closing.addBranch(); }
-  kj::Promise<void> whenClosed() { return ended.addBranch(); }
+  kj::Promise<void> whenClosing() { return closing.wait(isClosing()); }
+  kj::Promise<void> whenClosed() { return ended.wait(closed); }
   // An unsent call already waiting when the ingress disconnects may withdraw.
   // Background work started during the drain still has the original deadline.
   kj::Promise<void> whenPendingCallInterrupted() {
-    return abandoned ? ended.addBranch() : interrupted.addBranch();
+    return abandoned ? whenClosed() : interrupted.wait(closed);
   }
   bool wasAbandoned() const { return abandoned; }
   void watchCaller(kj::Promise<void> watch) { caller = kj::mv(watch).eagerlyEvaluate(nullptr); }
@@ -59,7 +59,7 @@ public:
   void abandonAt(kj::TimePoint observedAt, kj::Duration remaining = REQUEST_DRAIN_LIMIT) {
     if (closed || draining || abandoned) return;
     abandoned = true;
-    interruptionSignal.fulfiller->fulfill();
+    interrupted.notify();
     beginDrainAt(observedAt, remaining);
   }
 
@@ -81,7 +81,7 @@ public:
     }
     setDeadline(stopAt);
     draining = true;
-    closingSignal.fulfiller->fulfill();
+    closing.notify();
     if (auto obs = observer) obs->onClosing(stopAt, abandoned);
   }
 
@@ -90,9 +90,9 @@ public:
   void close() {
     if (closed) return;
     closed = true;
-    if (!draining) closingSignal.fulfiller->fulfill();
-    if (!abandoned) interruptionSignal.fulfiller->fulfill();
-    endSignal.fulfiller->fulfill();
+    if (!draining) closing.notify();
+    if (!abandoned) interrupted.notify();
+    ended.notify();
     if (auto obs = std::move(observer)) obs->onClosed(abandoned);
   }
 
@@ -109,12 +109,26 @@ private:
   bool closed = false;
   bool draining = false;
   bool abandoned = false;
-  kj::PromiseFulfillerPair<void> closingSignal = kj::newPromiseAndFulfiller<void>();
-  kj::ForkedPromise<void> closing = closingSignal.promise.fork();
-  kj::PromiseFulfillerPair<void> endSignal = kj::newPromiseAndFulfiller<void>();
-  kj::ForkedPromise<void> ended = endSignal.promise.fork();
-  kj::PromiseFulfillerPair<void> interruptionSignal = kj::newPromiseAndFulfiller<void>();
-  kj::ForkedPromise<void> interrupted = interruptionSignal.promise.fork();
+  // A socket lease often has no pending callers or drain subscribers.
+  // The state above is authoritative even if nobody has ever waited.
+  class Signal {
+    struct Pending {
+      kj::PromiseFulfillerPair<void> signal = kj::newPromiseAndFulfiller<void>();
+      kj::ForkedPromise<void> subscribers = signal.promise.fork();
+    };
+    kj::Maybe<Pending> pending;
+  public:
+    kj::Promise<void> wait(bool ready) {
+      if (ready) return kj::READY_NOW;
+      if (pending == kj::none) pending.emplace();
+      return KJ_ASSERT_NONNULL(pending).subscribers.addBranch();
+    }
+    void notify() {
+      KJ_IF_SOME(p, pending) { p.signal.fulfiller->fulfill(); }
+      pending = kj::none;
+    }
+  };
+  Signal closing, ended, interrupted;
   kj::Promise<void> expire = kj::READY_NOW;
   kj::Promise<void> caller = kj::READY_NOW;
   std::shared_ptr<Observer> observer;
