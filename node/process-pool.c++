@@ -140,7 +140,7 @@ bool workerdInherits(std::string_view name) {
 }
 // Descriptor numbers each workerd inherits (see process-pool.h); the launcher's own two, which it
 // closes before workerd runs.
-constexpr int EVENT_FD = 3, LISTEN_FD = 4, LIFECYCLE_FD = 5;
+constexpr int EVENT_FD = 3, LISTEN_FD = 4, LIFECYCLE_FD = 5, EXECUTION_RSS_FD = 6;
 constexpr int LAUNCHER_STATUS_FD = 7, LAUNCHER_PROGRAM_FD = 8;
 // A durable process's end of the Durable Object log channel (the launcher leaves it alone: it touches only 7 and 8).
 constexpr int DURABLE_LOG_FD = 9;
@@ -150,7 +150,7 @@ constexpr int ORDINARY_RSS_FD = 11;
 // The certificates for TLS over raw connections (egress-roots.h).
 constexpr int EGRESS_ROOTS_FD = 12;
 constexpr int LAST_WORKERD_SPAWN_TARGET = std::max({STDOUT_FILENO, STDERR_FILENO, EVENT_FD,
-    LISTEN_FD, LIFECYCLE_FD, LAUNCHER_STATUS_FD, LAUNCHER_PROGRAM_FD,
+    LISTEN_FD, LIFECYCLE_FD, EXECUTION_RSS_FD, LAUNCHER_STATUS_FD, LAUNCHER_PROGRAM_FD,
     DURABLE_LOG_FD, PARENT_FD, ORDINARY_RSS_FD, EGRESS_ROOTS_FD});
 template <int target>
 constexpr int spawnTarget() {
@@ -209,9 +209,9 @@ std::pair<int, int> parentPipe(bool returnsBudgets) {
   return {raised(fds[0]), raised(fds[1])};
 }
 // Anonymous shared memory: a memfd on Linux, an unlinked POSIX shared memory object elsewhere.
-int anonymousMemory(const char* name, size_t size) {
+int anonymousMemory(const char* name, size_t size, bool fixed = false) {
 #ifdef __linux__
-  int fd = memfd_create(name, MFD_CLOEXEC);
+  int fd = memfd_create(name, MFD_CLOEXEC | (fixed ? MFD_ALLOW_SEALING : 0));
 #else
   static uint64_t counter = 0;
   auto path = "/cwkd-" + std::to_string(getpid()) + "-" + std::to_string(counter++);
@@ -219,9 +219,41 @@ int anonymousMemory(const char* name, size_t size) {
   if (fd >= 0) { shm_unlink(path.c_str()); closeOnExec(fd); }
 #endif
   KJ_REQUIRE(fd >= 0, "cannot create shared memory", name);
+  kj::OwnFd guard(fd);
   KJ_REQUIRE(ftruncate(fd, off_t(size)) == 0, "cannot size shared memory", name);
+#ifdef __linux__
+  if (fixed) KJ_SYSCALL(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL));
+#else
+  (void)fixed;
+#endif
+  guard.release();
   return raised(fd);
 }
+// All ordinary processes can grow between RSS samples. Only usage in bytes
+// crosses this mapping. Each process writes its own page. Page zero holds the
+// measured RSS of the other classes, which keep their own slot limits.
+class ExecutionUsage {
+public:
+  explicit ExecutionUsage(size_t count)
+      : stride(sysconf(_SC_PAGESIZE)), size((1 + count) * stride),
+        fd(anonymousMemory("coworkerd-execution-usage", size, true)) {
+    auto mapping = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
+    KJ_REQUIRE(mapping != MAP_FAILED, "cannot map measured execution usage");
+    bytes = static_cast<char*>(mapping);
+  }
+  ExecutionUsage(const ExecutionUsage&) = delete;
+  ~ExecutionUsage() { munmap(bytes, size); }
+  int descriptor() const { return fd.get(); }
+  void publish(size_t index, uint64_t value) {
+    KJ_REQUIRE(index < size / stride);
+    __atomic_store_n(reinterpret_cast<uint64_t*>(bytes + index * stride), value, __ATOMIC_SEQ_CST);
+  }
+private:
+  const size_t stride, size;
+  kj::OwnFd fd;
+  char* bytes;
+};
+
 // A listening Unix socket at `path` (an older file there is replaced).
 int listenUnix(const std::string& path, uint32_t backlog) {
   sockaddr_un address{};
@@ -1486,6 +1518,8 @@ public:
   DurableLogConfig durableLog;
   std::shared_ptr<TenantCpu> cpuUsage = std::make_shared<TenantCpu>();
   std::vector<Slot> slots;
+  std::unique_ptr<ExecutionUsage> executionUsage;
+  size_t usagePage(const Slot& s) const { return size_t(&s - slots.data()) + 1; }
   std::deque<std::string> kills;
   std::deque<std::string> memoryCrashes;
   std::map<int, uint64_t> summaryResidentBytes;  // by pid, as the node summary last said it
@@ -1673,6 +1707,8 @@ public:
       std::filesystem::create_directories(durableDirectory());
       std::filesystem::permissions(durableDirectory(), std::filesystem::perms::owner_all, std::filesystem::perm_options::replace);
     }
+    if (this->config.executionPoolBytes)
+      executionUsage = std::make_unique<ExecutionUsage>(this->config.count);
     for (uint32_t i = 0; i < this->config.count; ++i) slots.push_back({"p" + std::to_string(i)});
     for (uint32_t i = 0; i < this->config.quarantineProcesses; ++i) slots.push_back({"q" + std::to_string(i), true});
     for (uint32_t i = 0; i < this->config.durableProcesses; ++i) {
@@ -2347,6 +2383,8 @@ public:
     inherit<EVENT_FD>(actions, eventWrite);
     inherit<LISTEN_FD>(actions, listener);
     inherit<LIFECYCLE_FD>(actions, lifecycle);
+    const bool publishesUsage = executionUsage && !s.durable && !s.quarantine;
+    if (publishesUsage) inherit<EXECUTION_RSS_FD>(actions, executionUsage->descriptor());
     inherit<PARENT_FD>(actions, parentRead);
     KJ_IF_SOME(roots, egressRoots) inherit<EGRESS_ROOTS_FD>(actions, roots.get());
     // The Durable Object log channel: the node keeps its own end and reads the frames the process ships.
@@ -2405,6 +2443,10 @@ public:
     childEnvironment.push_back("COWORKERD_MEMORY_LIMIT_MIB=" + std::to_string(config.memoryLimitMiB));
     childEnvironment.push_back("COWORKERD_EVENT_FD=" + std::to_string(EVENT_FD));
     childEnvironment.push_back("COWORKERD_LIFECYCLE_FD=" + std::to_string(LIFECYCLE_FD));
+    if (publishesUsage) {
+      childEnvironment.push_back("COWORKERD_EXECUTION_USAGE_FD=" + std::to_string(EXECUTION_RSS_FD));
+      childEnvironment.push_back("COWORKERD_EXECUTION_USAGE_PAGE=" + std::to_string(usagePage(s)));
+    }
     childEnvironment.push_back("COWORKERD_PARENT_FD=" + std::to_string(PARENT_FD));
     if (p->durable && config.alarmWallMsForTest) {
       childEnvironment.push_back("COWORKERD_INTERNAL_TEST_ALARM_WALL_MS=" +
@@ -3144,6 +3186,9 @@ public:
     auto reason = p->lastReason.empty() ? p->exitStatus : p->lastReason;
     event(*p, "exit", reason);
     event(*p, "reap", p->exitStatus);
+    // waitpid has completed. A crashed process need not return its last
+    // allocation, and its successor will start on an empty page.
+    if (executionUsage && !s.quarantine && !s.durable) executionUsage->publish(usagePage(s), 0);
     p->pid = 0; p->state = "exited"; p->lastReason = reason;
     if (summaryChangeCallback) summaryChangeCallback();
     p->exitedAt = mono(); p->exitedAtUnixMs = wall();
@@ -3337,7 +3382,7 @@ public:
       if (closingAll) break;
       const auto now = mono();
       if (pooled) {
-        uint64_t total = 0;
+        uint64_t total = 0, other = 0;
         bool complete = true;
         for (size_t i = 0; i < samples.size(); ++i) {
           if (!samples[i] || processes[i]->pid != pids[i] || samples[i] > UINT64_MAX - total) {
@@ -3345,8 +3390,10 @@ public:
             break;
           }
           total += samples[i];
+          if (processes[i]->durable || processes[i]->quarantine) other += samples[i];
         }
         if (complete) {
+          executionUsage->publish(0, other);
           executionRssBytes = total;
           executionSampleNs = sampledAtNs;
           for (size_t i = 0; i < samples.size(); ++i)
