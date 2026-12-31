@@ -33,8 +33,8 @@ public:
     CatalogStartup progress{timer.now()};
     auto opened = co_await Live::open(node, state::ManifestLimits{}.encodedBytes, limits, defaultHost,
         revoked, cache, ledger, std::move(updates), std::move(quotas), timer, &progress, files,
-        {settings.cache.directory, settings.manifestCacheMaxBytes, &timer,
-            std::min<uint32_t>(2000, settings.startupTimeoutMs / 2)})
+        {settings.cache.directory, settings.manifestCacheMaxBytes,
+            settings.changeRetentionHours * 3600000ull / 2})
         .exclusiveJoin(watchStartup(progress));
     node.checked();
     live = kj::mv(opened);
@@ -77,8 +77,7 @@ public:
 
   kj::Promise<void> run() override { return run(kj::NEVER_DONE); }
   kj::Promise<void> run(kj::Promise<void> released) {
-    // Process up to one ordinary page of changes across all writers. A larger
-    // backlog continues from the processed cursor on later polls.
+    // Limit each delivery while draining all available notices in one poll.
     return catalog().run(timer, settings.pollIntervalMs, 1000, kj::mv(released));
   }
   bool watchConnected() const override { return live.get() && live->watchConnected(); }

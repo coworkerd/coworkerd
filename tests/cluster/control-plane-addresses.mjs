@@ -7,27 +7,17 @@ export function configureControlPlaneAddresses() {
   return {
     egress: {
       defaultPolicy: 'deny',
-      clusterAddresses: [],
+      clusterAddresses: ['apiserver:8940'],
     },
     durableObjects: { processes: 0, peers: 0 },
   };
 }
 
 export async function controlPlaneAddresses(cluster) {
-  // Nodes read control-plane registrations before opening tenant ingress.
-  const initialStates = await Promise.all(cluster.nodes.map(async node => [node, await cluster.state(node)]));
-  const initialByNode = Object.fromEntries(initialStates);
+  // Isolation must work with no advertised addresses in the bucket.
   for (const node of cluster.nodes) {
-    const cp = initialByNode[node].controlPlane;
-    assert.equal(cp.instances.length, 1, `${node} initial controlPlane: ${JSON.stringify(cp)}`);
-    const entry = cp.instances[0];
-    assert.match(entry.id, /^[0-9a-f]{32}$/);
-    assert.ok(entry.instance.length > 0);
-    assert.ok(entry.addresses.length > 0);
-    assert.equal(typeof entry.ageMs, 'number');
-    assert.ok(entry.ageMs >= 0);
+    assert.deepEqual((await cluster.state(node)).controlPlane.instances, []);
   }
-  const registrationId = initialByNode[cluster.nodes[0]].controlPlane.instances[0].id;
 
   // POST /__coworkerd/control-plane was removed from the peer listener.
   const peerAddress = await cluster.compose(['port', cluster.nodes[0], '8934']);
@@ -38,7 +28,7 @@ export async function controlPlaneAddresses(cluster) {
   });
   assert.equal(postAnswer.status, 404, `expected 404 for removed endpoint, got ${postAnswer.status}: ${postAnswer.text}`);
 
-  // Even with clusterAddresses empty and egress.privateNetwork granted, tenant code must be refused as cluster.
+  // Even with egress.privateNetwork granted, tenant code must be refused as cluster.
   const tenant = await cluster.tenant(tenantName);
   await cluster.grantPrivateNetwork(tenant);
   await cluster.deploy(tenant, 'probe', `export default { async fetch(request) {
@@ -59,7 +49,7 @@ export async function controlPlaneAddresses(cluster) {
   };
   await probeAll('with store available');
 
-  // Stop the object store: nodes keep the last control-plane addresses across failed listings and egress refreshes.
+  // Configured addresses survive a store outage and an egress refresh.
   const beforeOutage = Object.fromEntries(await Promise.all(cluster.nodes.map(async node => [node, await cluster.state(node)])));
   let storageStopped = false;
   try {
@@ -73,10 +63,7 @@ export async function controlPlaneAddresses(cluster) {
           `${node} listFailures=${current.membership.listFailures}`);
         assert.ok(current.egress.cluster.refreshes > beforeOutage[node].egress.cluster.refreshes,
           `${node} refreshes=${current.egress.cluster.refreshes}`);
-        const entry = current.controlPlane.instances.find(item => item.id === registrationId);
-        assert.ok(entry, `${node} dropped controlPlane registration during outage`);
-        assert.ok(entry.ageMs > beforeOutage[node].controlPlane.instances[0].ageMs,
-          `${node} controlPlane ageMs did not advance: before=${beforeOutage[node].controlPlane.instances[0].ageMs} after=${entry.ageMs}`);
+        assert.deepEqual(current.controlPlane.instances, []);
       }
     }, { timeout: 20000, interval: 500 });
 
@@ -95,8 +82,7 @@ export async function controlPlaneAddresses(cluster) {
     for (const node of cluster.nodes) {
       const current = await cluster.state(node);
       assert.equal(current.membership.listConnected, true, `${node} listConnected`);
-      assert.ok(current.controlPlane.instances.some(item => item.id === registrationId),
-        `${node} missing controlPlane registration after recovery`);
+      assert.deepEqual(current.controlPlane.instances, []);
     }
   }, { timeout: 30000, interval: 500 });
 

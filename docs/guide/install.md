@@ -1,5 +1,8 @@
 # Installing and running Coworkerd
 
+> **Upgrading to the shared change sequence after 0.7.17 requires a coordinated stop.**
+> Follow [Upgrading an existing bucket](#upgrading-an-existing-bucket) before the first restart.
+
 > For release 0.7.17. A cluster on 0.7.4 to 0.7.16 is upgraded in place, one node at a time (section 9). A cluster on 0.7.3 goes
 > to 0.7.4 first, one on 0.7.2 to 0.7.3 before that. 0.7.17 cannot read or convert a 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1: from
 > those versions it starts on a fresh bucket with fresh node directories, and data kept in them does not carry over.
@@ -246,7 +249,7 @@ docker compose --profile cluster down -v      # stops all three nodes and delete
 
 Each node registers an epoch below `members/<nodeId>/`, writes its heartbeat every 5 seconds and lists
 `members/` every 5 seconds. Nodes connect by their aliases on the internal network (`node-N-peer:8934`).
-That listing also tells each node of a new deployment. After activation, `cowctl deploy` waits up to
+A separate GET checks for the next deployment every 5 seconds. After activation, `cowctl deploy` waits up to
 15 seconds for confirmation of the tenant's writer and sequence. A warning means publication succeeded
 but confirmation is incomplete. `--no-wait` prints the published position and skips the confirmation check.
 A node that stops is dropped by the others at their next listing, one that crashed about half a minute after its last heartbeat; a fourth node joins as "Adding a node" in section 2 describes.
@@ -282,9 +285,14 @@ identity you create for each node. Do not point nodes on other machines at the b
 
 **Preparation**
 
-- S3-compatible object storage and a bucket. The compose files pin **SeaweedFS 4.48**, whose concurrent create-if-absent behavior was verified. In the tested 3.97 version, concurrent creates of one key can all succeed, which more than one writer of the desired state at a time cannot work with (the nodes' membership reads its registrations back and does not rely on it: a node only warns), and
-  `coworkerd check storage` reports `conditionalPutAtomic: false` and exits 0 if the required checks pass. What the cluster needs from a store: create-if-absent (`If-None-Match: *`) -- one that also holds under concurrency when more than one writer of the desired state uses the bucket --, a read after a write that returns the write,
-  listings that name each object's `LastModified` and ETag with the answer's `Date`, and overwrites; reads are signed as standard presigned URLs (the host only, an unsigned payload) and writes in the `Authorization` header, so the store must take both. Keep versioning off on the bucket, and **create the bucket first**, then deploy.
+- S3-compatible object storage and a bucket. The compose files pin **SeaweedFS 4.48**.
+  Verify that concurrent creates of the same key with `If-None-Match: *` have exactly one winner.
+  Check `conditionalPutAtomic: true` in the output of `coworkerd check storage`. The command can exit
+  successfully with this flag false, as observed on SeaweedFS 3.97.
+  The store must also support read-after-write consistency, overwrites, and ordered listings with
+  each object's `LastModified` and ETag and the response's `Date`. It must accept both presigned
+  reads (host only, unsigned payload) and writes signed in the `Authorization` header.
+  Keep versioning off and **create the bucket first**, then deploy.
 - One identity of the store for the control plane (`deploy`: it creates the bucket -- the self-check's first request -- and reads, writes and lists it; compose gives it SeaweedFS's `Admin`, `Read`, `Write` and `List`) and one for each node, held to the policy in "Object storage identities" below.
   Confirm them with the package's self-check, here with node-1's identity:
   `AWS_ACCESS_KEY_ID=<deploy> AWS_SECRET_ACCESS_KEY=<deploy> COWORKERD_READ_ACCESS_KEY=<node-1's> COWORKERD_READ_SECRET_KEY=<node-1's> COWORKERD_READ_NODE_ID=node-1 bin/coworkerd check storage http://storage:8333 coworkerd`
@@ -496,7 +504,7 @@ cleanup. See [restart and leaving](../durable-data-format.md#64-restart-and-leav
 Preserve the separate membership and data grants.
 Read and list `members/` and `nodes/` across nodes. Restrict writes there to `members/<nodeId>/`
 and `nodes/<nodeId>/`, including deletion of the node's own expired usage. Keep the final slash
-so `node-1` cannot write for `node-10`. The flat control-plane advertisement
+so `node-1` cannot write for `node-10`. The legacy control-plane advertisement
 `members/control-plane-<id>` is outside those write grants. The name `members/tool-<id>` is
 reserved for feature registration.
 
@@ -641,7 +649,13 @@ A node id must run in one place at a time. Before moving it to another machine, 
 `control.maxUploadBytes`, `control.serverTimeoutMs` (default 2000: how long it waits for each node's state or logs), `control.pollIntervalMs` (default 5000: the interval of its bucket checks and of tenant maintenance, below),
 `control.cleanupGraceMs` (default 3600000, at most 604800000: see tenant maintenance below)
 and `control.temporaryDirectory` (default `$TMPDIR`, else `/tmp`: where an upload is unpacked; it must exist). It also needs `COWORKERD_MANAGEMENT_TOKEN` (to call the nodes' trial load and read their state and logs). It refuses to start without the admin credential or the secrets key. The admin credential is the platform's own;
-tenant credentials are created with it through `/v1` (`cowctl credential create --tenant T`), and the store keeps only their hashes. More than one writer of the desired state -- several control planes, or the operations tool beside one -- may use the same bucket only when the store's create-if-absent holds under concurrency (`conditionalPutAtomic: true`).
+tenant credentials are created with it through `/v1` (`cowctl credential create --tenant T`), and the store keeps only their hashes.
+
+**Concurrent publication** requires atomic create-if-absent (`conditionalPutAtomic: true`).
+Two requests to one API server can compete for the same global position even when
+they edit different tenants. If the store lacks this guarantee, externally serialize
+all desired-state writes across requests, background maintenance and deployment
+tools. Running a single API server alone does not serialize those writes.
 
 **Tenant maintenance in 0.7** visits a tenant after a request for it, one step every
 `control.pollIntervalMs` (default 5000), and again after `control.cleanupGraceMs`. In between
@@ -718,17 +732,35 @@ before setup when both `cluster/` and `do/` are empty. On an initialized bucket 
 checks the marker and feature registry before writing probe objects and again before
 reporting success.
 
-**Upgrading an existing bucket.** New buckets enable `change-recovery` at setup.
-An ordinary restart of an older bucket leaves its feature registry unchanged.
-Upgraded writers already record intents, and nodes keep the existing resident
-checks while older writers can participate. To enable disk reuse, stop all nodes,
-control planes and tools, wait for outstanding writes to settle, and upgrade the
-writers including the deployment tool. Under the same exclusive setup conditions,
-repeat the original `tool init` command with its original `--setup-file` and add
-`--enable-change-recovery`. Restart only after success. This is a permanent writer
-requirement. Older writers will refuse edits. Never remove the feature to roll back,
-or apply an external expiration rule to `cluster/changes/`. See the
-[recovery protocol](../bucket-format.md#71-the-change-list).
+#### Upgrading an existing bucket
+
+The shared sequence changes the meaning of a deployment receipt. A rolling upgrade
+with old writers can silently miss invalidations. Stop deployments and tools,
+stop control planes and nodes, and let outstanding writes settle. Upgrade
+every node, API server and deployment tool together. Exclude `cluster/changes/`
+from bucket lifecycle deletion. Leave the old per-writer entries alone. A
+fresh global sequence uses the reserved writer `0000000000000000`. Stored
+tenants, code and packages need no conversion. The first start discards
+incompatible manifest checkpoints and loads tenants on demand.
+
+Before restarting, configure `egress.clusterAddresses` on every node with
+all control-plane endpoints. Compose includes `apiserver:8940` by default.
+The control plane no longer registers itself in the bucket. Check network
+policies and test isolation from a tenant with private-network access.
+
+Buckets from 0.7.17 need no feature flag or repeat initialization. If testing
+a development build that installed `cluster/features/change-recovery`,
+do not mix it with this build or remove the marker on a running bucket.
+Use a clean test bucket or restore a pre-test backup. Rollback also requires
+a coordinated stop. Before rollback, a subsequent forward switch or a change of
+retention, stop each node and locate its **effective cache directory**. The default
+is `<stackDirectory>/cache`. Use the configured path from `storage.cacheDirectory`
+or `desiredState.cache.directory` if nonempty. These are alternative forms.
+The node rejects `desiredState.cache` together with either `storage.cacheDirectory`
+or `storage.cacheMaxBytes`. Remove only `manifests.sqlite` and any matching
+`manifests.sqlite-wal`, `manifests.sqlite-shm` and `manifests.sqlite-journal`
+files there. Preserve node identity, durable data and hash caches.
+See the [change protocol](../bucket-format.md#71-the-change-list).
 
 Move a node's directory with its id only after stopping that node. Never clone or roll back
 the directory or reuse a retired id. See the [marker and node identity rules](../bucket-format.md#11-the-marker-the-cluster-id-features).
@@ -825,7 +857,7 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `secrets.keyFile` | required | The cluster's secrets key `{"key":"<64 lowercase hexadecimal characters>"}` (that field only), readable by its owner only; the same file on the control plane and every node. The environment variable `COWORKERD_SECRETS_KEY_FILE` overrides it |
 | `storage.cacheDirectory` / `storage.cacheMaxBytes` | `<stack directory>/cache` / 5 GiB | Definitions, package directories, code and static files share this disk budget across all tenants. The node reuses verified files after a restart and evicts the least recently used files first |
 | `desiredState.tenantCacheMaxBytes` | `134217728` (128 MiB) | Node RAM budget for resident tenant views, including `default` and pinned tenants. Minimum 4096 bytes. Allow enough room for `default` to load at startup |
-| `desiredState.manifestCacheMaxBytes` | `536870912` (512 MiB) | Separate disk budget for `manifests.sqlite` under `storage.cacheDirectory`. Allow temporary space for its SQLite journal. Minimum 1 MiB, or `0` to disable |
+| `desiredState.manifestCacheMaxBytes` | `536870912` (512 MiB) | Separate disk budget for `manifests.sqlite` in the [effective cache directory](#upgrading-an-existing-bucket). Allow temporary space for its SQLite journal. Minimum 1 MiB, or `0` to disable |
 | `desiredState.packageCacheMaxBytes` | `33554432` (32 MiB) | Independent RAM budget for hot decoded package directories. Set to `0` to bypass this memory cache |
 | `stackDirectory` | `/var/lib/coworkerd` | The stack directory: `logs/`, `run/` (the Unix sockets shared with workerd, mode 0700; a stack directory whose path is too long for those sockets stops the start), `cache/`, and on Linux with the sandbox not `off` `sandbox/` (0700) |
 | `listenAddress` | `0.0.0.0:8930` | The ingress (also the management endpoints) |
@@ -873,10 +905,11 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `egress.tcpIdleMs` | `900000` | A raw TCP connection without traffic for this long is ended |
 | `egress.tcpConcurrency` / `egress.tcpConnectsPerSecond` | `256` / `100` | Open raw TCP connections, and new ones per second, for each tenant on each node. `0` turns the limit off |
 | `peerAuth.keyFile` / `peerAuth.windowMs` | none / `30000` | The cluster key file (section 12): when set, peer connections are signed and only signed ones accepted; the time window. The environment variable `COWORKERD_PEER_KEY_FILE` overrides it |
-| `membership.ttlSeconds` / `membership.heartbeatIntervalMs` / `membership.listIntervalMs` / `membership.livenessGraceMs` | `15` / `5000` / `5000` / `10000` | Membership on the object store: a heartbeat every interval (less than half the TTL), a listing of the members every interval, which also tells the node of deployments, and a member whose heartbeat is older than the TTL plus the grace is dropped; the grace must be more than the heartbeat interval plus 2,150 ms (a node refuses to start otherwise and names the values); a node that wrote none for the TTL considers its epoch expired and confirms no Durable Object write of it from then on (cluster-state section 3); after this node could not list the store for longer than the TTL, the members whose heartbeat objects still exist are kept for the TTL plus the grace from its first listing again. **Every node must use the same TTL, interval and grace**: nothing checks this across nodes |
+| `membership.ttlSeconds` / `membership.heartbeatIntervalMs` / `membership.listIntervalMs` / `membership.livenessGraceMs` | `15` / `5000` / `5000` / `10000` | Membership on the object store: a heartbeat every interval (less than half the TTL), a listing of the members every interval, and a member whose heartbeat is older than the TTL plus the grace is dropped; the grace must be more than the heartbeat interval plus 2,150 ms (a node refuses to start otherwise and names the values); a node that wrote none for the TTL considers its epoch expired and confirms no Durable Object write of it from then on (cluster-state section 3); after this node could not list the store for longer than the TTL, the members whose heartbeat objects still exist are kept for the TTL plus the grace from its first listing again. **Every node must use the same TTL, interval and grace**: nothing checks this across nodes |
 | `membership.clockSkewToleranceMs` / `membership.createSettleMs` | `2000` / `1000` | How far this machine's clock may be from the store's `Date` (more refuses the start, and is only warned of while running); how long a new epoch's registration settles before it is read back |
 | `membership.backend` / `desiredState.backend` | `objectStore` with the `storage` block | Where the members and the desired state are kept: a node started with `--config` requires `objectStore` for both, and `file` is only the command line's test form (a 0.3 `etcd` backend is refused, section 9) |
-| `desiredState.pollIntervalMs` | `5000` | Poll timer in milliseconds (50 to 3600000). Membership counts can wake it sooner. Independent discovery runs on the first tick after 15 seconds, with the timer capped at 15 seconds. |
+| `desiredState.pollIntervalMs` | `5000` | Milliseconds between change checks (50 to 3600000), independent of member listings. A present entry immediately leads to the next GET. If idle 404 responses consistently lack a `Date`, the checkpoint expires after half the retention period and the node lists the tail again. |
+| `desiredState.changeRetentionHours` | `24` | Minimum notice retention (1 to 168 hours). Use the same value on every node and control plane. Keep the poll interval below half this duration. A local checkpoint expires at half the retention period. |
 | `desiredState.startupTimeoutMs` | `15000` | The node loads the `default` tenant before it becomes ready. Each completed metadata or code object read during this load renews the timeout. The node logs both counts about every five seconds. Individual storage requests can time out sooner. |
 | `control.pathRouting` | `true` | Controls submission of ordinary tenants' default-host routes. Turning it off leaves stored routes in service. See [tenant routes](#tenant-state-and-routes-in-07). |
 | `placement.subcalls` | `local` | Stateless Service Binding fetch / method placement: `local` tries the caller's node first and falls back to the normal warm/home policy on refusal. Select `home` to use that policy directly for memory-first deployments or large caller fan-out. Object calls follow their shard owner |
@@ -1497,6 +1530,7 @@ For `503 DEPLOYMENT_OUTCOME_UNKNOWN`, the write may have committed. Read the ten
 state before deciding whether to retry. When the reply includes `tenantId` and `attemptedRevision`,
 another writer may have won that revision.
 There is no confirmed `change` to wait for. Never replay the edit automatically.
+See [how to republish an existing tenant revision](../control-plane-api.md#deployment-confirmation-in-07).
 
 **If a node stays unconfirmed**, check its current epoch and heartbeat, drain state and summary
 age. A draining node cannot confirm. During a membership outage all last known nodes count as
@@ -1547,9 +1581,9 @@ For `CACHE_FULL`, inspect the following fields in the state endpoint’s `deploy
   reads at most 16 resident tenants concurrently, separately from foreground loads.
 - `manifestCache` shows `enabled`, `hits`, `misses`, notices `replayed` at startup
   and `resets`. On a short restart the node invalidates only changed manifests before
-  reusing other rows. After 50 minutes without coverage or a gap in the log, the
-  node discards the rows and fills them on demand. The replay limit is 4,096 notices
-  and the timeout is the lesser of two seconds and half the startup timeout.
+  reusing other rows. After half the configured retention period without coverage,
+  the node discards the rows and fills them on demand. Replay uses bounded batches
+  with no total entry limit. Completed reads renew the startup timeout.
   A cache failure leaves the object store as the source for cold reads.
 
 See
@@ -1557,6 +1591,10 @@ See
 [deployment confirmation](../control-plane-api.md#deployment-confirmation-in-07).
 
 ## 9. Upgrades and draining
+
+**Shared change sequence.** The rolling instructions for previous releases
+do not cover the change from per-writer sequences. Follow the
+[coordinated upgrade and rollback steps](#upgrading-an-existing-bucket).
 
 Before restarting a 0.7.2 node, [check for an unfinished usage write](usage-recovery.md).
 
@@ -2439,7 +2477,7 @@ including other tenants' affected calls. An empty list is `[]`; `dispatched` dis
 | A node refuses to start: `node data directory belongs to another cluster` | The node's data directory was made for another cluster, for example by 0.7.0 or 0.7.1. Give the node a new, empty directory (section 9); the old one is left unchanged |
 | A running node drains with `durable-root-changed` and exits with code 3 | Two full reads confirmed a change to a recognized Durable Object format after startup. This check also applies to nodes using store-backed deployment with Durable Objects disabled. Restart with a node release that supports the bucket's current format. Nodes recheck on the membership heartbeat interval and before taking ownership or publishing recovery history. If the marker cannot be read, those operations can be retried after the store recovers. |
 | A node refuses to start: `old-format Durable Object files without a format marker` | Use a new local data directory. An empty `<stack>/do/` is initialized automatically; existing unmarked files are never migrated or removed. |
-| `init`'s contract line or `check storage` reports `"conditionalPutAtomic":false` | The store's create-if-absent does not hold under concurrency (observed on SeaweedFS 3.97). Use a verified store, such as the pinned 4.48. Until then run one desired-state writer only; Durable Objects are unavailable |
+| `init`'s contract line or `check storage` reports `"conditionalPutAtomic":false` | The store's create-if-absent does not hold under concurrency (observed on SeaweedFS 3.97). Use a verified store, such as the pinned 4.48. Otherwise serialize every desired-state write externally, including concurrent requests to a single API server, maintenance and tools. Durable Objects are unavailable |
 | The storage check fails at `concurrency` | Inspect `concurrency.errors` for the create or read-back phase and its HTTP status, S3 code or request category. Even a round with one winner per key can have failed requests |
 | A node refuses to start: `membership refuses to start: clock skew` | This machine's clock is more than `membership.clockSkewToleranceMs` (2 s) from the store's `Date`; the reason says by how much and which store. Install NTP |
 | `DO_OWNER_EXPIRED` while readiness is green | The node lost its storage-backed membership lease. Restore storage readability and writes (including free space); nodes re-register automatically. If the owner lost its lease, the successor opens the shard only after the partners of the last term have finished it (or a release or permanent retirement removes that need); until then requests get `503 DO_SHARD_WAITING` and the node's state endpoint names the missing partners. See [Durable Object storage in 0.7](#durable-object-storage-in-07) |
@@ -2476,7 +2514,7 @@ counts the bytes, and hands the answer back. When refused or unable to connect, 
 The egress service strips connection headers and `x-coworkerd-egress*`, sets `Host` to the destination, and regenerates WebSocket handshake headers (preserving the subprotocol); it adds no tenant-identifying header; redirects are followed by `fetch` and each hop is checked again; HTTP, HTTPS and WebSocket are supported. Raw TCP connections have [rules of their own](#outbound-tcp).
 
 **Refusals no rule can open**: loopback, link-local, the clouds' metadata addresses (169.254.169.254 and others), `0.0.0.0`, reserved and multicast addresses, and **the cluster's own addresses** --
-all of this node's interface addresses, the advertised address of every node in the membership table, the object storage endpoint, the addresses every control plane registers in object storage, and those listed in `egress.clusterAddresses` (load balancers and others the node cannot see itself),
+all of this node's interface addresses, the advertised address of every node in the membership table, the object storage endpoint, and those listed in `egress.clusterAddresses` (load balancers and others the node cannot see itself),
 on any port. Private addresses are also refused on ports 8930 and 8934, the default ports of the nodes, for a tenant with the grant too (`EGRESS_DENIED: cluster`).
 [The cluster's own addresses](#the-clusters-own-addresses) below says what you have to list yourself.
 
@@ -2571,8 +2609,7 @@ entry stops the start. Easy to miss:
 - **Do not list a name that resolves to shared public addresses,** such as a CDN or the host name of a public object store.
   Tenants' connections to the same addresses are then refused. The node looks a name up every 5 seconds, and open raw
   connections to a new address of it are reset.
-- A name that does not resolve closes raw TCP ([below](#outbound-tcp)). This also holds for a control plane that listens on a
-  host name, because it registers that name. When it is gone, its registration counts for about 10 more minutes.
+- A name that does not resolve closes raw TCP ([below](#outbound-tcp)). This includes a configured control-plane name.
 
 **The port between the nodes:** raw TCP to it is refused for every tenant and at every address. So do not set it to a common
 port such as 443.

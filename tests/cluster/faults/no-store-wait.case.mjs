@@ -383,11 +383,10 @@ async function run(cluster, barriers) {
   await standstill('at any moment', () => tell('/freeze'));
   await standstill('as node-1 begins a listing of the members', when('node-1', 'LIST', '^members/$'));
   await standstill('as node-2 sends a heartbeat', when('node-2', 'PUT', '^members/node-2/\\d{10}$'));
-  // Freeze a change listing, either the root or a writer's stream.
-  // A periodic scan of pending intents alone cannot exercise this path.
+  // Freeze an exact read on the shared change stream.
   let deploying;
   await standstill('as node-3 begins to read a change', () => {
-    const frozen = when('node-3', 'LIST', '^cluster/changes/(?:[0-9a-f]{16}/)?$')();
+    const frozen = when('node-3', 'GET', '^cluster/changes/0000000000000000/[0-9]{10}$')();
     deploying = cluster.deploy(tenant, 'beside', 'export default { fetch() { return new Response("hi"); } };')
       .catch(error => error);
     return frozen;

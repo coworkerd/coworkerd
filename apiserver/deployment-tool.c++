@@ -3,7 +3,6 @@
 #include "deployment-limits.h"
 #include "coworkerd.capnp.h"
 #include "config.h"
-#include "state/control-admission.h"
 #include "state/tool-deployment.h"
 #include "object-store.h"
 #include "object-state.h"
@@ -390,23 +389,21 @@ std::optional<SecretsKey> loadKey(const std::string& file) {
 }
 
 // A command binds one object client to the marker it reads. Only init
-// has permission to create the marker. Edits participate in change recovery.
+// has permission to create the marker. No tool advertises features in 0.7.
 using ToolWriter = control::BucketWriter<ObjectStore>;
 kj::Promise<kj::Own<ToolWriter>> bindTool(ObjectStore& storage, const std::string& bucket, state::Access access) {
-  state::MemberFeatures local{state::newChangeWriter().writer, {}, {state::RECOVERY_FEATURE}, state::MemberFeatures::TOOL};
+  state::MemberFeatures local{state::newChangeWriter().writer, {}, {}, state::MemberFeatures::TOOL};
   state::integration::SetupStore markers(storage);
   auto error = co_await state::checkBucket(markers, state::integration::FORMAT, std::nullopt, access, local);
   if (error) refuse("cannot read bucket " + bucket + ": missing or incompatible format");
   local.clusterId = *markers.localClusterId();
   state::Bucket expected{state::integration::FORMAT, local.clusterId};
-  auto count = [&storage, id = local.clusterId] { return control::countToolNotice(storage, id, nowUnixMs()); };
-  if (access == state::Access::REWRITE) co_await count();
   // There is no tool member record in 0.7. Bind the command to this
   // cluster for its lifetime. checkWriter revalidates REWRITE before PUT.
   auto writer = kj::heap<ToolWriter>(storage, expected, local, ToolWriter::Options{
       "*", {}, ToolOptions{}.cleanupGraceMs, state::ManifestLimits{}.encodedBytes,
       [access] { return access == state::Access::REWRITE; },
-      [](state::NamespaceRegistration) -> kj::Promise<void> { KJ_UNREACHABLE; }, nullptr, count});
+      [](state::NamespaceRegistration) -> kj::Promise<void> { KJ_UNREACHABLE; }});
   co_await writer->check();
   co_return kj::mv(writer);
 }
@@ -683,14 +680,14 @@ kj::Promise<control::TrialResult> control::tryActivation(TrialService& service,
 
 int runDeploymentTool(int argc, char** argv) {
   KJ_REQUIRE(argc > 0, "usage: coworkerd-apiserver tool <init|apply|upsert|remove|show|compile> [--storage-endpoint URL] "
-      "[--storage-bucket B] [--setup-file FILE] [--enable-change-recovery] [--tenant T] [--manifest PATH] [--worker ID]... [--no-trial | --trial-server URL] "
+      "[--storage-bucket B] [--setup-file FILE] [--tenant T] [--manifest PATH] [--worker ID]... [--no-trial | --trial-server URL] "
       "[--trial-timeout-ms N] [--trial-address-map ADVERTISED=DIALED]... [--membership objectStore [--membership-ttl-seconds N] "
       "[--membership-grace-ms N]] [--token TOKEN], or coworkerd-apiserver tool secret <put|delete|list> ...");
   const std::string operation = argv[0];
   // Its own parser: no argument of a secret command is ever echoed.
   if (operation == "secret") return runSecretTool(argc - 1, argv + 1);
   ToolOptions options;
-  bool tenantGiven = false, enableRecovery = false;
+  bool tenantGiven = false;
   std::optional<std::filesystem::path> setupFile;
   std::optional<uint32_t> maxRetries;
   auto arguments = storeArguments();
@@ -704,12 +701,6 @@ int runDeploymentTool(int argc, char** argv) {
   };
   for (int index = 1; index < argc; index += 2) {
     std::string flag = argv[index];
-    if (flag == "--enable-change-recovery") {
-      KJ_REQUIRE(operation == "init" && !enableRecovery, "--enable-change-recovery requires init");
-      enableRecovery = true;
-      --index;
-      continue;
-    }
     if (flag == "--no-trial") { options.trial = false; --index; continue; }
     KJ_REQUIRE(index + 1 < argc, "missing deployment option value", argv[index]);
     // The address of the store 0.3 kept the members in: accepted, unused (the members are on the object store).
@@ -796,14 +787,13 @@ int runDeploymentTool(int argc, char** argv) {
   ObjectStore storage(objectConfig, io.provider->getNetwork(), timer);
   if (operation == "init") {
     KJ_REQUIRE(objectConfig.backend == "s3", "cluster setup requires an object store");
-    KJ_REQUIRE(!enableRecovery || setupFile, "enabling recovery requires the original setup file");
     // Only this explicit command asserts the operator's setup window.
     // A negative read cannot release it after an uncertain create.
     try {
       control::SetupProposal proposal(setupFile, std::cerr);
       const bool resume = proposal.dispatched();
       control::ToolInit init(storage, proposal);
-      init.run(options.cleanupGraceMs, enableRecovery).wait(io.waitScope);
+      init.run(options.cleanupGraceMs).wait(io.waitScope);
       std::cout << "{\"operation\":\"init\",\"bucket\":" << quote(objectConfig.bucket)
                 << ",\"format\":\"" << (resume ? "present" : "created") << "\",\"clusterId\":"
                 << quote(proposal.bucket().clusterId) << ",\"client\":" << storage.stats().json() << "}" << std::endl;

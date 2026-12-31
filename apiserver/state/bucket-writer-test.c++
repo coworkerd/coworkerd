@@ -70,7 +70,7 @@ void registration(kj::WaitScope& wait) {
       decodeTenantRegistration(o.data.at(reserved))->createdUnixMs == 5, "lost initial tenant fields");
   auto pair = m.hostnames.at("shop.test");
   auto claim = key(HostnameKey{"shop.test", 1});
-  check(pair.sequence == 1 && o.data.contains(claim) && first.change == ChangeKey{m.writer, 1} &&
+  check(pair.sequence == 1 && o.data.contains(claim) && first.change == ChangeKey{GLOBAL_WRITER, 2} &&
       !o.data.contains(obsoleteHint), "missing registration position");
   auto change = decodeChange(o.data.at(key(*first.change)));
   check(change && change->revisions == Cursor{{"a", 1}} &&
@@ -81,14 +81,14 @@ void registration(kj::WaitScope& wait) {
   check(collision.tenantId == "a" && collision.result == Creation::ALREADY_EXISTS && before == o.data,
       "duplicate request altered a live tenant");
   auto next = api.publish("a", update).wait(wait);
-  check(next.change == ChangeKey{m.writer, 2} && next.manifest.revision == 2, "lost initial writer position");
+  check(next.change == ChangeKey{GLOBAL_WRITER, 3} && next.manifest.revision == 2, "lost initial writer position");
 
   TenantRegistrationRequest generated;
   generated.identity.note = "East";
   auto other = std::get<PublishedTenant>(api.create(generated).wait(wait));
   auto& id = other.manifest.tenantId;
   check(validTenantId(id) && id != "default" && id != "a" && other.manifest.note == m.note &&
-      other.manifest == api.read(id).wait(wait) && other.change == ChangeKey{m.writer, 3} &&
+      other.manifest == api.read(id).wait(wait) && other.change == ChangeKey{GLOBAL_WRITER, 4} &&
       o.data.contains(key(TenantIdKey{id, false})), "generated id not bound to registration");
   auto otherChange = decodeChange(o.data.at(key(*other.change)));
   check(otherChange && otherChange->revisions == Cursor{{id, 1}} && otherChange->claimedHostnames.empty(),
@@ -145,8 +145,8 @@ void registrationRace(kj::WaitScope& wait) {
       auto later = api.publish("a", update).wait(wait);
       gate.fulfiller->fulfill();
       auto result = std::get<PublishedTenant>(pending.wait(wait));
-      check(result.manifest == original && result.change == ChangeKey{original.writer, 1} &&
-          later.change && later.change->writer != original.writer && later.manifest.revision == 2,
+      check(result.manifest == original && result.change == ChangeKey{GLOBAL_WRITER, 1} &&
+          later.change == ChangeKey{GLOBAL_WRITER, 2} && later.manifest.revision == 2,
           "registration returned a later edit");
     }
   }
@@ -321,7 +321,7 @@ void post(kj::WaitScope& wait) {
   auto record = tenantApiJson(m, InventoryAdmin{});
   record.pop_back();
   check(answer.body == R"({"tenant":)" + record + R"(,"deletion":null},"revision":"1","change":{"writer":")" +
-      m.writer + R"(","sequence":"1"}})", "wrong administrator registration reply");
+      GLOBAL_WRITER + R"(","sequence":"2"}})", "wrong administrator registration reply");
   check(create(body).status == 409, "repeated POST adopted the live tenant");
   o.data[dead] = encodeDeletion(TenantDeletion{"a", 10});
   auto gone = create(body);
@@ -472,13 +472,13 @@ void sequence(kj::WaitScope& wait) {
       "wrong initial tenant");
   o.events.clear();
   auto first = api.publish("a", update).wait(wait);
-  check(first.change && first.change->sequence == 1 && first.change->writer == first.manifest.writer &&
+  check(first.change && first.change->sequence == 1 && first.change->writer == GLOBAL_WRITER &&
       first.manifest == o.revision(2) && first.manifest.note == "updated" &&
       !o.data.contains(obsoleteHint), "wrong revision or position");
   auto second = api.publish("aa", update).wait(wait);
   check(second.change == ChangeKey{first.change->writer, 2} && second.manifest.tenantId == "aa" &&
-      second.manifest.revision == 2 && !o.count("list " + changesPrefix()) && o.changes.empty(),
-      "failed to reuse serial publisher or listed changes on request");
+      second.manifest.revision == 2 && o.count("list " + writerPrefix(GLOBAL_WRITER)) == 1 && !o.count("list " + changesPrefix()) && o.changes.empty(),
+      "steady publication repeated the initial tail search");
   // Read back from a separate node-side store with no publisher state.
   BucketChanges<Objects> source(o);
   PagedChangeStore changes(source, 1000);
@@ -490,7 +490,7 @@ void sequence(kj::WaitScope& wait) {
   Writer restarted(o, o.marker, o.local, options(o));
   restarted.check().wait(wait);
   auto next = restarted.publish("a", update).wait(wait);
-  check(next.change && next.change->sequence == 1 && next.change->writer != first.change->writer &&
+  check(next.change && next.change->sequence == 3 && next.change->writer == GLOBAL_WRITER &&
       next.manifest.revision == 3, "restarted writer reused a position");
 }
 
@@ -515,7 +515,7 @@ void claim(kj::WaitScope& wait) {
     if (!name.starts_with(changesPrefix()) || name == key(*result.change)) continue;
     auto notice = decodeChange(bytes);
     check(notice && notice->revisions.empty() && notice->claimedHostnames == full->claimedHostnames &&
-        std::get<ChangeKey>(*parseKey(name)).writer != result.change->writer, "unbound claim publisher");
+        std::get<ChangeKey>(*parseKey(name)) == ChangeKey{GLOBAL_WRITER, 1} && result.change->sequence == 2, "unbound claim publisher");
     ++notices;
   }
   check(notices == 1, "missing independent first-claim invalidation");
@@ -536,8 +536,8 @@ void overlap(kj::WaitScope& wait) {
   auto b = other.wait(wait);
   gate.fulfiller->fulfill();
   auto a = head.wait(wait);
-  check(a.change && b.change && a.change->writer != b.change->writer &&
-      a.change->sequence == 1 && b.change->sequence == 1, "overlapping publications shared a stream");
+  check(a.change && b.change && a.change->writer == b.change->writer &&
+      a.change->sequence == 1 && b.change->sequence == 2, "overlapping publications reused a position");
 
   auto lost = kj::newPromiseAndFulfiller<void>();
   o.publishing = &lost.promise;
@@ -546,9 +546,12 @@ void overlap(kj::WaitScope& wait) {
     check(!abandoned.poll(wait) && !o.publishing, "missing cancellation barrier");
   }
   auto cancelled = o.revision(3).writer;
+  auto notice = key(ChangeKey{GLOBAL_WRITER, 3});
+  auto interrupted = o.data.at(notice);
   auto next = api.publish("a", update).wait(wait);
-  check(next.change && next.change->writer != cancelled && next.manifest.revision == 4 &&
-      o.count("write " + key(ChangeKey{cancelled, 2})) == 1, "resumed cancelled publication");
+  check(next.change && next.manifest.writer != cancelled && next.manifest.revision == 4 &&
+      next.change->sequence == 4 && o.data.at(notice) == interrupted &&
+      decodeChange(interrupted)->revisions == Cursor{{"a", 3}}, "resumed cancelled publication");
 }
 
 void boundedWriters(kj::WaitScope& wait) {
@@ -599,8 +602,9 @@ void boundedWriters(kj::WaitScope& wait) {
       operations.pop_back();
     }
     auto result = next.wait(wait);
-    check(result.change && (cancel ? result.change->writer != previous && result.change->sequence == 1
-        : *result.change == ChangeKey{previous, 2}), "reused an uncertain id or wasted a settled one");
+    check(result.change == ChangeKey{GLOBAL_WRITER, limit + 1} &&
+        (cancel ? result.manifest.writer != previous : result.manifest.writer == previous),
+        "reused an uncertain id or lost the next position");
     auto last = kj::newPromiseAndFulfiller<void>();
     o.publishing = &last.promise;
     auto held = api.publish(id(limit), update);
@@ -619,64 +623,37 @@ void pruneChanges(kj::WaitScope& wait) {
   seed(o, "a");
   Writer api(o, o.marker, o.local, options(o));
   api.check().wait(wait);
+  auto idle = o.events;
+  api.pruneChanges().wait(wait);
+  check(o.events == idle, "idle maintenance touched the store");
   auto live = *api.publish("a", update).wait(wait).change;
-  auto old = key(ChangeKey{writer, 1});
-  auto young = key(ChangeKey{writer, 2});
-  auto tail = key(ChangeKey{writer, 3});
-  auto retired = key(ChangeKey{notices, 1});
-  for (auto name: {old, young, tail, retired}) o.data[name] = o.data.at(key(live));
-  auto committed = pendingPrefix() + key(ManifestKey{"a", 2});
-  auto unresolved = pendingPrefix() + key(ManifestKey{"a", 3});
-  check(!o.data.contains(committed), "confirmed intent left behind");
-  o.data[committed] = o.data[unresolved] = "1";
+  auto old = key(live);
+  auto young = key(ChangeKey{GLOBAL_WRITER, 2});
+  auto tail = key(ChangeKey{GLOBAL_WRITER, 3});
+  api.publish("a", update).wait(wait);
+  uint64_t date = CHANGE_RETENTION_MS + 1000;
   o.listing = [&](std::string p, uint32_t, std::string) -> std::optional<ObjectListingPage> {
-    if (p != changesPrefix() && p != pendingPrefix()) return std::nullopt;
+    if (p != writerPrefix(GLOBAL_WRITER)) return std::nullopt;
     ObjectListingPage page;
-    page.dateUnixMs = 3601000;
-    for (const auto& [k, value]: o.data) if (k.starts_with(p)) {
-      uint64_t modified = k == young ? 1001 : k == key(live) ? 0 : 1000;
-      page.objects.push_back({k, modified});
-    }
+    page.dateUnixMs = date;
+    for (const auto& [k, value]: o.data) if (k.starts_with(p))
+      page.objects.push_back({k, k == old ? 1000ull : 1001ull});
     return page;
   };
   o.writerAllowed = false;
   failed(wait, api.pruneChanges());
-  check(o.data.contains(old) && o.data.contains(retired), "inactive writer pruned changes");
+  check(o.data.contains(old), "inactive writer pruned changes");
   o.writerAllowed = true;
-  const auto first = key(ManifestKey{"a", 1});
-  const auto malformed = pendingPrefix() + "broken";
-  o.data[malformed] = o.data[pendingPrefix() + first] = "1";
-  o.beforeHead = [&](const auto& name) {
-    if (name == first) failStorage("unreadable first fact");
-  };
-  check(isStorageFailure(failed(wait, api.pruneChanges())) && o.data.contains(pendingPrefix() + first),
-      "lost a failed fact or hid its read failure");
-  check(!o.data.contains(committed) && o.data.contains(unresolved), "removed an unsettled intent");
-  check(o.data.erase(malformed) == 1, "discarded an unknown intent");
-  size_t repairs = 0;
-  for (const auto& [k, v]: o.data) {
-    if (!k.starts_with(changesPrefix()) || pendingChange(k) || k == young || k == tail || k == key(live)) continue;
-    auto repair = decodeChange(v);
-    check(repair && repair->revisions == Cursor{{"a", 2}}, "incorrect recovery notice");
-    ++repairs;
-  }
-  check(repairs == 1, "confirmed fact did not receive one recovery notice");
-  check(!o.data.contains(old) && !o.data.contains(retired) && o.data.contains(young) &&
-      o.data.contains(tail) && o.data.contains(key(live)), "wrong expired change prefix");
-  o.beforeHead = {};
   api.pruneChanges().wait(wait);
-  check(!o.data.contains(pendingPrefix() + first) && o.data.contains(unresolved),
-      "failed fact was not retried independently");
-
-  // An empty, non-terminal page cannot establish absence of a successor.
-  o.listing = [&](std::string prefix, uint32_t, std::string token) -> std::optional<ObjectListingPage> {
-    check(prefix == manifestsPrefix("gone"), "unexpected successor listing");
-    ObjectListingPage page;
-    if (token.empty()) page.nextToken = "next";
-    else page.objects.push_back({key(ManifestKey{"gone", 4})});
-    return page;
-  };
-  check(confirmedChange(o, key(ManifestKey{"gone", 2})).wait(wait), "missed successor after empty page");
+  check(!o.data.contains(old) && o.data.contains(young) && !o.data.contains(tail), "removed a retained notice");
+  api.publish("a", update).wait(wait);
+  date += CHANGE_RETENTION_MS;
+  api.pruneChanges().wait(wait);
+  check(!o.data.contains(young) && o.data.contains(tail), "lost the last global sequence");
+  Writer another(o, o.marker, o.local, options(o));
+  another.check().wait(wait);
+  check(another.publish("a", update).wait(wait).change == ChangeKey{GLOBAL_WRITER, 4},
+      "a restart after a quiet day reused a position");
 }
 
 void fencing(kj::WaitScope& wait) {
@@ -697,7 +674,7 @@ void fencing(kj::WaitScope& wait) {
     };
     failed(wait, api.publish("a", update));
     auto head = o.revision(2);
-    check(!o.data.contains(key(ChangeKey{head.writer, 1})) && !o.data.contains(obsoleteHint),
+    check(!o.data.contains(key(ChangeKey{GLOBAL_WRITER, 1})) && !o.data.contains(obsoleteHint),
         "notice escaped the final writer check");
     if (fault == 1 || fault == 2 || fault == 4) {
       check(api.isStopped(), "writer accepted a terminal mismatch");
@@ -735,7 +712,7 @@ void interruptions(kj::WaitScope& wait) {
   failed(wait, api.publish("a", update));
   o.afterCreate = o.beforeRead = {};
   auto next = api.publish("a", update).wait(wait);
-  check(next.change && next.change->writer != done.change->writer && next.manifest.revision == 4 &&
+  check(next.change && next.change == ChangeKey{GLOBAL_WRITER, 3} && next.manifest.revision == 4 &&
       o.count("write " + key(ChangeKey{done.change->writer, 2})) == 1, "recycled an uncertain stream");
   o.beforeRead = [&](auto name) { if (name == dead) api.stop(); };
   failed(wait, api.read("a"));
@@ -831,7 +808,7 @@ void systemSetup(kj::WaitScope& wait) {
           head->createdAtUnixMs == registration->createdUnixMs && head->updatedAtUnixMs &&
           head->deletion == "null" && head->workers.empty() && head->hostnames.empty() &&
           !head->outbound && !head->privateNetwork && head->databases.empty(), "invalid system tenant");
-      auto notice = key(ChangeKey{head->writer, 1});
+      auto notice = key(ChangeKey{GLOBAL_WRITER, 1});
       auto published = decodeChange(o.data.at(notice));
       check(o.data.size() == 4 && o.data.contains(first) && !o.data.contains(hint) &&
           published && published->revisions == Cursor{{"default", 1}}, "missing system publication");
@@ -852,9 +829,7 @@ void systemSetup(kj::WaitScope& wait) {
     if (mode == "registration-refused" || mode == "manifest-refused") {
       check(isStorageFailure(error) && !isWriteOutcomeUnknown(error) && !tenantWriteAttempt(error),
           "known setup refusal became an uncertain write");
-      auto expected = before;
-      if (mode == "manifest-refused") expected[pendingPrefix() + first] = "1";
-      check(o.data == expected && o.count("write " + id) == (mode == "registration-refused") &&
+      check(o.data == before && o.count("write " + id) == (mode == "registration-refused") &&
           o.count("write " + first) == (mode == "manifest-refused"), "refused setup wrote or retried");
     }
     if (mode == "interrupt") {

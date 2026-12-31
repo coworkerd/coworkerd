@@ -69,8 +69,8 @@ std::string digest(const std::string& cluster, const std::string& id, uint64_t n
 
 class Database {
 public:
-  Database(const fs::path& directory, const std::string& clusterId, uint64_t maxBytes): cluster(clusterId) {
-    KJ_REQUIRE(!directory.empty() && !cluster.empty(), "missing manifest cache identity");
+  Database(const fs::path& directory, const std::string& clusterId, uint64_t maxBytes): cluster("global/" + clusterId) {
+    KJ_REQUIRE(!directory.empty() && !clusterId.empty(), "missing manifest cache identity");
     fs::create_directories(directory);
     auto path = fs::canonical(directory) / "manifests.sqlite";
     // Let SQLite inherit the owner's private file mode for the journal.
