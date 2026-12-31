@@ -222,7 +222,9 @@ int anonymousMemory(const char* name, size_t size, bool fixed = false) {
   kj::OwnFd guard(fd);
   KJ_REQUIRE(ftruncate(fd, off_t(size)) == 0, "cannot size shared memory", name);
 #ifdef __linux__
-  if (fixed) KJ_SYSCALL(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL));
+  if (fixed) {
+    KJ_SYSCALL(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL));
+  }
 #else
   (void)fixed;
 #endif

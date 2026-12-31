@@ -571,7 +571,6 @@ void check(const BodyCase& test, const Message& message) {
 }
 
 constexpr size_t EGRESS = static_cast<size_t>(NativeExecutionBytes::EGRESS);
-constexpr size_t HOST_BYTES = sizeof("1.1.1.1");  // normalized Host value including its trailing NUL
 
 // The target's answer to the script; `upgrade`: an ordinary answer to a WebSocket handshake.
 void responseBody(const BodyCase& test, bool upgrade, TargetIdentity* identity = nullptr) {
@@ -589,7 +588,7 @@ void responseBody(const BodyCase& test, bool upgrade, TargetIdentity* identity =
   KJ_REQUIRE(script.head.starts_with("HTTP/1.1 200 "), script.head.c_str());
   check(test, script);
   if (std::string(test.name) == "whole-length") KJ_REQUIRE(memory->peak()[EGRESS] == 10);
-  if (std::string(test.name) == "empty-length") KJ_REQUIRE(memory->peak()[EGRESS] == HOST_BYTES);
+  if (std::string(test.name) == "empty-length") KJ_REQUIRE(memory->peak()[EGRESS] == 0);
 }
 
 // The script's body on its way to the target. The node sees only the runtime's connection: it ends for writing, is
@@ -710,7 +709,7 @@ void cancelledBody(const std::string& path) {
     relay.target->write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n"_kjb).wait(wait);
   while (uploads ? target.body.empty() : response.bytes.empty()) relay.timer.afterDelay(kj::MILLISECONDS).wait(wait);
   KJ_REQUIRE(!response.ended && !response.aborted && !target.closed);
-  KJ_REQUIRE(memory->snapshot()[EGRESS] == 65536 + (uploads ? HOST_BYTES : 0));
+  KJ_REQUIRE(memory->snapshot()[EGRESS] == 65536);
   exchange = nullptr;
   KJ_REQUIRE(memory->snapshot()[EGRESS] == 0);
   if (uploads) {
@@ -733,13 +732,12 @@ void relayedBody(const std::string& path, const std::string& name) {
   else KJ_FAIL_REQUIRE("unknown relay path", path.c_str());
 }
 
-// A bodyless GET waiting for the origin retains the forwarded header strings.
-// Exercise an exact fit, a shortfall before dialing, and every way out of the wait.
+// A bodyless request can reach the origin without allocating a relay
+// buffer. An upload that needs a buffer must still fail before the dial.
 void pendingHeaders() {
-  enum End { HOST_ONLY, EXTRA, REFUSED_HEADER, REFUSED_UPLOAD, FAILED, CANCELLED };
-  for (auto end : {HOST_ONLY, EXTRA, REFUSED_HEADER, REFUSED_UPLOAD, FAILED, CANCELLED}) {
-    const size_t bytes = HOST_BYTES + (end == HOST_ONLY ? 0 : sizeof("X-Test") + sizeof("forwarded"));
-    auto memory = std::make_shared<NativeExecutionByteBudget>(bytes - (end == REFUSED_HEADER));
+  enum End { HOST_ONLY, EXTRA, REFUSED_UPLOAD, FAILED, CANCELLED };
+  for (auto end : {HOST_ONLY, EXTRA, REFUSED_UPLOAD, FAILED, CANCELLED}) {
+    auto memory = std::make_shared<NativeExecutionByteBudget>(0);
     BodyRelay relay(false, {}, false, nullptr, memory);
     auto& wait = relay.io.waitScope;
     auto headers = sourceHeaders(*relay.table, false);
@@ -753,11 +751,11 @@ void pendingHeaders() {
     auto exchange = relay.service.request(end == REFUSED_UPLOAD ? kj::HttpMethod::POST : kj::HttpMethod::GET,
         "http://1.1.1.1/", headers, end == REFUSED_UPLOAD ? *upload.in : static_cast<kj::AsyncInputStream&>(empty),
         response).eagerlyEvaluate(nullptr);
-    if (end == REFUSED_HEADER || end == REFUSED_UPLOAD) {
+    if (end == REFUSED_UPLOAD) {
       relay.timer.timeoutAfter(3 * kj::SECONDS, kj::mv(exchange)).wait(wait);
       KJ_REQUIRE(!relay.network.dialled() && response.status == 502);
       KJ_REQUIRE(response.error == "EGRESS_FAILED: node egress memory", response.error.c_str());
-      KJ_REQUIRE(memory->peak()[EGRESS] == (end == REFUSED_HEADER ? 0 : bytes));
+      KJ_REQUIRE(memory->peak()[EGRESS] == 0);
     } else {
       const auto until = relay.timer.now() + 3 * kj::SECONDS;
       while (target.head.empty()) {
@@ -768,7 +766,7 @@ void pendingHeaders() {
       KJ_REQUIRE(target.head.find("ignored.example") == std::string::npos);
       KJ_REQUIRE(target.head.find("x-coworkerd-egress") == std::string::npos);
       if (end != HOST_ONLY) KJ_REQUIRE(target.head.find("X-Test: forwarded\r\n") != std::string::npos);
-      KJ_REQUIRE(response.status == 0 && memory->snapshot()[EGRESS] == bytes);
+      KJ_REQUIRE(response.status == 0 && memory->snapshot()[EGRESS] == 0);
       if (end == CANCELLED) {
         exchange = nullptr;
       } else {
@@ -840,7 +838,7 @@ void upgradedCapacity() {
       client->openWebSocket("http://1.1.1.1/", headers)).wait(wait);
   KJ_REQUIRE(response.statusCode == 101 && memory->snapshot()[EGRESS] == 0);
   const auto handshake = memory->peak()[EGRESS];
-  KJ_REQUIRE(handshake == HOST_BYTES);
+  KJ_REQUIRE(handshake == 0);
   auto& socket = *response.webSocketOrBody.get<kj::Own<kj::WebSocket>>();
   socket.send(kj::StringPtr("echo").asArray()).wait(wait);
   auto message = relay.timer.timeoutAfter(5 * kj::SECONDS, socket.receive()).wait(wait);

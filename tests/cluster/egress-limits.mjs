@@ -62,11 +62,12 @@ export async function egressLimits(cluster, checkResources = false) {
     for (const [node, expected, denied] of scenarios) {
       const active = call(node);
       if (checkResources && node === 'node-1') {
-        await eventually('three slow egress calls own their upstream sockets and relay bytes', async () => {
+        await eventually('three slow GETs hold their sockets without body buffers', async () => {
           const { processes } = await cluster.state(node);
           assert.equal(processes.invocationDescriptors.egressUpstream, 3);
           assert.ok(processes.invocationDescriptors.egressClient >= 3);
-          assert.ok(processes.nativeExecutionMemory.egressBytes > 0);
+          // Request headers have been handed off. No upload or response body is being relayed yet.
+          assert.equal(processes.nativeExecutionMemory.egressBytes, 0);
           assert.ok(processes.nativeExecutionMemory.ingressBytes > 0);
         }, { interval: 25, timeout: 1500 });
       }

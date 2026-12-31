@@ -111,7 +111,8 @@ private:
 // The Server and its workerd processes talk only over descriptors the Server creates. Each
 // generation inherits, under fixed numbers: 1 and 2, its output pipes; 3, the write end of
 // its limit event pipe; 4, its listening Unix socket <stack>/run/<slot>-<generation>.sock (probes
-// and the runtime RPC); 5, shared memory for its lifecycle snapshot. Descriptor 6 is unused.
+// and the runtime RPC); 5, shared memory for its lifecycle snapshot. An ordinary process using the
+// shared execution pool maps the usage counters from 6 and closes it at startup.
 // The runtime calls back over <stack>/run/binding.sock and
 // source.sock, which `bindingAddress` and `sourceAddress` name. With the sandbox the launcher
 // also gets 7 (its status socket) and 8 (the workerd file); it closes both before workerd runs. For

@@ -79,6 +79,27 @@ In automatic mode with multiple execution slots, ordinary children share the 80%
 
 Quarantine and durable children keep their individual slot limits. New work for them also observes execution pool pressure at the node. The equal share in `processes.configuration.threadedMemoryBytes` remains the compatibility limit for older children. Explicit caps and single-slot deployments use the per-process check. `executionPoolBytes` is positive when automatic pooling is active. `executionRssBytes` reports its last sample. Both fields are in `processes.configuration`.
 
+Calls that have already started can grow between two RSS samples. With a paired
+runtime, each ordinary process publishes one usage count for the pool on a shared
+page. The node supplies measured RSS for the other process classes and clears a
+departed process's counter after reaping it. Each process counts the larger of
+resident bytes and tracked bytes at the sample, then adds any net increase in
+tracked memory. The count includes no allowance for future stack or socket growth.
+
+Before accepting growth the process publishes the proposed increase, checks
+the sum against the execution ceiling, and removes a refused increase. Concurrent
+allocations can both be refused. The allocation path takes no cross-process lock.
+In-flight work can still use the space above the admission watermark. Releasing
+a buffer returns its tracked bytes immediately. Resident pages count until a
+later sample observes their release. An over-limit allocation can interrupt the
+growing call with `PROCESS_MEMORY_PRESSURE`. Its execution may have already
+produced effects.
+
+This check does not enforce a hard RSS cap. Sums of per-process RSS can include
+shared mappings more than once. Native allocations outside the tracked paths and
+growth observable only after allocation can exceed the ceiling before sampling.
+Use a cgroup limit for the node's outer boundary.
+
 An ordinary owner holds its descriptors until join. Stack pages, event-loop allocations and process startup costs enter RSS as they become resident. The owner carries no fixed stack or event-loop memory charge. Cold preparation accounts for a starting heap until the first V8 measurement. Actual heap capacity, external buffers, stored source and log records continue to count. An isolate's application limit still applies independently.
 
 The daemon admits ordinary ingress, Binding and forwarded calls against its 20% node memory share. Every 500 ms it samples live allocator bytes on glibc and RSS on other supported hosts. A valid sample expires after 1.5 seconds. Ordinary calls leave 10% of the daemon budget as headroom, capped at 512 MiB. Ingress WebSocket upgrades leave 20%, capped at 1,024 MiB, so long-lived sockets leave room for short calls. Both lines resume after usage falls a further 5% of budget, capped at 256 MiB. A refusal names node memory and carries proof before dispatch. Established sockets deliver frames under their own budgets.
