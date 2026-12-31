@@ -15,9 +15,12 @@
 #include <utility>
 #include <vector>
 
-// docs/bucket-format.md §§4, 6.1, 7.1. Each new writer instance starts
-// its own sequence. Cursors and entries are hints and may disappear.
+// docs/bucket-format.md §§4, 6.1, 7.1. The reserved writer preserves the
+// existing key and deployment receipt format. Manifest writer ids stay unique.
 namespace coworkerd::state {
+
+inline constexpr char GLOBAL_WRITER[] = "0000000000000000";
+inline constexpr uint64_t CHANGE_RETENTION_MS = 24ull * 60 * 60 * 1000;
 
 using Cursor = std::map<std::string, uint64_t>;  // writer -> last consumed
 // Policy for a disposable hint. The combined count covers all three
@@ -44,11 +47,6 @@ struct Changes {
   // With recheckLoaded: the periodic check is due and no entry was lost.
   // What is in memory goes on until the check has found something else.
   bool routine = false;
-  // Directly verified outbox facts invalidate without a writer position.
-  bool recovered = false;
-  // A complete listing retired only positions already consumed under a
-  // covered recovery window. Forget those writers without a gap refresh.
-  bool retirement = false;
 };
 
 struct ChangeWindow {
@@ -64,7 +62,8 @@ public:
   // For a local writer resuming its own immutable publication. Positions
   // are dispatched without gaps and leave unresolved only on confirmation.
   // This says nothing about bytes supplied by another caller or writer.
-  bool locallyConfirmed(const ChangeKey& at) const {
+  virtual kj::Promise<void> publish(ChangeKey& at, Change change);
+  virtual bool locallyConfirmed(const ChangeKey& at) const {
     auto it = dispatched.find(at.writer);
     return at.sequence && it != dispatched.end() && at.sequence <= it->second.high &&
         !it->second.unresolved.contains(at.sequence);
@@ -131,6 +130,7 @@ private:
 class ChangeBucket {
 public:
   virtual ~ChangeBucket() = default;
+  virtual uint64_t storeTime() const { return 0; }
   virtual kj::Promise<bool> createOnce(std::string name, std::string bytes) = 0;
   virtual kj::Promise<std::optional<std::string>> read(std::string name) = 0;
   // Map startAfter to ObjectStore::listPage's last parameter. It is an
@@ -140,7 +140,7 @@ public:
   virtual kj::Promise<void> remove(std::string name) = 0;
 };
 
-class PagedChangeStore final: public ChangeStore {
+class PagedChangeStore: public ChangeStore {
 public:
   // At 1,000 keys/page, 8,000 entries from a busy writer can fill
   // eight pages. Seek its tail for discovery and let the next prune
@@ -161,6 +161,9 @@ public:
   // Damaged entries read so far, each also logged with its key.
   uint64_t damagedEntries() const { return damaged; }
 
+protected:
+  kj::Promise<Cursor> streamHeads(std::string prefix, std::string after, uint64_t* sampled = nullptr);
+
 private:
   ChangeBucket& bucket;
   uint32_t pageSize, pagesPerPoll;
@@ -168,6 +171,34 @@ private:
   struct Scan;
   std::unique_ptr<Scan> scan;
   kj::Promise<bool> nextPage(Scan&);
+};
+
+// One shared stream per bucket. Only a confirmed conditional create chooses
+// a position. Each concurrent publisher holds just a hint of the tail.
+class GlobalChangeLog final: public PagedChangeStore {
+public:
+  explicit GlobalChangeLog(ChangeBucket& bucket): PagedChangeStore(bucket, 1000), io(bucket) {}
+  kj::Promise<void> publish(ChangeKey& at, Change change) override;
+  bool locallyConfirmed(const ChangeKey& at) const override {
+    return at.writer == GLOBAL_WRITER && at.sequence != 0;
+  }
+  kj::Promise<Cursor> heads() override;
+  kj::Promise<void> prune(uint64_t keepMs);
+
+  // Both warm startup and live polling stream exact keys until NoSuchKey.
+  // The batch bound limits scratch memory, never the size of the backlog.
+  struct Batch {
+    Changes changes;
+    bool caughtUp = false;
+    std::optional<kj::Exception> failure;
+  };
+  kj::Promise<Batch> readBatch(Cursor cursor, uint32_t limit);
+
+private:
+  ChangeBucket& io;
+  std::optional<uint64_t> tail;
+  uint64_t sampled = 0;
+  kj::Promise<void> append(ChangeKey& at, std::string bytes);
 };
 
 // Pass the first key to the tenant store. Reserve each subsequent key
@@ -221,9 +252,9 @@ public:
   using Refresh = std::function<kj::Promise<void>(Changes)>;
   ChangeReader(ChangeStore&, Cursor start, Refresh);
   KJ_DISALLOW_COPY_AND_MOVE(ChangeReader);
-  // With a durable outbox and a recent recovery boundary, discovery
-  // need only read listed positions. A fully consumed writer can expire.
-  kj::Promise<void> poll(uint32_t maxEntries, bool discover, bool recheck, bool covered = false);
+  kj::Promise<void> poll(uint32_t maxEntries, bool discover, bool recheck);
+  kj::Promise<void> consume(GlobalChangeLog& log, uint32_t maxEntries);
+  kj::Promise<void> reset(Cursor heads);
   const Cursor& applied() const { return cursor; }
   // What the last poll established, also after it threw.
   // A walk over the writers can take several polls. Ended: this poll

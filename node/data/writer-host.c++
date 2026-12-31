@@ -1216,7 +1216,7 @@ std::optional<DurableLog::SocketOpenAuthority> WriterHost::authorizeSocketOpen(
   return DurableLog::SocketOpenAuthority{writer->opening->process.processId, writer->home->sockets};
 }
 
-std::vector<std::string> WriterHost::closeNamespaces(const std::vector<std::string>& namespaces) {
+std::vector<std::string> WriterHost::closeNamespaces(const std::vector<std::string>& namespaces, bool reset) {
   std::set<std::string> requested(namespaces.begin(), namespaces.end()), pending;
   // A replacement can be between the old stream's removal and the
   // new stream's registration. Maintenance must still see this root.
@@ -1235,7 +1235,7 @@ std::vector<std::string> WriterHost::closeNamespaces(const std::vector<std::stri
     // A relay cannot delay the close request. Do not tell maintenance
     // the root is free while either its open or a live relay remains.
     if (child->ending || stream->installing || stream->holds->count ||
-        !child->connection->close(stream->opening->route()) || stream->home->relays.use_count() > 1)
+        !child->connection->close(stream->opening->route(), reset) || stream->home->relays.use_count() > 1)
       pending.insert(ns);
   }
   std::vector<std::string> closed;
@@ -1638,9 +1638,11 @@ kj::Promise<void> WriterHost::releaseDeleted(SessionStart start, std::string id,
       [&](DeletionBasis basis) -> kj::Promise<void> {
     // CLOSE of the root orders the child's final deliveries for its facets.
     // A replacement between detach and installation is covered here too.
+    // The tenant is gone, so the close does not wait for the objects' work:
+    // a request that streams or holds a socket would keep it waiting for ever.
     const auto timeout = log.settings.config.confirmTimeoutMs * kj::MILLISECONDS;
     const auto deadline = timer.now() + timeout;
-    while (current() && closeNamespaces({id}).empty()) {
+    while (current() && closeNamespaces({id}, true).empty()) {
       KJ_REQUIRE(timer.now() < deadline, "deleted namespace close timed out");
       co_await timer.atTime(std::min(deadline, timer.now() + 20 * kj::MILLISECONDS));
     }

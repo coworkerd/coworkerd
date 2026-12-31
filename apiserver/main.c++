@@ -69,7 +69,6 @@
 #include <strings.h>
 #include <fcntl.h>
 #include <arpa/inet.h>
-#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -422,8 +421,7 @@ public:
         credentials(writer), inventory(writer, reports, settings.cleanupGraceMs),
         workers(writer, storage, {&secretsKey, 1}, settings.pathRouting) {}
 
-  // Run independently of tenant activity, including immediately after a
-  // control-plane restart. A slow prefix must not stall other maintenance.
+  // Coalesce cleanup after publications. An idle tick does no bucket I/O.
   kj::Promise<void> pruneChanges() {
     for (;;) {
       if (admission.active()) {
@@ -1391,99 +1389,6 @@ private:
   coworkerd::control::WorkerRequests<coworkerd::ObjectStore> workers;
 };
 
-// What this control plane registers as its own addresses in the object store (members/control-plane-<id>): its listen
-// address's host, or every address of this host when it listens on all of them.
-std::vector<std::string> controlAddresses(const std::string& listenAddress) {
-  auto host = listenAddress.substr(0, listenAddress.rfind(':'));
-  if (host.starts_with('[') && host.ends_with(']')) host = host.substr(1, host.size() - 2);
-  if (!host.empty() && host != "0.0.0.0" && host != "::" && host != "*") return {host};
-  std::vector<std::string> addresses;
-  ifaddrs* interfaces = nullptr;
-  if (getifaddrs(&interfaces) != 0) return addresses;
-  for (auto* entry = interfaces; entry != nullptr; entry = entry->ifa_next) {
-    if (entry->ifa_addr == nullptr) continue;
-    char text[INET6_ADDRSTRLEN] = {};
-    if (entry->ifa_addr->sa_family == AF_INET)
-      inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in*>(entry->ifa_addr)->sin_addr, text, sizeof(text));
-    else if (entry->ifa_addr->sa_family == AF_INET6)
-      inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6*>(entry->ifa_addr)->sin6_addr, text, sizeof(text));
-    else continue;
-    std::string address = text;
-    if (address.find('%') != std::string::npos) continue;  // a scoped link-local address: never a cluster's own
-    if (std::find(addresses.begin(), addresses.end(), address) == addresses.end() && addresses.size() < 64) addresses.push_back(address);
-  }
-  freeifaddrs(interfaces);
-  return addresses;
-}
-
-// This control plane renews its own address registration in the object store (members/control-plane-<id>) every
-// CONTROL_PLANE_RENEW_MS so nodes keep its addresses in their cluster egress deny set. It also counts the change notices
-// there: a node that lists the members sees that there is something to read.
-constexpr uint32_t CONTROL_PLANE_RENEW_MS = 10000;
-kj::Promise<void> renewControlPlaneForever(ControlAdmission& admission, kj::Timer& timer) {
-  const auto& key = admission.registrationKey();
-  uint64_t failures = 0;
-  for (;;) {
-    // At once after a change notice, unless the last write failed.
-    auto due = timer.afterDelay(CONTROL_PLANE_RENEW_MS * kj::MILLISECONDS);
-    co_await (failures ? kj::mv(due) : due.exclusiveJoin(admission.behind()));
-    std::string failure;
-    try {
-      co_await timer.timeoutAfter(CONTROL_PLANE_RENEW_MS * kj::MILLISECONDS, admission.refresh());
-      failures = 0;
-      continue;
-    } catch (const kj::Exception& error) {
-      if (!admission.active()) throw;
-      failure = cleanReason(error.getDescription().cStr());
-    }
-    ++failures;
-    if (failures == 1 || failures % 60 == 0)
-      std::cout << "[control] {\"event\":\"registration-renew-failed\",\"key\":\"" << jsonEscape(key)
-                << "\",\"failures\":" << failures << ",\"reason\":\"" << jsonEscape(failure) << "\"}" << std::endl;
-  }
-}
-
-// Stale control-plane address registrations left by crashed instances are removed once far past expiry (24 hours by
-// the store's clock), at startup and once an hour after.
-constexpr uint64_t CONTROL_PLANE_PRUNE_INTERVAL_MS = 3600000;
-kj::Promise<void> pruneControlPlanesForever(coworkerd::ObjectStore& storage, kj::Timer& timer,
-    ControlAdmission& admission, TenantWriter& writer) {
-  auto expired = [](const auto& item) {
-    return item.lastModifiedUnixMs && item.pageDateUnixMs > item.lastModifiedUnixMs &&
-        item.pageDateUnixMs - item.lastModifiedUnixMs > coworkerd::CONTROL_PLANE_PRUNE_AGE_MS;
-  };
-  for (;;) {
-    uint64_t pruned = 0;
-    std::string failure;
-    try {
-      // This is the dedicated address prefix, independent of the number
-      // of tenants. Complete the listing before removing anything.
-      auto listing = co_await timer.timeoutAfter(10 * kj::SECONDS,
-          storage.list(coworkerd::state::controlPlanePrefix()));
-      for (const auto& listed: coworkerd::readControlPlaneListing(listing)) {
-        if (listed.key == admission.registrationKey() || !expired(listed)) continue;
-        // A renewal can record the same bytes and ETag with a newer time.
-        auto current = co_await timer.timeoutAfter(5 * kj::SECONDS, storage.headObject(listed.key));
-        // LIST strips the quotes. HEAD preserves them for If-Match.
-        if (!current || listed.etag.empty() || current->etag != '"' + listed.etag + '"' || !expired(*current)) continue;
-        co_await timer.timeoutAfter(5 * kj::SECONDS, writer.check());
-        KJ_REQUIRE(admission.active(), "control admission stopped");
-        co_await timer.timeoutAfter(5 * kj::SECONDS, storage.remove(listed.key));
-        ++pruned;
-      }
-    } catch (const kj::Exception& error) {
-      if (writer.isStopped() || !admission.active()) throw;
-      failure = cleanReason(error.getDescription().cStr());
-    }
-    if (pruned > 0 || !failure.empty()) {
-      std::cout << "[control] {\"event\":\"control-plane-prune\",\"pruned\":" << pruned
-                << (failure.empty() ? std::string() : ",\"reason\":\"" + jsonEscape(failure) + "\"")
-                << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
-    }
-    co_await timer.afterDelay(CONTROL_PLANE_PRUNE_INTERVAL_MS * kj::MILLISECONDS);
-  }
-}
-
 int runControlPlane(const std::vector<std::string>& args) {
   ControlSettings settings;
   for (size_t i = 0; i < args.size(); ++i) {
@@ -1562,28 +1467,18 @@ int runControlPlane(const std::vector<std::string>& args) {
   coworkerd::ObjectStore storage(settings.storage, io.provider->getNetwork(), timer);
   auto address = io.provider->getNetwork().parseAddress(settings.listenAddress.c_str()).wait(io.waitScope);
   auto listener = address->listen();
-  // Port zero asks the OS to choose an unused port; report and advertise the
+  // Port zero asks the OS to choose an unused port; report the
   // bound endpoint, so callers need not reserve and release a port first.
   if (settings.listenAddress.ends_with(":0"))
     settings.listenAddress.replace(settings.listenAddress.rfind(':') + 1, std::string::npos,
         std::to_string(listener->getPort()));
-  std::string registrationId;
-  {
-    std::array<unsigned char, 16> random{};
-    KJ_REQUIRE(RAND_bytes(random.data(), random.size()) == 1, "cannot name this control plane's registration");
-    constexpr const char* HEX = "0123456789abcdef";
-    registrationId.reserve(32);
-    for (auto byte : random) { registrationId += HEX[byte >> 4]; registrationId += HEX[byte & 15]; }
-  }
-  const auto announced = controlAddresses(settings.listenAddress);
-  ControlAdmission admission(storage, {registrationId, {}, {coworkerd::state::RECOVERY_FEATURE}, coworkerd::state::MemberFeatures::CONTROL_PLANE},
-      {settings.instance, announced});
-  const auto& registrationKey = admission.registrationKey();
+  ControlAdmission admission(storage, {coworkerd::state::newChangeWriter().writer, {}, {},
+      coworkerd::state::MemberFeatures::CONTROL_PLANE});
   const auto started = monotonicTimeMs();
   for (;;) {
     try {
       timer.timeoutAfter(std::min<uint32_t>(settings.startupTimeoutMs, 5000) * kj::MILLISECONDS,
-          admission.refresh()).wait(io.waitScope);
+          admission.bind()).wait(io.waitScope);
       break;
     } catch (const kj::Exception& error) {
       if (admission.isStopped() || !coworkerd::isStorageFailure(error) ||
@@ -1598,8 +1493,7 @@ int runControlPlane(const std::vector<std::string>& args) {
         // notice independently. The control plane waits only for local stop.
         coworkerd::requireStorage(admission.active(), "control admission expired during namespace removal");
         co_return;
-      }, &timer, [&]() -> kj::Promise<void> { admission.published(); return kj::READY_NOW; },
-      [&] { admission.abandoned(); }});
+      }, &timer, config.desiredState.changeRetentionHours * 3600000ull});
   writer.check().wait(io.waitScope);
   ControlService service(settings, storage, timer, io.provider->getNetwork(), *headerTable, admission, writer, secretsKey);
   kj::HttpServer server(timer, *headerTable, [&](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {
@@ -1622,22 +1516,13 @@ int runControlPlane(const std::vector<std::string>& args) {
             << settings.pollIntervalMs << ",\"secretsKeyFile\":\"" << jsonEscape(settings.secretsKeyFile) << "\",\"secretsKeySource\":\""
             << settings.secretsKeySource << "\",\"secretsKey\":\"" << secretsKey.fingerprint() << "\",\"state\":{\"clusterId\":\"" << admission.bucket().clusterId << "\"}"
             << "}}" << std::endl;
-  std::cout << "[control] {\"event\":\"register\",\"key\":\"" << jsonEscape(registrationKey) << "\",\"addresses\":[";
-  for (size_t i = 0; i < announced.size(); ++i) std::cout << (i ? ",\"" : "\"") << jsonEscape(announced[i]) << "\"";
-  std::cout << "]}" << std::endl;
   std::cout << "[control] ready http=" << settings.listenAddress << std::endl;
   auto stop = shutdown.next(io.unixEventPort);
   server.listenHttp(*listener).exclusiveJoin(stop.ignoreResult()).exclusiveJoin(runLogClock(timer))
-      .exclusiveJoin(renewControlPlaneForever(admission, timer))
-      .exclusiveJoin(pruneControlPlanesForever(storage, timer, admission, writer))
       .exclusiveJoin(service.maintainTenants())
       .exclusiveJoin(service.pruneChanges()).wait(io.waitScope);
   writer.stop();
-  try {
-    timer.timeoutAfter(2 * kj::SECONDS, admission.withdraw()).wait(io.waitScope);
-  } catch (const kj::Exception& error) {
-    std::cerr << "[control] registration removal failed: " << cleanReason(error.getDescription().cStr()) << std::endl;
-  }
+  admission.stop();
   std::cout << "[control] {\"event\":\"stopped\"}" << std::endl;
   return 0;
 }

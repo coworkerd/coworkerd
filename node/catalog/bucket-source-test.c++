@@ -61,7 +61,7 @@ struct Store {
     if (beforeGet) beforeGet(name);
     if (name == delay && gate) co_await *std::exchange(gate, nullptr);
     if (errors.contains(name)) co_return errors.at(name);
-    if (!data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
+    if (!data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>", date};
     co_return ObjectResponse{200, data.at(name), date};
   }
   kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
@@ -80,8 +80,9 @@ struct Store {
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token,
       std::string delimiter = {}, std::string after = {}) {
+    if (prefix == delay && gate) co_await *std::exchange(gate, nullptr);
     if (errors.contains(prefix)) failStorage("listing unavailable");
-    if (changePage && prefix == changesPrefix()) co_return changePage(std::move(token));
+    if (changePage && prefix == writerPrefix(GLOBAL_WRITER)) co_return changePage(std::move(token));
     if (claims) {
       check(prefix == hostnamePrefix("site.test") && limit == 1000 && delimiter.empty(), "wrong hostname page");
       co_return claims(token, after);
@@ -548,7 +549,7 @@ struct Stack {
   Meter meter;
   TenantAccounting ledger{meter, "node", 0, 744, 1};
   Bucket proposal = newBucket(integration::FORMAT);
-  MemberFeatures local{"node", proposal.clusterId, {RECOVERY_FEATURE}};
+  MemberFeatures local{"node", proposal.clusterId, {}};
 
   Stack(Store& store, kj::WaitScope& wait): meter(store) {
     struct Exclusive final: integration::SetupExclusion<Store> {
@@ -944,128 +945,34 @@ void discoveryWatch(kj::WaitScope& wait) {
   }
 }
 
-// The registrations of the control planes say how many notices there are. The
-// node reads them when that has changed, and nothing at all otherwise.
-void countedNotices(kj::WaitScope& wait) {
-  const auto system = key(TenantIdKey{"default", false});
+// Only a complete read through the end can renew change freshness.
+void uncountedNotices(kj::WaitScope& wait) {
   Node n(wait);
   double now = 1000;
   auto rounds = std::make_shared<ControlRounds>([&] { return now; });
   n.live.noteRounds(rounds);
   kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
   auto driver = n.live.run(timer, 5, 8);
-  unsigned heads = n.feed.headReads;
-  auto stored = n.store.reads;
-  auto tick = [&](unsigned times = 1) {
-    while (times--) {
-      now += 5;
-      n.source.now += 5;
-      timer.advanceTo(timer.now() + 5 * kj::MILLISECONDS);
-      check(!driver.poll(wait), "driver stopped");
-    }
-  };
-  auto listed = [&](ControlRounds::Counts counts) {
-    rounds->announced(rounds->begin(ControlRounds::CHANGES), counts);
+  auto tick = [&] {
+    now += 5;
+    n.source.now += 5;
+    timer.advanceTo(timer.now() + 5 * kj::MILLISECONDS);
     check(!driver.poll(wait), "driver stopped");
   };
-  // A poll asks for the writers once or twice.
-  auto polls = [&] { return n.feed.headReads - std::exchange(heads, n.feed.headReads); };
-  auto verified = [&] {
-    auto before = stored[system];
-    stored = n.store.reads;
-    return stored[system] - before;
-  };
   auto age = [&] { return rounds->ageMs(ControlRounds::CHANGES); };
-  tick(3);
-  check(polls() >= 3 && verified(), "without counts it polls, and rechecks its tenants");
-  // The first counts are read at once, before any tick. A control plane that
-  // is new here can stand for one that ended before its notice was out. So the
-  // tenants are verified, too, not sooner than by the clock.
-  listed(ChangeCounts{{"cp-a", {3}}});
-  check(polls() && !verified() && age() == 0, "news waited for the timer");
-  tick(2);
-  check(polls() && verified() == 1, "a new control plane left the tenants unverified");
-  const auto before = age();
-  tick(50);
-  check(!polls() && n.store.reads == stored, "something was read by the clock");
-  check(age() == before + 250, "the notices were fresh without a listing");
-  listed(ChangeCounts{{"cp-a", {3}}});
-  check(!polls() && n.store.reads == stored && age() == 0, "a listing with the same counts read the notices");
-  listed(ChangeCounts{{"cp-a", {4}}});
-  check(polls() && !verified() && age() == 0, "a new notice was not read at once, or a known control plane rechecked");
-
-  // A poll that failed is repeated by the timer until one succeeds.
+  auto stored = n.store.reads;
+  tick();
+  check(age() == 0 && n.store.reads == stored, "idle poll read a tenant");
   n.feed.outage = true;
-  now += 100;
-  listed(ChangeCounts{{"cp-a", {5}}});
-  check(polls() && age() == 100, "a failed poll counted");
-  tick(2);
-  check(polls() >= 2, "a failed poll was not repeated");
-  listed(ChangeCounts{{"cp-a", {5}}});
-  check(age() == 110, "a listing vouched for notices that were not read");
+  tick();
+  tick();
+  check(age() == 10 && !n.live.watchConnected(), "failed poll certified freshness");
   n.feed.outage = false;
   tick();
-  polls();
-  check(age() == 0 && rounds->since(rounds->begin(ControlRounds::CHANGES)), "the poll after an outage did not count");
-  tick(5);
-  check(!polls(), "went on polling after an outage");
-
-  // A count that arrives during a poll belongs to the next one.
-  auto held = kj::newPromiseAndFulfiller<void>();
-  n.feed.headGate = &held.promise;
-  listed(ChangeCounts{{"cp-a", {6}}});
-  listed(ChangeCounts{{"cp-a", {7}}});
-  check(polls() && age() > 0, "a listing vouched for a poll that began before it");
-  held.fulfiller->fulfill();
-  check(!driver.poll(wait), "driver stopped");
-  polls();
-  tick();
-  check(polls(), "a count that arrived during a poll was taken as read");
-  tick(5);
-  check(!polls(), "kept polling");
-
-  // A missing entry leaves nothing of the notices valid until all are read again.
+  check(age() == 0 && n.live.watchConnected(), "poll did not recover");
   n.feed.gapA = true;
-  listed(ChangeCounts{{"cp-a", {8}}});
-  check(polls() && rounds->changesMissed() == 1 && age() == -1, "a gap counted");
-  listed(ChangeCounts{{"cp-a", {8}}});
-  check(age() == -1 || polls(), "a listing vouched after a gap");
-  n.feed.gapA = false;
   tick();
-  polls();
-  tick(5);
-  check(!polls() && age() >= 0 && !rounds->missing(), "the gap never ended");
-  verified();
-
-  // Another control plane, an edit that one of them gave up, and one that is
-  // gone: each time the tenants in memory are verified once.
-  for (auto& counts: {ChangeCounts{{"cp-a", {8}}, {"cp-b", {}}}, ChangeCounts{{"cp-a", {8, 1}}, {"cp-b", {}}},
-      ChangeCounts{{"cp-a", {8, 1}}}}) {
-    tick(5);
-    check(!polls() && !verified(), "something was read by the clock");
-    listed(counts);
-    check(polls() && verified() == 1, "the tenants were not verified");
-    tick(20);
-    check(!polls() && n.store.reads == stored, "verified more than once");
-  }
-
-  // The store is away just when they are due: that is made up for.
-  tick(5);
-  n.feed.outage = true;
-  listed(ChangeCounts{{"cp-a", {9, 2}}});
-  check(polls() && age() > 0, "a failed poll counted");
-  n.feed.outage = false;
-  verified();
-  tick(3);
-  check(polls() && verified() == 1, "an outage left the tenants unverified");
-  tick(20);
-  check(!polls() && n.store.reads == stored, "verified more than once");
-
-  // One that does not count: polling by the clock as before.
-  listed(std::nullopt);
-  polls();
-  tick(4);
-  check(polls() >= 4 && verified(), "did not go back to polling");
+  check(rounds->missing(), "ignored a lost entry");
 }
 
 // A poll counts from its start, on the clock it is given, and only if it
@@ -1295,8 +1202,8 @@ void catalogTimer(kj::WaitScope& wait) {
   check(!background.poll(wait) && n.feed.headReads == initial + 1 && !n.feed.headGate &&
       n.store.reads[system] == reads, "missing first scheduled poll");
   advance(5);
-  check(!background.poll(wait) && n.feed.headReads == initial + 1 && n.store.reads[system] > reads,
-      "discovery delayed checks or overlapped another poll");
+  check(!background.poll(wait) && n.feed.headReads == initial + 1 && n.store.reads[system] == reads,
+      "overlapping change poll or unrelated tenant read");
   n.feed.onHeads = [] { failStorage("discovery failed"); };
   paused.fulfiller->fulfill();
   check(!background.poll(wait) && n.live.health().status() == AvailabilityStatus::DEGRADED &&
@@ -1310,7 +1217,7 @@ void catalogTimer(kj::WaitScope& wait) {
   advance(5);
   check(!background.poll(wait) && n.live.health().status() == AvailabilityStatus::HEALTHY, "lost recovery");
   advance(5);
-  check(!background.poll(wait) && n.store.reads[system] > reads, "lost the full recheck of a poll that failed");
+  check(!background.poll(wait) && n.store.reads[system] == reads, "temporary failure reread healthy tenants");
   n.expectWatch(true, 2);
   auto late = kj::newPromiseAndFulfiller<void>();
   n.feed.headGate = &late.promise;
@@ -1877,6 +1784,25 @@ void superseded(kj::WaitScope& wait) {
       retained.worker() == "site", "late recheck left progress or revived an evicted slot");
 }
 
+// A deleted tenant is reported once, when this node had it installed. Never
+// for an id the node did not serve.
+void deletedTenantReported(kj::WaitScope& wait) {
+  Node n(wait);
+  std::vector<std::string> told;
+  n.live.onTenantDeleted([&](const std::string& id) { told.push_back(id); });
+  check(std::holds_alternative<RuntimeRequest>(n.route(wait)), "fixture route did not load");
+  check(std::holds_alternative<LookupError>(n.live.tenants().byId("nobody").wait(wait)) && told.empty(),
+      "reported an id this node never served");
+  auto gone = n.tenant;
+  gone.status = "deleting";
+  gone.revision = 2;
+  n.store.publish(gone);
+  n.feed.records[key(ChangeKey{n.feed.b, 2})].revisions = {{"a", 2}};
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  check(told == std::vector<std::string>{"a"}, "deletion of an installed tenant was not reported once");
+}
+
 
 struct Gateway final: SelectedIngressOwner {
   kj::HttpHeaderTable table;
@@ -2282,7 +2208,7 @@ void bindBeforeAdmission(kj::WaitScope& wait) {
     } else {
       auto live = open().wait(wait);
       check(live->deployment().resident("default") && !objects.reads.contains(key(TenantIdKey{"other", false})) &&
-          objects.directories == std::vector<std::string>{featuresPrefix(), changesPrefix(),
+          objects.directories == std::vector<std::string>{featuresPrefix(), writerPrefix(GLOBAL_WRITER),
               manifestsPrefix("default"), manifestsPrefix("default")}, "bound catalog startup order");
       live->invalidBucket();
     }
@@ -2565,7 +2491,7 @@ void deploymentStartup(kj::WaitScope& wait) {
   {
     auto driver = base.run();
     const auto markers = store.reads[key(Marker::BUCKET)];
-    auto polls = [&] { return std::ranges::count(store.directories, changesPrefix()); };
+    auto polls = [&] { return store.reads[key(ChangeKey{GLOBAL_WRITER, 1})]; };
     const auto before = polls();
     advance(99);
     check(!driver.poll(wait) && polls() == before, "polled too soon");
@@ -2580,9 +2506,7 @@ void deploymentStartup(kj::WaitScope& wait) {
       "drain lost a pin or kept admitting work");
 }
 
-// A writer can disappear between member samples, even before it publishes
-// the ordinary notice. Only a verified fact can refresh a resident. A
-// short restart replays the unseen tail and leaves unrelated rows local.
+// No member sample is required for ordinary or failed tenant refreshes.
 void shortLivedWriter(kj::WaitScope& wait) {
   Store store;
   Stack stack(store, wait);
@@ -2591,8 +2515,6 @@ void shortLivedWriter(kj::WaitScope& wait) {
   kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
   NodeBinding node(store, "node", stack.directory);
   store.date = 100000;
-  store.data[key(FeatureKey{RECOVERY_FEATURE})] =
-      encodeFeature({RECOVERY_FEATURE, Feature::MAY_IGNORE, integration::FORMAT});
   store.publish(active("default"));
   auto a = active("a");
   const auto ns = sha256Hex("retry-db");
@@ -2612,14 +2534,13 @@ void shortLivedWriter(kj::WaitScope& wait) {
   live->noteRounds(rounds);
   auto driver = live->run(timer, 5000, 1000);
   auto listed = [&] {
-    rounds->announced(rounds->begin(ControlRounds::CHANGES), ChangeCounts{{"cp-a", {1}}});
     check(!driver.poll(wait), "change driver stopped");
   };
   listed();
   store.reads.clear();
   a.revision = a.computation.front() = 2;
   store.publish(a);
-  auto change = key(ChangeKey{std::string(16, 'b'), 1});
+  auto change = key(ChangeKey{GLOBAL_WRITER, 1});
   store.data[change] = encodeChange({{{"a", 2}}, {}, {}});
   // The short-lived B writer never appears in a registration sample.
   for (unsigned i = 0; i < 3; ++i) {
@@ -2636,7 +2557,8 @@ void shortLivedWriter(kj::WaitScope& wait) {
   // Recover that tenant without another publication or a full scan.
   a.revision = a.computation.front() = 3;
   store.publish(a);
-  auto second = key(ChangeKey{std::string(16, 'b'), 2});
+  auto second = key(ChangeKey{GLOBAL_WRITER, 2});
+  const auto probes = store.reads[second];
   store.data[second] = encodeChange({{{"a", 3}}, {}, {}});
   auto registration = key(TenantIdKey{"a", false});
   store.errors[registration] = {503, ""};
@@ -2652,7 +2574,7 @@ void shortLivedWriter(kj::WaitScope& wait) {
   store.errors.erase(registration);
   advance(60);
   check(revision() == 3 && live->health().failedRefreshes().empty() &&
-      live->deployment().trialReady("a", 3) && store.reads[second] == 1 &&
+      live->deployment().trialReady("a", 3) && store.reads[second] == probes + 1 &&
       !store.reads[key(TenantIdKey{"default", false})], "failed refresh required another notice or a full scan");
 
   // A namespace deletion withdraws a resident immediately, even if the
@@ -2660,7 +2582,7 @@ void shortLivedWriter(kj::WaitScope& wait) {
   a.revision = a.computation.front() = 4;
   a.databases.clear();
   store.publish(a);
-  store.data[key(ChangeKey{std::string(16, 'b'), 3})] = encodeChange({{{"a", 4}}, {ns}, {}});
+  store.data[key(ChangeKey{GLOBAL_WRITER, 3})] = encodeChange({{{"a", 4}}, {ns}, {}});
   store.errors[registration] = {503, ""};
   advance(15);
   check(std::get<LookupError>(live->tenants().byId("a").wait(wait)) == LookupError::STORAGE_UNAVAILABLE,
@@ -2671,7 +2593,28 @@ void shortLivedWriter(kj::WaitScope& wait) {
       "recovering a withdrawn tenant refreshed healthy residents");
 }
 
-void recoverChanges(kj::WaitScope& wait) {
+void suspendedDiskRead(kj::WaitScope& wait) {
+  Store store;
+  Stack stack(store, wait);
+  ManifestRecovery disk(stack.directory / "cache", stack.proposal.clusterId, 1 << 20);
+  disk.checkpoint().wait(wait);
+  auto manifest = active("a");
+  auto ticket = disk.ticket();
+  disk.store(ticket, manifest, encodeManifest(manifest, {})).wait(wait);
+  check(disk.read("a", 1 << 20).wait(wait).has_value(), "did not prime a disk read");
+  auto pending = disk.read("a", 1 << 20);
+  disk.suspend();
+  check(!disk.ticket() && !disk.read("a", 1 << 20).wait(wait), "read began without coverage");
+  disk.reset({{GLOBAL_WRITER, 4}}, 10000).wait(wait);
+  disk.resume();
+  check(!pending.wait(wait), "a suspended disk read survived recovery");
+  disk.store(ticket, manifest, encodeManifest(manifest, {})).wait(wait);
+  check(!disk.read("a", 1 << 20).wait(wait), "a pre-gap fill restored an old row");
+}
+
+enum class RecoveryCase { REPLAY, BLOCKED, RETRY, UNDATED, RESTART, DELETION, BASELINE, MIXED, SLEEP };
+
+void recoverChanges(kj::WaitScope& wait, RecoveryCase test = RecoveryCase::REPLAY) {
   Store store;
   Stack stack(store, wait);
   Feed cache;
@@ -2679,13 +2622,14 @@ void recoverChanges(kj::WaitScope& wait) {
   kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
   NodeBinding node(store, "node", stack.directory);
   store.date = 100000;
-  auto feature = key(FeatureKey{RECOVERY_FEATURE});
-  store.data[feature] = encodeFeature({RECOVERY_FEATURE, Feature::MAY_IGNORE, integration::FORMAT});
   node.bind(timer, 10, 100).wait(wait);
+  constexpr uint64_t minute = 60 * 1000;
+  const bool timing = test == RecoveryCase::BASELINE || test == RecoveryCase::MIXED || test == RecoveryCase::SLEEP;
   auto open = [&] {
     return LiveCatalog<Store>::open(node, ManifestLimits{}.encodedBytes, defaultCatalogLimits(60000),
         "*", revoked, cache, stack.ledger, [](auto) {}, {1 << 20, [](auto, auto, auto) {}},
-        timer, nullptr, nullptr, {stack.directory / "cache"}).wait(wait);
+        timer, nullptr, nullptr, {stack.directory / "cache", 512ull << 20,
+            timing ? 30 * minute : CHANGE_RETENTION_MS / 2}).wait(wait);
   };
   auto tick = [&] {
     store.date += 15000;
@@ -2701,221 +2645,294 @@ void recoverChanges(kj::WaitScope& wait) {
   };
   for (auto id: {"default", "a", "b", "c"}) publish(id, 1);
   const auto reg = key(TenantIdKey{"b", false});
-  const auto writer = std::string(16, 'c');
+  const auto writer = std::string(GLOBAL_WRITER);
   auto notice = [&](unsigned sequence, unsigned revision) {
     store.data[key(ChangeKey{writer, sequence})] = encodeChange({{{"a", revision}}, {}, {}});
   };
-  auto intent = [&](std::string id, unsigned revision) {
-    return pendingPrefix() + key(ManifestKey{std::move(id), revision});
-  };
-  {
-    auto live = open();
-    for (auto id: {"a", "b", "c"}) check(revision(live, id) == 1, "initial tenant load");
-    store.data[intent("a", 2)] = "1";
-    auto deletion = key(TenantIdKey{"a", true});
-    store.errors[deletion] = {503, ""};
-    auto healthy = key(ChangeKey{std::string(16, 'e'), 1});
-    // Verify the two independent paths even when the first intent's
-    // deletion check fails. Neither path should wait for its retry.
-    store.data[intent("b", 1)] = "1";
-    store.data[healthy] = encodeChange({{{"c", 1}}, {}, {}});
-    store.reads.clear();
-    tick();
-    bool failed = false;
-    try { live->poll(16, true, false).wait(wait); }
-    catch (const kj::Exception& error) { failed = isStorageFailure(error); }
-    live->drain().wait(wait);
-    check(failed && !live->watchConnected() && store.reads[reg] && store.reads[key(TenantIdKey{"c", false})] &&
-        store.reads[healthy] == 1, "one failed intent blocked a later intent or a normal notice");
-    store.errors.erase(deletion);
-    store.data.erase(intent("a", 2));
-    store.data.erase(intent("b", 1));
-  }
-  {
-    auto live = open();
-    auto healthy = key(ChangeKey{std::string(16, 'e'), 1});
-    check(store.reads[healthy] == 2, "checkpoint advanced past a failed intent walk");
-    store.data.erase(healthy);
-  }
-  // A writer can disappear entirely before discovery ends. The two
-  // clocks need not advance together (e.g. while a VM is suspended).
-  enum Stall { BOTH, STORE_ONLY, LOCAL_ONLY, SPLIT, EARLY, LIST_FAILED, FACT_FAILED, SPLIT_FAILED,
-    REVERSED, PARTIAL, DISCOVERY_FAILED };
-  for (auto mode: {BOTH, STORE_ONLY, LOCAL_ONLY, SPLIT, EARLY, LIST_FAILED, FACT_FAILED, SPLIT_FAILED,
-      REVERSED, PARTIAL, DISCOVERY_FAILED}) {
-    const bool split = mode == SPLIT || mode == SPLIT_FAILED;
-    const bool badFact = mode == FACT_FAILED || mode == SPLIT_FAILED;
-    const auto id = "slow-" + std::to_string(mode);
-    const auto idle = "idle-" + std::to_string(mode);
-    publish(id, 1);
-    publish(idle, 1);
-    auto live = open();
-    check(revision(live, id) == 1 && live->restoreSource().read(idle).wait(wait)->revision == 1,
-        "missing pre-stall tenant");
-    publish(id, 2);
-    publish(idle, 2);
-    check(live->restoreSource().cold(idle).wait(wait)->revision == 1, "expected an old disk row");
-    if (mode != EARLY && mode != REVERSED) {
-      store.date += 49 * 60000;
-      // In the split case most of the first interval passes in suspend.
-      timer.advanceTo(timer.now() + (split ? 1 : 49) * kj::MINUTES);
-    }
-    const auto missing = key(TenantIdKey{"missing", true});
-    if (mode == LIST_FAILED) store.errors[pendingPrefix()] = {503, ""};
-    if (badFact) {
-      store.data[intent("missing", 1)] = "1";
-      store.errors[missing] = {503, ""};
-    }
-    unsigned pages = 0;
-    store.changePage = [&](std::string token) {
-      ObjectListingPage page;
-      ++pages;
-      if (mode == REVERSED) {
-        // The last page alone would look like ten minutes of coverage.
-        page.dateUnixMs = store.date + (token.empty() ? 61 : 10) * 60000;
-        if (token.empty()) page.nextToken = "next";
-        else store.date = page.dateUnixMs;
-        return page;
-      }
-      if (token.empty()) {
-        const auto minutes = mode == EARLY ? 61 : 12;
-        if (mode != LOCAL_ONLY && !split) store.date += minutes * 60000;
-        if (mode != STORE_ONLY) timer.advanceTo(timer.now() + minutes * kj::MINUTES);
-      }
-      if (mode == DISCOVERY_FAILED) failStorage("slow discovery failed");
-      if (mode == PARTIAL && pages <= 8) page.nextToken = std::to_string(pages);
-      page.dateUnixMs = store.date;
-      return page;
+  auto at = [&](uint64_t number) { return key(ChangeKey{writer, number}); };
+  notice(1, 1);
+  if (timing) {
+    auto advance = [&](unsigned minutes) {
+      store.date += minutes * minute;
+      timer.advanceTo(timer.now() + minutes * kj::MINUTES);
     };
-    auto poll = [&] {
-      bool failed = false;
-      try { live->poll(16, true, false).wait(wait); }
-      catch (const kj::Exception& error) {
-        if (!isStorageFailure(error)) throw;
-        failed = true;
-      }
-      live->drain().wait(wait);
-      check(failed == (mode == LIST_FAILED || badFact || mode == DISCOVERY_FAILED), "unexpected inspection outcome");
-    };
-    poll();
-    store.changePage = {};
-    check(revision(live, id) == 2 && live->restoreSource().cold(idle).wait(wait)->revision == 2,
-        "slow discovery certified expired memory or disk coverage");
-    const bool resume = badFact || mode == LIST_FAILED;
-    if (resume) {
-      store.reads.clear();
-      tick();
-      poll();
-      check(!store.reads[key(TenantIdKey{"default", false})], "same gap interrupted healthy reloads");
-      store.errors.erase(pendingPrefix());
-      store.data.erase(intent("missing", 1));
-      store.errors.erase(missing);
-      tick();
+    auto poll = [&](auto& live) {
       live->poll(16, true, false).wait(wait);
       live->drain().wait(wait);
-      check(live->watchConnected() && !store.reads[key(TenantIdKey{"default", false})],
-          "healthy inspection failed to resume after an expired walk");
+    };
+    if (test == RecoveryCase::BASELINE) {
+      // A valid but slow baseline must keep its first observation on disk.
+      notice(2, 1);
+      const auto start = store.date;
+      unsigned delay = 12;
+      store.changePage = [&](std::string token) {
+        ObjectListingPage page;
+        if (token.empty()) {
+          page.objects.push_back({at(1)});
+          page.nextToken = "second";
+        } else {
+          check(token == "second", "unexpected page");
+          page.objects.push_back({at(2)});
+          if (delay == 45) {
+            // Commit after this page was sampled, before it comes back.
+            publish("c", 2);
+            store.data[at(3)] = encodeChange({{{"c", 2}}, {}, {}});
+            notice(4, 1);
+          } else if (!delay) {
+            page.objects.push_back({at(3)});
+            page.objects.push_back({at(4)});
+          }
+          advance(std::exchange(delay, 0));
+        }
+        page.dateUnixMs = store.date;
+        return page;
+      };
+      {
+        auto live = open();
+        check(revision(live, "c") == 1, "initial c");
+      }
+      {
+        ManifestCache disk(stack.directory / "cache", stack.proposal.clusterId);
+        auto cp = disk.checkpoint().wait(wait);
+        check(cp.cursor == Cursor{{writer, 2}} && cp.dateUnixMs == start, "dated baseline by its final page");
+      }
+      auto live = open();
+      check(revision(live, "c") == 1, "warm c");
+      advance(35);
+      delay = 45;
+      poll(live);
+      check(!delay, "long baseline did not run");
+      store.changePage = {};
+      advance(22);
+      notice(5, 1);
+      for (unsigned i = 1; i <= 4; ++i) store.data.erase(at(i));
+      poll(live);
+      check(revision(live, "c") == 2 && store.reads[at(5)] && live->watchConnected(),
+          "slow baseline granted a new window to a pruned cursor");
+      return;
     }
-    live = nullptr;
-    ManifestCache disk(stack.directory / "cache", stack.savedId());
-    check(disk.checkpoint().wait(wait).dateUnixMs == (resume ? store.date : 0),
-        "disk checkpoint did not follow the last complete, covered walk");
+    auto live = open();
+    live->noteRounds(std::make_shared<ControlRounds>([&] { return double(store.date); }));
+    check(revision(live, "b") == 1, "initial b");
+    store.reads.clear();
+    store.directories.clear();
+    store.errors[at(2)] = {404, "<Error><Code>NoSuchKey</Code></Error>", 0};
+    if (test == RecoveryCase::MIXED) {
+      advance(16);
+      poll(live);
+      store.errors.clear();
+      notice(2, 1);
+      tick();
+      poll(live);
+      check(!store.reads[reg] && store.directories.empty() && store.reads[at(3)] == 1,
+          "debited the same interval for an undated miss and the next Date");
+    } else {
+      // The node lease counts host suspend even if the event timer stops.
+      publish("b", 2);
+      store.data.erase(at(1));
+      notice(3, 1);
+      store.date += 70 * minute;
+      tick();
+      poll(live);
+      poll(live);
+      check(revision(live, "b") == 2 && store.reads[at(4)] && live->watchConnected(),
+          "undated miss after suspend certified a pruned cursor");
+    }
+    return;
   }
-  notice(1, 1);
   {
     auto live = open();
     check(revision(live, "a") == 1 && revision(live, "b") == 1 && revision(live, "c") == 1, "first fills");
-    auto before = store.reads;
-    store.data[intent("a", 2)] = "1";
-    tick();
-    live->poll(16, true, false).wait(wait);
-    live->drain().wait(wait);
-    check(revision(live, "a") == 1 && store.reads[reg] == before[reg], "intent alone displaced a tenant");
+    store.reads.clear();
+    store.directories.clear();
+    for (unsigned i = 1; i <= 4; ++i) {
+      tick();
+      live->poll(16, true, false).wait(wait);
+    }
+    check(store.reads.size() == 1 && store.reads[at(2)] == 4 && store.directories.empty(),
+        "idle poll did more than one exact GET");
+    // A committed revision without a notice is an uncertain publication.
     publish("a", 2);
     tick();
     live->poll(16, true, false).wait(wait);
-    live->drain().wait(wait);
-    check(revision(live, "a") == 2 && store.reads[reg] == before[reg] && live->watchConnected(),
-        "lost commit before announcement or checked unrelated tenant");
+    check(revision(live, "a") == 1 && !store.reads[reg], "scanned despite an absent next notice");
     notice(2, 2);
-    store.data.erase(intent("a", 2));
+    notice(3, 2);
     tick();
-    live->poll(16, true, false).wait(wait);
+    live->poll(1, true, false).wait(wait);
     live->drain().wait(wait);
+    check(revision(live, "a") == 2 && store.reads[at(3)] == 1 && store.reads[at(4)] == 1 &&
+        !store.reads[reg], "a full batch deferred the next entry");
   }
+  const auto prefix = writerPrefix(GLOBAL_WRITER);
+  auto tenantKey = [](const char* id) { return key(TenantIdKey{id, false}); };
+  if (test != RecoveryCase::REPLAY) {
+    auto live = open();
+    check(revision(live, "b") == 1, "missing warm resident");
+    store.reads.clear();
+    store.directories.clear();
+    if (test == RecoveryCase::DELETION) {
+      // A resumed deletion announced the deleting revision. The
+      // permanent marks can already be present by the time we poll.
+      for (auto id: {"b", "c"}) {
+        store.data[key(TenantIdKey{id, true})] = encodeDeletion(TenantDeletion{id, store.date});
+        store.data.erase(key(ManifestKey{id, 1}));
+      }
+      store.data[at(4)] = encodeChange({{{"b", 2}}, {}, {}});
+      store.data[at(5)] = encodeChange({{{"c", 2}}, {}, {}});
+      live->poll(16, true, false).wait(wait);
+      live->drain().wait(wait);
+      check(!live->consumers().current("b") && !store.reads[tenantKey("c")],
+          "failed to retire resident or preloaded disk-only deletion");
+      for (auto id: {"b", "c"}) {
+        auto result = live->tenants().byId(id).wait(wait);
+        check(std::holds_alternative<LookupError>(result) && std::get<LookupError>(result) == LookupError::NOT_FOUND,
+            "deletion notice left a manifest usable");
+      }
+      return;
+    }
+    if (test == RecoveryCase::UNDATED || test == RecoveryCase::RESTART) {
+      store.errors[at(4)] = {404, "<Error><Code>NoSuchKey</Code></Error>", 0};
+      for (int i = 0; i < 4; ++i) {
+        tick();
+        live->poll(16, true, false).wait(wait);
+        live->drain().wait(wait);
+      }
+      check(store.reads[at(4)] == 4 && store.directories.empty() && !store.reads[reg],
+          "undated misses listed the log or refreshed a healthy tenant");
+      if (test == RecoveryCase::RESTART) {
+        live = nullptr;
+        {
+          ManifestCache disk(stack.directory / "cache", stack.proposal.clusterId);
+          auto cp = disk.checkpoint().wait(wait);
+          check(cp.cursor == Cursor{{writer, 3}} && cp.dateUnixMs && cp.dateUnixMs < store.date,
+              "undated tail renewed the checkpoint");
+        }
+        // An undated first response cannot establish how long we were
+        // down. Starting from the old row would miss this revision.
+        publish("c", 2);
+        store.date += CHANGE_RETENTION_MS;
+        live = open();
+        check(revision(live, "c") == 2 && store.reads[tenantKey("c")],
+            "undated restart trusted an expired checkpoint");
+        return;
+      }
+      // The local monotonic budget still runs out. A dated rebase
+      // establishes a new boundary without invalidating on every tick.
+      publish("b", 2);
+      store.date += CHANGE_RETENTION_MS / 2;
+      timer.advanceTo(timer.now() + (CHANGE_RETENTION_MS / 2) * kj::MILLISECONDS);
+      live->poll(16, true, false).wait(wait);
+      live->drain().wait(wait);
+      check(revision(live, "b") == 2 && std::ranges::count(store.directories, prefix) == 1,
+          "undated misses extended the recovery window");
+      return;
+    }
+    // The skipped notice for c expired. Its old row is only on disk.
+    publish("c", 2);
+    store.date += CHANGE_RETENTION_MS / 2;
+    notice(5, 3);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    if (test == RecoveryCase::BLOCKED) {
+      store.delay = prefix;
+      store.gate = &gate.promise;
+      auto poll = live->poll(16, true, false);
+      check(!poll.poll(wait) && !store.gate, "baseline search did not block");
+      check(revision(live, "c") == 2 && store.reads[tenantKey("c")],
+          "expired disk row escaped while the baseline was blocked");
+      gate.fulfiller->fulfill();
+      poll.wait(wait);
+      live->drain().wait(wait);
+      return;
+    }
+    store.delay = reg;
+    store.gate = &gate.promise;
+    store.errors[prefix] = {503, "unavailable", store.date};
+    refusedBucket([&] { live->poll(16, true, false).wait(wait); });
+    auto drain = live->drain();
+    check(!drain.poll(wait) && !store.gate, "no resident check after expiry");
+    tick();
+    refusedBucket([&] { live->poll(16, true, false).wait(wait); });
+    check(!drain.poll(wait) && gate.fulfiller->isWaiting() && store.reads[reg] == 1 &&
+        store.reads[tenantKey("default")] == 1 && !live->watchConnected(),
+        "failed baseline retry cancelled or repeated a healthy read");
+    gate.fulfiller->fulfill();
+    drain.wait(wait);
+    check(revision(live, "c") == 2, "retry re-enabled an unverified row");
+    live = nullptr;
+    ManifestCache disk(stack.directory / "cache", stack.proposal.clusterId);
+    check(!disk.checkpoint().wait(wait).dateUnixMs, "failed rebase certified a checkpoint");
+    return;
+  }
+  // A backlog larger than the old 4,096-entry cutoff must not discard b.
+  store.reads.clear();
+  store.directories.clear();
   publish("a", 3);
-  notice(3, 3);
-  store.data[intent("c", 2)] = "1";
-  publish("c", 2);
+  for (unsigned i = 4; i <= 50003; ++i) notice(i, 3);
   tick();
+  {
+    auto live = open();
+    check(store.reads[at(3)] == 0 && store.reads[at(4)] == 1 && store.reads[at(50003)] == 1 &&
+        store.reads[at(50004)] == 1 && !store.reads[reg] && !store.reads[key(TenantIdKey{"a", false})] &&
+        std::ranges::count(store.directories, writerPrefix(GLOBAL_WRITER)) == 0, "warm restart listed or preloaded tenants");
+    check(revision(live, "b") == 1 && !store.reads[reg] && revision(live, "a") == 3,
+        "large replay lost a healthy row or kept a stale one");
+    store.errors[at(50004)] = {503, "unavailable", store.date};
+    tick();
+    refusedBucket([&] { live->poll(16, true, false).wait(wait); });
+    check(!live->watchConnected(), "503 was treated as the end of the log");
+    store.errors.clear();
+  }
+  {
+    ManifestCache disk(stack.directory / "cache", stack.proposal.clusterId);
+    auto cp = disk.checkpoint().wait(wait);
+    check(cp.cursor == Cursor{{writer, 50003}} && cp.dateUnixMs < store.date,
+        "failed GET moved the disk checkpoint");
+  }
+  for (unsigned i = 1; i < 50003; ++i) store.data.erase(at(i));
+  // A pruned prefix can also look like a 404. Outside the recovery
+  // window discard rows and establish the new tail without scanning tenants.
+  store.date += CHANGE_RETENTION_MS / 2;
+  publish("b", 2);
+  store.data.erase(at(50003));
+  notice(50005, 3);
   store.reads.clear();
   {
     auto live = open();
-    check(!store.reads[reg] && !store.reads[key(TenantIdKey{"a", false})] &&
-        !store.reads[key(ChangeKey{writer, 2})] && store.reads[key(ChangeKey{writer, 3})] == 1,
-        "restart fetched idle tenants or replayed an old notice");
-    check(revision(live, "a") == 3 && revision(live, "c") == 2 && revision(live, "b") == 1 &&
-        !store.reads[reg], "restart lost a change or reread the untouched manifest");
-    check(live->statusFields().find("\"manifestCache\":{\"enabled\":true,\"hits\":1") != std::string::npos,
-        "missing disk hit counter");
-  }
-  {
-    // The previous writer can age out without any missing work. An
-    // idle poll lists streams but never probes the next absent sequence.
-    auto old = std::string(16, 'd');
-    auto k = key(ChangeKey{old, 1});
-    store.data[k] = encodeChange({{{"a", 3}}, {}, {}});
-    auto live = open();
-    check(revision(live, "b") == 1, "missing idle tenant");
-    store.reads.clear();
-    store.data.erase(k);
+    check(!store.reads[reg] && revision(live, "b") == 2 && store.reads[reg],
+        "expired checkpoint preloaded tenants or trusted an old row");
     tick();
-    live->poll(16, true, false).wait(wait);
+    live->poll(8, true, false).wait(wait);
+    check(store.reads[at(50006)] == 1, "expired checkpoint did not rebase");
+    publish("b", 3);
+    store.date += CHANGE_RETENTION_MS / 2;
+    live->poll(8, true, false).wait(wait);
     live->drain().wait(wait);
-    check(!live->deployment().through().contains(old) && !store.reads[reg] &&
-        !store.reads[key(ChangeKey{writer, 4})], "consumed writer expiry refreshed unaffected tenants");
-  }
-  publish("a", 4);
-  notice(5, 4);  // lost interior entry
-  {
-    auto live = open();
-    check(revision(live, "a") == 4 && revision(live, "b") == 1 && store.reads[reg], "gap trusted a row");
-  }
-  store.date += CHANGE_RETENTION_MS;
-  publish("b", 2);
-  {
-    auto live = open();
-    check(revision(live, "b") == 2, "retention overrun trusted an expired row");
-  }
-  {
-    auto live = open();
-    check(revision(live, "b") == 2, "missing pre-delete state");
-    // The deleting writer died before announcing. Its successor purged
-    // the manifest directory before the next periodic discovery.
-    store.data[intent("b", 3)] = "1";
-    store.data[key(TenantIdKey{"b", true})] = encodeDeletion(TenantDeletion{"b", 45});
-    store.data.erase(key(ManifestKey{"b", 2}));
+    check(revision(live, "b") == 3, "a suspended reader missed a pruned entry");
+    publish("b", 4);
+    store.date -= 5000;
+    live->poll(8, true, false).wait(wait);
+    live->drain().wait(wait);
+    check(revision(live, "b") == 4, "clock reversal reused stale state");
+    // Prime a disk-only row for the next restart.
     tick();
-    live->poll(16, true, false).wait(wait);
-    live->drain().wait(wait);
-    check(std::get<LookupError>(live->tenants().byId("b").wait(wait)) == LookupError::NOT_FOUND,
-        "purged deletion missed by recovery");
-    store.data[key(TenantIdKey{"a", true})] = encodeDeletion(TenantDeletion{"a", 45});
-    check(!live->restoreSource().read("a").wait(wait) && !live->restoreSource().cold("a").wait(wait),
-        "authoritative deletion resurrected a disk row");
+    live->poll(8, true, false).wait(wait);
+    check(revision(live, "c") == 1, "could not prime the rebase test");
   }
   {
-    store.errors[pendingPrefix()] = {503, ""};
-    publish("c", 3);
-    auto cold = open();
-    check(revision(cold, "c") == 3 && cold->statusFields().contains("\"manifestCache\":{\"enabled\":false}"),
-        "unavailable intent listing stopped a cold start or trusted disk");
-    store.errors.erase(pendingPrefix());
+    auto live = open();
+    publish("c", 2);
+    store.date += CHANGE_RETENTION_MS / 2;
+    store.errors[writerPrefix(GLOBAL_WRITER)] = {503, "unavailable", store.date};
+    refusedBucket([&] { live->poll(8, true, false).wait(wait); });
+    live->drain().wait(wait);
+    check(!live->watchConnected() && revision(live, "c") == 2,
+        "failed baseline left a disk hit on an expired row");
+    store.errors.clear();
+    live->poll(8, true, false).wait(wait);
+    live->drain().wait(wait);
+    check(live->watchConnected(), "baseline did not recover");
   }
-  store.data.erase(feature);
-  publish("c", 4);
-  auto legacy = open();
-  check(revision(legacy, "c") == 4, "mixed writer bucket trusted disk");
 }
 
 void openCatalog(kj::WaitScope& wait) {
@@ -2937,7 +2954,7 @@ void openCatalog(kj::WaitScope& wait) {
   f.add("site", "one", directory);
   f.tenant.workers.at("site").routes = {{"*", "/a"}};
   store.publish(f.tenant);
-  const auto prior = key(ChangeKey{cache.a, 7});
+  const auto prior = key(ChangeKey{GLOBAL_WRITER, 7});
   store.data[prior] = encodeChange({{{"a", 1}}, {}, {}});
   const auto system = key(TenantIdKey{"default", false});
   const auto ordinary = key(TenantIdKey{"a", false});
@@ -2949,7 +2966,7 @@ void openCatalog(kj::WaitScope& wait) {
   store.data[key(Marker::LEGACY_ROOT)] = "legacy";
   store.directories.clear();
   refusedBucket([&] { open().wait(wait); });
-  check(std::ranges::find(store.directories, changesPrefix()) == store.directories.end() &&
+  check(std::ranges::find(store.directories, writerPrefix(GLOBAL_WRITER)) == store.directories.end() &&
       !store.reads.contains(system) && published.empty(), "discovery before the marker check");
   store.data.erase(key(Marker::LEGACY_ROOT));
 
@@ -2967,9 +2984,8 @@ void openCatalog(kj::WaitScope& wait) {
   refusedBucket([&] { open(1).wait(wait); });
   check(published.empty(), "published default beyond the supplied read budget");
 
-  // The new writer appears between the initial discovery and the
-  // installation of default. Its first claim must still be delivered.
-  const auto claim = key(ChangeKey{cache.b, 1});
+  // A claim made after the baseline, during the default load, must still arrive.
+  const auto claim = key(ChangeKey{GLOBAL_WRITER, 8});
   store.beforeGet = [&](const std::string& name) {
     if (name == system) store.data[claim] = encodeChange({{}, {}, {"new.test"}});
   };
@@ -2978,8 +2994,8 @@ void openCatalog(kj::WaitScope& wait) {
   store.beforeGet = {};
   auto through = [&] { return deploymentSummary(live->deployment(), 8, 0, {1, "digest"}).value().through; };
   check(stack.savedId() == stack.proposal.clusterId && quotas == published && published == std::vector<std::string>{"default"} &&
-      !store.reads.contains(ordinary) && through() == Cursor{{cache.a, 7}} &&
-      store.directories == std::vector<std::string>{featuresPrefix(), changesPrefix(),
+      !store.reads.contains(ordinary) && through() == Cursor{{GLOBAL_WRITER, 7}} &&
+      store.directories == std::vector<std::string>{featuresPrefix(), writerPrefix(GLOBAL_WRITER),
           manifestsPrefix("default"), manifestsPrefix("default")}, "wrong catalog startup order or cursor");
   Gateway gateway(*live);
   auto first = gateway.fetch(kj::HttpMethod::GET, "/a", "entry.test").wait(wait);
@@ -2992,19 +3008,19 @@ void openCatalog(kj::WaitScope& wait) {
   f.tenant.computation.front() = 2;
   f.add("site", "two", directory);
   store.publish(f.tenant);
-  const auto next = key(ChangeKey{cache.a, 8});
+  const auto next = key(ChangeKey{GLOBAL_WRITER, 9});
   store.data[next] = encodeChange({{{"a", 2}}, {}, {}});
   cache.stalled = true;
   refusedBucket([&] { live->poll(8, true, false).wait(wait); });
   live->drain().wait(wait);
   check(!store.reads.contains(prior) && store.reads[next] == 1 && store.reads[claim] == 1 &&
-      through() == Cursor{{cache.a, 8}} && live->deployment().trialReady("a", 2),
+      through() == Cursor{{GLOBAL_WRITER, 7}},
       "replayed history, lost a deployment or confirmed a stalled writer");
   cache.stalled = false;
   live->poll(8, true, false).wait(wait);
   live->drain().wait(wait);
-  check(through() == Cursor{{cache.a, 8}, {cache.b, 1}} && store.reads[claim] == 1,
-      "lost or reread the pending claim");
+  check(through() == Cursor{{GLOBAL_WRITER, 9}} && store.reads[claim] == 2 && live->deployment().trialReady("a", 2),
+      "lost a stalled claim or the following revision");
   auto second = gateway.fetch(kj::HttpMethod::GET, "/a", "entry.test").wait(wait);
   check(second.status == 204 && gateway.worker && gateway.worker->selection.version->versionId == "two" &&
       held.selection.version->versionId == "one", "change did not preserve separate request versions");
@@ -3234,7 +3250,7 @@ void restartBurst(int argc, char** argv) {
         revoked, cache, stack.ledger, [](auto) {}, {1 << 20, [](auto, auto, auto) {}}, &files);
     deployment.start().wait(wait);
     auto& live = deployment.catalog();
-    check(store.directories == std::vector<std::string>{featuresPrefix(), featuresPrefix(), changesPrefix(),
+    check(store.directories == std::vector<std::string>{featuresPrefix(), featuresPrefix(), writerPrefix(GLOBAL_WRITER),
         manifestsPrefix("default"), manifestsPrefix("default")}, "eager or unchecked restart");
     RestartGateway gateway(*io.provider, deployment, ports);
     auto gate = kj::newPromiseAndFulfiller<void>();
@@ -5549,8 +5565,11 @@ int main(int argc, char** argv) {
   stoppedLookups(wait);
   discoveryWatch(wait);
   shortLivedWriter(wait);
-  recoverChanges(wait);
-  countedNotices(wait);
+  suspendedDiskRead(wait);
+  for (auto test: {RecoveryCase::MIXED, RecoveryCase::SLEEP, RecoveryCase::BASELINE,
+           RecoveryCase::BLOCKED, RecoveryCase::RETRY, RecoveryCase::UNDATED,
+           RecoveryCase::RESTART, RecoveryCase::DELETION, RecoveryCase::REPLAY}) recoverChanges(wait, test);
+  uncountedNotices(wait);
   controlRounds(wait);
   foreignNotices(wait);
   routineRecheck(wait);
@@ -5601,4 +5620,5 @@ int main(int argc, char** argv) {
   dispatchPlans();
   outageStatus(wait);
   residentContent(wait);
+  deletedTenantReported(wait);
 }

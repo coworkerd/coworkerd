@@ -1564,38 +1564,12 @@ void testControlRounds() {
   KJ_REQUIRE(rounds->since(later) && began == 2, "a late question got no renewal, or one for each");
   rounds->renewCatalog = nullptr;
 
-  // What the control planes say of their notices comes with each listing, dated at its start. One that says nothing
-  // makes the counts void.
-  std::vector<ControlRounds::Counts> counts;
-  rounds->announced = [&](ControlRounds::Start start, const ControlRounds::Counts& told) {
-    KJ_REQUIRE(start.kind == ControlRounds::CHANGES && start.atMs <= rounds->nowMs());
-    counts.push_back(told);
-  };
-  auto told = [&] {
-    counts.clear();
-    membership->refreshMembers().wait(io.waitScope);
-    KJ_REQUIRE(counts.size() == 1, counts.size());
-    return counts[0];
-  };
-  ControlPlaneRecord plane{"apiserver:1", {"10.0.0.9"}};
-  auto put = [&](const char* id, std::optional<ChangeCount> changes) {
-    plane.changes = changes;
-    store.put(controlPlaneRegistrationKey(id), controlPlaneRecordJson(plane));
-  };
-  KJ_REQUIRE(told().has_value(), "without a control plane there is nothing to read");
-  KJ_REQUIRE(counts[0]->empty());
-  put("cp-a", ChangeCount{3});
-  put("cp-b", ChangeCount{});
-  KJ_REQUIRE(told() == ControlRounds::Counts(ChangeCounts{{"cp-a", {3}}, {"cp-b", {}}}));
-  put("cp-a", ChangeCount{4, 1});
-  KJ_REQUIRE(told() == ControlRounds::Counts(ChangeCounts{{"cp-a", {4, 1}}, {"cp-b", {}}}));
-  store.put(controlPlaneRegistrationKey("cp-c"), "unreadable");
-  KJ_REQUIRE(told() == ControlRounds::Counts(std::nullopt), "an unreadable registration was left out");
-  store.objects.erase(controlPlaneRegistrationKey("cp-c"));
-  KJ_REQUIRE(told().has_value());
-  put("cp-b", std::nullopt);
-  KJ_REQUIRE(told() == ControlRounds::Counts(std::nullopt), "a control plane that does not count was left out");
-  rounds->announced = nullptr;
+  // Membership alone cannot certify progress through the change log.
+  auto beforeChange = rounds->begin(ControlRounds::CHANGES);
+  store.put(controlPlaneRegistrationKey("cp-a"),
+      R"({"instance":"apiserver:1","addresses":["10.0.0.9"],"changes":"4","abandoned":"1"})");
+  membership->refreshMembers().wait(io.waitScope);
+  KJ_REQUIRE(!rounds->since(beforeChange), "a legacy count certified an unread notice");
   membership->stop().wait(io.waitScope);
 
   // The lease clock goes forward by a pause as soon as one answer of the store shows it. What was fresh before the

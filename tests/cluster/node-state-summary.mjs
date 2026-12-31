@@ -9,7 +9,8 @@ export function configureNodeStateSummary() {
   return {
     egress: {
       defaultPolicy: 'deny',
-      clusterAddresses: [],
+      // The control plane no longer registers itself in the bucket: its address is configured.
+      clusterAddresses: ['apiserver:8940'],
     },
     durableObjects: { processes: 0, peers: 0 },
   };
@@ -109,7 +110,7 @@ export async function nodeStateSummary(cluster) {
   const directState = await cluster.state(cluster.nodes[0]);
   assert.equal(directState.nodeId, cluster.nodes[0]);
 
-  // 3. Store unavailable: nodes keep last control-plane addresses, /v1/status & /v1/nodes advance summaryAgeMs,
+  // 3. Store unavailable: the configured control-plane address stays in force, /v1/status & /v1/nodes advance summaryAgeMs,
   //    and once heartbeat age passes TTL + grace (4 s + 3.5 s = 7.5 s), reachable flips from true to false with
   //    problem naming since when the store could not be read while last known fields + age stay (and cowctl prints them).
   const adminCliDir = join(cluster.directory, 'summary-admin-cli');

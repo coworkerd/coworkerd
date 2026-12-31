@@ -243,7 +243,11 @@ void deletionBudget(kj::WaitScope& wait) {
   markTenant(restarted).wait(wait);
   markTenant(restarted).wait(wait);
   failed(wait, markTenant(restarted, "aa"));
-  check(restarted.o.changes.empty() && !restarted.o.data.contains(key(ManifestKey{"a", 3})),
+  check(restarted.o.changes.size() == 1 &&
+      restarted.o.changes.begin()->second == Change{{{"a", 2}}, {}, {}},
+      "restart did not announce the existing deleting revision exactly once");
+  check(restarted.o.data == r.o.data && !restarted.o.data.contains(key(ManifestKey{"a", 3})) &&
+      !restarted.o.count("write " + key(ManifestKey{"a", 2})) && !restarted.o.count("write " + key(ManifestKey{"a", 3})),
       "wrote another tenant mark on restart");
   auto& registry = static_cast<TenantRegistry&>(restarted.registry);
   registry.deleteNamespaces("a").wait(wait);

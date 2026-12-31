@@ -48,8 +48,7 @@ Run it by name with `node tests/cluster/run.mjs "$kernel" first-smoke`. It creat
 `smoke`, issues a credential, then sends one authenticated upload of a plain Worker with path routing.
 Both clients run inside the private relay. Compose passes the archive and credential through
 the upload process environment. Upload, trial, ingress and storage share one event clock.
-Initialization must create the bucket marker, then register the exact `change-recovery`
-feature before registering the system tenant. The first staging attempt must follow
+Initialization creates the bucket marker before registering the system tenant. The first staging attempt must follow
 authentication and active tenant verification. A lost
 create reply needs matching read-back or a verified absence before retrying identical bytes.
 After confirming the revision the writer must recheck each new code object
@@ -74,9 +73,8 @@ fail the trace before the runner's 4 MiB output limit.
 
 ### Tenant availability during a storage outage
 
-`tenant-availability` checks the exact manifest intent and its contents before each
-commit. The API server must publish the change after the commit and remove the intent
-only after the change succeeds. The case checks other deletions against the manifest
+`tenant-availability` verifies each conditional manifest create followed by its
+conditional change notice. The case checks deletions against the manifest
 retention rules. As in `first-smoke`, restarting the node clears only its cache.
 The first request loads the warm caller and its shared policy. While storage is paused,
 the warm caller must still work and the cold caller must receive a retryable 503
@@ -119,9 +117,7 @@ found. The relay uses the signing access key to identify a node or the API serve
 native storage check and initialization use those same identities. JS fixtures that borrow
 either identity set an unsigned marker in `storage/s3-request.mjs` which the relay strips.
 Marked and unknown writers count as fixtures. Their writes still undergo layout checks.
-Initialization covers `cluster/features/change-recovery`. Manifest publication, hostname
-handoff and namespace purge cover all three `cluster/changes/pending/` patterns. Their
-successful writes count even when cleanup removes the intents before teardown.
+Publication checks the immutable revision and its subsequent conditional change notice.
 
 A named run or shard reports coverage by pattern, writer and case. Set
 `COWORKERD_CLUSTER_CENSUS_FILE` to save that report as JSON. Only the required Linux job

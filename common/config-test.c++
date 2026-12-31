@@ -341,7 +341,15 @@ void livenessGraceConfiguration(Fixture& fixture) {
 void storageRetriesConfiguration(Fixture& fixture) {
   const auto settings = fixture.load("{}").desiredState;
   KJ_REQUIRE(settings.tenantCacheMaxBytes == 134217728 && settings.packageCacheMaxBytes == 33554432 &&
-      settings.manifestCacheMaxBytes == 536870912);
+      settings.manifestCacheMaxBytes == 536870912 && settings.changeRetentionHours == 24);
+  for (unsigned hours: {0, 1, 168, 169}) {
+    bool rejected = false;
+    try {
+      auto retention = fixture.load(R"({"desiredState":{"changeRetentionHours":)" + std::to_string(hours) + "}}");
+      KJ_REQUIRE(retention.desiredState.changeRetentionHours == hours);
+    } catch (const kj::Exception&) { rejected = true; }
+    KJ_REQUIRE(rejected == (hours == 0 || hours > 168));
+  }
   const auto sizes = fixture.load(
       R"({"desiredState":{"tenantCacheMaxBytes":65536,"packageCacheMaxBytes":0,"manifestCacheMaxBytes":0}})").desiredState;
   KJ_REQUIRE(sizes.tenantCacheMaxBytes == 65536 && sizes.packageCacheMaxBytes == 0 && sizes.manifestCacheMaxBytes == 0);

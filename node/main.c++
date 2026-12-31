@@ -824,6 +824,12 @@ int run(Launch launch) {
     if (summaryPublisher) summaryPublisher->notify();
   });
   KJ_DEFER(if (!deployment) desiredState->onApplied({}));
+  // A deleted tenant's copies leave the ordinary processes at once. Its
+  // objects are closed by the log (WriterHost::releaseDeleted).
+  if (deployment) deployment->catalog().onTenantDeleted([&runtime](const std::string& tenant) {
+    runtime.tenantGone(tenant);
+  });
+  KJ_DEFER(if (deployment) deployment->catalog().onTenantDeleted({}));
   // Follow membership on CONTROL before publishing to the log loop.
   // Keep the subscription inside both the log and the catalog lifetime.
   kj::Own<void> subscription;

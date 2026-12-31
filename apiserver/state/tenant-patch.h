@@ -74,6 +74,12 @@ kj::Promise<ApiAnswer> patchTenant(BucketWriter<Objects>& writer, Caller caller,
         return editTenant(base, fields, now, refusal);
       });
       if (fields.outbound && !published.change && published.manifest.revision != checked) continue;
+      // An explicit same-value retry can meet an edit committed before
+      // its notice. Return a fresh position without creating a revision.
+      if (!published.change && (fields.quotas || fields.defaults || fields.replaceOutbound ||
+          fields.privateNetwork || fields.hostnames)) {
+        co_await writer.announceCurrent(published);
+      }
       co_return tenantRequest::receipt(published);
     }
   } catch (const kj::Exception& e) {

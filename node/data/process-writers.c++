@@ -296,6 +296,8 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   kj::ForkedPromise<void> output = kj::Promise<void>(kj::READY_NOW).fork();
   std::function<void()> closed;
   std::set<uint64_t> asked;
+  // Opens whose close was sent as a reset. A caller that asks again in every turn sends it once.
+  std::set<uint64_t> resets;
   bool draining = false, ended = false, broken = false;
   std::string tail;
   size_t at = 0;
@@ -391,6 +393,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   void askClose(Slot& slot, Close why = ASKED) {
     if (slot.route.facet || !slot.receiver.get()) return;
     if (!asked.insert(slot.open).second && why == ASKED) return;
+    if (why != ASKED && !resets.insert(slot.open).second) return;
     Output request;
     request.byte(why);
     request.id(slot.open);
@@ -446,6 +449,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       KJ_REQUIRE(reply.empty());
       lane.closed = true;
       asked.erase(slot.open);
+      resets.erase(slot.open);
       if (slot.retirement) slot.retirement->done.fulfiller->fulfill();
       if (slot.reload) slot.reload->done.fulfiller->fulfill();
       checkDrained();
