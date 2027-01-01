@@ -306,10 +306,12 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
     }
   }
   if (slots.ordinary != 0) {
-    // Match the temporary heap needed to start a copy. The ordinary child
-    // measures its own runtime and resident stack pages in the RSS sample.
+    // Match the child's starting heap check. Only an explicit process cap
+    // has a separate local admission ceiling.
     constexpr uint64_t startingHeap = 2ull << 20;
-    KJ_REQUIRE(pool.threadedMemoryBytes > startingHeap,
+    const auto cap = pool.threadedMemoryBytes;
+    const auto admission = pool.executionPoolBytes ? cap : cap - cap / 10;
+    KJ_REQUIRE(admission > startingHeap,
         "native process memory budget leaves no room for a Worker", startingHeap, pool.threadedMemoryBytes);
   }
   pool.idleEvictMs = static_cast<uint32_t>(environmentUnsigned("COWORKERD_IDLE_EVICT_MS", pool.idleEvictMs, UINT32_MAX));

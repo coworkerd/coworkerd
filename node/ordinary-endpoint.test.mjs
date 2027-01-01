@@ -105,7 +105,7 @@ async function portNumber() {
   });
 }
 
-async function run(name) {
+async function run(name, explicitCap = false) {
   const start = performance.now();
   const port = await portNumber();
   const addr = '127.0.0.1:' + port;
@@ -125,8 +125,9 @@ async function run(name) {
     sandbox: { mode: 'off', syscalls: { mode: 'off' } },
   };
   if (pressureOnly) config.processPool.memoryPressure = {
-    stopExpansionPercent: 83.5, stopOrdinaryPercent: 91, stopObjectsPercent: 97.5,
+    stopExpansionPercent: 83.5, stopOrdinaryPercent: 91, stopObjectsPercent: explicitCap ? 99.999 : 97.5,
   };
+  if (explicitCap) config.processPool.threadedMemoryBytes = 256 * 1024 ** 2;
   const daemonSample = join(root, 'daemon-sample');
   const compatibilityDate = '2026-10-01';
   const signal = AbortSignal.timeout(140_000);
@@ -330,9 +331,12 @@ async function run(name) {
     const { memory } = await state();
     assert.equal(memory.stopExpansionBytes, Math.ceil(memory.budgetBytes * 83.5 / 100));
     assert.equal(memory.stopOrdinaryBytes, Math.ceil(memory.budgetBytes * 91 / 100));
-    assert.equal(memory.stopObjectsBytes, Math.ceil(memory.budgetBytes * 97.5 / 100));
+    if (!explicitCap) assert.equal(memory.stopObjectsBytes, Math.ceil(memory.budgetBytes * 97.5 / 100));
     const samples = [memory.stopExpansionBytes - 1, memory.stopExpansionBytes,
       memory.stopOrdinaryBytes, memory.stopObjectsBytes];
+    // First ever object preparation with room for the real work, but less
+    // than the explicit process cap's local runtime allowance.
+    if (explicitCap) samples[2] = Math.max(samples[2], memory.budgetBytes - 60 * 1024 ** 2);
     async function setLevel(level) {
       await writeFile(daemonSample, String(samples[level]));
       const until = performance.now() + 4500;
@@ -359,7 +363,7 @@ async function run(name) {
     }
     // Enter ordinary code first. Hold the upload until the desired band,
     // then invoke a previously unused object from inside that same call.
-    for (const scenario of [0, 1, 2, 3, 'stale']) {
+    for (const scenario of explicitCap ? [2] : [0, 1, 2, 3, 'stale']) {
       const level = scenario === 'stale' ? 2 : scenario;
       await setLevel(0);
       let finish;
@@ -645,3 +649,4 @@ async function run(name) {
   );
 }
 await run('ordinary endpoint');
+if (pressureOnly) await run('explicit process cap', true);
