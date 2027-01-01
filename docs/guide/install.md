@@ -1125,10 +1125,14 @@ A new object can start where it belongs. At the second, dynamic placement can
 choose another eligible execution node for ordinary work before dispatch.
 Bindings to object owners still work, subject to their other limits. A new
 ordinary handler must itself gain admission before it can call an object.
-At the third, new object calls and forwarding can also be refused. Cleanup and
-existing connections keep their own lifetimes. Growth remains subject to
-available memory. A pre-execution capacity refusal is retryable. An interrupted
-call may have produced effects, so do not replay it automatically.
+At the third, the node declines new object calls and forwarding. An admitted
+handler can finish its response, and existing connections keep their own
+lifetimes. Growth remains subject to available memory.
+
+A pre-execution capacity refusal is retryable. If a running handler issues a
+new object call that the node refuses to forward, only that unsent subcall is
+eligible for retry. An interrupted call may already have produced effects, so
+do not replay it automatically.
 
 The node samples about every 500 ms. Pressure rises on one reading and falls
 after two lower readings. A finite cgroup v2 limit uses `memory.current` at
@@ -1136,8 +1140,9 @@ the same level as the tightest visible `memory.max`. That reading includes
 file cache and other members of the group. Use a dedicated service cgroup.
 Without a finite cgroup limit, the node uses `memoryBudgetBytes` or physical
 memory and estimates usage from daemon and child RSS. Shared mappings can
-count more than once in this fallback. An unreadable process retains its last
-reading for that generation. A missing service sample retains the last level.
+count more than once in this fallback. If a process reading is unavailable,
+the node keeps that generation's last RSS and counts newer allocations
+separately until a fresh reading. A missing service sample retains the last level.
 After 1.5 seconds the node also stops ordinary admission until readings resume.
 
 Inspect `memory.serviceBytes`, `budgetBytes`, `usageSource`, `sampleAgeMs`,
