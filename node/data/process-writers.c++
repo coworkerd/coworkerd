@@ -162,7 +162,7 @@ struct ProcessWriters::Slot {
     auto meta = start();
     auto& sums = owner.pageChecksums();
     auto width = meta.pageSize;
-    KJ_REQUIRE(!verified && image.writerCurrent() && in.word() == next && width &&
+    KJ_REQUIRE(!verified && in.word() == next && width &&
         !in.rest.empty() && in.rest.size() <= (256u << 10) && in.rest.size() % width == 0);
     auto lock = 0x40000000u / width + 1;
     while (!in.rest.empty()) {
@@ -417,7 +417,10 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       else if (!authority->image.answers()) process.lose(*authority);
       if (authority->unconfirmed) frame.bytes.back() = char(ACK_TIMEOUT);
     } else {
-      KJ_REQUIRE(!authority || (!authority->closed && authority->image.writerCurrent()),
+      // A grant never leaves for a writer that was fenced behind another
+      // open's socket write. The steps of an opening need no standing.
+      const bool grant = reply[0] == 9 && proposalAction(static_cast<Action>(reply[17]));
+      KJ_REQUIRE(!authority || (!authority->closed && (!grant || authority->image.writerCurrent())),
           "writer fenced before answer");
     }
     try {
@@ -572,7 +575,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
         // The bucket selection is not the child's first successful
         // open. Report only a fully verified and answered ATTACH.
         if (attached && !ended && !broken && authority->attached.get()) {
-          KJ_REQUIRE(authority->receiver.get() && authority->image.writerCurrent());
+          KJ_REQUIRE(authority->receiver.get());
           authority->attached->fulfill();
           authority->attached = nullptr;
         }
@@ -1291,6 +1294,10 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       }
       auto& slot = *found->second;
       KJ_REQUIRE(!slot.binding, "writer selected before its previous binding retired");
+      if (!slot.image.writerCurrent()) {
+        out.bytes.back() = 1;
+        co_return std::move(out.bytes);
+      }
       slot.select(out);
       slot.binding = binding;
       slot.last = id;
@@ -1309,8 +1316,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
           }
           break;
         case Action::VERIFIED:
-          KJ_REQUIRE(!slot.verified && slot.image.writerCurrent() &&
-              slot.next > slot.start().pageCount, "incomplete kernel verification");
+          KJ_REQUIRE(!slot.verified && slot.next > slot.start().pageCount, "incomplete kernel verification");
           slot.verified = true;
           break;
         case Action::ATTACH: slot.attach(in); break;
@@ -1320,11 +1326,10 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
           in.take(tip.end.size()).copy(reinterpret_cast<char*>(tip.end.data()), tip.end.size());
           in.end();
           KJ_REQUIRE(tip.openId == slot.open);
-          if (slot.unconfirmed) {
+          if (slot.unconfirmed || !slot.image.writerCurrent()) {
             out.bytes.back() = 1;
             break;
           }
-          KJ_REQUIRE(slot.image.writerCurrent());
           KJ_REQUIRE(slot.image.delivered->recorded(tip), "different confirmed WAL");
           break;
         }
@@ -1390,7 +1395,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     auto key = in.text();
     auto& slot = *routes.at(key);
     auto& route = slot.route;
-    KJ_REQUIRE(!slot.closed && !slot.open && slot.verified && slot.image.writerCurrent() &&
+    KJ_REQUIRE(!slot.closed && !slot.open && slot.verified &&
         !opens.contains(id) && route.objectName == in.text() && route.storageId == in.text() &&
         route.facet == in.word() && route.parent == in.word() && route.name == in.text());
     auto salts = in.take(8);

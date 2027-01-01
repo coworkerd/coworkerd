@@ -1206,7 +1206,8 @@ struct EmptyWriter {
   // Neither order can start the socket write for that grant.
   uint64_t firstOpen = 1;  // A process never uses a number twice.
   void attach(bool skipGrant, uint32_t facet = 0, std::function<void()> afterSelect = {},
-      bool rejected = false, bool closeChannel = false, bool reload = false, bool lostClose = false) {
+      bool rejected = false, bool closeChannel = false, bool reload = false, bool lostClose = false,
+      std::function<void()> beforeAttach = {}) {
     auto id = little(firstOpen + facet, 8);
     auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
     auto frame = [](std::string v) { return little(v.size(), 4) + v; };
@@ -1248,6 +1249,7 @@ struct EmptyWriter {
     peer->read(kj::arrayPtr(replies, sizeof(replies)).asBytes()).wait(io.waitScope);
     KJ_REQUIRE(!replies[4 + 18] && !replies[sizeof(replies) - 1]);
     if (!skipGrant) {
+      if (beforeAttach) beforeAttach();
       write(action(4, id + little(0, 4)));
       char attached[4 + 19];
       peer->read(kj::arrayPtr(attached, sizeof(attached)).asBytes()).wait(io.waitScope);
@@ -4347,6 +4349,42 @@ void nodePortTest(std::string_view mode) {
     if (scenario.starts_with("death-")) {
       deathInCommit(writer, *channel, scenario, root);
       shards.dropAll("finished the death in a commit");
+      KJ_REQUIRE(port.stop(0).wait(wait));
+      return;
+    }
+    if (scenario == "attach-namespace") {
+      // The namespace goes after the process verified and opened the file and
+      // before its ATTACH. The process did nothing wrong: its channel, which
+      // every other object of the process uses, has to stay.
+      const auto target = object;
+      auto neighbor = target;
+      neighbor.objectId.back() = 'c';
+      writer.root = neighbor;
+      auto held = writer.reserve(1, 7);
+      held.hold.sent();
+      writer.attach(false);
+      writer.root = target;
+      writer.firstOpen = 21;
+      auto place = writer.reserve(1, 7);
+      place.hold.sent();
+      writer.attach(false, 0, {}, false, false, false, false, [&] {
+        dispatch.noticeDeletion(target.namespaceId);
+        kj::evalLast([] {}).wait(wait);
+      });
+      KJ_REQUIRE(channel->current("empty", 7), "a deleted namespace ended the channel of its process");
+      // The neighbor is still answered on that channel.
+      writer.root = neighbor;
+      writer.firstOpen = 1;
+      auto answer = kj::runCatchingExceptions([&] { writer.commit(0, 41, false); });
+      KJ_IF_SOME(refusal, answer) {
+        KJ_REQUIRE(refusal.getDescription().contains("commit not admitted"), refusal.getDescription());
+      }
+      KJ_REQUIRE(channel->current("empty", 7));
+      held.hold.finish();
+      place.hold.finish();
+      writer.peer = nullptr;
+      channel->ended("empty-7").wait(wait);
+      shards.dropAll("finished the deletion before an attach");
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;
     }
