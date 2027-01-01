@@ -9,7 +9,7 @@ kj::Own<WriterFrames> WriterFrames::bind(NodeImage& image, ShipperOpen open, Own
   auto& db = image.image->history.database();
   auto& base = history.current();
   Term term{image.winner.number};
-  KJ_REQUIRE(image.writerCurrent() && !*image.writerBound && image.holder->cutAnswered(db, term) &&
+  KJ_REQUIRE(!*image.writerBound && image.holder->cutAnswered(db, term) &&
       open.db == db && image.facet == open.facet && base.database == db && base.term == term &&
       base.through == (image.local ? image.local->through : image.image->history.plan().through) && writes.boundTo(history, sizes, owner) &&
       image.ownsWriter && image.ownsWriter(history, owner) && writes.empty() && !writes.fenced(),
