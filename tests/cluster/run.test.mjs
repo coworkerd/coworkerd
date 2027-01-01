@@ -1015,16 +1015,12 @@ test('the census checks temporary keys, keeps every writer and only reports gaps
   });
 });
 
-test('the census covers the recovery feature and all three intents even after cleanup', () => {
-  const patterns = [...layouts().keys()].filter(pattern =>
-    pattern === 'cluster/features/<feature>' || pattern.startsWith('cluster/changes/pending/'));
-  assert.equal(patterns.length, 4);
+test('the shared sequence uses the existing change layout without auxiliary objects', () => {
+  const patterns = [...layouts().keys()].filter(pattern => pattern.startsWith('cluster/changes/'));
+  assert.equal(patterns.length, 1);
   const census = bucketCensus(patterns);
-  const feature = 'cluster/features/change-recovery';
-  const intents = ['tenants/acme/manifest/0000000001', 'hostnames/site.test/0000000002',
-    'namespaces/' + 'd'.repeat(64) + '.deleted'].map(fact => 'cluster/changes/pending/' + fact);
-  const writes = [feature, ...intents].map(key => [key, { apiserver: ['setup'] }]);
-  census.record({ writes, final: [feature] }, ['setup']);
+  const key = 'cluster/changes/0000000000000000/0000000001';
+  census.record({ writes: [[key, { apiserver: ['setup'] }]], final: [key] }, ['setup']);
   assert.deepEqual(census.report(), []);
 });
 

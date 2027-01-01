@@ -1,6 +1,6 @@
 # Coworkerd error codes
 
-> For release 0.7.17. The control plane's API is `/v1`, and resources have two levels: tenant -> Worker.
+> For release 0.7.18. The control plane's API is `/v1`, and resources have two levels: tenant -> Worker.
 > Error answers are JSON as a rule: a call's answer `{"error","reason","code",...}` (an admission refusal adds `inFlight`, `limit`, `avoidMs` and `status`),
 > the control plane's and the management endpoints' answers `{"code","reason"}`, some with more fields (a `LOAD_FAILED` of the control plane adds `category`, `message`, `nodeId` and the trial's `record`).
 > A few answers are shaped otherwise, for example the plain-text 500 `Coworkerd execution failed` a node answers for an unexpected failure, `/__coworkerd/ready`'s plain-text 503, a static asset's empty 404 or 405, and the trial-load endpoint's 400 and 413 `{"error","reason"}`.
@@ -303,7 +303,7 @@ An attempted fetch that reaches the node's egress service and gets `EGRESS_DENIE
 
 | `message` | Meaning | What to do |
 | --- | --- | --- |
-| `EGRESS_DENIED: cluster` | The destination is one of the cluster's own addresses: a node, a peer, object storage, the control plane (it registers its addresses in object storage; others in `egress.clusterAddresses`), on any port. Also every private address on port 8930 or 8934, the default ports of the nodes | Cannot be allowed. A service of your own on one of these two ports has to move to another port |
+| `EGRESS_DENIED: cluster` | The destination is one of the cluster's own addresses: a node, a peer, object storage, control-plane endpoints and other addresses listed in `egress.clusterAddresses`, on any port. Also every private address on port 8930 or 8934, the default ports of the nodes | Cannot be allowed. A service of your own on one of these two ports has to move to another port |
 | `EGRESS_DENIED: loopback`, `link-local`, `metadata`, `unspecified`, `reserved` | Loopback, link-local, the clouds' metadata addresses (169.254.169.254 and others), `0.0.0.0`, reserved and multicast addresses | Cannot be allowed |
 | `EGRESS_DENIED: private-network` | An internal address (RFC 1918, 100.64/10, 198.18/15, IPv6 ULA `fc00::/7` and site-local `fec0::/10`; the clouds' metadata addresses among them, such as 100.100.100.200 and fd00:ec2::254, are `metadata`, which nothing opens) | The administrator sets `egress.privateNetwork` on the tenant record; for a forwarding policy, grant it to the controlled policy tenant |
 | `EGRESS_DENIED: port` | The default policy `public` allows only ports 80 and 443 of public addresses | Use the configured public ports, or an administrator-approved policy tenant with a private-network grant |

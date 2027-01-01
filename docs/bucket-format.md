@@ -5,7 +5,7 @@ object holds, and the rules for reading and writing them. Object data (everythin
 [durable-data-format.md](durable-data-format.md). The two documents together are the format of 0.7: a name or a
 field that is not in them is not part of the format.
 
-Status: the format of 0.7.2 to 0.7.17. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
+Status: the format of 0.7.2 to 0.7.18. It replaces the layout of 0.6 (`cluster/tenants/`, the credentials table, the shared
 `definitions/`, `packages/` and `modules/`); a 0.6 bucket is not read and not converted.
 
 ## 1. Scope
@@ -20,8 +20,9 @@ not part of the fixed format.
 Unchanged from 0.6: create-if-absent that holds under concurrency, a read after a write returns that write,
 listings in byte order that can start after a given name, with modification times and the store's own time, and
 overwriting small objects where no winner needs deciding. Nothing in this document needs a conditional
-overwrite, a conditional delete, an append or versioning. On a store whose create-if-absent does not hold, a
-cluster has one writer of desired state, as today. What object data needs in addition is in
+overwrite, a conditional delete, an append or versioning. Concurrent publication requires atomic create-if-absent, even across requests
+to a single API server. A store without this property requires external
+serialization of all desired-state writes. What object data needs in addition is in
 durable-data-format.md.
 
 A listing made after a create returned contains that object.
@@ -53,9 +54,6 @@ A control plane or tool `<id>` has the node id spelling with a limit of 128 char
 cluster/bucket                                                     the bucket's marker, created once (section 11)
 cluster/features/<feature>                                         a registered feature, created once (section 11)
 cluster/changes/<writer>/<sequence:10 decimal>                     retained change notice (section 7.1)
-cluster/changes/pending/tenants/<tenant>/manifest/<revision:10 decimal>  manifest intent (section 7.1)
-cluster/changes/pending/hostnames/<hostname>/<sequence:10 decimal>  hostname intent (section 7.1)
-cluster/changes/pending/namespaces/<namespace>.deleted  namespace deletion intent (section 7.1)
 cluster/cleanup/<due:16>-<random:12>                               reserved for deferred cleanup orders
 cluster/retired-nodes/<node>                                       a node id that must not come back, created once (section 12)
 
@@ -75,7 +73,6 @@ credentials/<tenant>/<key>.revoked                                 its revocatio
 namespaces/<namespace>                                             a namespace's registration, created once
 namespaces/<namespace>.deleted                                     the mark of a deleted namespace, created once
 
-members/control-plane-<id>                                         control plane address and capabilities
 members/tool-<id>                                                  reserved for a participating tool
 
 nodes/<node>/durable-usage                                         latest local Durable Object bytes by tenant (section 12)
@@ -92,7 +89,7 @@ the tenant deleting and two per namespace in the proposed manifest to mark and r
 each one. A refusal leaves the manifest unchanged. The administrator sees manifest
 and hostname exhaustion in `storage.lastCounterError` on `/v1/status`. A node reports
 usage-row exhaustion in `usage.lastCounterError` and epoch exhaustion in its membership error.
-Change writers can start another sequence (section 7.1).
+The shared sequence fails closed at exhaustion (section 7.1).
 
 A time in a key uses 16 lowercase hexadecimal digits of Unix milliseconds. A usage hour
 is a UTC accounting period such as `2026-01-02T03`. The process id and round in a probe
@@ -125,7 +122,7 @@ The other parts of a name have a fixed form as well: a `<tenant id>` as in secti
 lowercase, at most 253 characters, of at least two labels of letters, digits and hyphens that neither start nor
 end with a hyphen, each of at most 63 characters; a `<node id>` of up to 255 letters, digits, hyphens,
 underscores and dots, excluding `.` and `..`; a `<namespace id>` of 64 and a `<key id>` of 16 lowercase
-hexadecimal digits; a `<writer>` of 16 lowercase hexadecimal digits, drawn at random when the writer starts;
+hexadecimal digits; a `<writer>` of 16 lowercase hexadecimal digits (all zero for the shared change stream),
 a `<feature>` of 1 to 63 lowercase letters, digits and hyphens; a cleanup name of the due time in milliseconds,
 16 lowercase hexadecimal digits wide, a hyphen and 12 lowercase hexadecimal digits. Every number in a name is below 2^64.
 A name that does not fit is not recognised.
@@ -386,7 +383,7 @@ refusal with a correctly configured read budget.
    minimum sweep age and a fresh check that the exact namespace has no registration may it remove
    that key or abort that key and upload id. Uncertain evidence defers the operation. Subsequent
    sweeps catch late initiations and completions even after the final purge in section 9.
-   No release up to 0.7.17 starts this sweep ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)).
+   No release up to 0.7.18 starts this sweep ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)).
    Once the registration is gone this scan works without a tenant manifest or a namespace mark.
 
 ## 6. Writing
@@ -404,7 +401,7 @@ manifest revision:
    before the first create request. A new namespace id belongs to one proposed revision. Read the base before
    registering it and allocate a new id if a different base requires a new introduction.
 2. Commit: create revision "last plus one" only if absent. The create of the next revision commits the
-   entire change. Each computation carries the writer's value of section 7.1 and a fresh random 128-bit
+   entire change. Each computation carries a random 16-digit hexadecimal writer id and a fresh random 128-bit
    value so the writer can recognise its own bytes. If the reply is lost, the writer reads the revision
    back. A retry of an unresolved create uses the same bytes. If the store rejects the retry because
    the revision exists, the writer reads it back and applies the checks below. The original create may
@@ -451,14 +448,13 @@ What an interrupted change leaves behind, and who deals with it:
 | Code or definitions uploaded | Unreferenced content | The sweep reports it when old enough and leaves it in place |
 | A namespace registered | A registration nobody refers to, with no data below it | The sweep, when old enough, by the flow of section 9 |
 | The revision committed, a claim not yet created | A listed hostname without its claim; it is not routed | The tenant's next write completes or removes it |
-| The revision committed, no change-list entry | Nodes do not know yet | The caller's retry; the nodes' periodic recheck |
+| The revision committed, no change-list entry | A cold read can see it while a cached copy stays stale | The caller checks and republishes the current revision |
 | A late create below the kept revisions | A revision no reader takes | The next pruning |
 | The revision committed, a new registration missing, mismatched or marked | An unusable namespace | Step 3 removes the entry. The next sweep reports any remaining reference |
-| The writer found two or more names after the attempted revision | Uncertain outcome, possibly a committed change without claims or a change-list entry | The caller checks the current state. The tenant's next write and the nodes' periodic recheck repair omissions |
+| The writer found two or more names after the attempted revision | Uncertain outcome, possibly a committed change without claims or a change-list entry | The caller checks the current state. The tenant's next publication repairs omissions |
 
-Several control planes that change one tenant meet in one place only: that tenant's next revision. Changes of
-different tenants meet only on a hostname's next claim (section 6.2). Each control plane writes its own
-change-list sequence.
+Writers compete on the next revision of a tenant, on the next claim of a shared
+hostname (section 6.2) and on the next global change position (section 7.1).
 
 Old revisions are pruned one after another from the smallest number upward, each only after the one below it is
 gone, and never the latest two. A pruning also removes whatever else lies below the revisions it keeps, which
@@ -618,164 +614,94 @@ the record, so they need not be in commit order and never decide which writer wo
 
 ### 7.1 The change list
 
-`cluster/changes/<writer>/<sequence>` is a retained notice. An entry names the tenants that reached a new revision, the
-namespaces that were deleted and the hostnames that gained a claim. Each writer has its own sequence; a writer
-that starts takes a new `<writer>` value. Before a sequence would exceed ten digits,
-draw another writer id and begin at 1. A retry keeps the original writer, sequence and bytes.
+**One shared sequence.** The key is `cluster/changes/0000000000000000/<sequence>`.
+The fixed 16-digit value reserves one stream in the existing key and receipt format.
+The ten-digit zero-padded decimal sequence starts at 1, increases by one across
+all publishers and stops at 9,999,999,999. Never wrap or reuse a position.
+A manifest still identifies the process that wrote it. Its writer field need
+not equal the stream in the deployment receipt.
 
-A writer takes the next position only after confirming all the facts in the entry. It binds the position and
-bytes to that publication before dispatch. Only its retries use that position. Two claims of the same
-hostname at different times need distinct positions even if their announcements have identical bytes.
-Thus once a node sees a later position, it can recover any gap before it from current facts.
+**Publication.** The conditional creation of the manifest makes the revision
+visible to readers. A writer confirms the facts first, then creates one notice
+with `If-None-Match: *` at the next position. A fresh writer locates the tail.
+A writer may keep a local hint. On contention it catches up and tries the next
+free position. Measure the age of a paginated tail search from its first
+page. Repeat a search that spans the minimum retention interval or a clock
+reversal. If a cached position could have been pruned, confirm the new key
+against the tail before returning a receipt. No slot is reserved in advance.
+A claim or a namespace deletion can also need its own notice. Repeating an
+invalidation is safe. The API answers success only after confirmation of the
+required notices.
 
-**Recovery across a writer crash.** Writers first put the byte `1` at
-`cluster/changes/pending/<fact key>`. The suffix is the entire key of a numbered
-tenant manifest, a numbered hostname claim or a namespace deletion mark. Competing
-creates share an intent because the fact has one immutable identity. The writer
-waits for the intent PUT, rechecks writer admission and then dispatches the fact.
-It removes the intent only after a durable notice covers that exact fact. A crash
-during removal can leave both. Duplicate invalidations are safe.
+If a write fails before the edit, report the failure. Once the edit might
+be visible, an unconfirmed publication has an unknown outcome. A cold lookup
+can already see the revision while a cached view may remain stale indefinitely.
+Do not delete a revision another reader may have used. After a lost response
+or `503 DEPLOYMENT_OUTCOME_UNKNOWN`, read the tenant and republish the desired
+state as appropriate. An identical retry of a staged upload can announce the
+existing revision. So can an explicit same-value tenant PATCH after checking
+the current state. A resumed deletion announces the existing deleting
+revision before writing the permanent mark. An unpublished edit has no
+general background repair guarantee. A crash cannot leave a reserved gap
+in the change sequence.
 
-An intent by itself proves no change. A node checks the named object and applies a
-confirmed fact directly, without advancing any writer position. For a missing
-manifest a successor or permanent tenant deletion mark also proves that older
-state is obsolete. A tenant stops admitting work through a deleting manifest
-before its directory is removed. Registration alone grants no access. Active
-namespace bindings require a fresh registration and deletion check on admission.
-During change pruning, the control plane republishes confirmed intents at least
-one minute old before removing them. An inconclusive intent stays available for a
-delayed PUT. Its age cannot prove that a write failed.
+**Consumption.** With a valid cursor N a node gets N+1 by name every
+`desiredState.pollIntervalMs` (default 5 seconds). A present entry leads
+immediately to the next GET. Only `404 NoSuchKey` ends a successful round.
+An error leaves the failed position unconsumed. Nodes do no membership count
+check or change directory listing on an ordinary poll.
 
-- A node follows every writer's sequence by name and finds new writers by listing `cluster/changes/` from time
-  to time. For a tenant it has loaded it reads the new revision; others it ignores. A writer found by that
-  listing is read from its first kept entry, and the listing also shows a node when entries it waited for are
-  gone.
-- On detecting a gap, including a previously seen unread tail that has shrunk
-  or disappeared, capture the positions to recover through and drop cached
-  hostname misses immediately, before waiting for any other writer's
-  refresh. If A's refresh is held when B's gap is detected, the next
-  lookup cannot use a miss cached before the gap, even if A later fails.
-  While recovery is pending, a hostname binding
-  verified before the gap can serve only until its own next scheduled recheck.
-  Contrary evidence ends it at once. A failed read never extends that deadline.
-  From the deadline until a successful check, new requests for the hostname
-  receive the store-unavailable error. If the gap hides a transfer, requests
-  can reach the former owner for at most one recheck period.
-  A failed recheck leaves the installed tenant in place. Running requests may
-  finish. Keep the gap pending while other writers advance.
-  Before reporting the captured positions, recheck loaded tenants and their
-  namespaces, invalidate stale hostname answers and prevent earlier loads
-  from reinstalling them. A late retry cannot move a cursor back. Without a
-  pending gap the ordinary cache rules apply. A node with no usable local
-  checkpoint starts at the heads. A warm restart first reconciles its disk
-  cache as described below.
-- In one delivery, a complete discovery can retire an absent writer's old cursor
-  but cannot erase a position newly processed by exact read. Keep that advance
-  until a subsequent complete discovery, even when the listing finishes after
-  the read. The writer can remain visible for one extra scan.
-  Carrying forward an unchanged cursor supplies no such evidence. This rule needs
-  no ordering field in the bucket. Discovery alone never acknowledges an entry.
-  With the recovery feature, a recent covered walk and no outstanding delivery,
-  a writer already consumed through its last observed head can expire without
-  a resident recheck. The retirement grants no position. A lost unread tail
-  always requires recovery. For a reader without this coverage, suppose
-  the catalog has processed W through 7. A complete discovery
-  finds no writers. After a successful full recheck, retire W's cursor and
-  retry records. If the recheck fails, keep it pending until it succeeds.
-  After two consecutive complete discoveries without W, the reader may
-  discard W's cursor and retry records even while that recheck is pending.
-  A skipped, failed or partial listing cannot supply the second discovery.
-  If both rechecks fail and W reappears at 8 after its records were dropped,
-  read W again from its first retained entry. Finding 8 alone cannot advance
-  the cursor or discharge the full recheck.
+Invalidate the named tenants, hostname answers and deleted namespaces before
+advancing past a delivery. Fence older in-flight loads. Refresh affected
+residents and retry failed refreshes independently of further notifications.
+Cold tenants load on demand. A receipt reports invalidation progress and
+pending refreshes. It does not wait for a shard release. On observing deletion,
+stop serving and relinquish the shards under section 9.
 
-  If the delivery that omits W also processes entry 8 by exact read, keep 8
-  in either order, even on the second absence. A later complete discovery
-  can retire it. A late completion cannot restore a retired cursor.
-- A tenant that is being loaded for the first time counts as loaded: an entry that names it during the load
-  makes the node read its latest revision again when the load ends, so a change made during the load is not
-  missed.
-- An entry that names a hostname makes a node forget what it had checked or cached for that hostname, whether
-  that was an owner or none.
-- Before reporting the position of a claim or namespace
-  deletion, invalidate the affected answers and prevent older loads from installing
-  them again. This also applies to entries without a tenant revision. Only the
-  affected writer's progress waits. No cold tenant needs to load.
-  Running requests may finish. The position reports local invalidation. It does
-  not certify or wait for completion of shard release. On observing deletion,
-  stop serving and relinquish the shards under section 9. No separate applied
-  position is needed.
-- A change to a control plane's publication count in `members/control-plane-<id>`
-  wakes a reader on the next membership listing. Independently, each node
-  schedules discovery every 15 seconds. This covers writers that start and
-  exit between listings. Discovery reads pending keys and writer positions,
-  then reads new notices by exact name. An idle protected cluster needs no
-  tenant reads. A failed or partial walk cannot advance the disk checkpoint.
-  If a fact cannot be read or its intent cannot be decoded, both the node and
-  the control plane leave it pending and continue checking other facts. The node
-  also reads ordinary notices. Report the failure until a later walk succeeds.
-- If a resident refresh fails after a notice was consumed, the node retries
-  that tenant on the one-minute recheck timer, even without a new notice.
-  Include withdrawn tenants and skip healthy residents. Eviction ends the
-  background retry obligation. Requests waiting on the refresh at eviction or
-  joining it later share a fresh read with the highest known revision floor.
-- In a bucket without `change-recovery`, a change to the set of control planes
-  or an abandoned edit still schedules a resident recheck. Such a bucket may
-  have writers that create no intent. Nodes leave persistent manifests disabled.
-- The commands that write to the bucket themselves (`tool init`, `upsert`, `apply` and the like) share the
-  registration `members/control-plane-tool`. It names no address. They write it when they begin to change something
-  and after each entry, with a new number each time, and leave it behind.
-- While a registered control plane does not count (0.7.11 and before), nodes poll every `desiredState.pollIntervalMs`
-  and verify their loaded tenants every minute, as they did then.
-- A node reports the position processed for each writer and any pending tenant
-  refreshes. Deployment confirmation uses both.
+Compare the hint version exactly before rounding. `2`, `2.0` and `2e0` all
+mean version 2. Treat unknown versions as gaps and recover from current facts.
+Also log and count a version that is not an exact positive integer.
 
-Compare the hint's version exactly before rounding. `2`, `2.0` and `2e0` all mean version 2.
-For an unknown version or one that is not an exact positive integer, discard the body
-and recover the position as a gap. Advance that writer's cursor after recovery from
-current facts. Other writers and periodic rechecks continue. For a version that is not
-an exact positive integer, such as `0`, `2.5` or `2.00000000000000001`, also log the
-damaged entry and increment a counter.
+**Retention.** All nodes and control planes must use the same
+`desiredState.changeRetentionHours` (1 through 168, default 24). Exclude the
+change prefix from external expiration. After publications the API batches
+cleanup on its five-minute maintenance timer. Delete only an expired prefix,
+using each page's store clock, and only with proof of a higher position.
+Stop on uncertain age. The latest position survives arbitrary quiet periods.
+Notices may remain longer, including on buckets written only by tools.
 
-For example, if A's second entry uses version 2 and B's second entry uses version
-`18446744073709551616`, deliver A's entry and recover B's position. The hint's version
-can exceed the range of the bucket marker. Skip the unknown version's fields without
-decoding them. A failed store read remains an error. It establishes neither
-a gap nor absence. The bucket marker and must-understand features still follow section 11.
+**Restart with local manifests.** SQLite holds positive manifest rows with
+checksums, the cluster identity, a cursor and a coverage time. It holds no
+copy of the change log. Read the same exact keys as a live poll. Invalidate
+affected rows in bounded batches before persisting each cursor advance.
+A crash can repeat invalidations. Keep the old coverage time until reaching
+the first missing key. There is no total entry limit. Startup progress renews
+the idle timeout.
 
-Pruning uses the age of each listed entry on its own page's store clock and stops at the first retained
-entry or uncertain age for that writer. Once the position has expired, an identical late create gives
-it no new retention guarantee. An outstanding delete can remove it. A scan without evidence of expiry
-leaves a young copy in place.
+The usable window is **less than half the retention period** (12 hours by
+default). A missing checkpoint, a different cluster or cursor format, clock
+reversal, expired coverage or an unsupported entry prevents reuse of unverified
+rows. Upon losing coverage, block disk reuse and invalidate outstanding fills
+before waiting for a new baseline. Discard mutable rows and recheck residents.
+If the listing fails, keep the cache suspended and let those checks finish
+across retries. Check the residents again if the tail moved. Preserve immutable
+content and package directories by hash.
 
-**Restart with local manifests.** Keep notices for at least one hour after publication.
-Exclude both the change list and pending intents from external expiration or deletion.
-A node stores positive manifest bytes, their identity and checksum, a per-writer cursor
-and the store time sampled before a recovery walk in its private SQLite cache. A node
-uses the disk rows only for the same cluster and a bucket with the `change-recovery`
-writer requirement. Neither routing proofs nor grants survive restart.
+Use the first page’s timestamp for a baseline. Retry once if the search itself exhausts
+the recovery window. A live `404 NoSuchKey` without a `Date` ends the poll
+without renewing the checkpoint. Measure elapsed time from the last dated
+response using the local timer and the suspend-aware lease clock. The next
+store date covers the same interval. If every miss stays undated for half
+the retention period (12 hours by default), the node expires coverage and
+lists the tail to rebuild its baseline. On restart an undated miss alone
+cannot verify the time spent offline.
 
-1. List pending intents before taking the writer heads. An intent already removed
-   has a preceding durable notice. An intent still present can conservatively
-   invalidate a cached older manifest even if its fact has yet to appear.
-2. Read the entries after each saved position through the captured heads. Remove
-   older rows of named tenants, then commit the checkpoint. Normal operation uses
-   the same order. An interrupted transaction can cause extra misses or duplicate
-   replay. A generation check prevents an earlier read from refilling an invalidated
-   row. The node publishes deployment progress separately from the disk checkpoint.
-3. Use a replay window of less than 50 minutes on the store clock. A reversed clock,
-   an expired checkpoint, a hole, an unsupported notice or a replay above 4,096 entries
-   discards cached rows. If the clock, disk or replay is unavailable, bypass the cache.
-   A node loads only `default` eagerly and reads other tenants on demand. An online
-   reader counts time both before and during discovery, using the larger elapsed
-   time on the local monotonic clock or the store clock for each interval.
-   Check the window even on a partial or failed discovery. If coverage expires,
-   clear disk rows, fence outstanding reads and recheck residents. This starts
-   a new local window. The disk checkpoint stays empty until a full walk succeeds.
-4. The first ordinary ID lookup may read an active manifest from disk. A refresh,
-   an explicit minimum revision or an ownership check reads current bucket facts.
-   The node still verifies hostname claims, namespace ownership and content before
-   admitting a tenant. A local row never authorizes a shard grant.
+Only `default` is loaded eagerly. An explicit minimum revision, refresh or
+ownership check still reads the relevant current facts. A cached manifest
+never authorizes a shard grant.
+
+The change of sequence requires a coordinated upgrade of all writers and
+nodes. See the [upgrade procedure](guide/install.md#upgrading-an-existing-bucket).
 
 The current JSON hint uses the following fields. Its version is local to the hint. The writer and sequence
 come from the key. Empty maps and arrays are present.
@@ -916,27 +842,40 @@ Only the internal tool changes the system tenant's manifest.
   to blue during verification. Once red's active manifest confirms the
   sequence and claim number, only red's routes apply. A failed read
   cannot establish that H is unowned.
-- If B sees red's first claim and cancels before verification, A must still
-  discard the stale fallback. Without a cached answer or a read to join, A
-  rereads H. It checks the exact sequence and claim number in red's active
-  manifest and selects red on success. If this cannot be verified, refuse
-  the request before dispatch.
+- An admitted request keeps its reservation through any required ownership
+  recheck for that hostname. For example, let A and B above spend the last
+  two reservations. B sees red's first claim and cancels before verification.
+  With no cached answer or read to join, A discards the stale fallback and
+  rereads H under A's original reservation, even in the exhausted window.
+  B's charge stands. A checks the exact sequence and claim number in red's
+  active manifest and selects red on success. That makes three claim reads
+  for two reservations. A first claim arriving while A waits ordinarily
+  causes one recheck.
 - A new announcement can invalidate a recheck even when the claim is
   unchanged. For example, let A alone check H and wait for blue. Announce
   red's first claim, then pause A's recheck while it reads red's manifest.
   Repeat the add under section 6.2, step 6. The claim keeps its sequence
   and number. When the node sees H announced again at a new change-list
   position (section 7.1), discard the pending result and read H again.
-  A makes three claim reads in all.
-- Standalone catalog callers can provide an explicit miss window. In that
-  mode only, the first cold read of each request spends a reservation, including
-  failed or cancelled reads. A caller joining an existing read spends one only
-  if it subsequently starts independent work. Required ownership rechecks share
-  the request's reservation. Return HTTP 503 with `MISS_LIMIT`, `retryable: true`
-  and `dispatched: false` when a reservation is unavailable. At reply time
-  round the remaining exhausted window up to whole seconds for `Retry-After`,
-  with a minimum of one second even if the window expired. A standalone
-  catalog without a node memory signal also bounds total resident views.
+  A makes three claim reads in all under its original reservation.
+- Each admitted cold lookup, including one for an existing tenant, draws
+  on the node's miss allowance. With room in the cache and two lookups left,
+  start a load for A, join it while its read waits, then load B. B gets
+  the second lookup. Refuse a cold lookup for C in the same window.
+  If a cold lookup reaches admission with no allowance left, refuse it
+  before reading the store or dispatching. Return HTTP 503 with `MISS_LIMIT`,
+  `retryable: true` and `dispatched: false`.
+- Prepare `Retry-After` for `MISS_LIMIT` from the node's current miss
+  budget at reply time. Spend no reservation and keep no deadline per
+  refusal. If the current window is exhausted and still running, round
+  its remaining time up to whole seconds, with a minimum of 1. Return 1
+  if the window has expired or a reservation is available.
+  For example, with zero allowance and a 2,500 ms window starting at 0,
+  refuse A at 1 ms. An immediate reply gives 3. Delay the reply until
+  3,000 ms with no intervening lookup and it gives 1. If B starts a new
+  window at 3,000 ms just before A's reply, that window is already
+  exhausted and A gets 3. Neither lookup reads the store. Warm hits
+  still work and the delay promises no future admission.
 - Only the internal tool writes the manifest of the system tenant `default`, which every node keeps loaded.
   An ordinary tenant can specify an exact hostname it holds. For the default host or the
   wildcard `*`, the first complete path segment must be its tenant id. Turning off
@@ -1073,7 +1012,7 @@ Deleting a class, a database or a tenant uses one flow:
    exact lookup before removing the mark. Even a successful registration
    delete needs this lookup. If it finds the registration or the answer
    is uncertain, keep the mark. After a restart between the deletes, the
-   same exact check applies. No release up to 0.7.17 starts this step, so both
+   same exact check applies. No release up to 0.7.18 starts this step, so both
    records stay ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)).
 
 Restoring a database to a point in time writes into a new namespace. Never
@@ -1262,14 +1201,11 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
   into it. They refuse it at their next start. For a valid marker compare the format number and cluster id.
   Changes to unknown fields alone leave the identity unchanged.
 - A feature is one object `cluster/features/<feature>`, created once, of one of two kinds: may-ignore or
-  must-understand. Members list the features they know in their membership records.
-  Under offline setup exclusion, `tool init` installs the may-ignore feature
-  `change-recovery` on new buckets. For an existing cluster this requires
-  `--enable-change-recovery` with its original setup file, after all previous
-  writers have stopped and their writes have settled. The feature keeps
-  prior readers compatible and prevents older programs from passing REWRITE.
-  Section 7.1 describes the writer obligation. No running member participates
-  in this offline operation. Live registration of any feature must
+  must-understand. Nodes list the features they know in their membership records.
+  No feature is required or installed for change replay. API and deployment
+  writers check the bucket marker and feature compatibility locally. They do
+  not publish a capability record. Live feature registration therefore stays
+  unavailable without separate writer exclusion. A future implementation must
   publish the issuing tool's record at `members/tool-<id>` (section 4)
   before the final membership check. A reserved name alone supplies no record.
   Registration requires a complete membership check including the control
@@ -1298,7 +1234,7 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
-Both objects are JSON. Coworkerd 0.7.2 to 0.7.17 use **format 2** for the shared marker
+Both objects are JSON. Coworkerd 0.7.2 to 0.7.18 use **format 2** for the shared marker
 and every record carrying a format. Versions 0.7.0 and 0.7.1 require format 1.
 Each refuses the other's bucket. Start with a fresh bucket and fresh node
 directories. A node refuses a directory whose `cluster-id` differs from the
@@ -1733,42 +1669,14 @@ otherwise flat record. Membership cleanup lists `members/<node id>/` requesting 
 accumulates more than 200 membership epochs before retirement, and reaches the 100,000-page scan limit only
 after tens of millions of uncleaned epochs.
 
-### Control plane and tool membership
+### Legacy control plane records
 
-The control plane advertises its address and capabilities together at
-`members/control-plane-<id>`. The name `members/tool-<id>` is reserved
-for a participating internal tool. No 0.7.0 command registers a feature,
-so tools do not publish this record in 0.7.0. Neither name has a slash
-after `members/`. An epoch under `members/tool-a/` belongs to the node
-`tool-a`. A tool record never supplies a control-plane address or a node
-for placement.
-
-| Field | Value |
-| --- | --- |
-| `clusterId` | The admitted bucket's 32 lowercase hexadecimal digits |
-| `role` | `control-plane` or `tool`, matching the prefix |
-| `memberId` | The exact `<id>` in the key |
-| `knownFeatures` | Array of distinct feature names in the form of section 4, possibly empty |
-| `instance` | Control plane only. The existing process instance string |
-| `addresses` | Control plane only. The existing array of host addresses |
-
-Each applicable field occurs once in the JSON object. An older address
-record alone supplies no evidence of feature support. Identify a member
-by cluster id, role and member id together. A node, a tool and a control
-plane may all use the same id.
-
-Both flat names use the existing control-plane id limit of 128 bytes.
-An id consists of one or more ASCII letters, digits, dots, hyphens or
-underscores, excluding `.` and `..`. A generated control-plane id uses
-32 lowercase hexadecimal digits. Ordinary starts stay below the limit.
-A descriptive id made from a long host and process name can reach it.
-
-The control plane keeps the address reader's limits of 16 KiB for the
-complete record, 128 bytes for the instance and 64 addresses of up to
-255 bytes each. A host with many network interfaces can fill the address
-list. A long host name followed by the process id can fill the instance
-field. Numeric IP addresses and an empty feature list normally leave
-most of the record budget free.
+The API and deployment tool do not create, renew or remove entries in
+`members/`. Older releases could leave `members/control-plane-<id>`
+containing an instance and address list. Nodes still honor the legacy
+address records during their existing membership pass until they age out.
+The prefix `members/tool-<id>` is reserved. Neither flat name identifies a
+node epoch. Configure control-plane isolation in `egress.clusterAddresses`.
 
 ## 13. What is policy
 

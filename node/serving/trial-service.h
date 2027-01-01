@@ -245,6 +245,10 @@ private:
     const double deadline = started + request.timeoutMs;
     const auto& config = server.placementConfig();
     TrialVerdict verdict;
+    auto logPrefix = [&] {
+      return coworkerd::catalog::trialLogPrefix(config.serverId, request.workerId, request.versionId);
+    };
+    std::string proposalLog;
     std::string invocationId, processId, entrypoint = "null", culprit;
     uint64_t generation = 0;
     bool dispatched = false, coldLoad = false, quarantined = false;
@@ -258,27 +262,41 @@ private:
     auto* catalog = server.catalogIngress();
     if (request.edit.has_value() != (catalog != nullptr) || (catalog && request.limits)) {
       waiting = "the matching deployment";
+      if (catalog) proposalLog = coworkerd::catalog::TrialDiagnostic{"request-mismatch"}.fields();
     } else if (catalog) {
       waiting = "a verified tenant proposal";
       VersionPin pin{request.workerId, request.versionId, request.contentHash, request.definitionHash};
       auto computation = request.edit->computation;
+      coworkerd::catalog::TrialDiagnostic failure;
       try {
         auto prepared = co_await timer.timeoutAfter(micros(deadline - monotonicTimeMs()) * kj::MICROSECONDS,
-            catalog->trial(pin, std::move(*request.edit)));
-        if (auto error = std::get_if<coworkerd::catalog::Refusal>(&prepared); error && error->status == 400)
-          co_return std::nullopt;
-        auto result = std::get_if<coworkerd::catalog::ReceivedWorker>(&prepared);
-        if (result && result->placement && result->source && result->source->bound().pin == pin &&
-            result->source->tenant()->manifest.revision == request.revision &&
-            result->source->tenant()->manifest.computation == computation && monotonicTimeMs() < deadline) {
-          placement = std::move(result->placement);
-          source = std::move(result->source);
-          version = std::shared_ptr<const VersionDefinition>(source, &source->version());
-          waiting.clear();
+            catalog->trial(pin, std::move(*request.edit), &failure));
+        if (auto error = std::get_if<coworkerd::catalog::Refusal>(&prepared)) {
+          proposalLog = failure.fields(error->code);
+          if (error->status == 400) {
+            std::cout << logPrefix() << R"(,"ok":false,"status":400)" << proposalLog << '}' << std::endl;
+            co_return std::nullopt;
+          }
+        } else {
+          auto& result = std::get<coworkerd::catalog::ReceivedWorker>(prepared);
+          if (!result.placement || !result.source) failure.kind = "incomplete";
+          else if (result.source->bound().pin != pin) failure.kind = "version-mismatch";
+          else if (result.source->tenant()->manifest.revision != request.revision) failure.kind = "revision-mismatch";
+          else if (result.source->tenant()->manifest.computation != computation) failure.kind = "computation-mismatch";
+          else if (monotonicTimeMs() >= deadline) failure.kind = "deadline";
+          else {
+            placement = std::move(result.placement);
+            source = std::move(result.source);
+            version = std::shared_ptr<const VersionDefinition>(source, &source->version());
+            waiting.clear();
+          }
         }
-      } catch (const kj::Exception&) {
-        // Storage diagnostics and the proposed manifest stay private.
-      } catch (const std::exception&) {}
+      } catch (const kj::Exception& error) {
+        failure = coworkerd::catalog::TrialDiagnostic::timedTrialException(error);
+      } catch (const std::exception&) {
+        failure.kind = "exception";
+      }
+      if (!waiting.empty() && proposalLog.empty()) proposalLog = failure.fields();
     } else {
       // The definition by its hash: this Server's index, else (with the
       // content hash) the object store, where it is published before its
@@ -326,6 +344,7 @@ private:
       verdict = {"UNAVAILABLE", "", catalog ? "cannot verify the tenant proposal before loading" :
           "timed out before loading: this Server does not have " + waiting};
     } else if (version->workerId != request.workerId || version->versionId != request.versionId) {
+      if (catalog) proposalLog = coworkerd::catalog::TrialDiagnostic{"version-mismatch"}.fields();
       verdict = {"UNAVAILABLE", "", "the definition hash names another Worker version"};
     } else if (!version->hasCode()) {
       verdict.message = "nothing to load: the version serves static assets only";
@@ -484,10 +503,9 @@ private:
     auto answer = out.str();
     server.recordTrial(verdict.category, dispatched, coldLoad, answer);
     // The log line names the category and the message's length, never the message.
-    std::cout << "[trial-load] {\"nodeId\":\"" << jsonEscape(config.serverId) << "\",\"target\":\"" << request.workerId << "@"
-              << request.versionId << "\",\"definitionHash\":\"" << request.definitionHash << "\",\"ok\":" << (ok ? "true" : "false")
+    std::cout << logPrefix() << R"(,"definitionHash":")" << request.definitionHash << "\",\"ok\":" << (ok ? "true" : "false")
               << ",\"category\":" << quoted(verdict.category) << ",\"limit\":" << quoted(verdict.limit)
-              << ",\"messageBytes\":" << verdict.message.size() << ",\"dispatched\":" << (dispatched ? "true" : "false")
+              << proposalLog << ",\"messageBytes\":" << verdict.message.size() << ",\"dispatched\":" << (dispatched ? "true" : "false")
               << ",\"invocationId\":" << quoted(invocationId) << ",\"processId\":" << quoted(processId)
               << ",\"coldLoad\":" << (coldLoad ? "true" : "false") << ",\"elapsedMs\":" << elapsedMs
               << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << '}' << std::endl;

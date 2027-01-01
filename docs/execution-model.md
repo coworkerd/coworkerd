@@ -159,10 +159,9 @@ limit, even if a node keeps its end open.
 
 #### Backpressure and bounded writes
 
-See [HTTP response delivery and ordinary WebSocket output](execution-turns.md) for the
-execution branch's handoff between an isolate turn and its existing session writer.
-[What can progress while JavaScript is busy?](transport-turns.md) covers control frames,
-ordered delivery, transport EOF and the cost of long-lived and short-lived sockets.
+[HTTP delivery and WebSocket ownership](execution-delivery.md) describes when
+an upgrade releases HTTP capacity, how ready frames reach the session writer
+and what the paired implementation used under load.
 
 Use Cap’n Proto's streaming writes for bodies. The node pins `59cc025fa0c0` and the kernel pins `4eefccbcf5ea`. Both use the default two-party flow controller. Both `ByteStream` adapters cap direct and vectored writes at 64 KiB of payload and their RPC pump reads at most 8 KiB into each message. A pump advances when its streaming send permits another write. The receiver waits for the downstream write on that stream. Other capabilities can still receive and handle messages. Path shortening keeps a local path local and charges a forwarded write to the actual remote capability. [Node pin](../CMakeLists.txt#L12-L19) · [Kernel dependency pin](https://github.com/coworkerd/workerd/blob/0dc60056c344e6622317b082184035daa98ae096/build/deps/gen/deps.MODULE.bazel#L27-L35) · [Node ByteStream writes](https://github.com/capnproto/capnproto/blob/59cc025fa0c04d083aafb57604a28e72eb506037/c%2B%2B/src/capnp/compat/byte-stream.c%2B%2B#L920-L1024) · [Kernel ByteStream pump](https://github.com/capnproto/capnproto/blob/4eefccbcf5ea704981a509005ce4f991cf93054f/c%2B%2B/src/capnp/compat/byte-stream.c%2B%2B#L1246-L1282) · [Capability-local dispatch](https://github.com/capnproto/capnproto/blob/59cc025fa0c04d083aafb57604a28e72eb506037/c%2B%2B/src/capnp/capability.c%2B%2B#L899-L934)
 

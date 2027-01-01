@@ -150,8 +150,10 @@ kj::Promise<BundleCache::Fetched> BundleCache::fetch(File file) {
     const bool module = file.kind == state::CodeKey::MODULE;
     auto result = co_await storage.get(state::key(state::CodeKey{file.tenantId, file.kind, file.hash}));
     if (result.status == 404)
-      co_return Fetched{nullptr, "object not found", !module && objectErrorCode(result.bytes) == "NoSuchKey"};
-    if (result.status != 200) co_return Fetched{nullptr, "fetch failed HTTP " + std::to_string(result.status)};
+      co_return Fetched{nullptr, "object not found", !module && objectErrorCode(result.bytes) == "NoSuchKey",
+          result.status};
+    if (result.status != 200)
+      co_return Fetched{nullptr, "fetch failed HTTP " + std::to_string(result.status), false, result.status};
     if (objectSha256(result.bytes) != file.hash) {
       // The catalog distinguishes a corrupt published object (withdraw
       // dependents) from a transient failure to read it (keep serving).
@@ -225,7 +227,7 @@ kj::Promise<std::optional<std::string>> BundleCache::metadata(state::CodeKey key
   }
   auto result = co_await download(std::move(file), remainingMs);
   if (result.absent) co_return std::nullopt;
-  requireStorage(result.bytes != nullptr, "cannot fetch tenant content: " + result.reason);
+  if (!result.bytes) failStorage("cannot fetch tenant content: " + result.reason, result.httpStatus);
   co_return *result.bytes;
 }
 }  // namespace coworkerd

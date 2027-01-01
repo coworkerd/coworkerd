@@ -234,10 +234,7 @@ export function checkPublication(events, keyId, { writer, sequence, revision }) 
   checkScope(events, keyId);
   const { request, inside } = within(events, 'upload', 'PUT', upload);
   const setup = created(events, 'init', keys.marker);
-  const feature = created(events, 'init', keys.feature, setup.end);
-  assert.equal(feature.digest, hash('{"format":2,"name":"change-recovery","kind":"may-ignore"}'),
-    'unexpected change recovery feature');
-  const systemId = created(events, 'init', keys.system, feature.end);
+  const systemId = created(events, 'init', keys.system, setup.end);
   const system = created(events, 'init', keys.manifest('1', 'default'), systemId.end);
   const registered = created(events, 'api', keys.registration, system.end);
   const initial = created(events, 'api', keys.manifest('1'), registered.end);

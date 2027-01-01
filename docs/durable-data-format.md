@@ -1,6 +1,6 @@
 # Durable Object data in the bucket: the 0.7 format
 
-**Status: 0.7.2 to 0.7.17.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
+**Status: 0.7.2 to 0.7.18.** [Bucket format 2](bucket-format.md#11-the-marker-the-cluster-id-features)
 covers both desired state and Durable Object data. Start with a fresh bucket
 and fresh node directories. These versions refuse format 1. Later changes follow section 9.
 
@@ -112,7 +112,7 @@ the selected database (section 10).
    request remains unexcluded, the successor completes deletion by step 1 under
    **its own** term instead of opening the facet.
 3. Once the owner sends its cut it keeps that choice through retries (6.5). The cut excludes even an older request that arrives after the listing. A request whose writer passed step 1's term check was already visible before a successor took over. That successor therefore sees the request or the permanent mark. Neither eviction nor a change of partners reopens a number with an unresolved deletion.
-4. The permanent mark always wins. Cleanup removes everything under that number's database prefix, including the prefix object itself and late arrivals on later passes. No release up to 0.7.17 runs this cleanup ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)). It leaves the registry and permanent mark in place. Using the same parent and name again starts an empty database with a fresh, higher number.
+4. The permanent mark always wins. Cleanup removes everything under that number's database prefix, including the prefix object itself and late arrivals on later passes. No release up to 0.7.18 runs this cleanup ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)). It leaves the registry and permanent mark in place. Using the same parent and name again starts an empty database with a fresh, higher number.
    Only after confirming `.deleted` for that exact number may the current owner
    remove a deletion request. Check the term and lease under section 5 and
    remove only exact names for that number from the current or earlier terms.
@@ -532,7 +532,7 @@ database is still opening is not followed by a listing. If the database is close
 before that merge, the files stay until it is used again.
 
 Namespace deletion (section 10) removes a whole directory. Explicit facet
-deletion (section 2.1) should, but does not up to 0.7.17: the
+deletion (section 2.1) should, but does not up to 0.7.18: the
 facet's files stay until its namespace is deleted
 ([#1141](https://github.com/coworkerd/coworkerd/issues/1141)).
 
@@ -686,11 +686,11 @@ through the last page. The end key for N itself fails this check.
 
 An owner that only goes on serving does not repeat these reads at every step.
 While its lease holds beyond doubt, nobody else can hold a later term (6.3,
-6.5). Every 5 s the node lists the members. The same listing says whether there
-are new change notices, which it then reads (bucket-format.md, 7.1). It read the
+6.5). Every 5 s the node lists the members and independently checks the
+next change key (bucket-format.md, 7.1). It read the
 bucket marker and its own retirement when its registration began: the marker does
 not change, and a node can be declared lost only after its lease has run out,
-which ends the registration. While the last listing and the notices it told of
+which ends the registration. While the last listing and change check
 are at most 15 s old, the owner goes by what they found and by its own record of
 the term. With one of them older or a notice lost, the node lists the members
 and reads the notices once more, for all its shards together. No shard reads them
@@ -924,7 +924,7 @@ An append under a grant does not wait for the store.
   run out (6.4).
 - Anything else that is old or has changed does not hold up the append. One
   complete verification runs beside it. This applies when a listing of the
-  members or the change notices it tells of have not been read
+  members or the shared change sequence has not been read
   for 15 seconds, when a notice was missing, unreadable or of an unknown kind,
   when a notice named the tenant or it has another revision or computation than
   the one verified, and 45 seconds after a tenant that is not loaded was last

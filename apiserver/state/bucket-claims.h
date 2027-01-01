@@ -145,7 +145,6 @@ private:
     validate(claim);
     auto body = state::encodeClaim(claim);
     auto name = state::key(state::HostnameKey{claim.hostname, claim.sequence});
-    co_await storage.prepareChange(name);
     co_await storage.checkWriter();
     auto result = co_await storage.objects.createOnce(std::move(name), std::move(body));
     co_return result.created;
@@ -171,11 +170,7 @@ private:
     // ChangeWriter finishes any unresolved append at its original key
     // before allocating a fresh position, including for an identical add.
     co_await notices->append(std::move(change));
-    co_await storage.settled(state::key(state::HostnameKey{claim.hostname, claim.sequence}));
-    if (standalone) {
-      co_await storage.settled(state::key(state::ManifestKey{claim.tenantId, listed->revision}));
-      listed.reset();
-    }
+    if (standalone) listed.reset();
   }
 };
 

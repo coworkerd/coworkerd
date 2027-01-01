@@ -55,10 +55,13 @@ struct Bucket final: ChangeBucket {
   kj::Promise<void>* delayedRead = nullptr;
   kj::Promise<void>* delayedCreate = nullptr;
   std::function<void(unsigned)> onPage;
+  std::function<void(const std::string&)> beforeRange;
   bool cycle = false, expiredOnRepeat = false;
   bool manyWriters = false, repeatAtEnd = false, cycleInSeek = false, repeatAfterSkip = false;
   bool reuseAfterSkip = false, resumed = false, emptySeek = false;
   unsigned emptySeekPages = 0;
+
+  uint64_t storeTime() const override { return now; }
 
   void put(ChangeKey at, Change change, uint64_t modified = 100) {
     objects[key(at)] = {encodeChange(change), modified};
@@ -87,12 +90,13 @@ struct Bucket final: ChangeBucket {
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit,
       std::string token, std::string after) override {
-    check((prefix == changesPrefix() || prefix == writerPrefix(a)) && limit &&
+    check((prefix == changesPrefix() || prefix == writerPrefix(a) || prefix == writerPrefix(GLOBAL_WRITER)) && limit &&
         (token.empty() || after.empty()), "wrong listing");
     if (failList) failStorage("listing failed");
     ++pages;
     if (repeatAfterSkip) check(pages <= 10, "continued past the repeated page after a seek");
     if (onPage) onPage(pages);
+    if (beforeRange) beforeRange(after);
     ObjectListingPage page;
     page.dateUnixMs = now;
     if (manyWriters) {
@@ -177,6 +181,87 @@ struct Bucket final: ChangeBucket {
     objects.erase(name);
   }
 };
+
+void staleTailSearch(kj::WaitScope& wait) {
+  Bucket bucket;
+  GlobalChangeLog log(bucket);
+  const auto at = [](uint64_t n) { return ChangeKey{GLOBAL_WRITER, n}; };
+  const Change old{{{"other", 1}}, {}, {}};
+  const Change update{{{"target", 2}}, {}, {}};
+  for (unsigned i = 1; i <= 8001; ++i) bucket.put(at(i), old);
+  // The bounded search already observed 8001. During its final page
+  // another writer publishes twice and the retained prefix moves.
+  bool paused = false;
+  bucket.beforeRange = [&](const std::string& after) {
+    if (paused || after != key(at(MAX_COUNTER))) return;
+    paused = true;
+    bucket.now += CHANGE_RETENTION_MS + 1;
+    bucket.objects.clear();
+    bucket.put(at(8003), old, bucket.now);
+  };
+  auto receipt = newChangeWriter();
+  log.publish(receipt, update).wait(wait);
+  unsigned seen = 0;
+  ChangeReader reader(log, {{GLOBAL_WRITER, 8003}}, [&](Changes part) {
+    if (part.entries == std::vector<Change>{update}) ++seen;
+    return kj::Promise<void>(kj::READY_NOW);
+  });
+  reader.consume(log, 8).wait(wait);
+  check(paused && receipt == at(8004) && seen == 1 && reader.reach().complete,
+      "confirmed an invisible notice behind a reader after a long tail search");
+}
+
+void globalSequence(kj::WaitScope& wait) {
+  Bucket bucket;
+  GlobalChangeLog one(bucket), two(bucket);
+  const auto at = [](uint64_t n) { return ChangeKey{GLOBAL_WRITER, n}; };
+  const Change same{{{"tenant", 1}}, {}, {}};
+  // The second writer publishes identical bytes at the exact position
+  // the first is trying. Both need distinct, consecutive receipts.
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  bucket.delayedCreate = &gate.promise;
+  auto first = newChangeWriter(), second = newChangeWriter();
+  auto blocked = one.publish(first, same);
+  check(!blocked.poll(wait), "did not race two writers");
+  two.publish(second, same).wait(wait);
+  gate.fulfiller->fulfill();
+  blocked.wait(wait);
+  check(first == at(2) && second == at(1) && bucket.objects.size() == 2,
+      "a collision shared the other writer's receipt");
+
+  // An old writer can sleep through the entire retained prefix. Even a
+  // successful late create at 2 cannot certify the new publication.
+  bucket.now += CHANGE_RETENTION_MS;
+  bucket.objects.clear();
+  bucket.put(at(40), same, bucket.now);
+  auto resumed = newChangeWriter();
+  two.publish(resumed, same).wait(wait);
+  check(resumed == at(41) && bucket.objects.contains(key(resumed)), "acknowledged an expired position");
+
+  // The prefix is large enough to require the bounded tail search.
+  for (uint64_t i = 42; i <= 11000; ++i) bucket.put(at(i), same);
+  bucket.pages = 0;
+  check(one.heads().wait(wait) == Cursor{{GLOBAL_WRITER, 11000}} && bucket.pages <= 44,
+      "large retained prefix lost its tail");
+  unsigned delivered = 0;
+  ChangeReader reader(one, {{GLOBAL_WRITER, 10997}}, [&](Changes part) {
+    delivered += part.entries.size();
+    return kj::Promise<void>(kj::READY_NOW);
+  });
+  const auto pages = bucket.pages;
+  bucket.badRead = key(at(11000));
+  rejects([&] { reader.consume(one, 128).wait(wait); }, "treated a failed GET as end of log");
+  check(delivered == 2 && reader.applied().at(GLOBAL_WRITER) == 10999 && !reader.reach().complete,
+      "a failed GET lost the verified prefix or advanced beyond it");
+  bucket.badRead.clear();
+  reader.consume(one, 128).wait(wait);
+  check(reader.reach().complete && delivered == 3 && reader.applied().at(GLOBAL_WRITER) == 11000 &&
+      bucket.pages == pages && bucket.gets.back() == key(at(11001)), "failed position not retried by name");
+  bucket.put(at(MAX_COUNTER), same);
+  GlobalChangeLog full(bucket);
+  auto last = newChangeWriter();
+  rejects([&] { full.publish(last, same).wait(wait); }, "wrapped the global sequence");
+}
 
 // Neighboring catalog. Facts are independent of the change list, and
 // the same reader is used for a direct fetch and a requested refresh.
@@ -1688,6 +1773,8 @@ int main() {
     kj::WaitScope wait(loop);
     codec();
     versionTokens(wait);
+    staleTailSearch(wait);
+    globalSequence(wait);
     damagedHint(wait);
     dispatchOutcomes(wait);
     overlappingRetries(wait);

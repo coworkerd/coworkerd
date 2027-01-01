@@ -1,0 +1,67 @@
+# HTTP delivery and WebSocket ownership
+
+An HTTP response can finish while the Worker still has work to do. An open
+WebSocket can outlive both the response and the HTTP delivery that set it up.
+The [execution model](execution-model.md) accounts for each lifetime separately.
+
+## From a request to an open socket
+
+1. The [accepting loop](threaded-node-forwarding.md) asks control to choose a
+   destination. A grant authorizes one attempt. A session can reuse a loaded
+   copy only while the route, instance and session still match. With no usable
+   resident instance hint, the node sends the full descriptor.
+2. For a short HTTP call, the node can lend headers to the client during
+   synchronous handoff. It copies fields needed later and accounts for upload
+   buffers as it uses them. Response completion releases foreground capacity.
+   Cancellation, background work and the final execution result can arrive later.
+3. For an eligible local upgrade, the ordinary copy takes an endpoint pin
+   before the node answers the adoption offer. A positive receipt lets the
+   HTTP delivery retire. The endpoint keeps the event context for callbacks.
+   The lifecycle snapshot reports these pins under `retainedEndpoints`, including
+   pins on the fallback path. An idle connection can hold a pin with zero
+   foreground calls.
+4. Ready frames can start writing on the existing ordered session while
+   JavaScript is busy. A blocked write still holds up later frames. Closing the
+   connection releases the endpoint. A quiet owner can retire its thread while
+   its isolate stays cached.
+
+Each active ordinary copy runs on its own thread. In automatic mode, ordinary
+processes share [execution memory](execution-model.md#resource-admission-and-lifetime-of-a-process-generation).
+They account for sampled resident memory and tracked growth between samples.
+Stack pages count as they become resident. A pressure interruption can follow
+application side effects, so it does not establish that retrying is safe.
+
+A Durable Object that calls `server.accept()` keeps its socket on a live home.
+With `ctx.acceptWebSocket()`, the node can instead retain a parked socket and
+wake the object for a new event. See [Durable Object homes](execution-model.md#durable-object-homes)
+and the [session schema](../common/schema/coworkerd.capnp) for the separate paths.
+
+## Measurements for the paired implementation
+
+These Linux arm64 measurements used [coworkerd 7291db43](https://github.com/coworkerd/coworkerd/commit/7291db43f904d32c66ec345b794eab50b3b0a256)
+and [workerd 05a3729a](https://github.com/coworkerd/workerd/commit/05a3729a660947df0430be2c0e8066e71259514c)
+built together. The service had one CPU and the client ran separately. Each
+row describes a separate workload. Check the [kernel manifest](../kernel/artifacts.json)
+for the binaries a checkout selects by default.
+
+| Workload | Observed result |
+| --- | --- |
+| One warm Worker, eight HTTP/1.1 connections, fixed 14-byte response | Median 6,833 requests/s over 12 windows of 65,536 requests |
+| One Worker, 16 open sockets, one outstanding 32-byte binary echo per socket | Median 34,892 echoes/s across six starts |
+| One Worker, 8,192 then 16,384 sockets, 34 seconds idle at each level | Median 23.14 KiB per additional socket across three starts |
+| 1,000 lightweight applications, one open socket per application, 4 GiB without swap | 1,000 active copy threads, zero foreground calls and 2,720 / 2,719 MiB of service cgroup memory in two runs |
+
+The [single-Worker results](https://github.com/coworkerd/coworkerd/pull/1205#pullrequestreview-6572559551)
+use warm HTTP connections and established WebSockets. The idle figure divides
+the change in anonymous process memory plus cgroup kernel memory by 8,192.
+It excludes clients and TLS.
+With a different workload, rotating requests across 768 warm applications
+without sockets, the measured HTTP P99.9 rose from 8.04 to 15.34 ms compared
+with the initial implementation.
+
+The [1,000-application runs](https://github.com/coworkerd/coworkerd/pull/1205#pullrequestreview-6571908017)
+used one ordinary process, two quarantine processes, one Durable Object process,
+a test loader and test storage, with the sandbox off. Both runs verified 96 HTTP
+identities, 1,000 echoes and 1,000 clean closes. Threads and endpoint leases
+returned to zero while the 1,000 warm copies stayed cached. This measures
+residency and responsiveness. The test stopped at 1,000 applications.

@@ -1,4 +1,5 @@
 #include "tenant-catalog.h"
+#include "trial-diagnostic.h"
 
 #include "support.h"
 
@@ -376,6 +377,7 @@ struct TenantCatalog::State {
   // an in-flight read even before its first reply identifies a revision.
   // All waiters stay on the same fork across a retry.
   struct Load {
+    TrialDiagnostic failure;
     uint64_t serial = 0;
     uint64_t minimum = 0, revision = 0, minimumSlot = 0;
     unsigned waiters = 0, foreground = 0;
@@ -460,7 +462,7 @@ struct TenantCatalog::State {
 
   kj::Promise<Lookup> lookup(Name name, bool refresh = false, uint64_t minimum = 0,
       std::optional<Claim> claim = {}, Demand* demand = nullptr,
-      std::optional<Manifest> prefetched = {}, bool routine = false) {
+      std::optional<Manifest> prefetched = {}, bool routine = false, TrialDiagnostic* diagnostic = nullptr) {
     auto now = source.monotonicMs();
     if (!refresh) {
       if (name.kind == Name::ID) {
@@ -531,10 +533,15 @@ struct TenantCatalog::State {
       }
     });
     auto result = co_await load->result.addBranch();
+    // A shared load can outlive a trial. Copy only its final failure to this waiter.
+    if (diagnostic && load->failure.kind) *diagnostic = load->failure;
     // A trial joining an ordinary load can require a higher revision
     // than that load. Refuse only the waiter with the stronger floor.
     if (minimum && std::holds_alternative<Tenant>(result) &&
-        std::get<Tenant>(result)->manifest.revision < minimum) co_return LookupError::STORAGE_UNAVAILABLE;
+        std::get<Tenant>(result)->manifest.revision < minimum) {
+      if (diagnostic) diagnostic->kind = "base-behind";
+      co_return LookupError::STORAGE_UNAVAILABLE;
+    }
     if (demand && name.kind == Name::HOST) demand->checkedSlot = load->minimumSlot;
     co_return result;
   }
@@ -666,6 +673,7 @@ struct TenantCatalog::State {
         load.retired = false;
       }
       load.retry = false;
+      load.failure = {};
       load.revision = 0;
       load.checking.clear();
       load.namespaces.clear();
@@ -681,7 +689,8 @@ struct TenantCatalog::State {
         result = co_await read.exclusiveJoin(signal.promise.then([]() -> Lookup {
           return LookupError::STORAGE_UNAVAILABLE;
         }));
-      } catch (const kj::Exception&) {
+      } catch (const kj::Exception& error) {
+        load.failure = TrialDiagnostic::exception(error);
         result = LookupError::STORAGE_UNAVAILABLE;
       } catch (const std::exception&) {
         result = LookupError::STORAGE_UNAVAILABLE;
@@ -829,8 +838,10 @@ struct TenantCatalog::State {
     auto next = std::make_shared<LoadedTenant>();
     for (;;) {
       if (!manifest) co_return LookupError::NOT_FOUND;
-      if (manifest->tenantId != id || !manifest->revision || manifest->revision < load.minimum)
+      if (manifest->tenantId != id || !manifest->revision || manifest->revision < load.minimum) {
+        load.failure.kind = TrialDiagnostic::storedRevisionFailure(*manifest, id, load.minimum);
         co_return LookupError::STORAGE_UNAVAILABLE;
+      }
       if (manifest->status == "deleting") co_return LookupError::NOT_FOUND;
       if (manifest->status != "active") co_return LookupError::STORAGE_UNAVAILABLE;
       observeManifest(*manifest, load);
@@ -867,8 +878,10 @@ struct TenantCatalog::State {
       if (!confirm) break;
       auto latest = co_await readManifest(id, load);
       if (!latest) co_return LookupError::NOT_FOUND;
-      if (latest->tenantId != id || latest->revision < manifest->revision)
+      if (latest->tenantId != id || latest->revision < manifest->revision) {
+        load.failure.kind = TrialDiagnostic::storedRevisionFailure(*latest, id, manifest->revision);
         co_return LookupError::STORAGE_UNAVAILABLE;
+      }
       if (latest->status == "active") {
         for (auto& claim : next->verified)
           if (ownsHostname(claim, *latest)) confirmedOwner(claim.hostname);
@@ -1053,15 +1066,6 @@ struct TenantCatalog::State {
   }
 
   kj::Promise<void> refresh(Changes changes) {
-    if (changes.retirement) {
-      KJ_REQUIRE(changes.observedHeads.has_value() && changes.through.empty() && changes.entries.empty());
-      std::erase_if(progress, [&](const auto& item) { return !changes.observedHeads->contains(item.first); });
-      co_return;
-    }
-    if (changes.recovered) {
-      KJ_REQUIRE(changes.through.empty() && changes.entryKeys.empty() && !changes.observedHeads);
-      co_return co_await apply(std::move(changes), ++delivery);
-    }
     const auto& keys = changes.entryKeys;
     bool single = changes.through.size() == 1 && keys.empty();
     KJ_REQUIRE(single || keys.size() == changes.entries.size(), "missing change writer");
@@ -1262,12 +1266,12 @@ kj::Promise<Lookup> TenantCatalog::byId(std::string id) {
   });
 }
 
-kj::Promise<Lookup> TenantCatalog::trialBase(std::string id, uint64_t minimum) {
+kj::Promise<Lookup> TenantCatalog::trialBase(std::string id, uint64_t minimum, TrialDiagnostic* diagnostic) {
   auto it = state->residents.find(id);
   // Only a resident can use refresh admission. Cold trials still share
   // ordinary miss and capacity limits.
   bool behind = it != state->residents.end() && it->second.tenant->manifest.revision < minimum;
-  return state->lookup({Name::ID, std::move(id)}, behind, minimum);
+  return state->lookup({Name::ID, std::move(id)}, behind, minimum, {}, nullptr, {}, false, diagnostic);
 }
 
 std::optional<TenantCatalog::PathProof> TenantCatalog::pathProof(const std::string& host) const {

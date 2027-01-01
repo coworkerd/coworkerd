@@ -18,18 +18,23 @@ public:
   explicit BucketChanges(Objects& objects, std::function<kj::Promise<void>()> checkWriter = {})
       : objects(objects), checkWriter(std::move(checkWriter)) {}
 
+  uint64_t storeTime() const override { return date; }
   kj::Promise<bool> createOnce(std::string name, std::string bytes) override {
     requireEntry(name);
     KJ_REQUIRE(bool(checkWriter), "read-only change store");
     co_await checkWriter();
     auto reply = co_await objects.createOnce(std::move(name), std::move(bytes));
-    // appendChange owns the exact read-back and the pending position.
-    co_return reply.created;
+    date = reply.dateUnixMs;
+    // A read-back of identical bytes can belong to a competing publisher.
+    // Publish another invalidation in that case instead of sharing a receipt.
+    co_return reply.created && !reply.readBack;
   }
 
   kj::Promise<std::optional<std::string>> read(std::string name) override {
     requireEntry(name);
     auto response = co_await objects.get(std::move(name));
+    date = response.dateUnixMs;
+    if (onDate) onDate(date);
     if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
     requireStorage(response.status == 200, "cannot read change entry");
     co_return std::move(response.bytes);
@@ -37,7 +42,7 @@ public:
 
   // A discovery step can span several pages. A later Date must not
   // hide an expiry or a clock reversal on an earlier page.
-  std::function<void(uint64_t)> onListing;
+  std::function<void(uint64_t)> onDate;
 
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit,
       std::string token, std::string startAfter) override {
@@ -50,7 +55,8 @@ public:
       requireStorage(object.key.starts_with(prefix) && object.key > previous, "unexpected change key");
       previous = object.key;
     }
-    if (onListing) onListing(page.dateUnixMs);
+    date = page.dateUnixMs;
+    if (onDate) onDate(date);
     co_return page;
   }
 
@@ -65,6 +71,7 @@ public:
 
 private:
   Objects& objects;
+  uint64_t date = 0;
   std::function<kj::Promise<void>()> checkWriter;
 
   static void requireEntry(const std::string& name) {

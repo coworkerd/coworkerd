@@ -1,6 +1,35 @@
 # Changelog
 
-## 0.7.17 (unreleased)
+## 0.7.18 (2026-12-31)
+
+Upgrade from 0.7.17 with every node, control plane and tool stopped at once, not one node at a time. The bucket needs no conversion. You
+can go back to 0.7.17 in the same way. See the [0.7.18 release notes](docs/releases/0.7.18.md).
+
+- Running work of a Worker keeps calling the Worker's own Durable Objects when something else in its tenant changes: another Worker's
+  deployment, a secret, a database, a setting. Up to 0.7.17 such calls were refused until that work ended.
+  [#1126](https://github.com/coworkerd/coworkerd/issues/1126)
+- Deleting a tenant ends what is still running of it and lets its copies leave the node's processes. Up to 0.7.17 that work ran on until
+  it ended by itself. [#1129](https://github.com/coworkerd/coworkerd/issues/1129),
+  [workerd#104](https://github.com/coworkerd/workerd/pull/104)
+- A node keeps tenants in memory by a budget (`desiredState.tenantCacheMaxBytes`, 128 MiB), no longer by a count of 256.
+  [#1204](https://github.com/coworkerd/coworkerd/issues/1204)
+- The node log says why a node refused the trial load of a deployment (`proposalFailure`).
+  [#1011](https://github.com/coworkerd/coworkerd/pull/1011)
+- **Coordinate the upgrade of all API servers, deployment tools and nodes.**
+  [#1204](https://github.com/coworkerd/coworkerd/issues/1204) now uses one
+  global change sequence. Old writers publish to streams that new nodes do
+  not follow. Set `egress.clusterAddresses` for the control plane before
+  restarting. See the [upgrade and rollback steps](docs/guide/install.md#upgrading-an-existing-bucket).
+- By default each node checks one change key every five seconds. Control
+  planes no longer write member records. After a short restart a node replays
+  the changes it missed and reuses unaffected cached manifests. The default
+  retention is 24 hours and the local recovery window is 12 hours.
+- A manifest can be visible before its change notice. If publication is
+  uncertain, check the tenant and republish as needed. An explicit same-value
+  tenant PATCH returns a fresh receipt for the existing revision. See
+  [deployment confirmation](docs/control-plane-api.md#deployment-confirmation-in-07).
+
+## 0.7.17 (2026-12-30)
 
 - [#1200](https://github.com/coworkerd/coworkerd/issues/1200) removes live process rotation.
   Deployments, rollbacks and Worker limit changes keep healthy children running. After a failure

@@ -77,8 +77,8 @@ public:
   void onTenantDeleted(std::function<void(const std::string&)> callback) { deletedTenant = std::move(callback); }
 
   // The node owns the client, revocations, invalidation and accounting.
-  // Keep all read adapters on that one client through shutdown, including
-  // the discovery walk that continues across polls. No writer capability.
+  // Keep the read adapters on that client through shutdown. A node
+  // never writes to the shared change sequence.
   static kj::Promise<kj::Own<LiveCatalog>> open(Objects& objects, state::Bucket expected,
       state::MemberFeatures local, std::filesystem::path directory, uint64_t readBudget,
       CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
@@ -111,12 +111,15 @@ private:
       const kj::MonotonicClock& clock, CatalogStartup* startup = nullptr, StoredFiles* files = nullptr,
       RecoveryOptions recovery = {}) {
     auto listing = kj::heap<state::BucketChanges<Objects>>(objects);
-    auto changes = kj::heap<state::PagedChangeStore>(*listing, 1000);
+    auto changes = kj::heap<state::GlobalChangeLog>(*listing);
     co_await bucket.checkMarker();
-    auto journal = std::make_unique<ChangeRecovery<Objects>>(objects);
-    listing->onListing = [watch = journal.get()](uint64_t date) { watch->observe(date); };
-    auto now = (clock.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
-    auto heads = co_await journal->open(*changes, std::move(recovery), bucket.checked().clusterId, now);
+    auto journal = std::make_unique<ChangeRecovery>(*changes, clock, recovery.windowMs);
+    listing->onDate = [watch = journal.get(), startup, &clock](uint64_t date) {
+      watch->observe(date);
+      if (startup) startup->lastProgress = clock.now();
+    };
+    auto heads = co_await journal->open(std::move(recovery), bucket.checked().clusterId);
+    listing->onDate = [watch = journal.get()](uint64_t date) { watch->observe(date); };
     bucket.checked();
     if (startup) startup->lastProgress = clock.now();
     auto source = kj::heap<BucketSource<Objects>>(defaultHost, objects, readBudget, clock, files);
@@ -320,12 +323,10 @@ public:
   // it before the first poll. The driver's polls end once a leaving node has
   // handed over its shards.
   void noteRounds(std::shared_ptr<ControlRounds> value) {
+    if (journal) journal->useLeaseClock([value] { return value ? value->nowMs() : leaseClockMs(); });
     rounds = std::move(value);
     if (!rounds) return;
     rounds->renewCatalog = [this] { return renewals.wrap(renewRounds()); };
-    rounds->announced = [this](ControlRounds::Start listed, const ControlRounds::Counts& counts) {
-      announced(listed, counts);
-    };
   }
   std::shared_ptr<ControlRounds> controlRounds() const { return rounds; }
 
@@ -352,48 +353,19 @@ public:
     polled = done.promise.fork();
     KJ_DEFER({ polling = false; done.fulfiller->fulfill(); });
     batch = progress.batchVersion();
-    // The writers may be walked over several polls. The first one of a
-    // walk began before every later page of it.
-    if (rounds && !walk) {
-      walk = rounds->begin(ControlRounds::CHANGES);
-      walkCounts = counted;
-    }
+    if (rounds && !walk) walk = rounds->begin(ControlRounds::CHANGES);
     KJ_DEFER({
       if (rounds && reader.reach().missed) rounds->missedChange();
       if (reader.reach().ended) walk.reset();
     });
     try {
-      auto now = source.monotonicMs();
-      auto recovered = [this](state::Changes part) { return deliver(std::move(part), true); };
-      if (journal && discover && journal->due(now) && !continuing) {
-        try {
-          co_await journal->inspect(now, recovered);
-          inspectionFailure = {};
-        } catch (const kj::Exception& error) {
-          // Keep consuming ordinary notices on independent streams.
-          // The failed inspection cannot certify a round or a checkpoint.
-          if (!isStorageFailure(error)) throw;
-          inspectionFailure = std::current_exception();
-        }
-      }
-      std::exception_ptr failure;
-      try {
-        KJ_DEFER(if (discover) continuing = !reader.reach().ended);
-        co_await reader.poll(maxEntries, discover, recheck, journal && journal->reliable() && !journal->due(now));
-      } catch (const kj::Exception& error) {
-        if (!isStorageFailure(error)) throw;
-        failure = std::current_exception();
-      }
-      if (journal && discover) co_await journal->afterDiscovery(source.monotonicMs(), recovered);
-      if (failure) std::rethrow_exception(failure);
-      if (inspectionFailure) std::rethrow_exception(inspectionFailure);
-      if (journal && reader.reach().complete) co_await journal->completed(reader.applied());
+      if (journal) co_await journal->poll(reader, maxEntries);
+      else co_await reader.poll(maxEntries, discover, recheck);
       if (running()) {
         watchLastError.clear();
         availability.pollFinished(PollOutcome::OK);
         if (walk && reader.reach().complete) {
           rounds->applied(*walk);
-          readCounts = walkCounts;
         }
       }
     } catch (...) {
@@ -401,7 +373,6 @@ public:
         watchLastError = "change poll failed";
         ++pollFailures;
         availability.pollFinished(PollOutcome::FAILED);
-        if (recheck) verifyResidents = true;
       }
       throw;
     }
@@ -422,33 +393,12 @@ public:
     }
   }
 
-  // The control planes count the notices they publish in their registrations,
-  // which every node lists with the members. A changed count wakes the
-  // reader early. The independent discovery tick also finds short-lived
-  // writers. Keep the resident check for older, mixed-writer buckets.
-  void announced(ControlRounds::Start listed, const ControlRounds::Counts& counts) {
-    if (counts) {
-      std::map<std::string, uint64_t> abandoned;
-      for (auto& [id, count]: *counts) abandoned.emplace(id, count.abandoned);
-      if (abandoned != planes && !(journal && journal->reliable())) verifyResidents = true;
-      planes = std::move(abandoned);
-    }
-    counted = counts;
-    if (!unread()) rounds->applied(listed);
-    if ((unread() || verifyResidents) && wake) (*wake)->fulfill();
-  }
-  bool unread() const {
-    return !counted || counted != readCounts || walk || !watchLastError.empty() || rounds->missing() ||
-        reader.pending().has_value();
-  }
-
   kj::Promise<void> recheckDue() {
     co_await catalog.recheckDue();
   }
 
-  // One control-loop timer. Each tick rechecks the marker even during a
-  // long change read. Discovery keeps its cursor across ticks. A blocked
-  // poll cannot defer resident verification or consume a full recheck.
+  // Poll until the first absent position. A blocked poll cannot defer
+  // retries for residents whose earlier refresh failed.
   kj::Promise<void> run(kj::Timer& timer, uint32_t intervalMs, uint32_t maxEntries,
       kj::Promise<void> released = kj::NEVER_DONE) {
     KJ_REQUIRE(running() && !driving && intervalMs && maxEntries, "invalid catalog driver");
@@ -516,33 +466,61 @@ public:
   // for binding resolution, including the prospective limits. It never
   // enters the resident index, progress records or dependency graph.
   kj::Promise<std::variant<ReceivedWorker, Refusal>> trial(VersionPin target,
-      state::Manifest edit, WorkerLimits limits, OpenSecret open) {
+      state::Manifest edit, WorkerLimits limits, OpenSecret open, TrialDiagnostic* diagnostic = nullptr) {
+    TrialDiagnostic local;
+    auto& failure = diagnostic ? *diagnostic : local;
+    failure = {};
     auto stale = [] { return Refusal{503, "STORAGE_UNAVAILABLE", "Cannot verify trial base", true, {}}; };
     auto invalid = [] { return Refusal{503, "WORKER_INVALID", "Cannot prepare trial Worker", false, {}}; };
-    auto mismatch = [] { return Refusal{400, "INVALID_TRIAL", "Trial view mismatch", false, {}}; };
+    auto mismatch = [&](const char* kind) {
+      failure.kind = kind;
+      return Refusal{400, "INVALID_TRIAL", "Trial view mismatch", false, {}};
+    };
     if (!running()) co_return stale();
     auto id = tenantOf(target.workerId);
     auto name = workerNameOf(target.workerId);
     if (!workerFullName(target.workerId) || edit.tenantId != id) co_return invalid();
     auto it = edit.workers.find(name);
     if (it == edit.workers.end() || !it->second.active || it->second.active->versionId != target.versionId ||
-        it->second.active->definitionHash != target.definitionHash) co_return invalid();
+        it->second.active->definitionHash != target.definitionHash) {
+      failure.kind = "version-mismatch";
+      co_return invalid();
+    }
     try {
-      auto lookup = co_await catalog.trialBase(id, edit.revision);
-      auto selected = std::get_if<Tenant>(&lookup);
+      auto lookup = co_await catalog.trialBase(id, edit.revision, &failure);
+      if (auto error = std::get_if<LookupError>(&lookup)) {
+        if (!failure.kind) {
+          switch (*error) {
+            case LookupError::MISS_LIMIT: failure.kind = "miss-limit"; break;
+            case LookupError::CACHE_FULL: failure.kind = "cache-full"; break;
+            case LookupError::NOT_FOUND: failure.kind = "base-not-found"; break;
+            case LookupError::STORAGE_UNAVAILABLE: failure.kind = "base-unavailable"; break;
+          }
+        }
+        co_return stale();
+      }
+      const auto& selected = std::get<Tenant>(lookup);
       auto base = runtime.current(id);
       // A change of hostname proofs can replace the catalog view while
       // the runtime keeps the index for the same revision and computation.
-      if (!selected || !base || runtime.retain(*selected) != base->revision) co_return stale();
+      if (!base || runtime.retain(selected) != base->revision) {
+        failure.kind = "base-replaced";
+        co_return stale();
+      }
       const auto revision = edit.revision;
-      const auto& manifest = (*selected)->manifest;
-      if (revision != manifest.revision || edit.computation != manifest.computation) co_return mismatch();
+      const auto& manifest = selected->manifest;
+      if (revision != manifest.revision) co_return mismatch("revision-mismatch");
+      if (edit.computation != manifest.computation) co_return mismatch("computation-mismatch");
       auto current = [&] {
-        return running() && catalog.isCurrent(*selected) && progress.trialReady(id, revision);
+        if (!running()) failure.kind = "stopped";
+        else if (!catalog.isCurrent(selected)) failure.kind = "base-replaced";
+        else if (!progress.trialReady(id, revision)) failure.kind = "base-not-ready";
+        else return true;
+        return false;
       };
       if (!current()) co_return stale();
       auto view = co_await source.trialView(base->revision, std::move(edit), target, current);
-      if (!view) co_return mismatch();
+      if (!view) co_return mismatch("version-mismatch");
       if (!current()) co_return stale();
 
       Dependencies trialDependencies(catalog);
@@ -551,7 +529,7 @@ public:
       RuntimeTrial candidate{base->revision, {view, name}};
       auto prepared = co_await prepareRuntimeTrial<Refusal>(runtime, source, std::move(candidate),
           [&](Lookup caller) { return trialPolicy.prepare(std::move(caller)); },
-          [&](const Tenant&) { return current(); });
+          [&](const Tenant&) { return current(); }, &failure);
       if (!prepared || !current()) co_return stale();
       if (auto error = std::get_if<Refusal>(&*prepared)) co_return std::move(*error);
       auto& request = std::get<RuntimeRequest>(*prepared);
@@ -560,11 +538,17 @@ public:
       auto placement = PendingPlacement::admit(catalog, request);
       if (!placement) co_return stale();
       auto execution = runtime.bind(request, limits, trackSecrets(std::move(open), id));
-      if (execution.source.workers.at(target.workerId).pin != target) co_return invalid();
+      if (execution.source.workers.at(target.workerId).pin != target) {
+        failure.kind = "version-mismatch";
+        co_return invalid();
+      }
       co_return ReceivedWorker{WorkerSource::take(std::move(execution), target), std::move(placement)};
     } catch (const kj::Exception& error) {
+      if (!failure.kind) failure = TrialDiagnostic::exception(error);
       if (isStorageFailure(error)) co_return stale();
-    } catch (const std::exception&) {}
+    } catch (const std::exception&) {
+      if (!failure.kind) failure.kind = "exception";
+    }
     co_return invalid();
   }
 
@@ -688,10 +672,7 @@ private:
   Availability availability;
   RuntimeConsumers runtime;
   ResidentSecrets secrets;
-  std::unique_ptr<ChangeRecovery<Objects>> journal;
-  // Keep the failure across partial discovery pages until the next inspection.
-  std::exception_ptr inspectionFailure;
-  bool continuing = false;
+  std::unique_ptr<ChangeRecovery> journal;
   state::ChangeReader reader;
   AdmittedNodes nodes;
   std::map<std::string, RefreshTicket> assigned;
@@ -699,14 +680,9 @@ private:
   uint64_t pollFailures = 0;
   std::string watchLastError;
   bool starting = false, ready = false, polling = false;
-  bool driving = false, checkingResidents = false;
+  bool driving = false;
   std::shared_ptr<ControlRounds> rounds;
   std::optional<ControlRounds::Start> walk;
-  // Of the newest listing, of the one before the current walk, and of the one before the last complete walk.
-  ControlRounds::Counts counted, walkCounts, readCounts;
-  std::map<std::string, uint64_t> planes;  // what each has abandoned
-  bool verifyResidents = false;  // not more often than by the clock
-  std::shared_ptr<kj::Own<kj::PromiseFulfiller<void>>> wake;
   kj::ForkedPromise<void> polled = kj::Promise<void>(kj::READY_NOW).fork();
   kj::Own<kj::PromiseFulfiller<void>> driverStop;
   kj::TaskSet tasks{*this};
@@ -714,41 +690,20 @@ private:
 
   kj::Promise<void> drive(kj::Timer& timer, uint32_t intervalMs, uint32_t maxEntries) {
     kj::TaskSet background(*this);
-    if (journal) intervalMs = std::min<uint64_t>(intervalMs, ChangeRecovery<Objects>::INTERVAL_MS);
-    auto last = source.monotonicMs();
-    auto lastRetry = last;
+    auto lastRetry = source.monotonicMs();
     while (running()) {
-      auto news = kj::newPromiseAndFulfiller<void>();
-      wake = std::make_shared<kj::Own<kj::PromiseFulfiller<void>>>(kj::mv(news.fulfiller));
-      co_await timer.afterDelay(intervalMs * kj::MILLISECONDS).exclusiveJoin(kj::mv(news.promise));
+      co_await timer.afterDelay(intervalMs * kj::MILLISECONDS);
       if (!running()) break;
       auto now = source.monotonicMs();
-      // A protected writer leaves enough evidence for targeted repair,
-      // even when its entire lifetime fell between two member listings.
-      bool legacy = !journal || !journal->reliable();
-      bool due = legacy && now - last >= limits.recheckMs && (verifyResidents || !counted);
-      // Delivery fences the resident before the asynchronous refresh.
-      // Its notice may already be consumed when that read fails.
-      if (!due && now - lastRetry >= limits.recheckMs &&
+      // Retry only failed or withdrawn residents. A healthy tenant needs
+      // no periodic read, even if the node has served it for months.
+      if (now - lastRetry >= limits.recheckMs &&
           (!availability.failedRefreshes().empty() || catalog.unavailable())) {
         lastRetry = now;
         tasks.add(catalog.retryFailed(availability.failedRefreshes()));
       }
-      if (due) verifyResidents = false;
-      if (!unread() && !due && !(journal && journal->due(now))) continue;
-      if (!polling) {
-        if (due) lastRetry = last = now;
-        background.add(poll(maxEntries, true, due));
-      } else if (due && !checkingResidents) {
-        background.add(checkResidents());
-      }
+      if (!polling) background.add(poll(maxEntries, true, false));
     }
-  }
-
-  kj::Promise<void> checkResidents() {
-    checkingResidents = true;
-    KJ_DEFER(checkingResidents = false);
-    co_await catalog.recheckDue();
   }
 
   // Startup loads default before ready. Once the driver exits even
@@ -758,12 +713,11 @@ private:
   }
   bool admitsLoad() const override { return !stopped() && ledger.admitsLoad(); }
 
-  kj::Promise<void> deliver(state::Changes part, bool recovered = false) {
+  kj::Promise<void> deliver(state::Changes part) {
     KJ_REQUIRE(running(), "catalog stopped during poll");
     // Everything below up to the first wait runs in this turn, before the
     // node can report these changes as applied.
-    part.routine = part.recheckLoaded && !recovered && !reader.reach().missed;
-    part.recovered = recovered;
+    part.routine = part.recheckLoaded && !reader.reach().missed;
     auto disk = journal && journal->disk() ? journal->disk()->invalidate(part) : kj::Promise<void>(kj::READY_NOW);
     if (part.recheckLoaded && !part.routine) binding.dispatch.forgetKept();
     if (binding.dispatch.onTenantChange) {

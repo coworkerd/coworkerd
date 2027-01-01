@@ -1178,14 +1178,15 @@ struct DesiredStateConfig {
   deploymentApplyDelayMsForTest @7 :UInt32 = 0;
   objectStore @8 :ObjectStoreConfig;
   cache @9 :BundleCacheConfig;
-  # objectStore: how often the tenant index's hint is read (one GET; a changed one reads the index and the manifests it
-  # names anew).
+  # Read the next global change by key and continue until it is absent.
   pollIntervalMs @10 :UInt32 = 5000;
   # Independent RAM budgets for tenant views (including pins and default)
   # and hot package directories. Zero disables only the latter.
   tenantCacheMaxBytes @11 :UInt64 = 134217728;
   packageCacheMaxBytes @12 :UInt64 = 33554432;
   manifestCacheMaxBytes @13 :UInt64 = 536870912;
+  # Cluster-wide. Readers trust a checkpoint for half the retention period.
+  changeRetentionHours @14 :UInt32 = 24;
 }
 
 struct ObjectStoreConfig {

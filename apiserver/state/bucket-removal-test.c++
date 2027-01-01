@@ -68,6 +68,41 @@ void loseWrite() {
   kj::throwFatalException(kj::mv(error));
 }
 
+// A fresh request or maintenance can meet a deleting revision whose
+// publisher never got as far as writing the notice. No namespace work
+// will incidentally wake a reader of this tenant.
+void resumeUnannounced(kj::WaitScope& wait) {
+  for (bool maintenance: {true, false}) {
+    Removal r(wait);
+    auto& o = r.o;
+    auto head = o.revision(1);
+    head.workers.clear();
+    head.databases.clear();
+    o.seed(head);
+    o.data.erase(reg);
+    o.data.erase(key(NamespaceKey{cls, false}));
+    o.failPublication = 2;
+    auto error = failed(wait, r.remove.removeTenant("a"));
+    check(isWriteOutcomeUnknown(error) && o.revision(2).status == "deleting" && !o.data.contains(dead),
+        "did not interrupt the first deleting revision");
+    BucketRemoval<Objects> fresh(r.api);
+    auto resume = [&] { return maintenance ? fresh.resumeTenant("a") : fresh.removeTenant("a"); };
+    failed(wait, resume());
+    check(!o.data.contains(dead), "permanent deletion skipped a failed repair");
+    o.failPublication = 0;
+    auto notice = key(ChangeKey{GLOBAL_WRITER, 1});
+    o.beforeCreate = [&](const auto& name) {
+      if (name == dead) check(o.data.contains(notice), "permanent mark preceded the repair");
+    };
+    resume().wait(wait);
+    auto change = decodeChange(o.data.at(notice));
+    check(o.data.contains(dead) && change && change->revisions == Cursor{{"a", 2}} &&
+        o.count("write " + key(ManifestKey{"a", 2})) == 1 &&
+        o.count("write " + key(ManifestKey{"a", 3})) == 0,
+        maintenance ? "maintenance purged without notice" : "DELETE retry purged without notice");
+  }
+}
+
 void attemptedRevision(kj::WaitScope& wait) {
   for (bool whole: {false, true}) {
     for (uint64_t revision: {2, 3}) {
@@ -229,8 +264,7 @@ void quotaAfterPurge(kj::WaitScope& wait) {
       }
     } else {
       r.remove.resumeNamespace(cls).wait(wait);
-      auto release = o.revision(3);
-      auto notice = decodeChange(o.data.at(key(ChangeKey{release.writer, 1})));
+      auto notice = decodeChange(o.data.at(key(ChangeKey{GLOBAL_WRITER, 5})));
       check(notice && notice->revisions == Cursor{{"a", 3}}, "missing step 5 change");
     }
     // A separate tenant reader catches up by listing even after a
@@ -641,9 +675,15 @@ void interruptedOrphan(kj::WaitScope& wait) {
         "lost pending id on incomplete read or admitted another orphan");
     o.beforeRead = {};
     auto reads = o.count("get " + firstKey);
+    auto noticeCount = [&] {
+      return std::count_if(o.data.begin(), o.data.end(), [](const auto& entry) {
+        return entry.first.starts_with(changesPrefix());
+      });
+    };
+    const auto before = noticeCount();
     r.remove.resumePending().wait(wait);
     check(!r.remove.pendingNamespace() && o.count("get " + firstKey) > reads &&
-        o.count("write " + notice) == (retired ? 1 : 2) && o.count("stop " + other) == 1 &&
+        o.count("write " + notice) == 1 && noticeCount() == before + (retired ? 0 : 1) && o.count("stop " + other) == 1 &&
         o.data.contains(firstKey) == !retired && o.data.contains(firstMark) == !retired,
         "failed to settle the original binding or repeated an expired notice");
     check(run(second, y).wait(wait) && o.count("stop " + second) == 1 && announced(o, second) &&
@@ -675,8 +715,10 @@ void prunedNotice(kj::EventLoop& loop, kj::WaitScope& wait) {
     }
     if (!r.remove.pendingNamespace() || o.count("stop " + other)) continue;
     std::string notice;
-    for (auto& [k, v]: o.data) if (k.starts_with(changesPrefix()) && !pendingChange(k)) notice = k;
+    for (auto& [k, v]: o.data) if (k.starts_with(changesPrefix())) notice = k;
     check(!notice.empty(), "no orphan notice");
+    // Pruning always leaves a higher position behind.
+    o.data[key(ChangeKey{GLOBAL_WRITER, 2})] = encodeChange({{{"a", 2}}, {}, {}});
     o.data.erase(notice);
     auto reads = o.count("get " + notice);
     r.remove.resumePending().wait(wait);
@@ -962,6 +1004,7 @@ void pendingSystemMapping(kj::WaitScope& wait) {
 int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  resumeUnannounced(wait);
   pendingBudget(wait);
   dispatchWindow(wait);
   lateOrphanRelease(wait);

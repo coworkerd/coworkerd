@@ -2,6 +2,7 @@
 
 #include "dependencies.h"
 #include "namespace-owner.h"
+#include "trial-diagnostic.h"
 
 #include "state/route-rule.h"
 #include "support.h"
@@ -853,6 +854,18 @@ void hostChanges(kj::WaitScope& wait) {
   expect(f.get("app"), "app", 2);
 }
 
+void invalidTrialManifest(kj::WaitScope& wait) {
+  Fixture f(wait);
+  f.start();
+  f.store.put("a").tenantId = "b";
+  f.store.put("b").revision = 0;
+  for (auto id : {"a", "b"}) {
+    TrialDiagnostic failure;
+    error(f.catalog.trialBase(id, 2, &failure).wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    check(failure.fields() == R"(,"proposalFailure":"invalid-manifest")", "damaged record reported as lag");
+  }
+}
+
 void misses(kj::WaitScope& wait) {
   Fixture f(wait, {3 * 4096, 2, 10, 4, 20, 200});
   f.start();
@@ -1166,10 +1179,11 @@ void evictedRefresh(kj::WaitScope& wait) {
           "rejoining after cancellation restarted a live ticket");
     }
     auto second = catalog.byId("b");
+    TrialDiagnostic failure;
     std::optional<kj::Promise<Lookup>> trial;
     // A trial requesting b@4 cannot use b@2 or raise the floor for
     // ordinary requests already sharing a healthy replacement read.
-    if (stage == TRIAL) trial.emplace(catalog.trialBase("b", 4));
+    if (stage == TRIAL) trial.emplace(catalog.trialBase("b", 4, &failure));
     check(!second.poll(wait) && gate->isWaiting(), "a follower restarted the promoted read");
     gate->fulfill();
     if (stage == REGRESSED || stage == RETRIED) {
@@ -1182,7 +1196,10 @@ void evictedRefresh(kj::WaitScope& wait) {
       expect(first->wait(wait), "b", expected);
       expect(second.wait(wait), "b", expected);
       if (earlier) expect(earlier->wait(wait), "b", 2);
-      if (trial) error(trial->wait(wait), LookupError::STORAGE_UNAVAILABLE);
+      if (trial) {
+        error(trial->wait(wait), LookupError::STORAGE_UNAVAILABLE);
+        check(failure.fields() == R"(,"proposalFailure":"base-behind")", "lost the trial waiter's higher floor");
+      }
       gap.wait(wait);
     }
   }
@@ -3330,6 +3347,7 @@ int main() {
   claimSlots(wait);
   hostChanges(wait);
   claimBeforeNotification(wait);
+  invalidTrialManifest(wait);
   misses(wait);
   oldMisses(wait);
   capacity(wait);

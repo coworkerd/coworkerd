@@ -341,6 +341,9 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.desiredState.pollIntervalMs = desired.getPollIntervalMs();
   result.desiredState.tenantCacheMaxBytes = desired.getTenantCacheMaxBytes();
   result.desiredState.packageCacheMaxBytes = desired.getPackageCacheMaxBytes();
+  result.desiredState.changeRetentionHours = desired.getChangeRetentionHours();
+  KJ_REQUIRE(result.desiredState.changeRetentionHours >= 1 && result.desiredState.changeRetentionHours <= 168,
+      "desiredState.changeRetentionHours must be between 1 and 168");
   result.desiredState.manifestCacheMaxBytes = desired.getManifestCacheMaxBytes();
   KJ_REQUIRE(!result.desiredState.manifestCacheMaxBytes || result.desiredState.manifestCacheMaxBytes >= 1048576,
       "desiredState.manifestCacheMaxBytes must be zero or at least 1 MiB");
