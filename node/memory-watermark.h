@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -35,6 +36,15 @@ public:
     // Move up immediately. Require two consecutive lower readings before resuming.
     Level update(uint64_t current);
     Level level = NORMAL, last = NORMAL;
+  };
+  // A missing PID reading can reuse this generation's RSS, but that old
+  // reading cannot cover new allocations in the absence of a service sample.
+  struct ProcessSample {
+    uint64_t resident = 0;
+    uint64_t observe(uint64_t rss, bool service, uint64_t committed, uint64_t previouslyCovered) {
+      if (rss) resident = rss;
+      return std::min(committed, rss || service ? resident : previouslyCovered);
+    }
   };
   struct Source {
     std::string currentFile, fixture;

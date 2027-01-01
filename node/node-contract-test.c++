@@ -3234,6 +3234,19 @@ void processRssWarning() {
       large.objects == (63ull << 30));
   KJ_REQUIRE(large.update(63ull << 30) == Pressure::NO_OBJECTS);
   KJ_REQUIRE(large.update(0) == Pressure::NO_OBJECTS && large.update(0) == Pressure::NORMAL);
+  // A missed PID read in RSS mode must not credit the same headroom twice.
+  Pressure::ProcessSample child;
+  auto covered = child.observe(700, false, 300, 0);
+  KJ_REQUIRE(covered == 300);
+  covered = child.observe(0, false, 380, covered);
+  KJ_REQUIRE(child.resident == 700 && covered == 300);
+  KJ_REQUIRE(child.observe(0, false, 380, covered) == 300);
+  KJ_REQUIRE(child.observe(0, true, 380, covered) == 380);
+  covered = child.observe(0, false, 250, covered);
+  KJ_REQUIRE(covered == 250 && child.observe(0, false, 380, covered) == 250);
+  KJ_REQUIRE(child.observe(780, false, 380, covered) == 380 && child.resident == 780);
+  Pressure::ProcessSample replacement;
+  KJ_REQUIRE(replacement.observe(0, false, 380, 0) == 0 && replacement.resident == 0);
   Pressure::Source fallback;
   KJ_REQUIRE(!fallback.read().has_value());
   Pressure::Source missing{"/dev/null", {}};

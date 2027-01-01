@@ -255,6 +255,9 @@ public:
     for (size_t i = 1; i < result.size(); ++i) result[i] = read(i, 1);
     return result;
   }
+  uint64_t coveredBytes(size_t page) const {
+    return read(page, 2 + ((read(0, 0) >> 2) & 1));
+  }
   void publish(const MemoryWatermark& memory, const std::vector<uint64_t>& covered) {
     // Write the inactive bank first, so readers can still use the previous
     // complete sample even if the sampler is descheduled during publication.
@@ -950,7 +953,7 @@ struct ProcessGeneration {
   uint32_t admissionInFlight() const { return inFlight - completedDurableResponses; }
   uint64_t dispatched = 0;
   ProcessRssWarning rssWarning;
-  uint64_t lastResident = 0;
+  MemoryWatermark::ProcessSample rssSample;
   std::map<std::string, ProcessCall*> calls;
   // RPC failure may finish the calls before waitpid observes the crash. This is
   // diagnostic data only: it never holds a ProcessCall or delays its release.
@@ -3423,11 +3426,10 @@ public:
           covered[pages[i]] = 0;
           continue;
         }
-        // One unreadable PID never invalidates the service reading. On hosts
-        // without a cgroup use the last known RSS of this generation only.
-        if (samples[i]) p.lastResident = samples[i];
-        total += std::min(p.lastResident, UINT64_MAX - total);
-        covered[pages[i]] = std::min(covered[pages[i]], p.lastResident);
+        const auto page = pages[i];
+        covered[page] = p.rssSample.observe(samples[i], sample.service.has_value(), covered[page],
+            executionUsage->coveredBytes(page));
+        total += std::min(p.rssSample.resident, UINT64_MAX - total);
         if (p.state != "ready") continue;
         const auto limit = config.threadedMemoryBytes;
         if (auto elapsed = p.rssWarning.observe(now, samples[i], limit, !p.durable)) {
