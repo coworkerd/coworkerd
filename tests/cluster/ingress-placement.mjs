@@ -7,13 +7,13 @@ async function checkIngressPlacement(cluster, enabled, { acceptingLoops = 0 } = 
   for (const node of cluster.nodes) {
     const state = await cluster.state(node);
     assert.ok(!('loadBand' in state.placement), 'retired band is absent from placement state');
-    assert.ok(!('effectiveBand' in state.memory) && !('thresholds' in state.memory),
-      'retired whole-node band is absent from memory state');
-    assert.equal(state.memory.daemonSampleIntervalMs, 500);
-    assert.equal(state.memory.daemonSampleMaxAgeMs, 1500);
-    assert.ok(state.memory.daemonBudgetBytes > 0, 'the daemon keeps its own memory budget');
-    assert.equal(state.memory.daemonClaimHeadroomBytes,
-      Math.min(Math.floor(state.memory.daemonBudgetBytes / 10), 512 * 1024 * 1024));
+    const { memory } = state;
+    assert.equal(memory.sampleIntervalMs, 500);
+    assert.equal(memory.sampleMaxAgeMs, 1500);
+    assert.ok(memory.serviceBytes > 0);
+    assert.equal(memory.stopExpansionBytes, Math.ceil(memory.budgetBytes * 80 / 100));
+    assert.equal(memory.stopOrdinaryBytes, Math.ceil(memory.budgetBytes * 90 / 100));
+    assert.equal(memory.stopObjectsBytes, Math.ceil(memory.budgetBytes * 95 / 100));
   }
   const tenant = await cluster.tenant('ingress-placement');
   const worker = 'where';

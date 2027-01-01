@@ -18,6 +18,10 @@
 // membership.h, async-log.h, bundle-cache.h and deployment.h).
 namespace coworkerd {
 
+struct MemoryPressureConfig {
+  double stopExpansionPercent = 80, stopOrdinaryPercent = 90, stopObjectsPercent = 95;
+};
+
 struct ProcessPoolConfig {
   static constexpr uint32_t DURABLE_CPU_CEILING_MS = 30000;
   uint32_t count = 1;
@@ -68,11 +72,9 @@ struct ProcessPoolConfig {
   std::string ordinaryServer = "threaded";
   std::string threadedExecutable;
   bool threadedDurableTestStorage = false;
-  // 0 derives a process share from the node's execution memory budget across configured slots.
-  uint64_t threadedMemoryBytes = 0;
-  // Derived only for automatic sizing. Ordinary processes may use idle
-  // execution capacity while the other roles retain their isolation limits.
-  uint64_t executionPoolBytes = 0;
+  MemoryPressureConfig memoryPressure{};
+  // The resolved process ceiling and, in automatic mode, the shared service limit.
+  uint64_t threadedMemoryBytes = 0, executionPoolBytes = 0;
   uint32_t threadedResidentLimit = 1840;
   uint32_t ordinaryCopyLingerMs = 1000;
   uint64_t ordinaryNodeDescriptors = 256;

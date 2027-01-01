@@ -114,6 +114,9 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
       << "},\"hostCheck\":{\"intervalMs\":" << c.hostCheck.intervalMs << ",\"sampleMiB\":" << c.hostCheck.sampleMiB
       << "},\"processPool\":{\"count\":" << p.count << ",\"quarantineProcesses\":" << p.quarantineProcesses
       << ",\"inFlightLimit\":" << p.inFlightLimit
+      << ",\"memoryPressure\":{\"stopExpansionPercent\":" << shortestNumber(p.memoryPressure.stopExpansionPercent)
+      << ",\"stopOrdinaryPercent\":" << shortestNumber(p.memoryPressure.stopOrdinaryPercent)
+      << ",\"stopObjectsPercent\":" << shortestNumber(p.memoryPressure.stopObjectsPercent) << "}"
       << ",\"threadedMemoryBytes\":" << p.threadedMemoryBytes
       << ",\"executionPoolBytes\":" << p.executionPoolBytes << ",\"probeIntervalMs\":" << p.probeIntervalMs
       << ",\"stuckTimeoutMs\":" << p.stuckTimeoutMs << ",\"restartBackoffMs\":" << p.restartBackoffMs << ",\"restartMaxMs\":" << p.restartMaxMs

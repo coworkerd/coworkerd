@@ -28,6 +28,7 @@
 
 namespace coworkerd {
 
+class MemoryWatermark;
 struct ProcessGeneration;
 struct DurableAttemptMemoryRefused {};
 class ProcessPool;
@@ -76,7 +77,7 @@ public:
   double invocationDeadlineMonotonicMs = 0;
   double startedAtMonotonicMs = 0;
   uint64_t startedAtUnixMs = 0;
-  bool dispatched = false;
+  bool dispatched = false, memoryRefused = false;
   PreExecutionRefusal preExecutionRefusal = PreExecutionRefusal::NONE;
   void setWebSocketUpgraded(bool upgraded);
   // Only after an irreversible handoff. The HTTP exchange can outlive
@@ -126,7 +127,7 @@ public:
   ProcessPool(ProcessPoolConfig config,
       std::string directory, std::string bindingAddress, std::string sourceAddress,
       kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
-      Suspects& suspects, uint64_t configuredNodeMemory = 0, std::vector<std::string> bindingAddresses = {});
+      Suspects& suspects, MemoryWatermark& memory, std::vector<std::string> bindingAddresses = {});
   ~ProcessPool() noexcept(false);
   kj::Promise<void> run();
   // The pool keeps the admission of a durable request until its open has a receipt. An admission ends with calls into

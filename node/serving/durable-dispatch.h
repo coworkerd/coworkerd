@@ -259,13 +259,21 @@ public:
         return ObjectInvocationData{workerId, request.target, route.epoch, route.nodeEpoch,
             request.allocation, request.callerNamespaceId, request.callerObjectId};
       };
-      auto controlOpen = [&]() {
+      // The parent is already running. Check only the unsent subcall, including
+      // a fallback after a stale directory lookup and each refreshed route.
+      bool refusedHere = false;
+      auto open = [&](bool onLoop) -> kj::Promise<InvocationAttempt> {
+        if (auto refusal = server.nodeMemoryRefusal(ServerCore::MemoryWork::OBJECT)) {
+          refusedHere = true;
+          return InvocationAttempt{nullptr, std::move(refusal)};
+        }
+        if (onLoop) return request.remoteOpen(route.nodeId, makeInvocation(), route.address, deadline, *version);
         return peerForwarder.tryOpenObject(route.nodeId, makeInvocation(), *version, route.address);
       };
       auto result = request.remoteOpen && request.target.alarmAtUnixMs == 0
-          ? co_await coworkerd::retryStaleDurablePeerOpen(
-                request.remoteOpen(route.nodeId, makeInvocation(), route.address, deadline, *version), controlOpen)
-          : co_await controlOpen();
+          ? co_await coworkerd::retryStaleDurablePeerOpen(open(true), [&]() { return open(false); })
+          : co_await open(false);
+      if (refusedHere) co_return refused(*result.failure);
       if (!result.failure) {
         shards.forwarded(request.target.namespaceId, request.target.shard, route, "accepted");
         // The owner writes the request's own line, with its answer.
@@ -675,6 +683,7 @@ private:
     // rebuilding as well as after an independent restart, before admission or opening the event.
     const auto waitUntil = std::min(deadline, monotonicTimeMs() + DURABLE_WAIT_MS);
     while (!target.alarmAtUnixMs && !server.durableReady(objectKey) && monotonicTimeMs() < waitUntil) {
+      if (auto pressure = server.nodeMemoryRefusal(ServerCore::MemoryWork::OBJECT)) co_return refused(*pressure);
       if (auto recovering = server.durableCloseRecoveryRefusal(objectKey)) co_return refused(*recovering);
       co_await server.clock().afterDelay(10 * kj::MILLISECONDS);
     }

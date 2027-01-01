@@ -240,15 +240,9 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
   planOrdinarySandbox(pool);
   const auto [nodeBytes, memorySource] = coworkerd::MemoryWatermark::nodeMemory(config.memoryBudgetBytes);
   const coworkerd::ExecutionSlots slots{uint64_t(pool.count) + pool.quarantineProcesses, pool.durableProcesses};
-  const auto memoryShare = slots.memoryShare(nodeBytes);
-  if (pool.threadedMemoryBytes == 0) {
-    pool.threadedMemoryBytes = memoryShare;
-    if (slots.count() > 1 && pool.count > 0)
-      pool.executionPoolBytes = nodeBytes - nodeBytes / 5;
-  }
-  KJ_REQUIRE(slots.count() == 0 ||
-      (pool.threadedMemoryBytes > 0 && pool.threadedMemoryBytes <= memoryShare),
-      "native process memory budget exceeds its node share", memorySource.c_str());
+  if (pool.threadedMemoryBytes == 0) pool.threadedMemoryBytes = pool.executionPoolBytes = nodeBytes;
+  KJ_REQUIRE(slots.count() == 0 || (pool.threadedMemoryBytes > 0 && pool.threadedMemoryBytes <= nodeBytes),
+      "native process memory limit exceeds the node limit", memorySource.c_str());
   if (slots.count()) {
     auto fixedThreads = slots.fixedThreads();
     uint64_t uidThreads = 0;
@@ -295,7 +289,7 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
       const auto homeTasks = coworkerd::remainingBudget(taskHeadroom, fixedThreads) /
           slots.count();
       const auto plan = coworkerd::planDurableHomes(
-          pool.threadedMemoryBytes, pool.durableMaxHomes, homeTasks);
+          pool.threadedMemoryBytes, pool.durableMaxHomes, homeTasks, pool.executionPoolBytes > 0);
       KJ_REQUIRE(plan.ceiling > 0, "insufficient host task capacity for one home per durable generation");
       pool.durableMaxHomes = plan.ceiling;
       fixedThreads += slots.durable * plan.threadsPerGeneration;
@@ -312,13 +306,13 @@ void applyProcessPoolEnvironment(ServerConfig& config) {
     }
   }
   if (slots.ordinary != 0) {
-    // Match the temporary heap needed to start a copy. The ordinary child
-    // measures its own runtime and resident stack pages in the RSS sample.
+    // Match the child's starting heap check. Only an explicit process cap
+    // has a separate local admission ceiling.
     constexpr uint64_t startingHeap = 2ull << 20;
-    const auto smallestBudget = pool.executionPoolBytes && !pool.quarantineProcesses
-        ? pool.executionPoolBytes : pool.threadedMemoryBytes;
-    KJ_REQUIRE(coworkerd::ordinaryProcessRssAdmissionLine(smallestBudget) > startingHeap,
-        "native process memory budget leaves no room for a Worker", startingHeap, smallestBudget);
+    const auto cap = pool.threadedMemoryBytes;
+    const auto admission = pool.executionPoolBytes ? cap : cap - cap / 10;
+    KJ_REQUIRE(admission > startingHeap,
+        "native process memory budget leaves no room for a Worker", startingHeap, pool.threadedMemoryBytes);
   }
   pool.idleEvictMs = static_cast<uint32_t>(environmentUnsigned("COWORKERD_IDLE_EVICT_MS", pool.idleEvictMs, UINT32_MAX));
   if (const char* mode = std::getenv("COWORKERD_SANDBOX_MODE")) pool.sandboxMode = mode;

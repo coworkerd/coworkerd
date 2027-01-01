@@ -953,7 +953,7 @@ public:
                 expiresAtMonotonicMs, std::move(reader)))));
         co_return;
       }
-      if (auto refused = server.nodeDaemonMemoryRefusal(false)) {
+      if (auto refused = server.nodeMemoryRefusal(ServerCore::MemoryWork::FORWARD)) {
         // A same-message retry can arrive before the response capability
         // drops the last reference to the selected request.
         if (queued) queued->cancel();

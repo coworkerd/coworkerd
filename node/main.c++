@@ -316,8 +316,8 @@ int run(Launch launch) {
   };
   serverConfig.processPool.heatIdleMs = serverConfig.idleMs;
   coworkerd::MemoryWatermark memory(serverConfig.memoryBudgetBytes,
-      coworkerd::daemonMemorySamplePathForTest());
-  coworkerd::HostCheck hostCheck(serverConfig.hostCheck, [&memory]() { return memory.ordinaryDaemonRefusal() != nullptr; });
+      serverConfig.processPool.memoryPressure, coworkerd::daemonMemorySamplePathForTest());
+  coworkerd::HostCheck hostCheck(serverConfig.hostCheck, [&memory]() { return memory.level() >= coworkerd::MemoryWatermark::NO_EXPANSION; });
   // workerd calls back (the runtime's SERVER and SOURCE services) over Unix sockets in the stack's
   // run directory, the one directory a sandboxed workerd needs. The loopback TCP addresses
   // of the command line are not listened on.
@@ -352,7 +352,7 @@ int run(Launch launch) {
   bindingAddresses.insert(bindingAddresses.begin(), bindingSocketAddress);
   coworkerd::ProcessPool runtime(serverConfig.processPool,
       stackDirectory.string(), bindingSocketAddress, sourceSocketAddress, *io.provider, io.unixEventPort,
-      *headerTable, suspects, serverConfig.memoryBudgetBytes, std::move(bindingAddresses));
+      *headerTable, suspects, memory, std::move(bindingAddresses));
   runtime.setHostCheckOomGuard([&hostCheck]() { return hostCheck.takeOomExposure(); });
   runtime.setExecutionIncarnation(membership->executionIncarnation());
   if (egressOn) {

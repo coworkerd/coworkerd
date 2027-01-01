@@ -58,9 +58,9 @@ implicit transaction or the rollback stays within an isolated explicit transacti
 object can serve further statements. When shared headroom returns, retry the transaction.
 Side effects elsewhere in the handler may have run.
 
-Isolate copies and SQLite reservations share seven eighths of the configured
-`processPool.threadedMemoryBytes`. By default, the node derives that setting from its memory
-budget and process count. At 128 KiB per idle connection, 4,096 root objects reserve 512 MiB for SQLite. Isolate memory, additional connections and larger
+Isolate copies and SQLite reservations share the service limit in automatic mode.
+With an explicit `processPool.threadedMemoryBytes` they share seven eighths of that process limit.
+At 128 KiB per idle connection, 4,096 root objects reserve 512 MiB for SQLite. Isolate memory, additional connections and larger
 live heaps also draw from this budget. Current default placement holds up to 256 ordinary
 object trees per process.
 
@@ -138,15 +138,11 @@ needed for delivery, the socket closes with `1013` and reason `Durable Object so
 The per-message maximum does not reserve that capacity for every connection.
 
 The home receives a payload of `P` bytes only if its available auxiliary memory can reserve
-`2 * P + 16 KiB`. The total auxiliary allowance is one eighth of
-`processPool.threadedMemoryBytes`, shared with admission metadata and other native transfers.
-For a 32 MiB payload alone, that setting must therefore be at least **512 MiB plus 128 KiB**,
-with additional headroom for the other users of the allowance. By default it is 80% of the node's
-memory budget divided by the ordinary, quarantine and Durable process counts plus one. With
-the default counts (one ordinary, two quarantine and one Durable), this requires about **3.2 GiB
-of node memory**. A 1 GiB node has room for a message of about **10 MiB**, and a 2 GiB node about
-**20 MiB**, before subtracting other uses of the allowance. These are capacity estimates, not
-delivery guarantees under memory pressure.
+`2 * P + 16 KiB`. Auxiliary memory is shared with admission metadata and other native
+transfers. In automatic mode, the service limit and current pressure apply.
+With an explicit `processPool.threadedMemoryBytes`, the auxiliary allowance is one eighth
+of that limit. A 32 MiB payload alone then requires a process limit of at least
+512 MiB plus 128 KiB. These are capacity estimates rather than delivery guarantees under memory pressure.
 
 An eligible tree retires after about ten seconds from its last event or the end of its last blocker. An otherwise idle tree with a standard `ws.accept()` connection has a deadline between 70 and 140 seconds. An I/O or wait-until operation can protect the tree for up to 15 minutes from that operation's start. The home checks for queued and live requests before retiring a tree and closes its idle standard sockets on retirement.
 

@@ -430,6 +430,7 @@ add_test(NAME node-durable-home-plan COMMAND coworkerd-node-contract-test durabl
 add_test(NAME node-durable-admission-budget COMMAND coworkerd-node-contract-test durable-admission-budget)
 add_test(NAME node-alarm-answer-classification COMMAND coworkerd-node-contract-test alarm-answer-classification)
 add_test(NAME node-ordinary-resource-admission COMMAND coworkerd-node-contract-test ordinary-resource-admission)
+add_test(NAME node-cgroup-memory COMMAND coworkerd-node-contract-test cgroup-memory)
 add_test(NAME node-process-rss-warning COMMAND coworkerd-node-contract-test process-rss-warning)
 add_test(NAME node-ingress-descriptor-plan COMMAND coworkerd-node-contract-test ingress-descriptor-plan)
 add_test(NAME node-runtime-root-format COMMAND coworkerd-node-contract-test runtime-root-format)
@@ -689,6 +690,10 @@ if(NOT COWORKERD_TEST_WORKERD_PATH STREQUAL "")
       "${CMAKE_CURRENT_SOURCE_DIR}/node/ordinary-endpoint.test.mjs" "$<TARGET_FILE:coworkerd-platform-test>"
       "${COWORKERD_TEST_THREADED_PATH}" --admission)
     set_tests_properties(node-ordinary-admission-after-load PROPERTIES TIMEOUT 30)
+    add_test(NAME node-memory-pressure-bands COMMAND "${COWORKERD_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/node/ordinary-endpoint.test.mjs" "$<TARGET_FILE:coworkerd-platform-test>"
+      "${COWORKERD_TEST_THREADED_PATH}" --pressure)
+    set_tests_properties(node-memory-pressure-bands PROPERTIES TIMEOUT 45)
     add_test(NAME node-ordinary-binding-during-drain COMMAND "${COWORKERD_TEST_NODE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/node/ordinary-endpoint.test.mjs" "$<TARGET_FILE:coworkerd-platform-test>"
       "${COWORKERD_TEST_THREADED_PATH}" --drain)

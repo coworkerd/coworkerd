@@ -365,9 +365,9 @@ try {
     if (daemonMemoryOnly) {
       assert.ok(refusals.every(refusal => refusal.resource === 'node memory'), JSON.stringify(refusals));
       assert.equal(full.daemonMemory.daemonWebSocketRefusal, 'node memory');
-      assert.equal(full.daemonMemory.daemonOrdinaryRefusal, null);
+      assert.equal(full.daemonMemory.daemonOrdinaryRefusal, 'node memory');
     }
-    if (full.daemonMemory.daemonWebSocketRefusal === 'node memory' || expectedResource === 'descriptors') {
+    if (expectedResource === 'descriptors') {
       assert.ok(available(atCeiling), 'plain HTTP serves beside the WebSocket refusal');
     } else if (!available(atCeiling)) {
       capacity(atCeiling);
@@ -378,15 +378,15 @@ try {
   assert.ok(ceiling >= 2, 'the release check needs a connection to keep serving');
   let closeCodes = await closeNormally(sockets.splice(-(releaseSmoke ? 1 : Math.min(16, ceiling - 1))));
   if (!bounded && full.daemonMemory.daemonWebSocketRefusal === 'node memory') {
-    let previousBytes = full.daemonMemory.daemonAdmissionBytes;
+    let previousBytes = full.daemonMemory.serviceBytes;
     for (;;) {
       const memory = await eventually('sample after socket release', async () => {
         const memory = (await cluster.state(node)).memory;
-        assert.ok(memory.daemonAdmissionBytes < previousBytes);
+        assert.ok(memory.serviceBytes < previousBytes);
         return memory;
       }, { timeout: 3000, interval: 100 });
       if (memory.daemonWebSocketRefusal === null) break;
-      previousBytes = memory.daemonAdmissionBytes;
+      previousBytes = memory.serviceBytes;
       assert.ok(sockets.length > 1, 'admission resumes while an existing socket still serves');
       const count = Math.min(Math.max(16, Math.ceil(ceiling / 16)), sockets.length - 1);
       closeCodes = closeCodes.concat(await closeNormally(sockets.splice(-count)));

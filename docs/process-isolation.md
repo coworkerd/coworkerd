@@ -92,17 +92,10 @@ new ordinary object needs a place. The upstream backend retires idle trees after
 Retirement closes facets before the root and protects active work. Hibernatable WebSockets stay connected
 and wake the object on the next message. Evicting a version's Worker tears down its idle object trees first.
 
-**Memory admission belongs to each process.** The node no longer samples a whole-cgroup
-working set into green, yellow and red bands, sends that band through shared memory, or refuses
-forwarded and nested calls from it. Its daemon samples its own memory every 500 ms and admits
-local, forwarded and nested traffic against its own budget. The pinned runtime checks its own
-RSS before ordinary ownership acceptance and can reclaim idle isolates. It samples about
-every 500 ms, treats a missing sample or one older than 1.5 seconds as a refusal, and leaves 10%
-of its process budget as headroom, capped at 512 MiB ([#272](https://github.com/coworkerd/coworkerd/issues/272)). See the exact current rules in
+**The node owns memory admission.** The execution owner applies its current decision
+when choosing between reuse and expansion. Application limits, explicit process limits,
+resource ownership and real allocation checks still apply. See
 [resource admission](execution-model.md#resource-admission-and-lifetime-of-a-process-generation).
-
-Earlier on/off measurements of the whole-node watermark describe the retired band mechanism,
-not the current admission policy or a measurement of this revision.
 
 ## 9. Slot recovery
 

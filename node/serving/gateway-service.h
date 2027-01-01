@@ -389,7 +389,7 @@ private:
     pathMark(life->timing, "route");
     const bool upgrade = selected->socketReports != nullptr;
     const auto tenant = coworkerd::tenantOf(selection.version->workerId);
-    if (auto refused = server.nodeDaemonMemoryRefusal(true, upgrade)) {
+    if (auto refused = server.nodeMemoryRefusal(ServerCore::MemoryWork::FORWARD)) {
       if (upgrade) server.webSockets().noteRefusal(tenant);
       co_return reject(*refused);
     }
@@ -806,7 +806,7 @@ private:
     if (timing) timing->target = selected.version->key();
     pathMark(timing, "route");
     const bool upgrade = method == kj::HttpMethod::GET && headers.isWebSocket();
-    if (auto refused = server.nodeDaemonMemoryRefusal(true, upgrade)) {
+    if (auto refused = server.nodeMemoryRefusal(ServerCore::MemoryWork::FORWARD)) {
       if (upgrade) server.webSockets().noteRefusal(coworkerd::tenantOf(selected.version->workerId));
       server.observeLocalRefusal(*refused, "localIngress");
       co_return co_await sendText(response, 503, "Service Unavailable", refusalBody(*refused, deadline), "application/json");
