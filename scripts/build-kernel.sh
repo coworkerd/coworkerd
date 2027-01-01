@@ -32,7 +32,10 @@ bazel_startup=(--nosystem_rc --nohome_rc --output_user_root="$RUNNER_TEMP/kernel
 build_options=(--config=release --jobs=3 --nostamp --disk_cache="$RUNNER_TEMP/kernel-action-cache" \
   --remote_verify_downloads)
 
-python3 - "$bazelisk" "$(bazel --version)" <<'PY'
+# Match the default Wasm cap passed by the node to the threaded process.
+# V8 rejects this cache under other caps and compiles from source as before.
+threaded_cache_flag=--wasm-max-mem-pages=65536
+python3 - "$bazelisk" "$(bazel --version)" "$threaded_cache_flag" <<'PY'
 import hashlib
 import json
 import os
@@ -46,14 +49,16 @@ record = {
     "bazelVersion": sys.argv[2],
     "config": "release",
     "stamped": False,
+    "threadedCompileCacheV8Flags": [sys.argv[3]],
     "inputSha256": {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in inputs},
 }
 Path(os.environ["RUNNER_TEMP"], "kernel-toolchain.json").write_text(json.dumps(record, sort_keys=True) + "\n")
 PY
 
-time bazel "${bazel_startup[@]}" build "${build_options[@]}" \
-  //src/workerd/server:workerd //src/workerd/threaded:coworkerd-threaded \
-  //src/workerd/threaded:coworkerd-threaded-fatal-test "${extra_targets[@]}"
+# Keep the standalone server and its JSG tests on the stock V8 configuration.
+# Save the server before changing Bazel configurations for the threaded build.
+time bazel "${bazel_startup[@]}" build "${build_options[@]}" //src/workerd/server:workerd
+install -m 0755 bazel-bin/src/workerd/server/workerd "$RUNNER_TEMP/kernel-stock-workerd"
 
 # Each explicit upstream label corresponds to a test source extended in the fork.
 test_targets=(//src/workerd/server/factory/... //src/workerd/threaded/... \
@@ -92,6 +97,13 @@ else
     "${test_targets[@]}" || test_status=$?
   printf '### Bazel kernel tests\n\nElapsed after the executable build: %d s. Bazel exit: %d.\n\n' \
     "$((SECONDS - test_started))" "$test_status" | tee -a "$GITHUB_STEP_SUMMARY"
+fi
+
+if (( test_status == 0 )); then
+  time bazel "${bazel_startup[@]}" build "${build_options[@]}" \
+    "--//build/config:compile_cache_v8_flags=$threaded_cache_flag" \
+    //src/workerd/threaded:coworkerd-threaded \
+    //src/workerd/threaded:coworkerd-threaded-fatal-test "${extra_targets[@]}"
 fi
 
 # Flush the cache and free resources before the packaging and profiling steps.

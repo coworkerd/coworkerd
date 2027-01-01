@@ -30,8 +30,18 @@ On Linux, run from the repository root to check out and build the pinned fork co
 
 ```bash
 python3 scripts/workerd-source.py checkout
-(cd workerd && bazel build --config=release //src/workerd/server:workerd //src/workerd/threaded:coworkerd-threaded)
+mkdir -p build/profile-input
+(cd workerd && bazel build --config=release //src/workerd/server:workerd)
+install -m 0755 workerd/bazel-bin/src/workerd/server/workerd build/profile-input/workerd
+(cd workerd && bazel build --config=release \
+  --//build/config:compile_cache_v8_flags=--wasm-max-mem-pages=65536 \
+  //src/workerd/threaded:coworkerd-threaded)
+install -m 0755 workerd/bazel-bin/src/workerd/threaded/coworkerd-threaded build/profile-input/
 ```
+
+Use `build/profile-input` for profiling. Only the threaded binary uses the compile cache
+for the node's default Wasm page cap. A different runtime cap keeps its own limit and
+falls back to compilation if V8 rejects the cache.
 
 Generate the allowlist on the target architecture using profiles from `scripts/syscall-profile.mjs` and
 `scripts/syscall-allowlist.py` as described in the system call allowlist section of the
@@ -55,7 +65,8 @@ case "$(uname -m)" in
   x86_64) arch=linux-x86_64 ;;
   aarch64|arm64) arch=linux-arm64 ;;
 esac
-python3 scripts/package-kernel.py --arch "$arch" --allowlist "$ALLOWLIST" --out build/kernel-release
+python3 scripts/package-kernel.py --arch "$arch" --allowlist "$ALLOWLIST" --out build/kernel-release \
+  --workerd build/profile-input/workerd --threaded build/profile-input/coworkerd-threaded
 mkdir -p build/local-kernel
 tar -xzf "build/kernel-release/coworkerd-kernel-$arch.tar.gz" -C build/local-kernel
 export KERNEL_DIR="$PWD/build/local-kernel"
