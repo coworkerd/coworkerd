@@ -1135,21 +1135,31 @@ eligible for retry. An interrupted call may already have produced effects, so
 do not replay it automatically.
 
 The node samples about every 500 ms. Pressure rises on one reading and falls
-after two lower readings. A finite cgroup v2 limit uses `memory.current` at
-the same level as the tightest visible `memory.max`. That reading includes
-file cache and other members of the group. Use a dedicated service cgroup.
+after two lower readings. With a finite cgroup v2 limit, the node reads
+`memory.current` and `memory.stat` alongside the tightest visible `memory.max`.
+It discounts clean disk cache on both the active and inactive file lists.
+Shared memory, dirty pages, writes in progress and kernel memory still count.
+The same adjusted value sets the pressure level and the room for growth in
+running calls. This is an estimate. The kernel enforces the full limit,
+including cached pages, and reclaim can take time. Other members of the group
+count too. Use a dedicated service cgroup.
+
 Without a finite cgroup limit, the node uses `memoryBudgetBytes` or physical
 memory and estimates usage from daemon and child RSS. Shared mappings can
 count more than once in this fallback. If a process reading is unavailable,
 the node keeps that generation's last RSS and counts newer allocations
-separately until a fresh reading. A missing service sample retains the last level.
-After 1.5 seconds the node also stops ordinary admission until readings resume.
+separately until a fresh reading.
+
+If the service reading or required cache counters are unavailable, the node
+keeps the last pressure level. After 1.5 seconds it also stops ordinary
+admission until readings resume.
 
 Inspect `memory.serviceBytes`, `budgetBytes`, `usageSource`, `sampleAgeMs`,
 `pressureLevel` (0 through 3), `stopExpansionBytes`, `stopOrdinaryBytes` and
 `stopObjectsBytes` in `/__coworkerd/state`. The daemon allocator and process
-RSS readings are diagnostic. Higher percentages leave less space for sudden
-growth between samples. Test peak growth and recovery before raising them.
+RSS readings are diagnostic when a finite cgroup limit is present. Higher
+percentages leave less space for sudden growth between samples. Test peak
+growth and recovery before raising them.
 
 #### Measured cost of a waiting call
 

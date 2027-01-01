@@ -430,6 +430,7 @@ add_test(NAME node-durable-home-plan COMMAND coworkerd-node-contract-test durabl
 add_test(NAME node-durable-admission-budget COMMAND coworkerd-node-contract-test durable-admission-budget)
 add_test(NAME node-alarm-answer-classification COMMAND coworkerd-node-contract-test alarm-answer-classification)
 add_test(NAME node-ordinary-resource-admission COMMAND coworkerd-node-contract-test ordinary-resource-admission)
+add_test(NAME node-cgroup-memory COMMAND coworkerd-node-contract-test cgroup-memory)
 add_test(NAME node-process-rss-warning COMMAND coworkerd-node-contract-test process-rss-warning)
 add_test(NAME node-ingress-descriptor-plan COMMAND coworkerd-node-contract-test ingress-descriptor-plan)
 add_test(NAME node-runtime-root-format COMMAND coworkerd-node-contract-test runtime-root-format)

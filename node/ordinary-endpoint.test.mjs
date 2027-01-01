@@ -15,6 +15,10 @@ const threaded = resolve(process.argv[3]);
 const strict = process.argv.includes('--require-pins');
 const admissionOnly = process.argv.includes('--admission');
 const pressureOnly = process.argv.includes('--pressure');
+// Opt in only in a disposable Linux container with a 512 MiB memory limit.
+// The driver and node share its real counters. No pressure fixture is used.
+const realPressure = process.argv.includes('--cgroup');
+if (realPressure) assert.ok(!pressureOnly && !admissionOnly, 'real pressure cannot use synthetic samples');
 const drainOnly = process.argv.includes('--drain');
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 assert.equal(process.platform, 'linux');
@@ -25,6 +29,12 @@ import {DurableObject} from 'cloudflare:workers';
 export class Echo extends DurableObject {
   constructor(ctx,env) {super(ctx,env);this.instance=crypto.randomUUID()}
   ping() {return 'ok'}
+  store() {
+    const sql=this.ctx.storage.sql;
+    sql.exec('CREATE TABLE IF NOT EXISTS entries (payload BLOB)');
+    sql.exec('INSERT INTO entries VALUES (zeroblob(262144))');
+    return 'stored';
+  }
   setup() {
     const db=this.ctx.storage.sql;
     db.exec('CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, s TEXT)');
@@ -87,6 +97,7 @@ export default {async fetch(req,env) {
   }
 
   const o=env.OBJ.getByName(name);
+  if(op==='store')return new Response(await o.store());
   if(op==='init')return new Response(await o.setup());
   if(op==='read')return o.fetch('https://echo.test/read');
   if(op==='sql')return new Response(await o.get());
@@ -153,7 +164,7 @@ async function run(name, explicitCap = false) {
   }
   async function startNode() {
     const routes = [{ host: '*', pathPrefix: '/', workerId: 'caller' }];
-    if (pressureOnly) routes.unshift({ host: '*', pathPrefix: '/unused/', workerId: 'service' });
+    if (pressureOnly || realPressure) routes.unshift({ host: '*', pathPrefix: '/unused/', workerId: 'service' });
     const manifest = { compatibilityDate, routes, workers };
     const configPath = join(dir, 'node.json'),
       manifestPath = join(dir, 'workers', 'manifest.json');
@@ -278,8 +289,8 @@ async function run(name, explicitCap = false) {
     } while (performance.now() < until);
     throw new Error(stage + ': ' + problem.message);
   }
-  async function request(op) {
-    const r = await fetch(base + path + op + '/' + object, { signal: AbortSignal.timeout(10000) });
+  async function request(op, id = object) {
+    const r = await fetch(base + path + op + '/' + id, { signal: AbortSignal.timeout(10000) });
     const text = await r.text();
     assert.equal(r.status, 200, op + ' returned ' + r.status + ' ' + text.slice(0, 180));
     return text;
@@ -326,29 +337,79 @@ async function run(name, explicitCap = false) {
     assert.deepEqual([result.status, await result.text()], [200, 'ok']);
     assert.deepEqual(await stopped, { code: 0, signal: null });
   }
+  async function checkCachedWrites() {
+    // Write more than the entire limit to real SQLite files. Verify the
+    // kernel actually charged the cache while new calls kept running.
+    let peak = 0;
+    async function sample() {
+      const current = Number(await readFile('/sys/fs/cgroup/memory.current', 'utf8'));
+      peak = Math.max(peak, current);
+      const { memory } = await state();
+      assert.equal(memory.pressureLevel, 0, JSON.stringify({ current, memory }));
+    }
+    for (let batch = 0; batch < 750; ++batch) {
+      await Promise.all(Array.from({ length: 4 }, async (_, offset) => {
+        assert.equal(await request('store', (batch * 4 + offset) % 200), 'stored');
+      }));
+      if (batch % 20 === 0) await sample();
+    }
+    await sample();
+    const { memory } = await state();
+    assert.ok(peak >= memory.stopExpansionBytes, 'file cache did not reach the first threshold');
+    assert.equal(await request('probe'), 'ok');
+    console.log('SQLite writes completed', { peak, serviceBytes: memory.serviceBytes });
+  }
   async function checkPressure() {
     const pin = await open('pressure');
     const { memory } = await state();
-    assert.equal(memory.stopExpansionBytes, Math.ceil(memory.budgetBytes * 83.5 / 100));
-    assert.equal(memory.stopOrdinaryBytes, Math.ceil(memory.budgetBytes * 91 / 100));
-    if (!explicitCap) assert.equal(memory.stopObjectsBytes, Math.ceil(memory.budgetBytes * 97.5 / 100));
+    if (realPressure) {
+      assert.equal(memory.budgetSource, 'memory.max');
+      assert.equal(memory.budgetBytes, 512 * 1024 ** 2);
+      assert.deepEqual([memory.stopExpansionBytes, memory.stopOrdinaryBytes, memory.stopObjectsBytes],
+        [80, 90, 95].map(percent => Math.ceil(memory.budgetBytes * percent / 100)));
+    } else {
+      assert.equal(memory.stopExpansionBytes, Math.ceil(memory.budgetBytes * 83.5 / 100));
+      assert.equal(memory.stopOrdinaryBytes, Math.ceil(memory.budgetBytes * 91 / 100));
+      if (!explicitCap) assert.equal(memory.stopObjectsBytes, Math.ceil(memory.budgetBytes * 97.5 / 100));
+    }
+    const pages = realPressure && new ArrayBuffer(0, { maxByteLength: memory.budgetBytes });
     const samples = [memory.stopExpansionBytes - 1, memory.stopExpansionBytes,
       memory.stopOrdinaryBytes, memory.stopObjectsBytes];
     // First ever object preparation with room for the real work, but less
     // than the explicit process cap's local runtime allowance.
     if (explicitCap) samples[2] = Math.max(samples[2], memory.budgetBytes - 60 * 1024 ** 2);
+    async function touchPages(level) {
+      if (!level) return pages.resize(0);
+      // Wait for a measurement taken after the handler entered. Boot samples
+      // omit warm-up allocations and can overshoot the requested band.
+      const entered = performance.now();
+      for (;;) {
+        await delay(40);
+        const elapsed = performance.now() - entered;
+        const { sampleAgeMs, serviceBytes } = (await state()).memory;
+        assert.ok(elapsed < 3500, 'no fresh service sample');
+        if (sampleAgeMs == null || sampleAgeMs >= elapsed) continue;
+        const target = Math.floor((samples[level] + (samples[level + 1] ?? memory.budgetBytes)) / 2);
+        pages.resize(pages.byteLength + target - serviceBytes);
+        new Uint8Array(pages).fill(1);
+        return;
+      }
+    }
     async function setLevel(level) {
-      await writeFile(daemonSample, String(samples[level]));
+      if (pages) await touchPages(level);
+      else await writeFile(daemonSample, String(samples[level]));
       const until = performance.now() + 4500;
       do {
         const current = await state();
-        if (current.memory.serviceBytes === samples[level] && current.memory.pressureLevel === level) {
+        if ((pages || current.memory.serviceBytes === samples[level]) && current.memory.pressureLevel === level &&
+            current.memory.sampleAgeMs <= current.memory.sampleMaxAgeMs) {
+          if (pages) console.log('real pressure', level, current.memory.serviceBytes, pages.byteLength);
           assert.ok(current.processes.entries.every((p) => p.state === 'ready'));
           return;
         }
         await delay(30);
       } while (performance.now() < until);
-      assert.fail('pressure level ' + level + ' was not published');
+      assert.fail('pressure level ' + level + ' was not published ' + JSON.stringify((await state()).memory));
     }
     async function ordinary(url, accepted) {
       const r = await fetch(base + url, { signal: AbortSignal.timeout(4000) });
@@ -363,7 +424,9 @@ async function run(name, explicitCap = false) {
     }
     // Enter ordinary code first. Hold the upload until the desired band,
     // then invoke a previously unused object from inside that same call.
-    for (const scenario of explicitCap ? [2] : [0, 1, 2, 3, 'stale']) {
+    const scenarios = explicitCap ? [2] : [0, 1, 2, 3];
+    if (!realPressure && !explicitCap) scenarios.push('stale');
+    for (const scenario of scenarios) {
       const level = scenario === 'stale' ? 2 : scenario;
       await setLevel(0);
       let finish;
@@ -422,6 +485,12 @@ async function run(name, explicitCap = false) {
       const last = (await state()).memory;
       assert.equal(last.pressureLevel, level);
       console.log('pressure', scenario, result.status);
+    }
+    if (realPressure) {
+      await setLevel(2);
+      await ordinary(path + 'probe/warm', false);
+      await setLevel(1);
+      await ordinary(path + 'probe/warm', true);
     }
     await setLevel(0);
     await ordinary('/unused/cold', true);
@@ -559,6 +628,10 @@ async function run(name, explicitCap = false) {
         migrations: [{ new_sqlite_classes: ['Echo'] }],
       },
     });
+    if (realPressure) {
+      await checkPressure();
+      return await checkCachedWrites();
+    }
     if (pressureOnly) return await checkPressure();
     if (drainOnly) {
       await checkDrain();

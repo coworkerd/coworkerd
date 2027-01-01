@@ -3216,6 +3216,33 @@ void nativeConfig() {
   KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains("is not a setting any more"));
 }
 
+void cgroupMemory() {
+  using Pressure = MemoryWatermark;
+  // memory.current and memory.stat belong to the same capped group. File
+  // cache on either reclaim list can be clean. Shared and dirty pages cannot
+  // be discounted, nor can bytes missing from the reclaim lists.
+  TempDir group;
+  Pressure::Source measured{(group / "memory.current").string(), {}};
+  write(group / "memory.current", "1000\n");
+  KJ_REQUIRE(measured.read().value() == 0);
+  auto sample = [&](const std::string& fields) {
+    write(group / "memory.stat", "file 800\nunknown 123\nshmem 100\nanon 150\n" + fields);
+    return measured.read().value();
+  };
+  KJ_REQUIRE(sample("inactive_file 100\nactive_file 600\nfile_dirty 0\nfile_writeback 0\n") == 300);
+  KJ_REQUIRE(sample("active_file 700\ninactive_file 100\nfile_dirty 40\nfile_writeback 10\n") == 350);
+  KJ_REQUIRE(sample("active_file 400\ninactive_file 100\nfile_dirty 40\nfile_writeback 10\n") == 550);
+  KJ_REQUIRE(sample("active_file 400\ninactive_file 100\nfile_dirty 490\nfile_writeback 80\n") == 1000);
+  KJ_REQUIRE(sample("kernel 200\nactive_file 600\ninactive_file 200\nfile_dirty 0\nfile_writeback 0\n") == 450);
+  KJ_REQUIRE(sample("active_file 100\ninactive_file 600\nfile_dirty invalid\nfile_writeback 0\n") == 0);
+  KJ_REQUIRE(sample("active_file 400\ninactive_file 100\n") == 0);
+  // Both admission and growth use the same reading.
+  Pressure memory(0, {});
+  const auto bytes = sample("active_file 600\ninactive_file 100\nfile_dirty 0\nfile_writeback 0\n");
+  memory.observe(bytes, memory.stamp());
+  KJ_REQUIRE(memory.remaining() == memory.limit() - bytes);
+}
+
 void processRssWarning() {
   using Pressure = MemoryWatermark;
   Pressure::Policy policy(1000, {});
@@ -4875,6 +4902,7 @@ int main(int argc, char* argv[]) {
   else if (name == "alarm-answer-classification") alarmAnswerClassification();
   else if (name == "ingress-descriptor-plan") ingressDescriptorPlan();
   else if (name == "ordinary-resource-admission") ordinaryResourceAdmission();
+  else if (name == "cgroup-memory") cgroupMemory();
   else if (name == "process-rss-warning") processRssWarning();
   else if (name == "ingress-routing-view") ingressRoutingView();
   else if (name == "ingress-routing-publication") ingressRoutingPublication();

@@ -2,6 +2,7 @@
 #include <kj/debug.h>
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
@@ -56,6 +57,44 @@ uint64_t threshold(uint64_t budget, double percent) {
 bool readNumber(const std::string& path, uint64_t& value) {
   std::ifstream input(path);
   return bool(input >> value);
+}
+// Bound the clean disk cache by both the file type and the file reclaim
+// lists. The former includes shared memory, the latter omit locked pages.
+// Leave pending writes charged until they can be reclaimed without I/O.
+uint64_t cgroupUsage(const std::filesystem::path& currentFile, uint64_t current) {
+  std::ifstream stats(currentFile.parent_path() / "memory.stat");
+  std::optional<uint64_t> file, shmem, active, inactive, dirty, writeback, anon;
+  uint64_t kernel = 0;  // Older kernels do not expose the aggregate.
+  std::string line;
+  while (std::getline(stats, line)) {
+    const auto space = line.find(' ');
+    if (space == std::string::npos) continue;
+    const auto key = std::string_view(line).substr(0, space);
+    uint64_t bytes;
+    const auto end = line.data() + line.size();
+    auto parsed = std::from_chars(line.data() + space + 1, end, bytes);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) continue;
+    if (key == "file") file = bytes;
+    else if (key == "shmem") shmem = bytes;
+    else if (key == "active_file") active = bytes;
+    else if (key == "inactive_file") inactive = bytes;
+    else if (key == "file_dirty") dirty = bytes;
+    else if (key == "file_writeback") writeback = bytes;
+    else if (key == "anon") anon = bytes;
+    else if (key == "kernel") kernel = bytes;
+  }
+  if (!stats.eof() || !file || !shmem || !active || !inactive || !dirty || !writeback || !anon) return 0;
+
+  // The two files are not an atomic snapshot. A newer cache measurement
+  // must never discount anonymous, shared or kernel memory from the total.
+  auto available = current;
+  for (auto used: {*anon, *shmem, kernel}) available -= std::min(available, used);
+  const auto disk = *file - std::min(*file, *shmem);
+  const auto listed = *active + std::min(UINT64_MAX - *active, *inactive);
+  auto clean = std::min({disk, listed, available});
+  clean -= std::min(clean, *dirty);
+  clean -= std::min(clean, *writeback);
+  return current - clean;
 }
 #ifdef __linux__
 // This process's unified cgroup directory. Docker's private cgroup namespace exposes the container cgroup at the mount
@@ -197,7 +236,7 @@ std::optional<uint64_t> MemoryWatermark::Source::read() const {
   uint64_t value;
   if (!fixture.empty() && readNumber(fixture, value)) return value;
   if (currentFile.empty()) return std::nullopt;
-  return readNumber(currentFile, value) ? value : 0;
+  return readNumber(currentFile, value) ? cgroupUsage(currentFile, value) : 0;
 }
 MemoryWatermark::Source MemoryWatermark::source() const { return impl->measurement; }
 uint64_t MemoryWatermark::limit() const { return impl->budget; }
@@ -252,7 +291,7 @@ std::string MemoryWatermark::json() const {
   std::ostringstream out;
   out << "{\"daemonRssBytes\":" << daemon.rss << ",\"daemonLiveBytes\":" << daemon.live
     << ",\"serviceBytes\":" << s.serviceBytes.load()
-    << ",\"usageSource\":\"" << (s.measurement.currentFile.empty() ? "process RSS" : "memory.current") << "\""
+    << ",\"usageSource\":\"" << (s.measurement.currentFile.empty() ? "process RSS" : "memory.current minus clean file cache") << "\""
     << ",\"pressureLevel\":" << level() << ",\"stopExpansionBytes\":" << s.policy.expansion
     << ",\"stopOrdinaryBytes\":" << s.policy.ordinary << ",\"stopObjectsBytes\":" << s.policy.objects
     << ",\"daemonOrdinaryRefusal\":" << reason << ",\"daemonWebSocketRefusal\":" << reason
