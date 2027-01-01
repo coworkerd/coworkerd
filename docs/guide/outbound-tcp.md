@@ -1,6 +1,6 @@
 # Connect a Worker to private PostgreSQL
 
-For a fresh test cluster, use the **0.7.18 image and its matching Compose
+For a fresh test cluster, use the **0.7.19 image and its matching Compose
 package** with the default local ports. For an existing cluster, follow
 [the upgrade steps below](#upgrading-an-existing-cluster).
 The nodes take their settings from the environment. The only project
@@ -29,7 +29,7 @@ Review the [cluster addresses](#cluster-addresses) on each node.
   new image while the nodes keep running.
 
 Stay in your existing Compose directory and keep your own
-`docker-compose.yml`. Set `COWORKERD_VERSION=0.7.18` in `.env`. Add these
+`docker-compose.yml`. Set `COWORKERD_VERSION=0.7.19` in `.env`. Add these
 three lines to the existing `x-node-environment` mapping, matching the
 indentation of the neighboring entries. Check that each node inherits
 that mapping.
@@ -179,7 +179,7 @@ replaces the corresponding configured list. An unset or empty variable leaves
 that list unchanged. The image defaults to both lists empty.
 
 For a fresh cluster, follow [quickstart, sections 0 and 1](quickstart.md)
-in this shell with the 0.7.18 package and the three-node profile. Save the
+in this shell with the 0.7.19 package and the three-node profile. Save the
 administrator credential as in section 2 and stop before creating a tenant.
 Use the same environment whenever recreating nodes.
 
@@ -222,7 +222,7 @@ WebSockets are closed and its Durable Objects are reset, so nothing of it goes
 on calling out and nothing has to be restarted. Up to 0.7.17 that work could go
 on calling out with `fetch()`, to public addresses and, with the grant, to
 private ones, until it ended by itself; there, restart all nodes one after the
-other if you do not trust the tenant. Do the same in 0.7.18 on a node whose
+other if you do not trust the tenant. Do the same from 0.7.18 on, on a node whose
 list of tenants was full (`tenantCacheEvictions` above zero in its state):
 it can have let the tenant go while its work ran on, and then does not see
 the deletion ([#1210](https://github.com/coworkerd/coworkerd/issues/1210)).
@@ -316,7 +316,7 @@ succeed, compare the port lists and DNS answers on the nodes.
 
 ## Closing a raw socket
 
-**Await each write and close in order.** In 0.7.4 to 0.7.18, closing a raw socket
+**Await each write and close in order.** In 0.7.4 to 0.7.19, closing a raw socket
 while a write or the writer's close is pending can leave the server with
 [only part of the data or even zero bytes](https://github.com/coworkerd/coworkerd/issues/1110#issuecomment-8041592743).
 The server can still see a normal end of stream and `socket.close()` can

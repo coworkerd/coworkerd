@@ -1,10 +1,12 @@
 # Installing and running Coworkerd
 
 > **The upgrade from 0.7.17 to 0.7.18 requires a coordinated stop** of every node, control plane and tool.
-> Follow [Upgrading an existing bucket](#upgrading-an-existing-bucket) before the first restart.
+> Follow [Upgrading an existing bucket](#upgrading-an-existing-bucket) before the first restart. From 0.7.18 to 0.7.19 the
+> nodes are replaced one at a time (section 9).
 
-> For release 0.7.18. A cluster on 0.7.4 to 0.7.16 is upgraded in place to 0.7.17 first, one node at a time (section 9). A cluster on 0.7.3 goes
-> to 0.7.4 first, one on 0.7.2 to 0.7.3 before that. 0.7.18 cannot read or convert a 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1: from
+> For release 0.7.19. A cluster on 0.7.18 is upgraded in place, one node at a time (section 9). A cluster on 0.7.17 goes to 0.7.18 first, with
+> everything stopped at once. A cluster on 0.7.4 to 0.7.16 is upgraded in place to 0.7.17 first, one node at a time. A cluster on 0.7.3 goes
+> to 0.7.4 first, one on 0.7.2 to 0.7.3 before that. 0.7.19 cannot read or convert a 0.6 bucket, nor a bucket or a node directory of 0.7.0 or 0.7.1: from
 > those versions it starts on a fresh bucket with fresh node directories, and data kept in them does not carry over.
 > Before a move from 0.6.4, review [permissions](#tenant-storage-permissions-in-07), [fresh setup](#fresh-setup-for-07),
 > [durable storage](#durable-object-storage-in-07), [usage export](#usage-retention-and-export-in-07)
@@ -21,19 +23,19 @@ nodes keep recovered SQLite files and an append log. The bucket address, marker 
 and runs on that node or another one according to the placement rules. The **control plane** `coworkerd-apiserver` and its operations tool, with the same identity, are the only writers of the desired state (tenants, credentials, deployments), and `cowctl` talks only to the control plane;
 nodes read desired state and write their own membership, suspects, usage and WAL segments, plus shared Durable Object ownership and history, each with an object storage identity of its own (section 4, "Object storage identities").
 
-Download the files for your architecture from [release v0.7.18](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.18).
+Download the files for your architecture from [release v0.7.19](https://github.com/coworkerd/coworkerd/releases/tag/v0.7.19).
 Each version comes in two architectures (`linux/amd64`, `linux/arm64`), two files each, plus one checksum file:
 
 | File | Contents |
 | --- | --- |
-| `coworkerd-0.7.18-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.18-linux-<arch>/` (the next table) |
-| `coworkerd-0.7.18-linux-<arch>.json` | The release record: which sources and binaries this architecture's package and image were built from, each with its SHA-256, the required GLIBC version of each binary, and the image's index digest |
+| `coworkerd-0.7.19-linux-<arch>.tar.gz` | The package, unpacked into `coworkerd-0.7.19-linux-<arch>/` (the next table) |
+| `coworkerd-0.7.19-linux-<arch>.json` | The release record: which sources and binaries this architecture's package and image were built from, each with its SHA-256, the required GLIBC version of each binary, and the image's index digest |
 | `SHA256SUMS` | The SHA-256 of each file above (both architectures) |
 
-The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.18` in GitHub Container Registry, one index
+The image is not a release file. It is `ghcr.io/coworkerd/coworkerd:0.7.19` in GitHub Container Registry, one index
 for `linux/amd64` and `linux/arm64`, and the Compose file pulls it on the first start. Use the version's tag:
 `ghcr.io/coworkerd/coworkerd:latest` moves to each new release. The release page and `image.index` in the release
-record give the index digest. To start exactly that image, set `COWORKERD_VERSION=0.7.18@sha256:<digest>` in `.env`
+record give the index digest. To start exactly that image, set `COWORKERD_VERSION=0.7.19@sha256:<digest>` in `.env`
 (section 2); Docker then pulls the image by its digest.
 
 The package:
@@ -81,10 +83,10 @@ maintain. Coworkerd only measures and reports: it does not change the driver, ke
 ```bash
 # 1. Verify and unpack the package (amd64 as the example)
 sha256sum -c --ignore-missing SHA256SUMS      # skips the lines of files you did not download; on a Mac: shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf coworkerd-0.7.18-linux-amd64.tar.gz
-cd coworkerd-0.7.18-linux-amd64/docker
+tar -xzf coworkerd-0.7.19-linux-amd64.tar.gz
+cd coworkerd-0.7.19-linux-amd64/docker
 
-# 2. Start the cluster: the object store, initialization, one node and the control plane; the first start pulls ghcr.io/coworkerd/coworkerd:0.7.18; --wait waits until the ingress is ready (usually 10-30 seconds)
+# 2. Start the cluster: the object store, initialization, one node and the control plane; the first start pulls ghcr.io/coworkerd/coworkerd:0.7.19; --wait waits until the ingress is ready (usually 10-30 seconds)
 docker compose up -d --wait
 
 # 3. The administrator creates a tenant and a credential, deploys hello-world and sends the first request: with cowctl, see the quickstart (quickstart.md), sections 2-3
@@ -95,7 +97,7 @@ the image into that registry. `--all` copies the index with both architectures, 
 digest or fails:
 
 ```bash
-skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.18 docker://registry.example.com/coworkerd:0.7.18
+skopeo copy --all --preserve-digests docker://ghcr.io/coworkerd/coworkerd:0.7.19 docker://registry.example.com/coworkerd:0.7.19
 ```
 
 Then set `COWORKERD_IMAGE_REPOSITORY=registry.example.com/coworkerd` in `.env` (below), and `docker compose up`
@@ -148,7 +150,7 @@ Common operations:
 | Rotate the cluster key | `docker compose run --rm secrets rotate-cluster-key add`, then `promote`, then `retire` (section 12) |
 | Stop (keep the data) | `docker compose down` |
 | Stop and delete all data | `docker compose down -v` |
-| Show the version | `docker run --rm ghcr.io/coworkerd/coworkerd:0.7.18 version` |
+| Show the version | `docker run --rm ghcr.io/coworkerd/coworkerd:0.7.19 version` |
 
 Allow about 30 seconds for `docker compose down` with the bundled SeaweedFS. The filer's gRPC drain can take
 15 seconds, followed by the volume server's 10-second heartbeat wait. A later `up -d --wait` on retained volumes
@@ -159,7 +161,7 @@ To change the image, ports, tokens or the project directory, copy `.env.example`
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `COWORKERD_IMAGE_REPOSITORY` | `ghcr.io/coworkerd/coworkerd` | The image repository the services start: a registry of your own that holds a copy (section 2, "A host that cannot reach `ghcr.io`") |
-| `COWORKERD_VERSION` | `0.7.18` | The tag the services start, the version; `0.7.18@sha256:<digest>` starts exactly the image of that digest (section 1) |
+| `COWORKERD_VERSION` | `0.7.19` | The tag the services start, the version; `0.7.19@sha256:<digest>` starts exactly the image of that digest (section 1) |
 | `COWORKERD_BIND` | `127.0.0.1` | The local address the ingress ports and the control plane's port bind to; set `0.0.0.0` to let other machines reach them |
 | `COWORKERD_HTTP_PORT` (`_2`, `_3`) | `18080` (`18081`, `18082`) | The local port of node-1's (node-2's, node-3's) ingress |
 | `COWORKERD_CONTROL_PORT` | `18090` | The local port of the control plane (the API `cowctl` connects to) |
@@ -183,7 +185,7 @@ docker compose run --rm secrets add-node node-4
 cat > docker-compose.node-4.yml <<'YAML'
 services:
   node-4:
-    image: ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.18}
+    image: ${COWORKERD_IMAGE_REPOSITORY:-ghcr.io/coworkerd/coworkerd}:${COWORKERD_VERSION:-0.7.19}
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -1235,7 +1237,7 @@ Preserve the logs across restarts. See [storage operations and policy](https://g
 ### When the node uploads, merges and snapshots a database
 
 The node that owns a database writes its history to the bucket. These thresholds are fixed in
-0.7.18. No setting changes them.
+0.7.19. No setting changes them.
 
 | File | Written when |
 | --- | --- |
@@ -1394,7 +1396,7 @@ after it, the tenant's requests in progress and open WebSockets are closed, its 
 leaves the node's processes. A client of such a request sees its connection close. Other tenants in the same processes
 are not touched, and nothing has to be restarted. Up to 0.7.17 that work went on until it ended by itself, and could go
 on calling out with `fetch()`; there, [restart all nodes one after the other](outbound-tcp.md#take-the-grant-back) after
-deleting a tenant you do not trust. One case is still open in 0.7.18: a node whose list of tenants was full
+deleting a tenant you do not trust. One case is still open in 0.7.19: a node whose list of tenants was full
 (`tenantCacheEvictions` above zero in [its state](#8-management-endpoints-and-the-token)) can have let a tenant go while
 that tenant's work ran on. It does not see the deletion of such a tenant, and the work goes on as before
 ([#1210](https://github.com/coworkerd/coworkerd/issues/1210)).
@@ -1618,6 +1620,9 @@ and the new fields of calls between nodes are additions, but a cluster with node
 [the coordinated steps](#upgrading-an-existing-bucket) and the [0.7.18 release notes](../releases/0.7.18.md#upgrade-from-0717).
 A cluster on 0.7.4 to 0.7.16 goes to 0.7.17 first.
 
+**From 0.7.18 to 0.7.19:** upgrade in place, one node at a time, by the procedure below, the control plane last. The node and its
+kernel change together: replace the complete `bin` directory. See the [0.7.19 release notes](../releases/0.7.19.md#upgrade-from-0718).
+
 **From 0.7.3 to 0.7.4** upgrade in place, one node at a time: [the steps](#from-073-to-074).
 
 **From 0.7.2 to 0.7.3** keep the bucket and the node directories, and upgrade one node at a time. Databases that are
@@ -1726,7 +1731,7 @@ stop before upgrading the last node and observe the others first.
 When a node detects a returning older owner, it stops starting automatic merges and
 snapshots. Work already in progress can finish, and published files remain.
 
-**Within 0.7.2 to 0.7.17, and within 0.7.18,** nodes restart and are replaced one at a time by the procedure below. A node that logs
+**Within 0.7.2 to 0.7.17, and within 0.7.18 and 0.7.19,** nodes restart and are replaced one at a time by the procedure below. A node that logs
 `inter-node-generation-mismatch` at startup waits for incompatible members to leave or their heartbeats
 to expire; `membership.interNodeGeneration` and `membership.generationMismatches` in the state endpoint
 show it. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.

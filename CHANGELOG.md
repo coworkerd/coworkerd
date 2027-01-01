@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.19 (2027-01-01)
+
+Upgrade from 0.7.18 one node at a time, the control plane last. No setting changes, and stored data keeps its format. See the
+[0.7.19 release notes](docs/releases/0.7.19.md).
+
+- HTTP delivery, Worker execution and the ownership of an upgraded WebSocket are separated, with a new kernel. On the machine of the
+  release check a minimal Worker answers 1,628 requests a second instead of 879, and an idle WebSocket that a Worker accepted costs
+  19.4 KiB instead of 357.8 KiB. [#1205](https://github.com/coworkerd/coworkerd/pull/1205),
+  [workerd#105](https://github.com/coworkerd/workerd/pull/105), for [#1157](https://github.com/coworkerd/coworkerd/issues/1157)
+- With `processPool.threadedMemoryBytes` at `0`, ordinary processes share the execution pool instead of an equal share each.
+- A Durable Object that stops being current while it is opened no longer ends the writer channel of its whole process.
+  [#1217](https://github.com/coworkerd/coworkerd/pull/1217)
+
 ## 0.7.18 (2026-12-31)
 
 Upgrade from 0.7.17 with every node, control plane and tool stopped at once, not one node at a time. The bucket needs no conversion. You
