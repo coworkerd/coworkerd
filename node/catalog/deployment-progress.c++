@@ -60,6 +60,7 @@ DeploymentProgress::DeploymentProgress(state::Cursor heads): positions(std::move
 
 RefreshTicket DeploymentProgress::begin(const std::string& tenant) {
   auto& entry = loaded[tenant];
+  entry.settleTrials();
   checkingHosts.erase(tenant);
   entry.pending = true;
   entry.checks = {};
@@ -112,7 +113,9 @@ bool DeploymentProgress::track(const RefreshTicket& read, const state::Manifest&
   auto it = loaded.find(read.tenant);
   if (it == loaded.end() || !read.serial || it->second.ticket != read.serial ||
       manifest.tenantId != read.tenant || it->second.checks.registered) return false;
-  auto& checks = it->second.checks;
+  auto& entry = it->second;
+  if (entry.sameRevision && (!entry.serving || manifest != entry.serving->manifest)) entry.settleTrials();
+  auto& checks = entry.checks;
   checks.registered = true;
   for (const auto& [host, pair] : manifest.hostnames) checks.hosts.emplace(host, HostCheck{pair});
   // Snapshot stronger evidence now. A resident may be evicted during I/O.
@@ -181,6 +184,7 @@ bool DeploymentProgress::finish(const RefreshTicket& read, Tenant candidate,
       revision < entry.required || revision < entry.installed || !checks.accepts(*candidate)) {
     // A failed first load leaves nothing in the catalog. A failed refresh
     // must still block confirmation for the version that remains installed.
+    entry.settleTrials();
     if (entry.installed == 0) evict(read.tenant);
     return false;
   }
@@ -209,6 +213,8 @@ bool DeploymentProgress::finish(const RefreshTicket& read, Tenant candidate,
   recovered(entry);
   entry.installed = revision;
   entry.pending = false;
+  // The catalog reuses the previous view only for an unchanged publication.
+  entry.settleTrials(serving == candidate);
   return true;
 }
 
@@ -264,6 +270,7 @@ void DeploymentProgress::forgotten(const std::string& host) {
 void DeploymentProgress::withdraw(const std::string& id) {
   auto it = loaded.find(id);
   if (it == loaded.end() || !it->second.serving) return;
+  it->second.settleTrials();
   removeClaims(it->second.serving);
   it->second.serving.reset();
   it->second.pending = true;
@@ -275,6 +282,7 @@ void DeploymentProgress::evict(const std::string& tenant) {
   if (it == loaded.end()) return;
   if (it->second.installed != 0) localChange();
   // Detach the entry before releasing its serving snapshot.
+  it->second.settleTrials();
   auto removed = loaded.extract(it);
   checkingHosts.erase(removed.key());
   removeClaims(removed.mapped().serving);
@@ -329,10 +337,13 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
           entry.firstGap = batch + 1;
           ++gaps[entry.firstGap];
         }
-        refresh.emplace(id, entry.required);
+        // Keep the old floor in entry.required. Only a notice naming this
+        // tenant supplies a revision for the trial to wait for.
+        refresh.emplace(id, 0);
         if (!ready) {
           // No recovery tickets can be returned yet. Fence old replies at
           // detection, even when the external cache needs a retry.
+          entry.settleTrials();
           entry.ticket = 0;
           checkingHosts.erase(id);
           entry.checks = {};
@@ -362,6 +373,8 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
     auto& entry = loaded.at(id);
     entry.required = std::max(entry.required, revision);
     reads.push_back(begin(id));
+    entry.sameRevision = !entry.firstGap && entry.installed && revision == entry.installed &&
+        entry.required == revision && entry.serving;
   }
   // No await between recording the pending set and publishing the cursor.
   for (const auto& [writer, sequence] : complete->through) {
@@ -391,6 +404,34 @@ std::optional<std::vector<RefreshTicket>> DeploymentProgress::apply(
   releaseRecovered();
   ++batch;
   return reads;
+}
+
+void DeploymentProgress::Entry::settleTrials(bool verified) {
+  sameRevision = false;
+  if (notifyTrials) {
+    notifyTrials->fulfill(kj::mv(verified));
+    notifyTrials = nullptr;
+    trials = nullptr;
+  }
+}
+
+bool DeploymentProgress::mayPrepareTrial(const std::string& id, uint64_t revision,
+    std::optional<TrialRefresh>& refresh) {
+  auto it = loaded.find(id);
+  if (it == loaded.end() || it->second.installed != revision) return false;
+  auto& entry = it->second;
+  if (refresh && refresh->serial != entry.latest) return false;
+  if (!entry.pending) return true;
+  // A failed refresh can still be pending but has nothing to wait for.
+  if (!entry.sameRevision || !entry.ticket) return false;
+  if (refresh) return true;
+  if (!entry.notifyTrials) {
+    auto pair = kj::newPromiseAndFulfiller<bool>();
+    entry.notifyTrials = kj::mv(pair.fulfiller);
+    entry.trials = pair.promise.fork();
+  }
+  refresh.emplace(TrialRefresh{entry.ticket, entry.trials.addBranch()});
+  return true;
 }
 
 bool DeploymentProgress::trialReady(const std::string& tenant, uint64_t revision) const {
