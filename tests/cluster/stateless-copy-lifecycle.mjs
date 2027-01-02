@@ -419,22 +419,38 @@ export async function statelessCopyGrowth(cluster) {
     let calls = 0;
     export default { async fetch(request) {
       const call = ++calls;
-      if (new URL(request.url).searchParams.has('busy')) {
-        const until = Date.now() + 6500;
+      if (request.method === 'POST') {
+        const release = request.text();
         let checksum = call;
-        for (let chunk = 0; chunk < 80 && Date.now() < until; ++chunk) {
+        for (let chunk = 0; chunk < 80; ++chunk) {
           for (let i = 0; i < 200_000_000; ++i) {
             checksum = Math.imul(checksum ^ i, 1664525) + 1013904223 | 0;
           }
-          await scheduler.wait(1);
+          if (await Promise.race([release, scheduler.wait(1)]) === 'hold-done') {
+            return Response.json({ call, checksum });
+          }
         }
-        return Response.json({ call, checksum });
+        return new Response('busy work exhausted before release', { status: 500 });
       }
       return Response.json({ call });
     } };
   `);
   assert.equal((await request(url, path)).status, 200);
-  const busy = request(url, path + '?busy', { timeout: 15000 });
+  // A timer continuation can see the timer's deadline even after a long CPU turn.
+  // Keep the first copy busy until the second one has served a request and is visible.
+  const release = Promise.withResolvers();
+  async function* upload() {
+    yield 'hold';
+    await release.promise;
+    yield '-done';
+  }
+  const busy = fetch(url + path, {
+    method: 'POST', body: upload(), duplex: 'half', signal: AbortSignal.timeout(15000),
+  }).then(async response => {
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    assert.equal(JSON.parse(text).call, 2);
+  });
   busy.catch(() => {});
   try {
     const before = await eventually('one busy copy on a node with spare scheduled CPU', async () => {
@@ -457,7 +473,8 @@ export async function statelessCopyGrowth(cluster) {
       assert.equal(lifecycle.resourceBudget.copyThreadReservedBytes, 0);
       assert.ok(lifecycle.resourceBudget.processRssBytes > 0);
     }, { timeout: 5000, interval: 50 });
-    assert.equal((await busy).status, 200);
+    release.resolve();
+    await busy;
     const quiet = await eventually('both quiet owners return their descriptors', async () => {
       const { lifecycle } = (await ordinary(cluster)).child;
       assert.equal(lifecycle.copyThreads, 0);
@@ -473,7 +490,8 @@ export async function statelessCopyGrowth(cluster) {
       assert.equal(lifecycle.createdIsolates, quiet.createdIsolates);
     });
   } finally {
-    await busy;
+    release.resolve();
+    await busy.catch(() => {});
   }
 }
 
