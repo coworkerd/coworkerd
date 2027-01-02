@@ -47,6 +47,21 @@ void reject(F f) {
 }
 
 struct Disk final: OwnerIO {
+  // What was flushed, in the place of the files.
+  std::shared_ptr<std::map<uint64_t, std::shared_ptr<const Commit>>> written =
+      std::make_shared<std::map<uint64_t, std::shared_ptr<const Commit>>>();
+  RecordReader records() const override {
+    return [files = written](uint64_t number) -> std::shared_ptr<const Commit> {
+      auto found = files->find(number);
+      return found == files->end() ? nullptr : found->second;
+    };
+  }
+  bool workers = false;
+  kj::Promise<void> readFiles(std::function<void()> work) override {
+    if (workers) return OwnerIO::readFiles(std::move(work));
+    work();
+    return kj::READY_NOW;
+  }
   std::function<void()> onLatest;
   bool live = true, highest = true;
   std::optional<LiveFacet> registration;
@@ -76,6 +91,7 @@ struct Disk final: OwnerIO {
     return kj::NEVER_DONE;
   }
   kj::Promise<void> flush(const Commit& c) override {
+    (*written)[c.number] = std::make_shared<const Commit>(c);
     points.emplace(c.number, PublicationPoint{{db, term, c.number, 512, uint32_t(c.number)}, c.postChecksum});
     auto gate = kj::newPromiseAndFulfiller<void>();
     flushes.push_back(kj::mv(gate.fulfiller));
@@ -740,7 +756,10 @@ void released(kj::WaitScope& wait) {
   auto a = s.append(1);
   auto b = s.append(2);
   unsigned visits = 0;
-  auto read = [&](FileKey file) { s.source.commits(file, [&](const Commit&) { ++visits; }); };
+  auto read = [&](FileKey file) {
+    auto records = s.source.records(file);
+    for (auto n = file.file.start; n <= file.file.end; ++n) visits += bool(records(n));
+  };
   s.disk.flushes.at(0)->fulfill();
   expect(!a.poll(wait) && !s.source.prefixInBucket(db, term, 0), "early registration");
   reject([&] { read(one); });
@@ -2926,6 +2945,7 @@ struct PausedCodec final: ltx::Codec {
 void cyclingWrites(kj::WaitScope& wait) {
   // Four incompressible pages in rotation. Every three commits fit.
   Stream s;
+  s.disk.workers = true;
   Answers answers;
   ConditionalStore store(answers);
   auto policy = livePolicy;

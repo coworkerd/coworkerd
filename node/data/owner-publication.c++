@@ -31,9 +31,7 @@ kj::Promise<bool> OwnerPublication::prepareMerge(uint64_t predecessor, std::span
 }
 
 kj::Promise<void> OwnerPublication::packLogs(std::function<void()> work) {
-  // Packing must progress while all compaction slots wait on scratch.
-  static StagingWorkers encoders(2);
-  return encoders.submit(std::move(work));
+  return io.readFiles(std::move(work));
 }
 
 kj::Promise<void> OwnerPublication::stage(std::function<void()> work) {

@@ -2257,6 +2257,19 @@ struct DurableLogChannelTest {
   // The owner's own log and delivery. Its records go to the partner through the owner node's port. Unless a case says
   // otherwise the other partner never answers. Nothing is uploaded, so only a partner can bring a confirmation.
   struct FenceOwner final: data::OwnerIO {
+    // What was flushed, in the place of the files.
+    std::shared_ptr<std::map<uint64_t, std::shared_ptr<const data::Commit>>> written =
+        std::make_shared<std::map<uint64_t, std::shared_ptr<const data::Commit>>>();
+    data::RecordReader records() const override {
+      return [files = written](uint64_t number) -> std::shared_ptr<const data::Commit> {
+        auto found = files->find(number);
+        return found == files->end() ? nullptr : found->second;
+      };
+    }
+    kj::Promise<void> readFiles(std::function<void()> work) override {
+      work();
+      return kj::READY_NOW;
+    }
     FenceCluster& cluster;
     std::vector<std::string> answers;
     std::unique_ptr<data::NodeUploadBudget> budget = data::makeNodeUploadBudget();
@@ -2318,7 +2331,7 @@ struct DurableLogChannelTest {
       job->verify(*answer);
     }
     // Records in the owner's own journal.
-    size_t records() const {
+    size_t recordFiles() const {
       size_t count = 0;
       for (auto& entry : std::filesystem::directory_iterator(cluster.root / "a" / "owner-records"))
         count += entry.path().extension() == ".commit";
@@ -2368,7 +2381,8 @@ struct DurableLogChannelTest {
       }
     }
     std::string oldPage(uint64_t, uint32_t) override { return page; }
-    kj::Promise<void> flush(const data::Commit&) override {
+    kj::Promise<void> flush(const data::Commit& commit) override {
+      (*written)[commit.number] = std::make_shared<const data::Commit>(commit);
       KJ_REQUIRE(openAndLeased(cluster.term));
       return kj::READY_NOW;
     }
@@ -2442,7 +2456,7 @@ struct DurableLogChannelTest {
           objects(cluster.server.config, io.provider->getNetwork(), io.provider->getTimer()), owner(cluster, &objects),
           timer(io.provider->getTimer()) {
       leaseUsers[1] = onSide(*cluster.a.port, [](LogSide&) { return std::this_thread::get_id(); });
-      KJ_REQUIRE(confirmed(owner.write('1')) && owner.records() == 1);
+      KJ_REQUIRE(confirmed(owner.write('1')) && owner.recordFiles() == 1);
       leaseNow[OWNER] = leaseNow[PARTNER] = 59990;
     }
     bool confirmed(kj::Promise<data::Confirmation> write) {
@@ -2457,12 +2471,12 @@ struct DurableLogChannelTest {
     else c.owner.reserved = [] { leaseNow[OWNER] = IN_DOUBT; };
     auto second = c.owner.write('2');
     c.owner.reserved = [] {};
-    c.owner.pass(1000, [&] { return c.owner.records() == 2; });
-    KJ_REQUIRE(!doubtDuringSync && inDoubt(c.a, 7) && c.owner.records() == 2, "not on the own disk in doubt");
+    c.owner.pass(1000, [&] { return c.owner.recordFiles() == 2; });
+    KJ_REQUIRE(!doubtDuringSync && inDoubt(c.a, 7) && c.owner.recordFiles() == 2, "not on the own disk in doubt");
     // One more is taken. Nothing is confirmed or sent.
     auto third = c.owner.write('3');
-    c.owner.pass(2000, [&] { return c.owner.records() == 3; });
-    KJ_REQUIRE(inDoubt(c.a, 7) && c.owner.records() == 3 && c.owner.failures.empty());
+    c.owner.pass(2000, [&] { return c.owner.recordFiles() == 3; });
+    KJ_REQUIRE(inDoubt(c.a, 7) && c.owner.recordFiles() == 3 && c.owner.failures.empty());
     KJ_REQUIRE(!second.poll(io.waitScope) && !third.poll(io.waitScope) && c.owner.confirmed() == 1 &&
         c.owner.answers.size() == 1, "confirmed while the lease is in doubt");
     if (renewed) {
@@ -2472,14 +2486,14 @@ struct DurableLogChannelTest {
       c.owner.pass(1000, [&] { return c.owner.confirmed() == 3; });
       KJ_REQUIRE(c.owner.confirmed() == 3 && c.confirmed(kj::mv(second)) && c.confirmed(kj::mv(third)),
           "did not confirm what was held back");
-      KJ_REQUIRE(c.confirmed(c.owner.write('4')) && c.owner.records() == 4);
+      KJ_REQUIRE(c.confirmed(c.owner.write('4')) && c.owner.recordFiles() == 4);
       return;
     }
     // Lost between the reservation and the write.
     c.owner.reserved = [] { leaseNow[OWNER] = LOST; };
     KJ_REQUIRE(!c.confirmed(c.owner.write('4')) && c.refused() && c.owner.failures.size() == 1);
     c.owner.pass(6000);
-    KJ_REQUIRE(c.owner.confirmed() == 1 && c.owner.records() == 3 && c.owner.answers.size() == 1 &&
+    KJ_REQUIRE(c.owner.confirmed() == 1 && c.owner.recordFiles() == 3 && c.owner.answers.size() == 1 &&
         !c.confirmed(kj::mv(second)) && !c.confirmed(kj::mv(third)), "went on without the lease");
   }
   // A failure of the disk is final, also under a lease that is held.
@@ -2498,11 +2512,11 @@ struct DurableLogChannelTest {
     const data::OwnerCoverage uploaded{{c.cluster.db, {data::File::SMALL_LOG, 1, 1, 1}}, 0};
     leaseNow[OWNER] = IN_DOUBT;
     KJ_REQUIRE(kj::runCatchingExceptions([&] { c.owner.persist(uploaded).wait(io.waitScope); }) != kj::none);
-    KJ_REQUIRE(inDoubt(c.a, 7) && c.owner.records() == 1, "cleared a record while the lease is in doubt");
+    KJ_REQUIRE(inDoubt(c.a, 7) && c.owner.recordFiles() == 1, "cleared a record while the lease is in doubt");
     renewLease(c.a, 7, OWNER);
     for (int i = 0; i < 2; ++i) c.owner.persist(uploaded).wait(io.waitScope);
-    for (int i = 0; i < 1000 && c.owner.records(); ++i) ::usleep(5000);
-    KJ_REQUIRE(c.owner.records() == 0);
+    for (int i = 0; i < 1000 && c.owner.recordFiles(); ++i) ::usleep(5000);
+    KJ_REQUIRE(c.owner.recordFiles() == 0);
   }
   // When a database is opened under a later term, its journal of the earlier one goes, and only after the records of
   // that term. One that the bucket still lacks a record of stays until the next start. So does one whose record is on
@@ -2514,7 +2528,7 @@ struct DurableLogChannelTest {
     };
     auto gone = [&](data::Term term) {
       for (int i = 0; i < 400 && journal(term); ++i) {
-        KJ_REQUIRE(term != 1 || !c.owner.records() || journal(1), "a record without its journal");
+        KJ_REQUIRE(term != 1 || !c.owner.recordFiles() || journal(1), "a record without its journal");
         ::usleep(5000);
       }
       return !journal(term);
@@ -2527,14 +2541,14 @@ struct DurableLogChannelTest {
     }
     c.owner.open(2);
     c.owner.open(3);
-    KJ_REQUIRE(gone(2) && journal(3) && c.owner.records() == 1);
+    KJ_REQUIRE(gone(2) && journal(3) && c.owner.recordFiles() == 1);
     // Every later opening makes rounds, and none of them takes it.
     c.owner.open(4);
     KJ_REQUIRE(gone(3) && journal(1), "removed the journal of a record that is on the disk");
     if (unremoved) return;
     c.owner.persist(data::OwnerCoverage{{c.cluster.db, {data::File::SMALL_LOG, 1, 1, 1}}, 0}).wait(io.waitScope);
-    for (int i = 0; i < 400 && c.owner.records(); ++i) ::usleep(5000);
-    KJ_REQUIRE(journal(1) && journal(4) && !c.owner.records());
+    for (int i = 0; i < 400 && c.owner.recordFiles(); ++i) ::usleep(5000);
+    KJ_REQUIRE(journal(1) && journal(4) && !c.owner.recordFiles());
   }
   // The bucket has everything of the earlier term, but its record leaves the disk only now.
   static void coveredJournal(kj::AsyncIoContext& io, const std::filesystem::path& root) {
@@ -2545,11 +2559,11 @@ struct DurableLogChannelTest {
     }
     c.owner.open(2);
     for (int i = 0; i < 400 && std::filesystem::exists(journal); ++i) {
-      bool record = c.owner.records();
+      bool record = c.owner.recordFiles();
       KJ_REQUIRE(!record || std::filesystem::exists(journal), "a record without its journal");
       ::usleep(1000);
     }
-    KJ_REQUIRE(!std::filesystem::exists(journal) && !c.owner.records());
+    KJ_REQUIRE(!std::filesystem::exists(journal) && !c.owner.recordFiles());
   }
   template <typename T>
   static kj::Promise<T> timerLimit(kj::Timer& timer, kj::Promise<T> promise) {
@@ -2565,7 +2579,7 @@ struct DurableLogChannelTest {
     if (kind == OnItsWay::PARTNER_FIRST) leaseNow[PARTNER] = IN_DOUBT;
     auto write = c.owner.write('2');
     c.owner.pass(1000, [&] {
-      return c.owner.records() == 2 && (kind == OnItsWay::TO_DISK || c.owner.answers.size() == 2);
+      return c.owner.recordFiles() == 2 && (kind == OnItsWay::TO_DISK || c.owner.answers.size() == 2);
     });
     leaseNow[OWNER] = IN_DOUBT;
     c.owner.pass(2000);

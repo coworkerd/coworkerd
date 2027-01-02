@@ -23,6 +23,12 @@ struct Disk final: OwnerIO {
   bool openAndLeased(const TermRecord&) const override { return true; }
   uint64_t monotonicMs() const override { return 1; }
   kj::Promise<void> waitUntil(uint64_t) override { return kj::NEVER_DONE; }
+  RecordReader records() const override {
+    return [this](uint64_t number) -> std::shared_ptr<const Commit> {
+      auto entry = files.read(number);
+      return entry ? std::make_shared<const Commit>(std::move(*entry)) : nullptr;
+    };
+  }
   kj::Promise<void> flush(const Commit& row) override {
     KJ_REQUIRE(files.read(row.number).has_value());
     return kj::READY_NOW;

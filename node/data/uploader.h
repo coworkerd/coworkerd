@@ -97,10 +97,11 @@ public:
   virtual bool prefixInBucket(const Database&, Term, uint64_t through) const = 0;
   virtual kj::Promise<void> ensureHint(AlarmHint) = 0;
   // Expose only a contiguous publishable prefix. A facet's records stay
-  // unavailable until its exact registration is confirmed.
-  virtual void commits(const FileKey&, const std::function<void(const Commit&)>&) = 0;
-  using Index = std::vector<std::weak_ptr<const Commit>>;
-  virtual Index uploadIndex(const FileKey&) { return {}; }
+  // unavailable until its exact registration is confirmed. The caller reads
+  // them in packLogs(), where this source may be gone already.
+  virtual RecordReader records(const FileKey&) = 0;
+  // The last of the same records that sets an alarm.
+  virtual std::optional<AlarmHint> lastAlarm(const FileKey&) = 0;
   virtual kj::Promise<void> packLogs(std::function<void()> work) { return stage(std::move(work)); }
   // Budget pressure evicts local logs before databases. Fetch misses from
   // the bucket. Cache eviction cannot invalidate the unmerged file list.

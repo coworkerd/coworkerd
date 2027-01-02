@@ -2390,8 +2390,9 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
         kj::evalLater([] {}).wait(wait);
         auto tail = stream->owner().unuploaded(0, 2);
         auto pending = stream->owner().pending();
+        auto written = delivery->records();
         KJ_REQUIRE(tail.size() == 2 && pending.count == 2 &&
-            pending.bytes == tail[0].payload.frames.size() + tail[1].payload.frames.size() + 2 * 237,
+            pending.bytes == written(tail[0])->payload.frames.size() + written(tail[1])->payload.frames.size() + 2 * 237,
             "pending batch lost owner framing");
         refused(stream->publish({db, {File::SMALL_LOG, 1, 2, term}}), wait);
         initial->evictOwner().wait(wait);
