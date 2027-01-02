@@ -9,6 +9,7 @@
 
 #include <capnp/message.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 namespace coworkerd::data::probe {
@@ -54,6 +55,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   };
   struct Root {
     Disk disk;
+    std::shared_ptr<ObjectActivation> activation = std::make_shared<ObjectActivation>();
     WriterRoute route;
     std::shared_ptr<ShardOpenings> holder;
     std::unique_ptr<OwnerStream> stream;
@@ -65,6 +67,26 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   };
   auto& wait = io.waitScope;
   auto& timer = io.provider->getTimer();
+  // Return the last claim from another thread during a drain. Closing the
+  // writer cannot release either claim, and a late publish cannot reopen it.
+  {
+    auto gate = std::make_shared<ObjectActivation>();
+    gate->publish("first");
+    auto a = ObjectActivation::claim(gate, "first");
+    auto b = ObjectActivation::claim(gate, "first");
+    KJ_REQUIRE(bool(a) && bool(b) && gate->count() == 2);
+    auto receipt = std::make_shared<const uint8_t>(0);
+    std::weak_ptr<const uint8_t> drained = receipt;
+    gate->retire(receipt);
+    receipt.reset();
+    gate->publish("second");
+    a.finish();
+    KJ_REQUIRE(gate->count() == 1 && !drained.expired() && !ObjectActivation::claim(gate, "first"));
+    std::thread([last = std::move(b)]() mutable { last.finish(); }).join();
+    KJ_REQUIRE(drained.expired());
+    gate->publish("second");
+    KJ_REQUIRE(!gate->count() && !ObjectActivation::claim(gate, "second"));
+  }
   auto le = [](uint64_t v, unsigned bytes) {
     std::string out;
     for (unsigned i = 0; i < bytes; ++i) out.push_back(char(v >> (i * 8)));
@@ -245,7 +267,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
           next.writerBound = std::make_shared<bool>(false);
           next.delivered = std::make_shared<WalDelivery>();
           return std::optional<NodeImage>(std::move(next));
-        }
+        },
+        .activation = root.activation
       }); };
     };
     auto open = [&](Root& root) {
@@ -270,6 +293,18 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       open(root);
     };
     attach(a, 21, db, "blue");
+    auto publish = [&](Root& root) {
+      KJ_REQUIRE(channel.stableRoot(root.route));
+      root.activation->publish("installed");
+      KJ_REQUIRE(!ObjectActivation::claim(root.activation, "superseded"));
+      auto live = ObjectActivation::claim(root.activation, "installed");
+      KJ_REQUIRE(bool(live) && root.activation->count() == 1);
+      return live;
+    };
+    auto sealedRoot = [&](Root& root) {
+      KJ_REQUIRE(!channel.stableRoot(root.route) &&
+          !ObjectActivation::claim(root.activation, "installed") && root.activation->count() == 1);
+    };
     if (order == NO_RESERVATION) {
       // Only a header. Reject the oversized delivery before reading its body.
       auto header = le(4096, 4) + le(2, 1) + le(a.id, 8);
@@ -300,11 +335,20 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       continue;
     }
     if (order == PARTNER_CLOSE) {
+      auto previous = publish(a);
       KJ_REQUIRE(kj::runCatchingExceptions([&] { channel.retire(a.route).wait(wait); }) != kj::none);
       a.disk.admitting = false;
+      KJ_REQUIRE(!channel.stableRoot(a.route), "an attached but fenced writer is not publishable");
       KJ_REQUIRE(std::holds_alternative<Refusal>(a.stream->owner().reserve(bytes)));
       auto retiring = channel.retire(a.route).eagerlyEvaluate(nullptr);
       read(le(6, 1) + le(a.id, 8));
+      sealedRoot(a);
+      auto moved = std::move(previous);
+      previous.finish();
+      KJ_REQUIRE(a.activation->count() == 1);
+      moved.finish();
+      moved.finish();
+      KJ_REQUIRE(!a.activation->count());
       KJ_REQUIRE(!retiring.poll(wait) && !channel.detachClosed(a.route));
       send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
       kj::mv(retiring).wait(wait);
@@ -312,11 +356,13 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       continue;
     }
     if (order == IDLE_CLOSE) {
+      auto previous = publish(a);
       auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
       send(le(12, 1) + cmd + text(a.route.objectName) + text(a.route.uniqueKey) +
           text(a.route.storageId) + le(7, 4) + le(0, 4) + text("page"));
       attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
       KJ_REQUIRE(!running.poll(wait) && channel.attached(b.route, b.id) && selection.fulfiller->isWaiting());
+      sealedRoot(a);
       KJ_REQUIRE(channel.pendingClose(a.route, b.id) == kj::none);
       auto parked = KJ_ASSERT_NONNULL(channel.pendingClose(a.route, a.id));
       // The object goes on. The process asks again for the facet.
@@ -480,6 +526,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       continue;
     }
     if (order == EOF_CONFIRM) {
+      auto previous = publish(a);
       commit(a, 31);
       pipe.ends[0]->shutdownWrite();
       auto until = timer.now() + kj::SECONDS;
@@ -488,6 +535,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         timer.afterDelay(kj::MILLISECONDS).wait(wait);
       }
       KJ_REQUIRE(!running.poll(wait) && a.guard->history.writesPending());
+      sealedRoot(a);
       a.disk.landed.fulfiller->fulfill();
       timer.timeoutAfter(kj::SECONDS, kj::mv(running)).wait(wait);
       KJ_REQUIRE(a.stream->owner().confirmedThrough(db, term) == 1 &&
@@ -891,6 +939,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       kj::mv(running).wait(wait);
       continue;
     }
+    auto pinned = publish(a);
+    auto unaffected = publish(b);
     commit(a, 31);
     lost(a.id, 31, b.route);
     lost(a.id, 32, a.route);
@@ -906,6 +956,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       closing(a);
       ack(31, 255);
     }
+    sealedRoot(a);
+    KJ_REQUIRE(bool(ObjectActivation::claim(b.activation, "installed")));
     commit(b, 32);
     KJ_REQUIRE(channel.unconfirmed(a.route) && !channel.attached(a.route, a.id) &&
         channel.attached(b.route, b.id) && !channel.unconfirmed(b.route));

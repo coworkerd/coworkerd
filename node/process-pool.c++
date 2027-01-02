@@ -1598,6 +1598,7 @@ public:
   // values apply. Limit event rows name the limit in force at execution.
   ProcessPool::WorkerLimitsView workerLimits;
   std::function<kj::Promise<void>()> rootMaintenance;
+  std::function<void()> durableBudgetWake;
   bool maintainingRoots = false;
   std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnation;
   std::function<void()> summaryChangeCallback;
@@ -2813,6 +2814,7 @@ public:
         registry.returned(ticket);
         consumed += sizeof(ticket);
       }
+      if (consumed && durableBudgetWake) durableBudgetWake();
       partial = available - consumed;
       std::memmove(bytes.data(), bytes.data() + consumed, partial);
       // A burst of releases may keep the socket continuously readable.
@@ -3897,6 +3899,9 @@ std::optional<NativeStartReports::Sender> ProcessPool::reserveNativeStart(
   return sender;
 }
 void ProcessPool::drainExecutionReports() { impl->nativeStarts->drain(); }
+void ProcessPool::setDurableBudgetWake(std::function<void()> wake) {
+  impl->durableBudgetWake = std::move(wake);
+}
 size_t ProcessPool::pendingExecutionReports() const { return impl->nativeStarts->size(); }
 std::shared_ptr<ControlNativeExecution<ProcessCall>> ProcessPool::prepareDirectExecution(
     const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration) {

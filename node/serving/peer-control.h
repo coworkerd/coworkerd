@@ -352,7 +352,7 @@ public:
         co_return co_await kj::Promise<OpenEvent>(error.clone());
       }
       nativeOpened = true;
-      server.observePeerLoopGrant();
+      server.observePeerObjectGrant(selected->peerDelivery);
       co_return OpenEvent{nullptr, kj::READY_NOW};
     };
     auto received = co_await receivePeerObject(server, durable, params.getInvocation(),

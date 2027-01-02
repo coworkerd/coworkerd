@@ -366,6 +366,9 @@ int run(Launch launch) {
           std::getenv("COWORKERD_TEST_DISABLE_PEER_SOCKET_HANDOFF") != nullptr
       ? coworkerd::PeerCapabilities(0) : coworkerd::PEER_SOCKET_HANDOFF;
   membership->setPeerCapabilities(peerCapabilities | coworkerd::PEER_KEEPS_COVERED_FILES);
+  // Membership does not authorize short calls. Both ends negotiate on each signed connection.
+  const auto sessionCapabilities = environmentUnsigned("COWORKERD_SHORT_OBJECTS", 1, 1) == 1
+      ? peerCapabilities | coworkerd::PEER_SHORT_OBJECT | coworkerd::PEER_JOINED_METHOD : peerCapabilities;
   // What the egress policy denies as the cluster's own, besides the members it learns from the membership (egress.h).
   const auto egressConfig = serverConfig.egress;
   std::vector<std::string> ownEndpoints = {std::string(coworkerd::egress::INGRESS_SCHEME) + "://" + launch.listenAddress,
@@ -491,7 +494,7 @@ int run(Launch launch) {
   server.setConfiguration(configuration, "{\"form\":\"" + launch.form + "\",\"configFile\":\"" + jsonEscape(launch.configFile.string()) +
       "\",\"experimentalNaiveLease\":" + (launch.experimentalNaiveLease ? "true" : "false") + "}");
   PeerForwarder peerForwarder(
-      server, io.provider->getNetwork(), timer, *headerTable, httpOverCapnpFactory, peerAuth, peerCapabilities,
+      server, io.provider->getNetwork(), timer, *headerTable, httpOverCapnpFactory, peerAuth, sessionCapabilities,
       runtime.invocationSocketBudget());
   // Durable Object shards: which this node owns, and where each request to an object runs (durable-shards.h).
   std::optional<coworkerd::data::OpenScratch> scratch;
@@ -673,6 +676,13 @@ int run(Launch launch) {
   server.addStateSection("egress", [&egress]() { return egress.json(); });
   server.addStateSection("controlPlane", [&membership]() { return membership->view().controlPlanes.json(monotonicTimeMs()); });
   server.addStateSection("peerAuth", [&peerAuth]() { return peerAuth.json(); });
+  if (deployment) {
+    server.addStateSection("objectDispatch", [&deployment]() {
+      auto& dispatch = deployment->catalog().dispatch();
+      return "{\"bindingBuilds\":" + std::to_string(dispatch.builtBindings()) +
+          ",\"bindingReuses\":" + std::to_string(dispatch.reusedBindings()) + "}";
+    });
+  }
   server.addStateSection("peerTransport", [&peerForwarder]() { return peerForwarder.messageCountsJson(); });
   server.setDaemonMemory([&logPort, &alarmSchedule, &membership, &tenantUsage, &peerAuth, &runtime, &server, &timer, &memory]()
       -> kj::Promise<std::string> {
@@ -741,6 +751,9 @@ int run(Launch launch) {
         ",\"maxTotalSessions\":" + std::to_string(s.maxTotalSessions) +
         ",\"refused\":" + std::to_string(s.refused) +
         ",\"nativeGrants\":" + std::to_string(server.peerLoopGrantCount()) +
+        ",\"shortGets\":" + std::to_string(server.shortGetCount()) +
+        ",\"shortMethods\":" + std::to_string(server.shortMethodCount()) +
+        ",\"shortBinds\":" + std::to_string(server.shortBindCount()) +
         ",\"legacyFallbacks\":" + std::to_string(server.peerLegacyFallbackCount()) + "}";
   });
   auto purposeRouter = std::make_shared<coworkerd::PeerPurposeRouter>();
@@ -891,9 +904,17 @@ int run(Launch launch) {
   auto peerObjectMailbox = std::make_shared<coworkerd::SelectedIngressMailbox>();
   peerConfig.peerObjectMailbox = peerObjectMailbox;
   peerCallerLeases = std::make_shared<coworkerd::PeerCallerLeaseControl>(timer);
+  if (sessionCapabilities & coworkerd::PEER_SHORT_OBJECT) {
+    peerCallerLeases->consumeReturns = [&server] { server.consumeDurableReturns(); };
+    // Only a combined call needs its last release before the idle tick.
+    runtime.setDurableBudgetWake([control = peerCallerLeases] {
+      if (control->hasShortHttp()) control->consumeReturns();
+    });
+  }
+  KJ_DEFER(runtime.setDurableBudgetWake({}));
   peerConfig.peerCallerLeases = peerCallerLeases->mailbox();
   peerConfig.newObjectCallerLease = coworkerd::newObjectCallerLease;
-  peerConfig.advertisedCapabilities = peerCapabilities;
+  peerConfig.advertisedCapabilities = sessionCapabilities;
   auto memoryBudget = runtime.invocationMemoryBudget();
   peerConfig.createPeerControl = [&server, &peerForwarder, &durable, &logPort, &httpOverCapnpFactory,
       &headerTable, &peerAuth, &peerRpc, peerInvocationMailbox, peerObjectMailbox, peerCallerLeases, memoryBudget]() {

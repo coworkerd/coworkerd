@@ -57,6 +57,11 @@ struct WriterOpening {
 
   std::shared_ptr<std::atomic<bool>> pending = std::make_shared<std::atomic<bool>>(false);
 
+  // The exact opening is already shared with its CONTROL pin. Facets
+  // stay with the ordinary, LOG-owned tree selection.
+  std::shared_ptr<ObjectActivation> activation = process.facet ? nullptr : std::make_shared<ObjectActivation>();
+  void seal() const { if (activation) activation->seal(); }
+
   const Database& db() const { return image->history.database(); }
   Term term() const { return winner.number; }
   bool owns() const;
@@ -89,6 +94,7 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
   void requireComplete();
+  void sealActivations();
   kj::Promise<void> install(Opening);
   kj::Promise<void> bindFacet(Opening, uint32_t slot, std::string name);
   kj::Promise<void> restoreFacets(Opening);
@@ -96,7 +102,9 @@ public:
       std::function<void()> channelLost);
   kj::Promise<void> reaped(std::string channel);
   kj::Promise<void> watchWriterCutForTest(std::filesystem::path path);
-  kj::Promise<void> drainChannel(const std::string& channel);
+  kj::Promise<void> drainChannel(const std::string& channel,
+      std::function<ObjectActivation::DrainReceipt(uint64_t)> makeReceipt);
+  void activationsDrained(const std::string& channel, uint64_t generation);
   kj::Maybe<kj::Promise<void>> pendingOpen(const DurableLog::ObjectIdentity&,
       const std::string& processId, uint64_t generation);
   DurableLog::ObjectReady reserve(uint64_t hold, const DurableLog::ObjectIdentity&, const std::string& processId,
@@ -139,7 +147,9 @@ private:
   // An idle CLOSE ends a SQLite binding, not the requests already
   // dispatched to its process. Their releases can race the new install.
   struct Holds {
-    size_t count = 0;
+    size_t ordinary = 0;
+    std::shared_ptr<ObjectActivation> activation;
+    size_t count() const { return ordinary + (activation ? activation->count() : 0); }
     bool dispatched = false;
   };
   struct Reopening {

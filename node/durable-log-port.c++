@@ -180,6 +180,7 @@ void LogSide::bindSessions(data::SessionStart start) {
 }
 
 kj::Promise<void> LogSide::rotate(uint64_t epoch, bool checked) {
+  if (writers) writers->sealActivations();
   requestedEpoch = epoch;
   dataSessions.reset();
   if (checked && epoch) {
@@ -233,6 +234,7 @@ kj::Promise<void> LogSide::stop() {
       side.allEnded = kj::mv(ended.fulfiller);
       co_await ended.promise;
     }
+    if (side.writers) side.writers->sealActivations();
     co_await side.log.stop();
   }(*this).fork());
   return stop.addBranch();
@@ -308,7 +310,10 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
         if (side.peers) side.peers->membersChanging(std::move(next.registrations));
         side.log.setMembers(std::move(next.members));
       }),
-      catalog(shared.toLog, [](LogSide& side, DurableLog::Catalog&& applied) { side.log.setCatalog(std::move(applied)); }),
+      catalog(shared.toLog, [](LogSide& side, DurableLog::Catalog&& applied) {
+        if (side.writers) side.writers->sealActivations();
+        side.log.setCatalog(std::move(applied));
+      }),
       end(*this, shared.toControl, timer, *this), watching(watchTurns().eagerlyEvaluate(nullptr)),
       thread([&shared = shared, start = Start{std::move(settings), store,
           {members, registrations.update(members)}, std::move(lease), peerSessions}]() mutable {
@@ -430,6 +435,7 @@ kj::Promise<void> DurableLogPort::start(uint64_t nodeEpoch, std::shared_ptr<Peer
 }
 
 kj::Promise<bool> DurableLogPort::stop(double drainUntilMs) {
+  stoppedForAdmission = true;
   const auto limit = std::max(0.0, drainUntilMs - monotonicTimeMs()) + FLUSH_LIMIT_MS;
   return end.ask<void>(shared.toLog, [](LogSide& side) { return side.stop(); })
       .then([this]() {
@@ -477,12 +483,6 @@ kj::Promise<Answer> DurableLogPort::askAboutObject(Func func, Args... args) {
   return end.ask<Answer>(shared.toLog, func, std::move(args)...).exclusiveJoin(standsStill.addBranch().then(kj::cp(refused)));
 }
 
-kj::Promise<DurableLog::ObjectReady> DurableLogPort::openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch) {
-  if (!writerChannels || !dataControl)
-    return DurableLog::ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "the data service is unavailable"};
-  return data::checkRoot(dataControl, std::move(object), nodeEpoch, false);
-}
-
 kj::Promise<void> DurableLogPort::waitForAlarmRebuild(DurableLog::ObjectIdentity object) {
   KJ_REQUIRE(writerChannels && bool(dataControl), "the data service is unavailable");
   return data::waitForRoot(*dataControl, object);
@@ -491,6 +491,7 @@ kj::Promise<void> DurableLogPort::waitForAlarmRebuild(DurableLog::ObjectIdentity
 kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(
     DurableLog::ObjectIdentity object, uint64_t epoch, std::string processId,
     uint64_t generation, std::string definition) {
+  ++writerReservations;
   auto ask = [&] {
     return askAboutObject<ObjectReservation>([](LogSide& side, DurableLog::ObjectIdentity object, uint64_t epoch,
         std::string processId, uint64_t generation, std::string definition, bool bound) -> kj::Promise<ObjectReservation> {
@@ -571,7 +572,14 @@ kj::Promise<void> DurableLogPort::processEnded(const std::string& processId) {
 kj::Promise<void> DurableLogPort::drainChannel(const std::string& processId) {
   if (dataControl) dataControl->serving->ended(processId);
   return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId) {
-    return side.writerHost().drainChannel(processId);
+    return side.writerHost().drainChannel(processId, [&](uint64_t generation) {
+      // This receipt contains the channel identity, never the child or a
+      // waiting caller. A closed mailbox discards it under its own lock.
+      return std::make_shared<LoopHandle<LogSide, std::string>>(side.shared.toLog,
+          [](LogSide& owner, uint64_t generation, std::string channel) {
+        owner.writerHost().activationsDrained(channel, generation);
+      }, generation, processId);
+    });
   }, processId);
 }
 
@@ -597,7 +605,8 @@ uint64_t DurableLogPort::sqlWalFrameLimitBytes(const RootStorageRef&) const {
 kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
   std::optional<data::DataState> state;
   if (dataControl) state = dataControl->dataState();
-  return askForState([](LogSide& side, std::string alarms, std::optional<data::DataState> state) {
+  return askForState([](LogSide& side, std::string alarms, std::optional<data::DataState> state,
+      uint64_t activated, uint64_t reserved) {
     eventLoopTrace::Span trace(eventLoopTrace::STATE_JSON);
     std::optional<data::DataAccounting> accounting;
     auto pending = side.writers ? side.writers->unconfirmed(accounting.emplace()) : data::Pending{};
@@ -606,6 +615,9 @@ kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
       section.back() = ',';
       section += "\"peerSessions\":" + side.peers->json() + "}";
     }
+    section.back() = ',';
+    section += "\"activationClaims\":" + std::to_string(activated) +
+        ",\"writerReservations\":" + std::to_string(reserved) + "}";
     // The writers of an earlier registration this node still waits for.
     section.back() = ',';
     section += "\"writersEnding\":" + (side.writers ? side.writers->endingJson() : std::string("null")) + "}";
@@ -616,7 +628,7 @@ kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
     }
     trace.finish(section.size());
     return section;
-  }, std::move(alarms), std::move(state));
+  }, std::move(alarms), std::move(state), activationClaims, writerReservations);
 }
 
 kj::Promise<std::string> DurableLogPort::memoryJson(size_t reportedAlarms, size_t scheduledAlarms) {

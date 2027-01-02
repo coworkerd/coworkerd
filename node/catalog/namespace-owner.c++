@@ -282,6 +282,7 @@ kj::Promise<OwnerLookup> NamespaceDispatch::select(std::string id, bool verifyRe
   ++entry.pending;
   KJ_DEFER(--entry.pending; settle(id, entry));
   bool initialMiss = false;
+  bool reused = false;
   OwnerLookup result = NamespaceDeleted{};
   if (!revocations.isNamespaceDeleted(id)) {
     if (verifyRegistration || (entry.terms.empty() && !entry.kept)) {
@@ -292,8 +293,19 @@ kj::Promise<OwnerLookup> NamespaceDispatch::select(std::string id, bool verifyRe
       auto record = entry.registration;
       try {
         auto loaded = co_await tenants.byId(record.tenantId);
-        if (auto error = std::get_if<LookupError>(&loaded)) result = *error;
-        else result = binding(record, std::get<Tenant>(loaded));
+        if (auto error = std::get_if<LookupError>(&loaded)) {
+          result = *error;
+        } else {
+          auto& tenant = std::get<Tenant>(loaded);
+          auto& bound = entry.bound;
+          if (tenant && bound && bound->view.lock() == tenant &&
+              tenant->manifest.revision == entry.revision && tenant->manifest.computation == entry.computation) {
+            result = NamespaceOwner{tenant, std::move(record), bound->worker, bound->classOrDatabase, bound->version};
+            reused = true;
+          } else {
+            result = binding(record, tenant);
+          }
+        }
       } catch (const kj::Exception&) {
         result = LookupError::STORAGE_UNAVAILABLE;
       } catch (const std::invalid_argument&) {
@@ -314,16 +326,21 @@ kj::Promise<OwnerLookup> NamespaceDispatch::select(std::string id, bool verifyRe
       forget(entry);  // the next lookup starts from the store
       co_return LookupError::STORAGE_UNAVAILABLE;
     }
-    entry.registration = owner->registration;
-    entry.revision = m.revision;
-    entry.computation = m.computation;
-    entry.available = true;
+    if (reused) {
+      ++bindingReuses;
+    } else {
+      entry.registration = owner->registration;
+      entry.revision = m.revision;
+      entry.computation = m.computation;
+      entry.bound.emplace(owner->tenant, owner->worker, owner->classOrDatabase, owner->version);
+      ++bindingBuilds;
+    }
     if (before == gaps) keep(id, entry);
   } else if (std::get<LookupError>(result) == LookupError::NOT_FOUND) {
     // A deleting revision or confirmed miss has no owner to compare.
     // Inconclusive reads deny only the current request (§§5, 7.2).
     entry.invalidatedThrough = issued;
-    entry.available = false;
+    entry.bound.reset();
     forget(entry);
   }
   co_return result;
@@ -332,7 +349,7 @@ kj::Promise<OwnerLookup> NamespaceDispatch::select(std::string id, bool verifyRe
 std::optional<std::string> NamespaceDispatch::loadedTenant(const std::string& id) const {
   // For alarm accounting only. This gives no authority to dispatch.
   auto it = entries.find(id);
-  if (it == entries.end() || it->second.terms.empty() || !it->second.available ||
+  if (it == entries.end() || it->second.terms.empty() || !it->second.bound ||
       revocations.isNamespaceDeleted(id)) return std::nullopt;
   return it->second.registration.tenantId;
 }
@@ -386,7 +403,7 @@ kj::Promise<OwnerLookup> NamespaceDispatch::adopt(data::Shard shard, data::Term 
   // A periodic refresh can replace or withdraw the selected view during
   // the final registration GET, even without another dispatch lookup.
   if (!co_await current(*owner)) co_return LookupError::STORAGE_UNAVAILABLE;
-  if (!entry.available || entry.revision != owner->tenant->manifest.revision ||
+  if (!entry.bound || entry.revision != owner->tenant->manifest.revision ||
       entry.computation != owner->tenant->manifest.computation) co_return LookupError::STORAGE_UNAVAILABLE;
   if (!data::validTerm(term) || !owner->owns(shard) || !eligible || !eligible() ||
       !revocations.valid(proof, shard, term)) co_return LookupError::NOT_FOUND;
@@ -447,7 +464,7 @@ bool NamespaceDispatch::alarm(const NamespaceOwner& owner, const data::Shard& sh
   auto it = entries.find(shard.namespaceId);
   if (it == entries.end()) return false;
   auto& entry = it->second;
-  if (!entry.available || entry.registration != owner.registration || !owner.tenant ||
+  if (!entry.bound || entry.registration != owner.registration || !owner.tenant ||
       entry.revision != owner.tenant->manifest.revision || entry.computation != owner.tenant->manifest.computation)
     return false;
   auto slot = entry.terms.find(shard.number);

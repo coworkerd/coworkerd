@@ -186,6 +186,10 @@ struct SelectedIngressRequest {
   // No Cap'n Proto reader or builder crosses loops with the debit.
   std::unique_ptr<EnqueuedDebit> bindingDebit;
   bool bindingRpc = false;
+  // Set before publishing to CONTROL. Count accepted object events, not
+  // packets, lease updates or unsuccessful placement attempts.
+  enum class Delivery { DISPATCHER, GET, METHOD, BIND };
+  Delivery peerDelivery = Delivery::DISPATCHER;
   std::optional<WebSocketBindingObservation> bindingSocketObservation;
   bool bindingHasProps = false;
   std::shared_ptr<BindingAssetHandoff> bindingAsset;

@@ -14,6 +14,10 @@
 #include <vector>
 
 namespace coworkerd::catalog {
+struct NamespaceDispatchTest {
+  static uint64_t builds(const NamespaceDispatch& dispatch) { return dispatch.bindingBuilds; }
+};
+
 namespace {
 using Registration = state::NamespaceRegistration;
 const std::string id(64, 'd'), other(64, 'a');
@@ -191,9 +195,9 @@ void kept(kj::WaitScope& wait) {
   auto again = d.resolve(id);
   check(again.poll(wait), "a kept registration waited");
   check(owner(again.wait(wait)).registration == *f.reader.record && reads() == before, "a kept registration read the store");
-  // The binding is never kept: a rename and a deletion in the manifest count at once, without the store.
+  // A rename and a deletion in a new manifest count at once, without the store.
   f.catalog.current = view("Next", 2);
-  check(owner(d.resolve(id).wait(wait)).classOrDatabase == "Next" && reads() == before, "kept a binding");
+  check(owner(d.resolve(id).wait(wait)).classOrDatabase == "Next" && reads() == before, "kept a stale binding");
   auto deleting = view("Next", 3);
   deleting->manifest.workers.at("work").namespaces.at("Next").status = "deleting";
   f.catalog.current = deleting;
@@ -241,6 +245,34 @@ void kept(kj::WaitScope& wait) {
   check(!h.catalog.pins, "a kept registration pinned the tenant");
   h.reader.unavailable = true;
   owner(h.dispatch.resolve(id).wait(wait));
+}
+
+void reuseBinding(kj::WaitScope& wait) {
+  Fixture f;
+  auto& d = f.dispatch;
+  auto builds = [&] { return NamespaceDispatchTest::builds(d); };
+  auto pin = owner(d.resolve(id).wait(wait)).version;
+  auto before = f.catalog.loads.calls;
+  for (unsigned i = 0; i < 4; ++i) {
+    auto next = owner(d.resolve(id).wait(wait));
+    check(next.tenant == f.catalog.current && next.worker == "blue/work" &&
+        next.classOrDatabase == "Count" && next.version == pin, "changed the cached binding");
+  }
+  check(builds() == 1 && f.catalog.loads.calls == before + 4, "rebuild once, check the catalog on every use");
+
+  // A second publication can have the same revision and computation.
+  // Its bytes still need their own validation, even with the old view live.
+  auto old = f.catalog.current;
+  f.catalog.current = view("Count", 1, id, "Count", "foreign");
+  check(error(d.resolve(id).wait(wait), LookupError::STORAGE_UNAVAILABLE), "trusted a different publication");
+  std::weak_ptr<const LoadedTenant> retired = old;
+  old.reset();
+  check(retired.expired(), "kept the retired tenant alive");
+  f.catalog.current.reset();
+  check(error(d.resolve(id).wait(wait), LookupError::STORAGE_UNAVAILABLE), "expired binding matched a null view");
+  f.catalog.current = view();
+  check(owner(d.resolve(id).wait(wait)).version == pin && builds() == 2, "failed to bind a new publication");
+  check(owner(d.resolve(id).wait(wait)).tenant == f.catalog.current && builds() == 2, "rebuilt after recheck");
 }
 
 // The table has a limit, and the one that was used least recently goes first.
@@ -546,6 +578,10 @@ void database(kj::WaitScope& wait) {
   auto wrong = data::Shard{id, (dbShard.number + 1) % 1024};
   check(error(adopt(d, wrong, term, yes).wait(wait), LookupError::NOT_FOUND), "wrong database shard");
   auto root = owner(adopt(d, dbShard, term, yes).wait(wait));
+  auto builds = NamespaceDispatchTest::builds(d);
+  auto again = owner(d.resolve(id).wait(wait));
+  check(again.database() && again.classOrDatabase == "items" && !again.version &&
+      NamespaceDispatchTest::builds(d) == builds, "rebuilt the database binding");
   auto target = root.deployment();
   check(root.database() && root.active() && root.classOrDatabase == "items" && target.database == "items" &&
       target.tenant == "blue" && target.workerId == "blue/__databases" && target.className == DATABASE_CLASS_NAME &&
@@ -1253,6 +1289,7 @@ int main() {
   try {
     cold(wait);
     kept(wait);
+    reuseBinding(wait);
     keptLimit(wait);
     malformed(wait);
     unavailable(wait);

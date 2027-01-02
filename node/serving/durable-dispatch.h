@@ -669,8 +669,14 @@ private:
       if (auto capacity = server.admission(version->workerId, false, deadline,
               false, false, &target)) co_return refused(*capacity);
     }
+    const bool ordinary = namespaces && request.source() && !target.platformClass && !target.socket &&
+        !alarm && !target.alarmAtUnixMs && !target.isDatabase();
     if (!disposable) {
-      auto ready = co_await logPort.openObject(object, nodeEpoch);
+      // A peer already selected the namespace. Local bindings obtain it
+      // from the same verified opening instead of dispatching without a
+      // selection. Both revalidate against their own original version.
+      auto* selection = ordinary && !request.selectedOwner ? &request.selectedOwner.emplace() : nullptr;
+      auto ready = co_await logPort.openObject(object, nodeEpoch, selection);
       if (!ready.ready) {
         line.recovered = ready.elapsedMs;
         co_return co_await resume(server.refusal(ready.code, ready.reason, ready.status));
@@ -763,8 +769,14 @@ private:
           target.platformClass && !target.isDatabase() ? request.source() : nullptr);
       coworkerd::DurableLogPort::ObjectReservation place;
       if (!prepared.process->threadedDurableTestRole()) {
-        place = co_await logPort.reserveObject(object, nodeEpoch, prepared.process->processId,
-            prepared.process->generation, slot->durableDefinition);
+        if (ordinary && request.selectedOwner) {
+          place.hold = logPort.claimActiveRoot(object, nodeEpoch, prepared.process->processId,
+              prepared.process->generation, slot->durableDefinition, *request.selectedOwner);
+        }
+        if (!place.hold.activated()) {
+          place = co_await logPort.reserveObject(object, nodeEpoch, prepared.process->processId,
+              prepared.process->generation, slot->durableDefinition);
+        }
         // Outside of this block, without the reservation: the change waits for that.
         if (auto refusal = lost()) throw DurableDispatchRefused{{false, refusal->status, refusal->code, refusal->reason}};
       }

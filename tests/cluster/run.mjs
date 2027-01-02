@@ -58,6 +58,8 @@ import { parkedWebSocketDefaultPlacement, forwardedParkedWebSocketHandoff, parke
   from './parked-websocket.mjs';
 import { acceptingBinding, acceptingDurableBinding, acceptingBindingUpgrade, acceptingBindingTreeLease } from './accepting-binding.mjs';
 import { durableObjectName } from './durable-object-name.mjs';
+import { objectInvocationBudget } from './object-invocation-budget.mjs';
+import { remoteObjectActivation } from './remote-object-activation.mjs';
 import { idleReopen } from './idle-reopen.mjs';
 import { startedLimitOutcome } from './started-limit-outcome.mjs';
 import { acceptingNativeHttp } from './accepting-native-http.mjs';
@@ -866,8 +868,11 @@ function defaultSuites() {
       singleNode: true, configureNode: configureLocalHttpRelay,
       nodeEnvironment: () => affinityEnvironment(2),
     } },
+    { selected: [['object-invocation-budget', objectInvocationBudget]], options: {
+      configureNode: () => ({ ingressPlacement: false, durableObjects: { processes: 1, peers: 0 } }),
+    } },
     // Keep the caller on its ingress node and serve all objects on a different node.
-    { selected: [['durable-object-name', durableObjectName]], options: {
+    { selected: [['durable-object-name', durableObjectName], ['remote-object-activation', remoteObjectActivation]], options: {
       configureNode: node => ({ ingressPlacement: false,
         durableObjects: { processes: node === 'node-2' ? 1 : 0, peers: 0 } }),
     } },

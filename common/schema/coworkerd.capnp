@@ -412,6 +412,50 @@ interface NativeJsTarget @0x9d28f77ac49ac690 {
       $Cxx.allowCancellation;
 }
 
+# Only for a bodyless GET. A live reply continues the same execution.
+struct ShortHttpRequest {
+  url @0 :Text;
+  headers @1 :List(PeerHeader);
+}
+
+struct ShortHttpValue {
+  status @0 :UInt16;
+  statusText @1 :Text;
+  headers @2 :List(PeerHeader);
+  body @3 :Data;
+}
+
+struct ShortHttpReply {
+  union {
+    value @0 :ShortHttpValue;
+    stream @1 :HttpService;
+  }
+}
+
+# Read only the external count of workerd's JsValue. An external may be
+# pushed separately from the serialized result. Never inspect V8 bytes.
+struct ShortJsValueShape {
+  serialized @0 :Data;
+  externals @1 :List(External);
+  struct External {}
+}
+
+struct ShortObjectResult {
+  # Only if a live result or background work still follows the original caller.
+  tail @2 :CallerLease;
+  union {
+    rejected @0 :InvocationRejection;
+    http @1 :ShortHttpReply;
+    # Already bound to the selected actor. The kernel's real call, including
+    # its pusher and result pipeline, still goes through the lease membrane.
+    methodTarget @3 :JsRpcTarget;
+    # Joined calls return the real result pipeline, or a continuation to
+    # attach the original pusher to the operation already in progress.
+    methodValue @4 :JsRpcTarget.CallResults;
+    methodWait @5 :JsRpcTarget;
+  }
+}
+
 interface PeerServer @0xab4d6df924ec776f {
   openInvocation @0 (invocation :RemoteInvocation)
       -> (result :InvocationOpenResult) $Cxx.allowCancellation;
@@ -427,6 +471,11 @@ interface PeerServer @0xab4d6df924ec776f {
   fetchDurableTail @3 (request :DurableTailRequest) -> (result :DurableTailResult);
   # One keepalive per authenticated session, regardless of the number of open calls.
   keepAlive @4 () -> ();
+  # Both sides must negotiate this on the authenticated session before sending.
+  shortObject @5 (attempt :UInt64, invocation :ObjectInvocation, http :ShortHttpRequest, method :Bool,
+                  operation :JsRpcTarget.CallParams)
+      -> (result :ShortObjectResult) $Cxx.allowCancellation;
+  updateShortCaller @6 (attempt :UInt64, state :CallerLeaseState, closed :Bool) -> ();
 }
 
 struct DurableLogSession {

@@ -560,6 +560,19 @@ void callerLease() {
       }
       KJ_REQUIRE(control.activeMirrorCountForTest() == 10);
       KJ_REQUIRE(sourceCount() == 10);
+      KJ_REQUIRE(!control.hasShortHttp());
+      auto makeShort = [&] {
+        return control.attach(src.run([](auto& h) {
+          return h.source.mirror(std::make_shared<RequestLease>(h.timer), true);
+        }));
+      };
+      auto first = makeShort();
+      auto second = makeShort();
+      KJ_REQUIRE(control.hasShortHttp());
+      first.reset();
+      KJ_REQUIRE(control.hasShortHttp());
+      second.reset();
+      KJ_REQUIRE(!control.hasShortHttp());
       mirrors.clear();
       KJ_REQUIRE(control.activeMirrorCountForTest() == 0);
       waitUntil([&]() { return sourceCount() == 0; }, "normal completion must reap all source leases");

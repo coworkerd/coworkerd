@@ -1147,6 +1147,10 @@ public:
   }
 
   void reapExpiredLeases();
+  void consumeDurableReturns() {
+    runtime.drainExecutionReports();
+    expireLeases(monotonicTimeMs());
+  }
 
   // The catalog outlives both HTTP and peer admission on CONTROL.
   coworkerd::catalog::GatewayIngress* catalogIngress() const { return tenantCatalog; }
@@ -1196,6 +1200,19 @@ public:
     ++peerOrigins[originServerId];
   }
   void observePeerLoopGrant() { ++peerLoopGrants; }
+  void observePeerObjectGrant(coworkerd::SelectedIngressRequest::Delivery delivery) {
+    ++peerLoopGrants;
+    using Delivery = coworkerd::SelectedIngressRequest::Delivery;
+    switch (delivery) {
+      case Delivery::GET: ++shortGets; break;
+      case Delivery::METHOD: ++shortMethods; break;
+      case Delivery::BIND: ++shortBinds; break;
+      case Delivery::DISPATCHER: break;
+    }
+  }
+  uint64_t shortGetCount() const { return shortGets; }
+  uint64_t shortMethodCount() const { return shortMethods; }
+  uint64_t shortBindCount() const { return shortBinds; }
   void observePeerLegacyFallback() { ++peerLegacyFallbacks; }
   uint64_t peerLoopGrantCount() const { return peerLoopGrants; }
   uint64_t peerLegacyFallbackCount() const { return peerLegacyFallbacks; }
@@ -1411,6 +1428,7 @@ private:
   uint64_t placementHopRejections = 0;
   uint64_t receivedPeerInvocations = 0;
   uint64_t peerLoopGrants = 0;
+  uint64_t shortGets = 0, shortMethods = 0, shortBinds = 0;
   uint64_t peerLegacyFallbacks = 0;
   uint64_t remoteInvocationBytes = 0;
   size_t remoteInvocationPinCount = 0;

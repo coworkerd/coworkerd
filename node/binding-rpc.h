@@ -28,7 +28,8 @@ inline const kj::StringPtr JS_RPC_BIND_METHOD = "coworkerd-bind";
 
 // One call's parameters copied into another request, except the method it names: a serialized JavaScript value is
 // copied as the pointer it is, so nothing of it is decoded here.
-inline void copyCallParams(rpc::JsRpcTarget::CallParams::Reader from, rpc::JsRpcTarget::CallParams::Builder to) {
+inline void copyCallParams(rpc::JsRpcTarget::CallParams::Reader from, rpc::JsRpcTarget::CallParams::Builder to,
+    bool includePusher = true) {
   auto operation = from.getOperation();
   switch (operation.which()) {
     case rpc::JsRpcTarget::CallParams::Operation::CALL_WITH_ARGS:
@@ -39,7 +40,7 @@ inline void copyCallParams(rpc::JsRpcTarget::CallParams::Reader from, rpc::JsRpc
       break;
   }
   auto handler = from.getResultsStreamHandler();
-  if (handler.which() == rpc::JsRpcTarget::CallParams::ResultsStreamHandler::EXTERNAL_PUSHER) {
+  if (includePusher && handler.which() == rpc::JsRpcTarget::CallParams::ResultsStreamHandler::EXTERNAL_PUSHER) {
     to.getResultsStreamHandler().setExternalPusher(handler.getExternalPusher());
   }
   if (from.hasCallerSpanContext()) to.getCallerSpanContext().set(from.getCallerSpanContext());
@@ -63,8 +64,11 @@ private:
       capnp::CallContext<capnp::AnyPointer, capnp::AnyPointer> context) {
     auto params = context.getParams();
     auto call = params.getAs<rpc::JsRpcTarget::CallParams>();
-    const bool binding = call.which() == rpc::JsRpcTarget::CallParams::METHOD_NAME &&
-        call.getMethodName() == JS_RPC_BIND_METHOD;
+    // A real application call may have the same name as the descriptor.
+    // The kernel supplies a results pusher for applications, even with no
+    // arguments. Only the private handshake has neither arguments nor pusher.
+    const bool binding = call.isMethodName() && call.getMethodName() == JS_RPC_BIND_METHOD &&
+        !call.getOperation().hasCallWithArgs() && !call.getResultsStreamHandler().hasExternalPusher();
     try {
       auto request = target.typelessRequest(interfaceId, methodId, params.targetSize(), {});
       auto orphanage = capnp::Orphanage::getForMessageContaining(
@@ -135,6 +139,33 @@ private:
   kj::Own<kj::PromiseFulfiller<void>> done;
   std::function<void()> released;
   std::function<void(const std::string&)> failed;
+};
+
+// The threaded kernel's top-level BindingTarget forwards the real operation
+// directly, except for its private descriptor handshake. A one-element path
+// names the same application method without entering that handshake. Copy the
+// entire message, including null arguments, the span and stream capabilities.
+class BoundMethodTarget final: public rpc::JsRpcTarget::Server {
+public:
+  explicit BoundMethodTarget(capnp::Capability::Client target): target(kj::mv(target)) {}
+
+  DispatchCallResult dispatchCall(uint64_t interfaceId, uint16_t methodId,
+      capnp::CallContext<capnp::AnyPointer, capnp::AnyPointer> context) override {
+    auto params = context.getParams();
+    auto request = target.typelessRequest(interfaceId, methodId, params.targetSize(), {});
+    request.set(params);
+    if (interfaceId == JS_RPC_TARGET_TYPE_ID && methodId == 0) {
+      auto call = params.getAs<rpc::JsRpcTarget::CallParams>();
+      if (call.isMethodName() && call.getMethodName() == JS_RPC_BIND_METHOD) {
+        request.getAs<rpc::JsRpcTarget::CallParams>().initMethodPath(1).set(0, JS_RPC_BIND_METHOD);
+      }
+    }
+    context.releaseParams();
+    return {context.tailCall(kj::mv(request)), false, true};
+  }
+
+private:
+  capnp::Capability::Client target;
 };
 
 // The first call asks the selected event for the entrypoint or actor capability.

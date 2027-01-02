@@ -134,7 +134,7 @@ try {
     'retained-facet', 'pruned-facet', 'merged-facet', 'late', 'late-d1', 'late-facet', 'root', 'd1', 'facet', 'facet-eof',
     'slow-facet', 'slow-facet-reload-eof', 'slow-facet-loss', 'slow-facet-namespace', 'slow-facet-tenant', 'slow-facet-drain',
     'burst', 'failure',
-    'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain', 'attach-namespace',
+    'exit', 'replace', 'rotate', 'loss', 'namespace', 'tenant', 'drain', 'activation', 'activation-exit', 'attach-namespace',
     'death-first', 'death-before', 'death-granted', 'death-reported',
     'death-clear', 'death-clear-granted', 'death-clear-reported'];
   for (const name of scenarios) {
@@ -264,7 +264,7 @@ try {
       continue;
     }
     // Two empty objects: nothing is read from the store.
-    if (scenario === 'attach-namespace') continue;
+    if (scenario.startsWith('activation') || scenario === 'attach-namespace') continue;
     if (scenario.startsWith('selection-')) {
       if (checkDiscovery) {
         assert.equal(sweeps, 0, 'looked at every shard instead of following the clues');

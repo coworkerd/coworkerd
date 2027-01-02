@@ -476,6 +476,39 @@ kj::Promise<int64_t> NodeGrant::copyRestore(RestoreWorkers& workers, Term term) 
   co_return time;
 }
 
+// Both a reply from LOG and a claim on an activated writer need the
+// exact same CONTROL fences. Pointers returned here never leave this turn.
+static bool currentRoot(const std::shared_ptr<NodeControl>& node,
+    const DurableLog::ObjectIdentity& target, uint64_t epoch, bool requireWriter,
+    const catalog::NamespaceOwner* owner, const WriterOpening** opening = nullptr) {
+  auto it = node->openings.find({target.namespaceId, target.shard});
+  if (it == node->openings.end() || !target.dataEpoch || !node->revocations) return false;
+  auto& held = *it->second;
+  Database db{{target.namespaceId, target.objectId}, 0};
+  if (!owner || owner->registration != held.registration ||
+      !node->dispatch.alarm(*owner, held.winner.shard, held.term, db.object, target.tenant) ||
+      held.draining || held.term != target.shardEpoch || held.registration.tenantId != target.tenant ||
+      held.winner.owner.nodeEpoch != epoch || !node->peers.ready(held.winner.owner) ||
+      node->revocations->isRevoked(held.winner.shard, held.term) || !held.cuts.owns(db, held.term)) return false;
+  // A caller can resolve its route before O2, then reserve on LOG
+  // after quiescence has already seen zero holds. Check the same
+  // foreground barrier again before letting that event start.
+  if (requireWriter) {
+    if (auto partners = held.partners.lock(); partners && partners->switching()) return false;
+  }
+  auto pin = held.writers.find({target.objectId, 0});
+  if (pin == held.writers.end() || !pin->second->served->load()) {
+    if (requireWriter) return false;
+  } else {
+    auto& active = *pin->second;
+    if (active.opening->process.dataEpoch != target.dataEpoch || !active.current()) return false;
+    bool detached = active.opening->detached->load(std::memory_order_acquire);
+    if (detached ? requireWriter : !active.admission) return false;
+    if (opening) *opening = active.opening.get();
+  }
+  return true;
+}
+
 static kj::Promise<DurableLog::ObjectReady> checkRootSelection(std::shared_ptr<NodeControl> node,
     DurableLog::ObjectIdentity target, uint64_t epoch, bool requireWriter, catalog::NamespaceOwner* selected) {
   DurableLog::ObjectReady stale{false, 409, "DO_SHARD_EPOCH_MISMATCH", "the selected root is no longer held"};
@@ -512,30 +545,7 @@ static kj::Promise<DurableLog::ObjectReady> checkRootSelection(std::shared_ptr<N
   // opened shard, then check all fences against the current selection.
   if (owner && !node->tenants.isCurrent(owner->tenant) &&
       !co_await reselectRoot(node->dispatch, *owner)) co_return stale;
-  auto it = node->openings.find({target.namespaceId, target.shard});
-  if (it == node->openings.end() || !target.dataEpoch || !node->revocations) co_return stale;
-  auto& held = *it->second;
-  Database db{{target.namespaceId, target.objectId}, 0};
-  if (!owner || owner->registration != held.registration ||
-      !node->dispatch.alarm(*owner, held.winner.shard, held.term, db.object, target.tenant) ||
-      held.draining || held.term != target.shardEpoch || held.registration.tenantId != target.tenant ||
-      held.winner.owner.nodeEpoch != epoch || !node->peers.ready(held.winner.owner) ||
-      node->revocations->isRevoked(held.winner.shard, held.term) || !held.cuts.owns(db, held.term)) co_return stale;
-  // A caller can resolve its route before O2, then reserve on LOG
-  // after quiescence has already seen zero holds. Check the same
-  // foreground barrier again before letting that event start.
-  if (requireWriter) {
-    if (auto partners = held.partners.lock(); partners && partners->switching()) co_return stale;
-  }
-  auto pin = held.writers.find({target.objectId, 0});
-  if (pin == held.writers.end() || !pin->second->served->load()) {
-    if (requireWriter) co_return stale;
-  } else {
-    auto& active = *pin->second;
-    if (active.opening->process.dataEpoch != target.dataEpoch || !active.current()) co_return stale;
-    bool detached = active.opening->detached->load(std::memory_order_acquire);
-    if (detached ? requireWriter : !active.admission) co_return stale;
-  }
+  if (!currentRoot(node, target, epoch, requireWriter, owner)) co_return stale;
   if (selected) *selected = std::move(*owner);
   co_return DurableLog::ObjectReady{};
 }
@@ -1706,6 +1716,39 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
 }  // namespace coworkerd::data
 
 namespace coworkerd {
+
+kj::Promise<DurableLog::ObjectReady> DurableLogPort::openObject(DurableLog::ObjectIdentity object,
+    uint64_t nodeEpoch, catalog::NamespaceOwner* selected) {
+  if (!writerChannels || !dataControl)
+    return DurableLog::ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "the data service is unavailable"};
+  return data::checkRootSelection(dataControl, std::move(object), nodeEpoch, false, selected);
+}
+
+DurableLogPort::ObjectHold DurableLogPort::claimActiveRoot(const DurableLog::ObjectIdentity& target,
+    uint64_t epoch, const std::string& process, uint64_t generation, const std::string& definition,
+    const catalog::NamespaceOwner& selected) {
+  // Only the caller that just reselected the namespace can use this path.
+  // Never wait between its last check and the admission of the operation.
+  if (!writerChannels || !dataControl || !dataLease || !logEnabled || stoppedForAdmission ||
+      silent >= standsStillAfterMs() || !dataControl->tenants.isCurrent(selected.tenant) ||
+      !writerCurrent(process, generation)) return {};
+  data::Shard shard{target.namespaceId, target.shard};
+  if (!dataControl->heldTerm(shard) || dataControl->openings.at({target.namespaceId, target.shard})->restore) return {};
+  const data::WriterOpening* root = nullptr;
+  if (!data::currentRoot(dataControl, target, epoch, true, &selected, &root) || !root ||
+      root->process.processId != process || root->process.generation != generation ||
+      root->admission.expired() || !root->owns()) return {};
+  auto claim = data::ObjectActivation::claim(root->activation, definition);
+  if (!claim) return {};
+  // The lease clock may advance without either event loop receiving a
+  // notification. WAIT is not HELD. Releasing an unused claim is local.
+  if (dataLease->judge(epoch).verdict != LeaseTracker::Verdict::HELD) {
+    root->seal();
+    return {};
+  }
+  ++activationClaims;
+  return ObjectHold(std::move(claim));
+}
 
 bool DurableLogPort::socketFrameCurrent(const DurableLog::ObjectIdentity& object, const std::string& process,
     uint64_t generation, uint64_t verifiedTerm) const {

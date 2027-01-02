@@ -1,6 +1,7 @@
 #pragma once
 
 #include "data/data-hooks.h"
+#include "data/object-activation.h"
 #include "data/owner-transfer.h"
 #include "durable-log.h"
 #include "durable-log-peers.h"
@@ -16,6 +17,7 @@
 #include <tuple>
 
 namespace coworkerd {
+namespace catalog { struct NamespaceOwner; }
 
 // What a struct of these holds is a value, or nobody changes it any more.
 template <> inline constexpr bool crossesLoops<ObjectResponse> = plainStruct<ObjectResponse>;
@@ -144,7 +146,10 @@ public:
   // files and at each record. A question that was asked before the node registered a newer epoch is refused.
 
   // Check the registered root and its current grant. Only reserveObject() can install a writer.
-  kj::Promise<DurableLog::ObjectReady> openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch);
+  // Return the verified namespace to a local caller that had no peer
+  // selection. Its request owns the output for the life of the promise.
+  kj::Promise<DurableLog::ObjectReady> openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
+      catalog::NamespaceOwner* selected = nullptr);
   kj::Promise<std::shared_ptr<const data::ReplayReply>> stageDatabase(
       std::shared_ptr<const data::ReplayJob>);
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
@@ -164,6 +169,7 @@ public:
   class ObjectHold {
   public:
     ObjectHold() = default;
+    bool activated() const { return bool(claim); }
     // In the turn in which the request is handed to whoever sends it, before that.
     void sent() { if (place) place.last<0>() = true; }
     // Proof that the request did not leave and never will.
@@ -172,17 +178,29 @@ public:
       finish();
     }
     // Ends the hold. One that was not sent() never left.
-    void finish() { place.end(); }
+    void finish() {
+      claim.finish();
+      place.end();
+    }
 
   private:
     friend class DurableLogPort;
     explicit ObjectHold(LoopHandle<LogSide, bool> place): place(kj::mv(place)) {}
+    // A published writer already dispatched an event. It needs only
+    // occupancy until the same terminal proof as an ordinary LOG hold.
+    explicit ObjectHold(data::ObjectActivation::Claim claim): claim(std::move(claim)) {}
     LoopHandle<LogSide, bool> place;
+    data::ObjectActivation::Claim claim;
   };
   struct ObjectReservation: DurableLog::ObjectReady {
     ObjectHold hold;
     bool needsRoot = false;
   };
+  // Same-turn admission on a verified, already attached root. Failure
+  // means ask LOG through reserveObject(), never assume authority.
+  ObjectHold claimActiveRoot(const DurableLog::ObjectIdentity&, uint64_t nodeEpoch,
+      const std::string& processId, uint64_t generation, const std::string& definition,
+      const catalog::NamespaceOwner& selected);
   // Reserve one request against the registered writer for this generation.
   kj::Promise<ObjectReservation> reserveObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
       std::string processId, uint64_t generation, std::string definition);
@@ -304,6 +322,8 @@ private:
   const std::shared_ptr<NodeLease> dataLease;
   std::shared_ptr<data::NodeControl> dataControl;
   bool writerChannels = false;
+  bool stoppedForAdmission = false;
+  uint64_t activationClaims = 0, writerReservations = 0;
   bool started = false;
   kj::Timer& timer;
   Events events;

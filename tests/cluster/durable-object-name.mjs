@@ -19,6 +19,9 @@ export async function durableObjectName(cluster) {
       inspectName() {
         return { call: ++this.calls, initial: this.initial, current: this.ctx.id.name };
       }
+      ['coworkerd-bind'](value) {
+        return this.ctx.id.name + ':' + value;
+      }
       snapshot() {
         return { instance: this.instance, initial: this.initial, current: this.ctx.id.name };
       }
@@ -56,6 +59,7 @@ export async function durableObjectName(cluster) {
         const byString = name => ns.get(ns.idFromString(ns.idFromName(name).toString()));
         const path = new URL(request.url).pathname;
         if (request.headers.has('upgrade')) return ns.getByName('socket').fetch(request);
+        if (path.endsWith('/bind')) return new Response(await ns.getByName('room')['coworkerd-bind']('payload'));
         if (path.endsWith('/schedule')) return Response.json(await ns.getByName('alarm').schedule());
         if (path.endsWith('/unload')) {
           try { await byString('alarm').unload(); }
@@ -103,6 +107,9 @@ export async function durableObjectName(cluster) {
   assert.deepEqual(result.oversized, { call: 1 });
   const boundary = 'é'.repeat(512);
   assert.deepEqual(result.rpc, { call: 1, initial: boundary, current: boundary });
+
+  // The internal binding handshake must leave a user method with the same name callable.
+  assert.deepEqual(await call('bind'), { status: 200, text: 'room:payload' });
 
   const checkName = (snapshot, name) => {
     assert.ok(snapshot?.instance);
