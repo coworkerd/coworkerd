@@ -29,7 +29,7 @@ inline Outcome takeLimit(const std::string& id) {
   return Outcome::UNCERTAIN;
 }
 
-inline InvocationRejection rejection(Outcome code) {
+inline InvocationRejection rejection(Outcome code, const std::string& feature = {}) {
   switch (code) {
     case Outcome::CAPACITY:
     case Outcome::RETIRED: {
@@ -43,6 +43,8 @@ inline InvocationRejection rejection(Outcome code) {
       result.notExecuted = true;
       return result;
     }
+    case Outcome::UNSUPPORTED:
+      return {501, "NOT_SUPPORTED", feature.empty() ? "operation is not supported" : "NOT_SUPPORTED: " + feature};
     case Outcome::CPU: return {503, "CPU_LIMIT_EXCEEDED", "CPU limit exceeded during execution"};
     case Outcome::MEMORY: return {503, "MEMORY_LIMIT_EXCEEDED", "Memory limit exceeded during execution"};
     case Outcome::PRESSURE: return {503, "PROCESS_MEMORY_PRESSURE", "process memory pressure"};

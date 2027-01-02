@@ -20,12 +20,12 @@ using Pieces = kj::ArrayPtr<const Bytes>;
 using Stream = kj::Own<kj::AsyncIoStream>;
 // Both endpoints are local to the same node. The registration preface
 // negotiates this native-endian version before either side can send a GET.
-constexpr uint64_t VERSION = 2;
+constexpr uint64_t VERSION = 3;
 // Before entry only the first three results prove that the Worker did not run.
 // A failure after response headers always truncates that response.
 enum class Outcome : uint8_t {
   CAPACITY = 'N', RETIRED = 'R', EXPIRED = 'E',
-  UNCERTAIN = 'X', CPU = 'C', MEMORY = 'M', PRESSURE = 'P',
+  UNSUPPORTED = 'U', UNCERTAIN = 'X', CPU = 'C', MEMORY = 'M', PRESSURE = 'P',
   COMPLETE = 'Z', DRAINING = 'W'
 };
 inline bool refused(Outcome code) {
@@ -40,7 +40,13 @@ constexpr uint32_t FIN = 0u;
 constexpr uint32_t CREDIT = 0xffffffffu;
 constexpr size_t QUANTUM = 65536;
 constexpr size_t WINDOW = 2 * QUANTUM;
-constexpr size_t MAX_PART = 32773;
+constexpr size_t FRAME_PAYLOAD = 32768;
+constexpr size_t MAX_PART = FRAME_PAYLOAD + 5;
+// The ordinary local RPC reader admits messages up to 64 MiB. This is a
+// limit on the whole encoded head, independent of any individual frame.
+constexpr size_t MAX_RESPONSE_HEAD = 64u << 20;
+constexpr size_t MAX_FEATURE = 256;
+constexpr size_t MAX_IDLE_BATCH = WINDOW;
 constexpr size_t MAX_LANES = 256;
 struct Lane;
 struct Bus final : std::enable_shared_from_this<Bus>, kj::TaskSet::ErrorHandler {
@@ -96,6 +102,10 @@ struct Bus final : std::enable_shared_from_this<Bus>, kj::TaskSet::ErrorHandler 
         co_await wire->write(bytes);
       }
     }
+    // Both vectors can grow during a burst. The last borrowed write is
+    // complete and the next batch has not started, so neither is in use.
+    if (sending.capacity() > MAX_IDLE_BATCH) std::vector<kj::byte>().swap(sending);
+    if (pending.capacity() > MAX_IDLE_BATCH) std::vector<kj::byte>().swap(pending);
     flushing = false;
   }
   kj::Promise<void> readLoop() {

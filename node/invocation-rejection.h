@@ -51,6 +51,7 @@ inline std::string invocationRefusalBody(const InvocationRejection& refusal, dou
   body.pop_back();
   // Native D1 carries the error text into the exception's message and cause.
   const auto error = d1Error ? refusal.code + ": " + cleanedReason :
+      refusal.code == "NOT_SUPPORTED" ? "operation is not supported" :
       (refusal.code == "CPU_LIMIT_EXCEEDED" || refusal.code == "MEMORY_LIMIT_EXCEEDED") ? cleanedReason :
       (refusal.code == "RESULT_UNCERTAIN" || refusal.code == "PROCESS_MEMORY_PRESSURE") ?
           "execution result uncertain" : "execution rejected before start";

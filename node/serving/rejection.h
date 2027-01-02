@@ -189,6 +189,7 @@ const char* statusText(uint status) {
     case 413: return "Payload Too Large";
     case 429: return "Too Many Requests";
     case 500: return "Internal Server Error";
+    case 501: return "Not Implemented";
     case 508: return "Loop Detected";
     default: return "Service Unavailable";
   }

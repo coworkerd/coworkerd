@@ -144,6 +144,39 @@ void concurrentAccounting() {
   KJ_REQUIRE(starts == 2 && gate.rejected.load() == 2);
 }
 
+// Hold the first write open while the second vector fills. Neither batch
+// may be reclaimed until the peer has consumed its borrowed bytes.
+void releaseIdleBatches(kj::WaitScope& wait) {
+  auto sender = std::make_shared<Bus>();
+  auto pipe = kj::newTwoWayPipe();
+  sender->wire = kj::mv(pipe.ends[0]);
+  constexpr size_t count = 48;
+  constexpr size_t size = 32760;
+  auto block = kj::heapArray<kj::byte>(size);
+  auto batch = [&](kj::byte value) {
+    memset(block.begin(), value, size);
+    Bytes pieces[] = {block.asPtr()};
+    for (uint32_t i = 1; i <= count; ++i) sender->send(i, size, kj::arrayPtr(pieces, 1));
+  };
+  batch(11);
+  kj::evalLater([] {}).wait(wait);
+  KJ_REQUIRE(sender->sending.size() == count * (size + 8));
+  batch(29);
+  KJ_REQUIRE(sender->pending.size() == count * (size + 8));
+  for (auto value : {11, 29}) {
+    for (size_t i = 0; i < count; ++i) {
+      uint32_t head[2];
+      pipe.ends[1]->read(kj::arrayPtr(head, 2).asBytes()).wait(wait);
+      KJ_REQUIRE(head[0] == i + 1 && head[1] == size);
+      pipe.ends[1]->read(block.asPtr()).wait(wait);
+      for (auto byte : block) KJ_REQUIRE(byte == value);
+    }
+  }
+  kj::evalLater([] {}).wait(wait);
+  KJ_REQUIRE(!sender->flushing && sender->pending.capacity() <= MAX_IDLE_BATCH &&
+             sender->sending.capacity() <= MAX_IDLE_BATCH);
+}
+
 void invalidFrames(kj::WaitScope& wait) {
   for (auto length : {uint32_t(9), uint32_t(MAX_PART + 1)}) {
     auto bus = std::make_shared<Bus>();
@@ -164,6 +197,7 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   flowControl(wait);
+  releaseIdleBatches(wait);
   accounting();
   concurrentAccounting();
   invalidFrames(wait);

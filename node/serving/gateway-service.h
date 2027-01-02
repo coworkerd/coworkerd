@@ -339,6 +339,15 @@ private:
     bool proxy, used = false;
   };
 
+  InvocationRejection drainingIngressRefusal() {
+    // Both local entry paths reject a new root before dispatch. A connected
+    // call cut at the drain deadline has no such retry guarantee.
+    server.countDrainRefusal("localIngress");
+    auto refusal = server.drainingRefusal(true);
+    refusal.notExecuted = refusal.retryable = true;
+    return refusal;
+  }
+
   kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareLocalIngress(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       std::shared_ptr<PreparedIngressLifetime> life, coworkerd::IngressAttemptOpener* opener) {
@@ -347,10 +356,7 @@ private:
       server.observeLocalRefusal(failure, "localIngress");
       return preparedResponse(failure.status, refusalBody(failure, deadline), life);
     };
-    if (server.draining()) {
-      server.countDrainRefusal("localIngress");
-      co_return reject(server.drainingRefusal(true));
-    }
+    if (server.draining()) co_return reject(drainingIngressRefusal());
     auto selection = selected->selection;
     if (!tenantIngress) {
       server.noteSelectedRoute(selection);
@@ -733,11 +739,10 @@ private:
     if (server.draining()) {
       // A new root while draining: refused before anything executes; the client (or the
       // front load balancer) sends it to another Server.
-      auto refusal = server.drainingRefusal(true);
+      auto refusal = drainingIngressRefusal();
       server.observeLocalRefusal(refusal, "localIngress");
-      server.countDrainRefusal("localIngress");
       co_return co_await sendText(response, 503, "Service Unavailable",
-          rejectionJson(refusal.code, refusal.reason, 0), "application/json");
+          refusalBody(refusal, 0), "application/json");
     }
     // Counted until the response is complete, wherever the root executes (the Server's drain).
     server.ingressBegin();
