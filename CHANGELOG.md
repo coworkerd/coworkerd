@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.20 (2027-01-02)
+
+Upgrade from 0.7.19 one node at a time, the control plane last. Stored data keeps its format. Three settings are new, under
+`processPool.memoryPressure`. See the [0.7.20 release notes](docs/releases/0.7.20.md).
+
+- A node decides about new work from one reading of its service's memory, at three thresholds: at 80% of its budget it creates no
+  new ordinary instances, at 90% it runs no new ordinary work itself, at 95% it declines new Durable Object calls and forwarding
+  too. Running calls and open sockets go on. The thresholds can be set, and they replace the separate lines for requests,
+  WebSocket upgrades and processes. With a new kernel. [#1215](https://github.com/coworkerd/coworkerd/pull/1215),
+  [workerd#106](https://github.com/coworkerd/workerd/pull/106), for [#1214](https://github.com/coworkerd/coworkerd/issues/1214)
+- Under a cgroup v2 memory limit the reading is `memory.current` without clean disk cache, so the cache of database files is not
+  taken for pressure.
+- With `processPool.threadedMemoryBytes` at `0`, the processes share the node's whole memory budget.
+- The cluster test `publication-merges` waits for the log line it asserts. [#1220](https://github.com/coworkerd/coworkerd/pull/1220)
+
 ## 0.7.19 (2027-01-01)
 
 Upgrade from 0.7.18 one node at a time, the control plane last. No setting changes, and stored data keeps its format. See the
