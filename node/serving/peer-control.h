@@ -201,7 +201,7 @@ private:
   bool watchStarted = false;
 };
 
-class PeerControlServer final: public rpc::PeerControl::Server {
+class PeerControlServer final: public rpc::PeerControl::Server, public coworkerd::ShortObjectAdmission {
 public:
   PeerControlServer(ServerCore& server, PeerForwarder& peerForwarder, DurableDispatch& durable,
       coworkerd::DurableLogPort& logPort, capnp::HttpOverCapnpFactory& factory,
@@ -318,10 +318,38 @@ public:
 
   kj::Promise<void> preparePeerObject(PreparePeerObjectContext context) override {
     auto params = context.getParams();
+    KJ_REQUIRE(params.hasTransport(), "peer object preparation requires its transport");
+    co_await prepareObject(params, context.initResults().initResult(), &context);
+  }
+
+  kj::Promise<void> admitShort(rpc::PeerControl::PreparePeerObjectParams::Reader params,
+      rpc::InvocationOpenResult::Builder result) override {
+    return prepareObject(params, result, nullptr);
+  }
+
+private:
+  // The RPC context or the local mailbox owner keeps both messages alive.
+  // Claim the ticket exactly once, including when the result needs a fallback.
+  kj::Promise<void> prepareObject(rpc::PeerControl::PreparePeerObjectParams::Reader params,
+      rpc::InvocationOpenResult::Builder result, PreparePeerObjectContext* original) {
     auto selected = peerObjectMailbox->take(params.getTicket());
-    KJ_REQUIRE(selected != nullptr && selected->grantReturn->isWaiting() && params.hasTransport(),
+    KJ_REQUIRE(selected != nullptr && selected->grantReturn && selected->grantReturn->isWaiting(),
         "peer object preparation cancelled before admission");
-    auto transport = params.getTransport();
+    rpc::IngressExecutionTransport::Client transport = nullptr;
+    if (original) {
+      transport = params.getTransport();
+    } else {
+      using Delivery = coworkerd::SelectedIngressRequest::Delivery;
+      auto remote = params.getInvocation();
+      KJ_REQUIRE(!params.hasTransport() && params.hasInvocation() && params.totalSize().capCount == 0 &&
+          params.getAuthenticated() && (params.getCapabilities() & coworkerd::PEER_SHORT_OBJECT) &&
+          selected->objectReceiver && selected->callerLease && selected->callerLease->hasShortObject() &&
+          (selected->peerDelivery == Delivery::GET || (selected->peerDelivery == Delivery::METHOD &&
+              (params.getCapabilities() & coworkerd::PEER_JOINED_METHOD))) &&
+          !remote.hasCallerLease() && !remote.hasSocketHandoff() && remote.getSocketHandoffNonce().size() == 0 &&
+          remote.getAlarmAtUnixMs() == 0 && remote.getDatabase().size() == 0 &&
+          remote.getPlatformDefinition().size() == 0, "invalid local short object preparation");
+    }
     const bool hasCallerLease = selected->callerLease != nullptr || params.getInvocation().hasCallerLease();
     auto opener = coworkerd::newControlIngressAttemptOpener(kj::cp(transport), selected, factory, memory,
         hasCallerLease);
@@ -364,9 +392,9 @@ public:
         params.getReceivedAtMonotonicMs(), params.getAuthenticated(), params.getCapabilities(),
         {params.getCallerClosing(), params.getCallerAbandoned(), params.getCallerDeadlineNanos()},
         localOpen, std::move(callerLease));
-    context.releaseParams();
+    if (original) original->releaseParams();
     if (received.refusal) {
-      writeRefusal(context.initResults().initResult(), *received.refusal);
+      writeRefusal(result, *received.refusal);
       co_return;
     }
     if (admissionLease) {
@@ -389,10 +417,11 @@ public:
       co_await transport.awaitObjectDispatchRequest().send();
     }
     auto opened = co_await received.open();
-    if (nativeOpened) context.initResults().initResult().setAccepted(nullptr);
-    else context.initResults().initResult().setAccepted(kj::heap<DeferredObjectDispatcher>(kj::mv(opened)));
+    if (nativeOpened) result.setAccepted(nullptr);
+    else result.setAccepted(kj::heap<DeferredObjectDispatcher>(kj::mv(opened)));
   }
 
+public:
   kj::Promise<void> preparePeerInvocation(PreparePeerInvocationContext context) override {
     using Outcome = rpc::PeerControl::PeerPreparationOutcome;
     auto req = mailbox->take(context.getParams().getTicket());

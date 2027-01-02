@@ -110,8 +110,17 @@ receives the operation with the invocation. The owner checks membership,
 shard ownership, order, admission and the caller's deadline. A confirmed
 resident instance and object tree allow the owner to submit the operation
 to the existing execution session. A new admission is still required for
-each call. Loop-local registrations are withdrawn on cancellation. After
-commit, losing a receipt cannot authorize another execution.
+each call.
+
+For a complete GET or joined method with a mirrored caller, the receiving
+loop passes an owned, capability-free snapshot to control through the
+per-loop mailbox. The same admission function handles conventional RPC
+requests and mailbox submissions. A rejection must precede commitment.
+If control selected an older dispatcher, the receiving loop claims that
+exact dispatcher once over the private channel. It cannot open another
+call to recover a missing result. Cancellation withdraws pending tickets
+before waking the other loop. After commitment, losing a receipt cannot
+authorize another execution.
 
 If the operation finishes within the receipt budget, the native session
 can include a bounded HTTP response or a JS result with its original live

@@ -918,12 +918,14 @@ int run(Launch launch) {
   peerConfig.newObjectCallerLease = coworkerd::newObjectCallerLease;
   peerConfig.advertisedCapabilities = sessionCapabilities;
   auto memoryBudget = runtime.invocationMemoryBudget();
-  peerConfig.createPeerControl = [&server, &peerForwarder, &durable, &logPort, &httpOverCapnpFactory,
+  auto makePeerControl = [&server, &peerForwarder, &durable, &logPort, &httpOverCapnpFactory,
       &headerTable, &peerAuth, &peerRpc, peerInvocationMailbox, peerObjectMailbox, peerCallerLeases, memoryBudget]() {
-    return rpc::PeerControl::Client(kj::heap<PeerControlServer>(
+    return kj::heap<PeerControlServer>(
         server, peerForwarder, durable, logPort, httpOverCapnpFactory, *headerTable,
-        peerAuth, peerRpc, peerInvocationMailbox, peerObjectMailbox, peerCallerLeases, memoryBudget));
+        peerAuth, peerRpc, peerInvocationMailbox, peerObjectMailbox, peerCallerLeases, memoryBudget);
   };
+  peerConfig.createPeerControl = [makePeerControl] { return rpc::PeerControl::Client(makePeerControl()); };
+  peerConfig.createShortAdmission = makePeerControl;
   forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
       httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
       std::move(listenPlan), forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,

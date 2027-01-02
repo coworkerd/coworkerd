@@ -70,6 +70,34 @@ private:
 
 template <> inline constexpr bool crossesLoops<PublicGrant> = true;
 template <> inline constexpr bool crossesLoops<std::shared_ptr<const SelectedIngressRequest>> = true;
+// Move only a capability-free snapshot of an authenticated invocation.
+// Transfer the builder itself. Neither a Reader nor its original RPC arena
+// can outlive the receiving loop's request.
+class ShortPeerMetadata {
+public:
+  ShortPeerMetadata(v1::rpc::ObjectInvocation::Reader remote, uint64_t ticket, double receivedAt,
+      CallerLeaseSnapshot state, bool authenticated, PeerCapabilities capabilities)
+      : data(kj::heap<capnp::MallocMessageBuilder>(64)) {
+    KJ_REQUIRE(remote.totalSize().capCount == 0 && !remote.hasCallerLease() && !remote.hasSocketHandoff());
+    auto meta = data->initRoot<ShortObjectAdmission::Params>();
+    meta.setInvocation(remote);
+    meta.setTicket(ticket);
+    meta.setReceivedAtMonotonicMs(receivedAt);
+    meta.setCallerClosing(state.closing);
+    meta.setCallerAbandoned(state.abandoned);
+    meta.setCallerDeadlineNanos(state.deadlineNanos);
+    meta.setAuthenticated(authenticated);
+    meta.setCapabilities(capabilities);
+  }
+  ShortObjectAdmission::Params::Reader read() {
+    return data->getRoot<ShortObjectAdmission::Params>().asReader();
+  }
+private:
+  kj::Own<capnp::MallocMessageBuilder> data;
+};
+template <> inline constexpr bool crossesLoops<ShortPeerMetadata> = true;
+template <> inline constexpr bool crossesLoops<InvocationRejection> = plainStruct<InvocationRejection>;
+
 // A return address, never a strong reference. CONTROL can copy or drop the
 // address but cannot acquire a socket. Resolving it belongs to the accepting
 // loop, including during a pending 101. Each offer has its own control block.
@@ -2542,6 +2570,10 @@ struct PeerObjectPreparation {
   std::optional<InvocationRejection> refusal;
 };
 
+bool hasShortAdmission(PublicIngress&);
+kj::Promise<std::shared_ptr<PeerObjectPreparation>> prepareShortObject(
+    PublicIngress&, ShortPeerMetadata, ExecutionGrantHandoff::Receiver);
+
 class LoopPeerObjectDispatcher final: public v1::rpc::EventDispatcher::Server {
 public:
   LoopPeerObjectDispatcher(std::shared_ptr<PeerObjectDispatchGate> gate,
@@ -2771,35 +2803,43 @@ kj::Promise<LoopPeerBootstrap::ObjectAdmission> LoopPeerBootstrap::admitObject(
   auto registration = gate ? kj::Own<void>() : registerObjectReceiver(ingress, *selected, attempt);
   const auto ticket = peerObjectMailbox->put(selected);
   KJ_DEFER(peerObjectMailbox->cancel(ticket));
-  auto request = peerControl.preparePeerObjectRequest();
-  // Use the connection's negotiated identity, never invocation metadata.
-  request.setAuthenticated(authenticated);
-  request.setCapabilities(peerCapabilities);
-  request.setTicket(ticket);
-  request.setReceivedAtMonotonicMs(receivedAt);
-  request.setCallerClosing(callerState.closing);
-  request.setCallerAbandoned(callerState.abandoned);
-  request.setCallerDeadlineNanos(callerState.deadlineNanos);
-  request.setInvocation(remote);
-  if (caller) {
-    if (peerCallerLeases != nullptr) {
-      if (remote.hasCallerLease()) request.getInvocation().disownCallerLease();
-    } else {
-      request.getInvocation().setCallerLease(kj::heap<CallerLeaseServer>(caller));
+  auto prepare = [&]() -> kj::Promise<std::shared_ptr<PeerObjectPreparation>> {
+    if (!gate && hasShortAdmission(ingress)) {
+      KJ_REQUIRE(original == nullptr && caller && selected->callerLease);
+      return prepareShortObject(ingress, ShortPeerMetadata(remote, ticket, receivedAt,
+          callerState, authenticated, peerCapabilities), kj::mv(*receiver));
     }
-  }
-  request.setTransport(kj::heap<AcceptingIngressTransport>(attempt, gate));
-  if (original) original->releaseParams();
-  auto preparation = request.send().then([](auto response) {
-    auto result = response.getResult();
-    auto prepared = std::make_shared<PeerObjectPreparation>();
-    if (result.isRejected()) {
-      prepared->refusal = readPeerRejection(result.getRejected());
-    } else if (result.hasAccepted()) {
-      prepared->fallback = result.getAccepted();
+    auto request = peerControl.preparePeerObjectRequest();
+    // Use the connection's negotiated identity, never invocation metadata.
+    request.setAuthenticated(authenticated);
+    request.setCapabilities(peerCapabilities);
+    request.setTicket(ticket);
+    request.setReceivedAtMonotonicMs(receivedAt);
+    request.setCallerClosing(callerState.closing);
+    request.setCallerAbandoned(callerState.abandoned);
+    request.setCallerDeadlineNanos(callerState.deadlineNanos);
+    request.setInvocation(remote);
+    if (caller) {
+      if (peerCallerLeases != nullptr) {
+        if (remote.hasCallerLease()) request.getInvocation().disownCallerLease();
+      } else {
+        request.getInvocation().setCallerLease(kj::heap<CallerLeaseServer>(caller));
+      }
     }
-    return prepared;
-  }).attach(kj::mv(receiver), kj::mv(registration)).fork();
+    request.setTransport(kj::heap<AcceptingIngressTransport>(attempt, gate));
+    if (original) original->releaseParams();
+    return request.send().then([](auto response) {
+      auto result = response.getResult();
+      auto prepared = std::make_shared<PeerObjectPreparation>();
+      if (result.isRejected()) {
+        prepared->refusal = readPeerRejection(result.getRejected());
+      } else if (result.hasAccepted()) {
+        prepared->fallback = result.getAccepted();
+      }
+      return prepared;
+    }).attach(kj::mv(receiver));
+  };
+  auto preparation = prepare().attach(kj::mv(registration)).fork();
   auto route = co_await kj::mv(admitted).then([] {
     return std::shared_ptr<PeerObjectPreparation>{};
   }).exclusiveJoin(preparation.addBranch());
@@ -3347,7 +3387,10 @@ using PublicHandle = LoopHandle<PublicControl>;
 using Preparation = v1::rpc::SelectedIngress::Preparation;
 using PublicResult = std::tuple<Preparation, PublicHandle, std::optional<PublicGrant>>;
 
+using ShortDecision = std::pair<std::optional<InvocationRejection>, PublicHandle>;
+
 struct PublicQueues {
+  bool shortAdmission = false;
   std::weak_ptr<PeerObjectGrants> objectGrants;
   std::shared_ptr<LoopMailbox<PublicControl>> control = std::make_shared<LoopMailbox<PublicControl>>();
   std::shared_ptr<LoopMailbox<PublicIngress>> ingress = std::make_shared<LoopMailbox<PublicIngress>>();
@@ -3356,8 +3399,11 @@ struct PublicQueues {
 class PublicControl final: public PeerObjectGrants, private kj::TaskSet::ErrorHandler {
 public:
   PublicControl(SelectedIngressOwner& owner, kj::Timer& timer,
-      std::shared_ptr<NativeExecutionByteBudget> memory, bool peers)
-      : owner(owner), timer(timer), memory(std::move(memory)), peers(peers), end(*this, queues.control, timer, *this) {}
+      std::shared_ptr<NativeExecutionByteBudget> memory, bool peers, kj::Own<ShortObjectAdmission> admission)
+      : owner(owner), timer(timer), memory(std::move(memory)), peers(peers), admission(kj::mv(admission)),
+        end(*this, queues.control, timer, *this) {
+    queues.shortAdmission = this->admission.get() != nullptr;
+  }
   PublicQueues queues;
   kj::Promise<void> offer(std::shared_ptr<const SelectedIngressRequest> selected,
       PreparedIngressExecution execution) override;
@@ -3373,11 +3419,38 @@ public:
     KJ_REQUIRE(found != entries.end(), "public result withdrawn");
     auto& entry = found->second;
     KJ_REQUIRE(!std::exchange(entry.claimed, true), "public result already imported");
+    KJ_IF_SOME(dispatcher, entry.fallback) {
+      result.setDispatcher(kj::mv(dispatcher));
+      return;
+    }
     if (entry.http.get()) result.setHttp(factory.kjToCapnp(kj::mv(entry.http)));
     else {
       KJ_REQUIRE(entry.execution.get() != nullptr, "HTTP policy already retired");
       result.setControl(kj::heap<IngressExecutionControl>(kj::addRef(*entry.execution), factory));
     }
+  }
+
+  // Only an already opened legacy fallback has to cross the private RPC
+  // channel. Its handle can be claimed once. Cancellation drops that same
+  // dispatcher, never an instruction to prepare another one.
+  kj::Promise<ShortDecision> admit(ShortPeerMetadata meta) {
+    KJ_REQUIRE(admission.get() != nullptr);
+    capnp::MallocMessageBuilder answer(32);
+    auto result = answer.initRoot<v1::rpc::InvocationOpenResult>();
+    co_await admission->admitShort(meta.read(), result);
+    ShortDecision decision;
+    if (result.isRejected()) {
+      decision.first = readPeerRejection(result.getRejected().asReader());
+    } else if (result.hasAccepted()) {
+      auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::INGRESS,
+          sizeof(Entry) + sizeof(NativeExecutionByteCredit));
+      KJ_REQUIRE(credit->isAcquired(), "peer dispatcher handoff capacity");
+      Entry entry;
+      entry.credit = std::move(credit);
+      entry.fallback = result.getAccepted();
+      decision.second = keep(kj::mv(entry));
+    }
+    co_return kj::mv(decision);
   }
 
   kj::Promise<std::optional<PublicResult>> prepare(uint64_t request, std::shared_ptr<const SelectedIngressRequest> selected);
@@ -3421,6 +3494,7 @@ private:
     std::unique_ptr<PublicSocketRegistration> socket;
     bool claimed = false;
     kj::Maybe<kj::Promise<void>> watching;
+    kj::Maybe<v1::rpc::EventDispatcher::Client> fallback;
   };
   PublicHandle keep(Entry entry) {
     KJ_REQUIRE(last != UINT64_MAX, "public handoff id exhausted");
@@ -3437,6 +3511,7 @@ private:
   kj::Timer& timer;
   std::shared_ptr<NativeExecutionByteBudget> memory;
   bool peers;
+  kj::Own<ShortObjectAdmission> admission;
   uint64_t last = 0;
   std::unordered_map<uint64_t, Entry> entries;
   LoopEnd<PublicControl> end;
@@ -3447,6 +3522,29 @@ public:
   PublicIngress(PublicQueues queues, kj::Timer& timer, kj::TaskSet::ErrorHandler& errors,
       v1::rpc::SelectedIngress::Client gateway)
       : queues(std::move(queues)), timer(timer), gateway(kj::mv(gateway)), end(*this, this->queues.ingress, timer, errors) {}
+
+  bool hasShortAdmission() const { return queues.shortAdmission; }
+
+  kj::Promise<std::shared_ptr<PeerObjectPreparation>> prepareShort(
+      ShortPeerMetadata meta, ExecutionGrantHandoff::Receiver receiver) {
+    // Retain the one-shot receiver here. Withdrawal must win before a
+    // queued Stop can wake CONTROL, even if it already took the ticket.
+    auto decision = co_await end.askWithCancel<ShortDecision>(queues.control,
+        [&receiver]() noexcept { receiver.cancel(); },
+        [](PublicControl& control, ShortPeerMetadata meta) { return control.admit(kj::mv(meta)); },
+        kj::mv(meta));
+    auto prepared = std::make_shared<PeerObjectPreparation>();
+    prepared->refusal = std::move(decision.first);
+    if (decision.second) {
+      auto request = gateway.claimRequest();
+      request.setId(decision.second.number());
+      auto result = co_await request.send();
+      KJ_REQUIRE(result.hasDispatcher() && !result.hasControl() && !result.hasHttp(),
+          "missing admitted fallback dispatcher");
+      prepared->fallback = result.getDispatcher();
+    }
+    co_return prepared;
+  }
 
   kj::Own<void> registerObject(SelectedIngressRequest& selected,
       const std::shared_ptr<AcceptingIngressAttempt>& attempt) {
@@ -3698,6 +3796,13 @@ private:
 
 std::shared_ptr<PublicExecution> PublicIngress::execution(PublicHandle handle, bool watching) {
   return std::make_shared<Execution>(*this, kj::mv(handle), watching);
+}
+
+bool hasShortAdmission(PublicIngress& ingress) { return ingress.hasShortAdmission(); }
+
+kj::Promise<std::shared_ptr<PeerObjectPreparation>> prepareShortObject(
+    PublicIngress& ingress, ShortPeerMetadata meta, ExecutionGrantHandoff::Receiver receiver) {
+  return ingress.prepareShort(kj::mv(meta), kj::mv(receiver));
 }
 
 kj::Own<void> registerObjectReceiver(PublicIngress& ingress, SelectedIngressRequest& selected,
@@ -5441,13 +5546,14 @@ public:
   Loop(SelectedIngressOwner& gateway, capnp::HttpOverCapnpFactory& factory,
       kj::LowLevelAsyncIoProvider& provider, BindingPreparationOwner* bindingOwner,
       std::function<v1::rpc::PeerControl::Client()> createPeerControl,
+      kj::Own<ShortObjectAdmission> admission,
       std::vector<kj::OwnFd> listeners, unsigned id, ServerConfig::TcpKeepalive keepalive,
       const std::atomic<bool>& draining, std::shared_ptr<InvocationSocketBudget> sockets,
       std::shared_ptr<NativeExecutionByteBudget> memory, const IngressRoutingPublication* routing,
       std::shared_ptr<SelectedIngressMailbox> mailbox, bool preparesNative, unsigned loopCount, bool traceOwnerForTest,
       std::string bindingAddress, std::optional<PeerInit> peerInit, std::optional<ForwardingAssetConfig> assetConfig,
       std::shared_ptr<DurableSocketFrameBudget> socketFrames)
-      : direct(std::make_shared<PublicControl>(gateway, provider.getTimer(), memory, createPeerControl != nullptr)),
+      : direct(std::make_shared<PublicControl>(gateway, provider.getTimer(), memory, createPeerControl != nullptr, kj::mv(admission))),
         owner(v1::rpc::SelectedIngress::Client(kj::heap<SelectedGateway>(
             gateway, factory, mailbox, memory, bindingOwner, std::move(createPeerControl), direct.get()))) {
     direct->queues.objectGrants = direct;
@@ -5682,6 +5788,8 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
     }
     loops.push_back(std::make_unique<Loop>(gateway, factory, provider, bindingOwner,
         peerConfig ? peerConfig->createPeerControl : std::function<v1::rpc::PeerControl::Client()>{},
+        peerConfig && peerConfig->createShortAdmission ? peerConfig->createShortAdmission()
+                                                       : kj::Own<ShortObjectAdmission>(),
         kj::mv(listeners.sockets[i]), i, keepalive, draining, sockets, memory,
         published, mailbox, preparesNative, count, traceOwnerForTest,
         bindingAddresses.empty() ? std::string() : std::move(bindingAddresses[i]), std::move(init), assetConfig, socketFrames));

@@ -1764,7 +1764,10 @@ interface SelectedIngress {
   # Private to one forwarding loop. A local handoff can return a one-shot
   # service (e.g. a prepared refusal), or need the transferable WebSocket
   # protocol. Only these cases import a capability across the private channel.
-  claim @7 (id :UInt64) -> (http :HttpService, control :IngressExecutionControl);
+  # A non-native object fallback claims its existing dispatcher here.
+  # It must not repeat the admission that produced it.
+  claim @7 (id :UInt64) -> (http :HttpService, control :IngressExecutionControl,
+                            dispatcher :EventDispatcher);
   # Each opened frame has one completion on CONTROL. The upload owner waits
   # for settlement before issuing another frame. Dropping it cancels delivery.
   interface SocketDelivery {
