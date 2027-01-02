@@ -14,6 +14,11 @@ const binary = resolve(process.argv[2]);
 const threaded = resolve(process.argv[3]);
 const strict = process.argv.includes('--require-pins');
 const admissionOnly = process.argv.includes('--admission');
+const pressureOnly = process.argv.includes('--pressure');
+// Opt in only in a disposable Linux container with a 512 MiB memory limit.
+// The driver and node share its real counters. No pressure fixture is used.
+const realPressure = process.argv.includes('--cgroup');
+if (realPressure) assert.ok(!pressureOnly && !admissionOnly, 'real pressure cannot use synthetic samples');
 const drainOnly = process.argv.includes('--drain');
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 assert.equal(process.platform, 'linux');
@@ -24,6 +29,12 @@ import {DurableObject} from 'cloudflare:workers';
 export class Echo extends DurableObject {
   constructor(ctx,env) {super(ctx,env);this.instance=crypto.randomUUID()}
   ping() {return 'ok'}
+  store() {
+    const sql=this.ctx.storage.sql;
+    sql.exec('CREATE TABLE IF NOT EXISTS entries (payload BLOB)');
+    sql.exec('INSERT INTO entries VALUES (zeroblob(262144))');
+    return 'stored';
+  }
   setup() {
     const db=this.ctx.storage.sql;
     db.exec('CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, s TEXT)');
@@ -33,9 +44,19 @@ export class Echo extends DurableObject {
   get(){return this.ctx.storage.sql.exec('SELECT s FROM t WHERE id=1').one().s}
   fetch(req){return new Response(new URL(req.url).pathname.endsWith('/read')?this.get():this.ping())}
 }
+let held = 0;
 export default {async fetch(req,env) {
   const [,op,name]=new URL(req.url).pathname.split('/').slice(-3);
   if(op==='probe')return new Response('ok');
+  if(op==='held')return new Response(String(held));
+  if(op==='later'){
+    ++held;
+    try {
+      await req.text();
+      const res=await env.OBJ.getByName(name).fetch('https://echo.test/');
+      return Response.json({status:res.status,body:await res.text()});
+    } finally { --held }
+  }
   if(op==='binding'){
     if(req.method==='POST')await req.text();
     return env.SERVICE.fetch('https://echo.test/read');
@@ -76,6 +97,7 @@ export default {async fetch(req,env) {
   }
 
   const o=env.OBJ.getByName(name);
+  if(op==='store')return new Response(await o.store());
   if(op==='init')return new Response(await o.setup());
   if(op==='read')return o.fetch('https://echo.test/read');
   if(op==='sql')return new Response(await o.get());
@@ -94,7 +116,7 @@ async function portNumber() {
   });
 }
 
-async function run(name) {
+async function run(name, explicitCap = false) {
   const start = performance.now();
   const port = await portNumber();
   const addr = '127.0.0.1:' + port;
@@ -113,6 +135,10 @@ async function run(name) {
     management: { token },
     sandbox: { mode: 'off', syscalls: { mode: 'off' } },
   };
+  if (pressureOnly) config.processPool.memoryPressure = {
+    stopExpansionPercent: 83.5, stopOrdinaryPercent: 91, stopObjectsPercent: explicitCap ? 99.999 : 97.5,
+  };
+  if (explicitCap) config.processPool.threadedMemoryBytes = 256 * 1024 ** 2;
   const daemonSample = join(root, 'daemon-sample');
   const compatibilityDate = '2026-10-01';
   const signal = AbortSignal.timeout(140_000);
@@ -137,7 +163,9 @@ async function run(name) {
     return v;
   }
   async function startNode() {
-    const manifest = { compatibilityDate, routes: [{ host: '*', pathPrefix: '/', workerId: 'caller' }], workers };
+    const routes = [{ host: '*', pathPrefix: '/', workerId: 'caller' }];
+    if (pressureOnly || realPressure) routes.unshift({ host: '*', pathPrefix: '/unused/', workerId: 'service' });
+    const manifest = { compatibilityDate, routes, workers };
     const configPath = join(dir, 'node.json'),
       manifestPath = join(dir, 'workers', 'manifest.json');
     await writeFile(configPath, JSON.stringify(config));
@@ -145,7 +173,7 @@ async function run(name) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(COWORKERD_|WORKERD_)/.test(k)));
     proc = spawn(binary, [manifestPath, threaded, addr, '127.0.0.1:0', '127.0.0.1:0', configPath], {
       env: { ...env, TMPDIR: root, COWORKERD_TEST_CONTROL_GATE: root,
-        ...(admissionOnly ? { COWORKERD_TEST_DAEMON_MEMORY_SAMPLE: daemonSample } : {}) },
+        ...(admissionOnly || pressureOnly ? { COWORKERD_TEST_DAEMON_MEMORY_SAMPLE: daemonSample } : {}) },
       cwd: dir,
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
@@ -261,8 +289,8 @@ async function run(name) {
     } while (performance.now() < until);
     throw new Error(stage + ': ' + problem.message);
   }
-  async function request(op) {
-    const r = await fetch(base + path + op + '/' + object, { signal: AbortSignal.timeout(10000) });
+  async function request(op, id = object) {
+    const r = await fetch(base + path + op + '/' + id, { signal: AbortSignal.timeout(10000) });
     const text = await r.text();
     assert.equal(r.status, 200, op + ' returned ' + r.status + ' ' + text.slice(0, 180));
     return text;
@@ -309,6 +337,167 @@ async function run(name) {
     assert.deepEqual([result.status, await result.text()], [200, 'ok']);
     assert.deepEqual(await stopped, { code: 0, signal: null });
   }
+  async function checkCachedWrites() {
+    // Write more than the entire limit to real SQLite files. Verify the
+    // kernel actually charged the cache while new calls kept running.
+    let peak = 0;
+    async function sample() {
+      const current = Number(await readFile('/sys/fs/cgroup/memory.current', 'utf8'));
+      peak = Math.max(peak, current);
+      const { memory } = await state();
+      assert.equal(memory.pressureLevel, 0, JSON.stringify({ current, memory }));
+    }
+    for (let batch = 0; batch < 750; ++batch) {
+      await Promise.all(Array.from({ length: 4 }, async (_, offset) => {
+        assert.equal(await request('store', (batch * 4 + offset) % 200), 'stored');
+      }));
+      if (batch % 20 === 0) await sample();
+    }
+    await sample();
+    const { memory } = await state();
+    assert.ok(peak >= memory.stopExpansionBytes, 'file cache did not reach the first threshold');
+    assert.equal(await request('probe'), 'ok');
+    console.log('SQLite writes completed', { peak, serviceBytes: memory.serviceBytes });
+  }
+  async function checkPressure() {
+    const pin = await open('pressure');
+    const { memory } = await state();
+    if (realPressure) {
+      assert.equal(memory.budgetSource, 'memory.max');
+      assert.equal(memory.budgetBytes, 512 * 1024 ** 2);
+      assert.deepEqual([memory.stopExpansionBytes, memory.stopOrdinaryBytes, memory.stopObjectsBytes],
+        [80, 90, 95].map(percent => Math.ceil(memory.budgetBytes * percent / 100)));
+    } else {
+      assert.equal(memory.stopExpansionBytes, Math.ceil(memory.budgetBytes * 83.5 / 100));
+      assert.equal(memory.stopOrdinaryBytes, Math.ceil(memory.budgetBytes * 91 / 100));
+      if (!explicitCap) assert.equal(memory.stopObjectsBytes, Math.ceil(memory.budgetBytes * 97.5 / 100));
+    }
+    const pages = realPressure && new ArrayBuffer(0, { maxByteLength: memory.budgetBytes });
+    const samples = [memory.stopExpansionBytes - 1, memory.stopExpansionBytes,
+      memory.stopOrdinaryBytes, memory.stopObjectsBytes];
+    // First ever object preparation with room for the real work, but less
+    // than the explicit process cap's local runtime allowance.
+    if (explicitCap) samples[2] = Math.max(samples[2], memory.budgetBytes - 60 * 1024 ** 2);
+    async function touchPages(level) {
+      if (!level) return pages.resize(0);
+      // Wait for a measurement taken after the handler entered. Boot samples
+      // omit warm-up allocations and can overshoot the requested band.
+      const entered = performance.now();
+      for (;;) {
+        await delay(40);
+        const elapsed = performance.now() - entered;
+        const { sampleAgeMs, serviceBytes } = (await state()).memory;
+        assert.ok(elapsed < 3500, 'no fresh service sample');
+        if (sampleAgeMs == null || sampleAgeMs >= elapsed) continue;
+        const target = Math.floor((samples[level] + (samples[level + 1] ?? memory.budgetBytes)) / 2);
+        pages.resize(pages.byteLength + target - serviceBytes);
+        new Uint8Array(pages).fill(1);
+        return;
+      }
+    }
+    async function setLevel(level) {
+      if (pages) await touchPages(level);
+      else await writeFile(daemonSample, String(samples[level]));
+      const until = performance.now() + 4500;
+      do {
+        const current = await state();
+        if ((pages || current.memory.serviceBytes === samples[level]) && current.memory.pressureLevel === level &&
+            current.memory.sampleAgeMs <= current.memory.sampleMaxAgeMs) {
+          if (pages) console.log('real pressure', level, current.memory.serviceBytes, pages.byteLength);
+          assert.ok(current.processes.entries.every((p) => p.state === 'ready'));
+          return;
+        }
+        await delay(30);
+      } while (performance.now() < until);
+      assert.fail('pressure level ' + level + ' was not published ' + JSON.stringify((await state()).memory));
+    }
+    async function ordinary(url, accepted) {
+      const r = await fetch(base + url, { signal: AbortSignal.timeout(4000) });
+      if (accepted) return assert.deepEqual([r.status, await r.text()], [200, 'ok']);
+      assert.equal(r.status, 503);
+      const failure = await r.json();
+      assert.equal(failure.dispatched, false, JSON.stringify(failure));
+      assert.equal(failure.retryable, true);
+      const reason = failure.attempts?.[0]?.failure ?? failure;
+      assert.equal(reason.code, 'OVERLOADED');
+      assert.match(reason.reason, /memory/);
+    }
+    // Enter ordinary code first. Hold the upload until the desired band,
+    // then invoke a previously unused object from inside that same call.
+    const scenarios = explicitCap ? [2] : [0, 1, 2, 3];
+    if (!realPressure && !explicitCap) scenarios.push('stale');
+    for (const scenario of scenarios) {
+      const level = scenario === 'stale' ? 2 : scenario;
+      await setLevel(0);
+      let finish;
+      const pending = fetch(base + path + 'later/new-' + scenario, {
+        method: 'POST', duplex: 'half', signal: AbortSignal.timeout(12000),
+        body: new ReadableStream({ start(controller) {
+          controller.enqueue(new Uint8Array([1]));
+          finish = () => controller.close();
+        } }),
+      });
+      pending.catch(() => {});
+      let releasedAt;
+      try {
+        const until = performance.now() + 4000;
+        while (await request('held') !== '1') {
+          assert.ok(performance.now() < until, 'handler never started');
+          await delay(25);
+        }
+        if (scenario === 'stale') {
+          // Stale measurements pause ordinary admission without blocking the
+          // object required by the running call or evicting the active copy.
+          await writeFile(daemonSample, '0');
+          const expires = performance.now() + 4000;
+          for (;;) {
+            const { memory: current } = await state();
+            if (current.sampleAgeMs > current.sampleMaxAgeMs) {
+              assert.equal(current.serviceBytes, samples[0]);
+              assert.equal(current.pressureLevel, level);
+              break;
+            }
+            assert.ok(performance.now() < expires, 'service measurement never expired');
+            await delay(30);
+          }
+        } else {
+          await setLevel(level);
+        }
+        await ordinary(path + 'probe/warm', level < 2);
+        if (level) await ordinary('/unused/cold', false);
+        await pin.check('echo');
+      } finally {
+        releasedAt = performance.now();
+        finish();
+      }
+      const response = await pending;
+      assert.equal(response.status, 200);
+      const result = await response.json();
+      if (level < 3) assert.deepEqual(result, { status: 200, body: 'ok' });
+      else {
+        assert.ok(performance.now() - releasedAt < 3000, 'pressure took the owner restart wait');
+        assert.equal(result.status, 503);
+        const refusal = JSON.parse(result.body);
+        assert.equal(refusal.code, 'OVERLOADED');
+        assert.equal(refusal.dispatched, false);
+        assert.equal(refusal.retryable, true);
+      }
+      const last = (await state()).memory;
+      assert.equal(last.pressureLevel, level);
+      console.log('pressure', scenario, result.status);
+    }
+    if (realPressure) {
+      await setLevel(2);
+      await ordinary(path + 'probe/warm', false);
+      await setLevel(1);
+      await ordinary(path + 'probe/warm', true);
+    }
+    await setLevel(0);
+    await ordinary('/unused/cold', true);
+    assert.equal(await request('ping'), 'ok');
+    await pin.close();
+    await snapshot('released after pressure', 0);
+  }
   async function checkAdmissionAfterLoad() {
     const before = await state();
     assert.equal(before.ingressPlacement, true);
@@ -324,7 +513,8 @@ async function run(name) {
       assert.fail(description);
     };
     // Hold the first load in the real process, after acquiring the slot but
-    // before starting the handler. Change the daemon sample during the wait.
+    // before registration. The child must see the published decision
+    // on resumption and refuse even the load, before any instance starts.
     let pending;
     process.kill(worker.pid, 'SIGSTOP');
     try {
@@ -333,7 +523,7 @@ async function run(name) {
       await waitFor((current) => current.placement.inFlight.roots === 1 &&
           current.processes.entries.some((entry) => entry.pid === worker.pid && entry.inFlight === 1) &&
           current.executions.length === 0, 'cold load never reached the suspended process');
-      await writeFile(daemonSample, String(before.memory.daemonBudgetBytes));
+      await writeFile(daemonSample, String(before.memory.stopOrdinaryBytes));
       await waitFor((current) => current.memory.daemonOrdinaryRefusal === 'node memory',
           'daemon sample did not cross the watermark');
     } finally {
@@ -350,7 +540,7 @@ async function run(name) {
     const after = await waitFor((current) => current.placement.inFlight.total === 0 &&
         current.leaseCount === 0, 'rejected preparation kept its slot or lease');
     assert.equal(after.loadCheck.checks, before.loadCheck.checks + 1);
-    assert.equal(after.loadCheck.confirmed, before.loadCheck.confirmed + 1);
+    assert.equal(after.loadCheck.confirmed, before.loadCheck.confirmed, 'a refused probe confirmed a cold load');
     assert.equal(after.executions.length, 0);
     await rm(daemonSample);
     await waitFor((current) => current.memory.daemonOrdinaryRefusal === null,
@@ -359,7 +549,8 @@ async function run(name) {
     assert.equal(await request('probe'), 'ok');
     const warm = await waitFor((current) => current.placement.inFlight.total === 0 &&
         current.leaseCount === 0, 'warm calls kept their slots or leases');
-    assert.equal(warm.loadCheck.checks, after.loadCheck.checks, 'warm calls repeated the load');
+    assert.equal(warm.loadCheck.checks, after.loadCheck.checks + 1, 'recovery must load once, then reuse');
+    assert.equal(warm.loadCheck.confirmed, before.loadCheck.confirmed + 1);
     assert.equal(warm.executions.length, 2);
     assert.ok(warm.executions.every((entry) => entry.dispatched));
   }
@@ -437,6 +628,11 @@ async function run(name) {
         migrations: [{ new_sqlite_classes: ['Echo'] }],
       },
     });
+    if (realPressure) {
+      await checkPressure();
+      return await checkCachedWrites();
+    }
+    if (pressureOnly) return await checkPressure();
     if (drainOnly) {
       await checkDrain();
       console.log('PASS an admitted caller can reach its service during drain');
@@ -526,3 +722,4 @@ async function run(name) {
   );
 }
 await run('ordinary endpoint');
+if (pressureOnly) await run('explicit process cap', true);

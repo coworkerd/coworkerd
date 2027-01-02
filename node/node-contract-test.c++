@@ -1969,6 +1969,7 @@ struct TempDir {
 
 void durableHomePlan() {
   constexpr uint64_t MiB = 1ull << 20;
+  KJ_REQUIRE(planDurableHomes(327 * MiB, 0, 200, true).ceiling == 200);
   const auto smallHomes = planDurableHomes(327 * MiB, 0, 200);
   KJ_REQUIRE(smallHomes.requested == 512 && smallHomes.ceiling == 512 && smallHomes.threadsPerGeneration == 163);
   const auto taskLimitedHomes = planDurableHomes(2621 * MiB, 0, 400);
@@ -1982,10 +1983,9 @@ void durableHomePlan() {
 
 void durableAdmissionBudget() {
   constexpr ExecutionSlots defaults{3, 1}, constrained{1, 1}, empty{0, 0}, onlyDurable{0, 1};
-  static_assert(defaults.memoryShare(10ull << 30) == 2ull << 30 && defaults.fixedThreads() == 145);
-  static_assert(constrained.memoryShare(1280ull << 20) == 512ull << 20 && constrained.fixedThreads() == 91);
-  static_assert(empty.memoryShare(UINT64_MAX) == 0 && poolDescriptors(0, 0) == 256);
-  static_assert(onlyDurable.memoryShare(100) == 80 && onlyDurable.fixedThreads() == 64);
+  static_assert(defaults.fixedThreads() == 145 && constrained.fixedThreads() == 91);
+  static_assert(empty.count() == 0 && poolDescriptors(0, 0) == 256);
+  static_assert(onlyDurable.fixedThreads() == 64);
   static_assert(poolDescriptors(3, 1) == 770 && poolDescriptors(1, 1) == 514);
   const auto descriptors = poolDescriptors(0, 1);
   KJ_REQUIRE(descriptors == 256 + 128 + 2);
@@ -3216,11 +3216,68 @@ void nativeConfig() {
   KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains("is not a setting any more"));
 }
 
+void cgroupMemory() {
+  using Pressure = MemoryWatermark;
+  // memory.current and memory.stat belong to the same capped group. File
+  // cache on either reclaim list can be clean. Shared and dirty pages cannot
+  // be discounted, nor can bytes missing from the reclaim lists.
+  TempDir group;
+  Pressure::Source measured{(group / "memory.current").string(), {}};
+  write(group / "memory.current", "1000\n");
+  KJ_REQUIRE(measured.read().value() == 0);
+  auto sample = [&](const std::string& fields) {
+    write(group / "memory.stat", "file 800\nunknown 123\nshmem 100\nanon 150\n" + fields);
+    return measured.read().value();
+  };
+  KJ_REQUIRE(sample("inactive_file 100\nactive_file 600\nfile_dirty 0\nfile_writeback 0\n") == 300);
+  KJ_REQUIRE(sample("active_file 700\ninactive_file 100\nfile_dirty 40\nfile_writeback 10\n") == 350);
+  KJ_REQUIRE(sample("active_file 400\ninactive_file 100\nfile_dirty 40\nfile_writeback 10\n") == 550);
+  KJ_REQUIRE(sample("active_file 400\ninactive_file 100\nfile_dirty 490\nfile_writeback 80\n") == 1000);
+  KJ_REQUIRE(sample("kernel 200\nactive_file 600\ninactive_file 200\nfile_dirty 0\nfile_writeback 0\n") == 450);
+  KJ_REQUIRE(sample("active_file 100\ninactive_file 600\nfile_dirty invalid\nfile_writeback 0\n") == 0);
+  KJ_REQUIRE(sample("active_file 400\ninactive_file 100\n") == 0);
+  // Both admission and growth use the same reading.
+  Pressure memory(0, {});
+  const auto bytes = sample("active_file 600\ninactive_file 100\nfile_dirty 0\nfile_writeback 0\n");
+  memory.observe(bytes, memory.stamp());
+  KJ_REQUIRE(memory.remaining() == memory.limit() - bytes);
+}
+
 void processRssWarning() {
-  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(343597383) == 309237645);
-  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(64ull << 20) == 60397978);
-  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(1ull << 30) == 966367642);
-  KJ_REQUIRE(ordinaryProcessRssAdmissionLine(8ull << 30) == (7680ull << 20));
+  using Pressure = MemoryWatermark;
+  Pressure::Policy policy(1000, {});
+  KJ_REQUIRE(policy.update(799) == Pressure::NORMAL);
+  KJ_REQUIRE(policy.update(800) == Pressure::NO_EXPANSION);
+  KJ_REQUIRE(policy.update(900) == Pressure::NO_ORDINARY);
+  KJ_REQUIRE(policy.update(950) == Pressure::NO_OBJECTS);
+  KJ_REQUIRE(policy.update(899) == Pressure::NO_OBJECTS);
+  KJ_REQUIRE(policy.update(949) == Pressure::NO_ORDINARY);
+  KJ_REQUIRE(policy.update(899) == Pressure::NO_ORDINARY);
+  KJ_REQUIRE(policy.update(899) == Pressure::NO_EXPANSION);
+  KJ_REQUIRE(policy.update(700) == Pressure::NO_EXPANSION);
+  KJ_REQUIRE(policy.update(700) == Pressure::NORMAL);
+  Pressure::Policy large(64ull << 30, {93.75, 96.875, 98.4375});
+  KJ_REQUIRE(large.expansion == (60ull << 30) && large.ordinary == (62ull << 30) &&
+      large.objects == (63ull << 30));
+  KJ_REQUIRE(large.update(63ull << 30) == Pressure::NO_OBJECTS);
+  KJ_REQUIRE(large.update(0) == Pressure::NO_OBJECTS && large.update(0) == Pressure::NORMAL);
+  // A missed PID read in RSS mode must not credit the same headroom twice.
+  Pressure::ProcessSample child;
+  auto covered = child.observe(700, false, 300, 0);
+  KJ_REQUIRE(covered == 300);
+  covered = child.observe(0, false, 380, covered);
+  KJ_REQUIRE(child.resident == 700 && covered == 300);
+  KJ_REQUIRE(child.observe(0, false, 380, covered) == 300);
+  KJ_REQUIRE(child.observe(0, true, 380, covered) == 380);
+  covered = child.observe(0, false, 250, covered);
+  KJ_REQUIRE(covered == 250 && child.observe(0, false, 380, covered) == 250);
+  KJ_REQUIRE(child.observe(780, false, 380, covered) == 380 && child.resident == 780);
+  Pressure::ProcessSample replacement;
+  KJ_REQUIRE(replacement.observe(0, false, 380, 0) == 0 && replacement.resident == 0);
+  Pressure::Source fallback;
+  KJ_REQUIRE(!fallback.read().has_value());
+  Pressure::Source missing{"/dev/null", {}};
+  KJ_REQUIRE(missing.read().value_or(1) == 0);
 
   ProcessRssWarning ordinary;
   for (int ms = 0; ms <= 5000; ms += 1000)
@@ -3285,23 +3342,20 @@ void ordinaryResourceAdmission() {
   KJ_REQUIRE((sql->snapshot() == NativeExecutionByteBudget::Totals{}));
 
   constexpr uint64_t MiB = 1ull << 20;
-  constexpr uint64_t budget = 200 * MiB;
-  using DaemonRefusal = const char* (*)(uint64_t, uint64_t, bool);
-  for (const auto& [size, ordinaryHeadroom, socketHeadroom, margin] : {
-      std::array{budget, 20 * MiB, 40 * MiB, 10 * MiB},
-      std::array{8192 * MiB, 512 * MiB, 1024 * MiB, 256 * MiB}}) {
-    for (const auto& [refusal, headroom] : {
-        std::pair<DaemonRefusal, uint64_t>{MemoryWatermark::ordinaryDaemonRefusal, ordinaryHeadroom},
-        std::pair<DaemonRefusal, uint64_t>{MemoryWatermark::webSocketDaemonRefusal, socketHeadroom}}) {
-      const auto claim = size - headroom;
-      const auto resume = claim - margin;
-      KJ_REQUIRE(refusal(claim, size, false) == nullptr);
-      KJ_REQUIRE(kj::StringPtr(refusal(claim + 1, size, false)) == "node memory");
-      KJ_REQUIRE(kj::StringPtr(refusal(resume + 1, size, true)) == "node memory");
-      KJ_REQUIRE(refusal(resume, size, true) == nullptr);
-      KJ_REQUIRE(kj::StringPtr(refusal(0, size, false)) == "node memory sample unavailable");
-    }
+  auto measured = std::make_shared<NativeExecutionByteBudget>(200 * MiB);
+  uint64_t live = 0;
+  measured->grow = [&](uint64_t before, uint64_t after) {
+    KJ_REQUIRE(before == live);
+    if (after > MiB) return false;
+    live = after;
+    return true;
+  };
+  {
+    NativeExecutionByteCredit first(measured, NativeExecutionBytes::INGRESS, MiB);
+    NativeExecutionByteCredit second(measured, NativeExecutionBytes::EGRESS, 1);
+    KJ_REQUIRE(first.isAcquired() && !second.isAcquired() && live == MiB);
   }
+  KJ_REQUIRE(live == 0);
 
   KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "socket()", strerror(EMFILE))));
   KJ_REQUIRE(descriptorLimitError(KJ_EXCEPTION(OVERLOADED, "accept()", strerror(ENFILE))));
@@ -4848,6 +4902,7 @@ int main(int argc, char* argv[]) {
   else if (name == "alarm-answer-classification") alarmAnswerClassification();
   else if (name == "ingress-descriptor-plan") ingressDescriptorPlan();
   else if (name == "ordinary-resource-admission") ordinaryResourceAdmission();
+  else if (name == "cgroup-memory") cgroupMemory();
   else if (name == "process-rss-warning") processRssWarning();
   else if (name == "ingress-routing-view") ingressRoutingView();
   else if (name == "ingress-routing-publication") ingressRoutingPublication();

@@ -170,9 +170,6 @@ kj::Promise<RemoteInvocationAdmission> admitRemoteInvocation(
     co_return RemoteInvocationAdmission{RemoteInvocationAdmission::Outcome::NEEDS_RELAY,
         std::nullopt, std::move(version), {}, {}, std::move(received.placement)};
   }
-  if (invocation.webSocketUpgrade) {
-    if (auto refusal = server.nodeDaemonMemoryRefusal(true, true)) co_return reject(*refusal);
-  }
   if (auto refusal = server.admission(version->workerId, invocation.ingressRoot,
       invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, true, invocation.preferIdle)) {
     co_return reject(*refusal);

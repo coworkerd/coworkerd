@@ -522,12 +522,17 @@ std::shared_ptr<coworkerd::ProcessCall> ServerCore::selectProcess(const std::str
   return call;
 }
 
-std::optional<InvocationRejection> ServerCore::nodeDaemonMemoryRefusal(bool root, bool upgrade) {
-  const auto* reason = upgrade ? memory.webSocketDaemonRefusal() : memory.ordinaryDaemonRefusal();
-  if (reason == nullptr) return std::nullopt;
-  auto value = refusal("OVERLOADED", reason, 503, root);
+std::optional<InvocationRejection> ServerCore::nodeMemoryRefusal(MemoryWork work) {
+  using Pressure = coworkerd::MemoryWatermark;
+  // An ingress node can still place work elsewhere while declining local
+  // execution. Refuse forwarding itself only in the emergency band.
+  const auto cutoff = work == MemoryWork::ORDINARY ? Pressure::NO_ORDINARY : Pressure::NO_OBJECTS;
+  if (memory.level() < cutoff) return std::nullopt;
+  const auto reason = memory.stale() ? "node memory sample unavailable" : "node memory";
+  if (work == MemoryWork::OBJECT)
+    return durableStartRefusal(coworkerd::PreExecutionRefusal::CAPACITY, reason);
+  auto value = refusal("OVERLOADED", reason);
   value.notExecuted = value.retryable = true;
-  if (upgrade) value.avoidMs = 0;
   return value;
 }
 
@@ -567,7 +572,7 @@ std::optional<InvocationRejection> ServerCore::admission(const std::string& work
     if (record) rejectExpiredLease("lease expired before admission");
     return rejected("LEASE_EXPIRED", "lease expired before admission", 410);
   }
-  if (!durable) if (auto value = nodeDaemonMemoryRefusal(root)) {
+  if (auto value = nodeMemoryRefusal(durable ? MemoryWork::OBJECT : MemoryWork::ORDINARY)) {
     if (record) observeRefusal(*value, root ? (forwardedRoot ? "peerIngress" : "localIngress") : "localBinding");
     return value;
   }
@@ -719,6 +724,7 @@ kj::Promise<ServerCore::LoadProbe> ServerCore::loadProbe(const VersionDefinition
     // Only the native pre-execution receipt proves a capacity refusal. A
     // generic transport exception (including OVERLOADED) is not proof.
     probe.capacityRejected = process->preExecutionRefusal == coworkerd::PreExecutionRefusal::CAPACITY;
+    probe.memoryRefused = process->memoryRefused;
     // A confirmed registration refusal before the first Open has no
     // execution to wait for. A lost reply or an earlier submission is not
     // sufficient evidence, even when the transport reports the same error.
@@ -818,8 +824,8 @@ kj::Promise<LoadCheck> ServerCore::loadCheck(std::shared_ptr<const VersionDefini
   const std::string entrypointName = entrypoint.empty() ? "default" : entrypoint;
   std::string category, detail, message;
   bool coldLoad = false;
-  auto capacityRefusal = [&]() {
-    auto value = refusal("OVERLOADED", "process admission budget is full", 503, root);
+  auto capacityRefusal = [&](bool memoryRefused = false) {
+    auto value = refusal("OVERLOADED", memoryRefused ? "node memory" : "process admission budget is full", 503, root);
     value.notExecuted = value.retryable = true;
     return value;
   };
@@ -833,7 +839,7 @@ kj::Promise<LoadCheck> ServerCore::loadCheck(std::shared_ptr<const VersionDefini
     } else if (probe.timedOut) {
       result.refusal = refusal("LEASE_EXPIRED", "lease expired during the load check", 410, root);
     } else if (probe.capacityRejected) {
-      result.refusal = capacityRefusal();
+      result.refusal = capacityRefusal(probe.memoryRefused);
     } else if (probe.culprit == "fatal") {
       category = "evaluation"; detail = "V8_FATAL";
       message = "the workerd process ended with a V8 fatal error attributed to this load";

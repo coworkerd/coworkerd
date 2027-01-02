@@ -1,4 +1,4 @@
-// Exercise the real Linux process launcher and inspect only the effective limit in each ready workerd child.
+// Exercise Linux startup validation and inspect the effective limit in each ready workerd child.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -19,6 +19,8 @@ const reservePort = () => new Promise((resolve, reject) => {
   });
 });
 const cases = [
+  // The raw cap holds a starting heap, but the explicit local admission ceiling does not.
+  ['child-memory-insufficient-cap', { processPool: { count: 1, threadedMemoryBytes: 2_300_000 } }, {}, null],
   ['child-memory-default-128-mib', {}, {}, 128],
   ['child-memory-configured-64-mib', { memoryLimitMiB: 64 }, {}, 64],
   ['child-memory-disabled-by-environment', { memoryLimitMiB: 64 }, { COWORKERD_MEMORY_LIMIT_MIB: '0' }, 0],
@@ -62,6 +64,11 @@ for (const [label, options, override, expected] of cases) {
         }
       } catch {}
       await delay(20);
+    }
+    if (expected === null) {
+      assert.ok(exited && child.exitCode !== 0, 'invalid cap must stop the daemon at startup');
+      assert.match(diagnostic, /native process memory budget leaves no room for a Worker/);
+      continue;
     }
     assert.ok(view, `${label}: no ready workerd child: ${diagnostic}`);
     assert.equal(view.memoryLimitMiB, expected, label);

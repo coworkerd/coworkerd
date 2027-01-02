@@ -37,7 +37,7 @@ import { statelessOrigin, statelessRecovery, statelessWaits, statelessWarmOwner,
   from './stateless-copy-lifecycle.mjs';
 import { statelessPlacementOptions, statelessPlacementReceipt } from './stateless-placement-receipt.mjs';
 import { frozenPeerReceiptOptions, statelessFrozenPeerReceipt } from './stateless-frozen-peer-receipt.mjs';
-import { statelessDaemonAdmission } from './stateless-daemon-admission.mjs';
+import { remoteObjectAdmission, statelessDaemonAdmission } from './stateless-daemon-admission.mjs';
 import { alarmRequestLease, actorRequestLease, boundedChildRequestLeases, connectedRequestLease,
   disconnectedRequestLease, gracefulCloseRequestLease, peerPartitionRequestLease, responseDrainRequestLease,
   silentRequestLease, upgradeRequestLease }
@@ -603,6 +603,11 @@ function defaultSuites() {
     { selected: [['stateless-frozen-peer-receipt', statelessFrozenPeerReceipt]],
       options: frozenPeerReceiptOptions },
     // Inject daemon samples on a node with no Object processes.
+    { selected: [['remote-object-admission', remoteObjectAdmission]], options: {
+      twoNodes: true, platformFixture: () => [], daemonSampleFixture: 'node-1',
+      configureNode: node => ({ ingressPlacement: false, loadCheck: false, quarantineProcesses: 0,
+        processPool: { count: 1 }, durableObjects: { processes: node === 'node-2' ? 1 : 0, peers: 0 } }),
+    } },
     { selected: [['stateless-daemon-admission', statelessDaemonAdmission]], options: {
       singleNode: true, platformFixture: () => [], daemonSampleFixture: true,
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 0 } }),

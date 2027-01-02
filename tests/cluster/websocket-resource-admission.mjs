@@ -17,12 +17,13 @@ async function publishSample(cluster, bytes) {
   await rename(path + '.next', path);
 }
 
-async function sampleDaemon(cluster, node, bytes) {
+async function sampleDaemon(cluster, node, bytes, level) {
   await publishSample(cluster, bytes);
   return eventually('the daemon sampled the fixture bytes', async () => {
     const { memory } = await cluster.state(node);
-    assert.equal(memory.daemonAdmissionBytes, bytes);
-    assert.ok(memory.daemonSampleAgeMs < memory.daemonSampleMaxAgeMs);
+    assert.equal(memory.serviceBytes, bytes);
+    assert.equal(memory.pressureLevel, level);
+    assert.ok(memory.sampleAgeMs < memory.sampleMaxAgeMs);
     return memory;
   }, { timeout: 3000, interval: 25 });
 }
@@ -151,12 +152,13 @@ export async function webSocketResourceAdmission(cluster, resource) {
   const plain = async () => assert.deepEqual(await request(cluster.urls[node], path), { status: 200, text: 'ready' });
   function checkMemoryRefusal(refusal, reason) {
     assert.equal(refusal.status, 503);
-    assert.equal(refusal.code, 'OVERLOADED');
-    assert.equal(refusal.reason, reason);
+    const local = refusal.attempts?.[0]?.failure ?? refusal;
+    assert.equal(local.code, 'OVERLOADED');
+    assert.equal(local.reason, reason);
     assert.equal(refusal.dispatched, false);
     assert.equal(refusal.retryable, true);
   }
-  const sample = bytes => sampleDaemon(cluster, node, bytes);
+  const sample = (bytes, level) => sampleDaemon(cluster, node, bytes, level);
 
   try {
     await waitForTrialSession(cluster, node);
@@ -174,41 +176,30 @@ export async function webSocketResourceAdmission(cluster, resource) {
     if (resource === 'memory') {
       assert.ok(full.webSockets.inUse < full.webSockets.limitPerNode);
       const memory = full.memory;
-      const claim = memory.daemonBudgetBytes - memory.daemonWebSocketClaimHeadroomBytes;
-      const ordinaryClaim = memory.daemonBudgetBytes - memory.daemonClaimHeadroomBytes;
-      const MiB = 1024 ** 2;
-      const margin = Math.min(Math.floor(memory.daemonBudgetBytes / 20), 256 * MiB);
-      assert.equal(memory.daemonClaimHeadroomBytes, Math.min(Math.floor(memory.daemonBudgetBytes / 10), 512 * MiB));
-      assert.equal(memory.daemonWebSocketClaimHeadroomBytes,
-        Math.min(Math.floor(memory.daemonBudgetBytes / 5), 1024 * MiB));
-      assert.equal(memory.daemonResumeBytes, ordinaryClaim - margin);
-      assert.equal(memory.daemonWebSocketResumeBytes, claim - margin);
-      assert.ok(ordinaryClaim > claim + 1);
-      assert.equal(memory.daemonSampleIntervalMs, 500);
-      assert.equal(memory.daemonSampleMaxAgeMs, 1500);
-      for (const reading of [claim + 1, claim]) {
-        const onlyUpgradeRefused = await sample(reading);
-        assert.equal(onlyUpgradeRefused.daemonWebSocketRefusal, 'node memory');
-        assert.equal(onlyUpgradeRefused.daemonOrdinaryRefusal, null);
-        checkMemoryRefusal(await upgrade(), 'node memory');
-        await plain();
-        await checkPlaces(1);
-      }
-      const bothRefused = await sample(ordinaryClaim + 1);
+      const first = await sample(memory.stopExpansionBytes, 1);
+      assert.equal(first.daemonOrdinaryRefusal, null);
+      assert.equal(first.daemonWebSocketRefusal, null);
+      await plain();
+      const warm = await upgrade();
+      assert.ok(warm.socket);
+      await close(warm.socket);
+      await checkPlaces(1);
+      const bothRefused = await sample(memory.stopOrdinaryBytes, 2);
       assert.equal(bothRefused.daemonWebSocketRefusal, 'node memory');
       assert.equal(bothRefused.daemonOrdinaryRefusal, 'node memory');
+      checkMemoryRefusal(await upgrade(), 'node memory');
       const ordinaryRefusal = await request(cluster.urls[node], path);
       checkMemoryRefusal({ ...JSON.parse(ordinaryRefusal.text), status: ordinaryRefusal.status }, 'node memory');
-      const ordinaryResumed = await sample(memory.daemonResumeBytes);
-      assert.equal(ordinaryResumed.daemonWebSocketRefusal, 'node memory');
+      const ordinaryResumed = await sample(memory.stopExpansionBytes, 1);
+      assert.equal(ordinaryResumed.daemonWebSocketRefusal, null);
       assert.equal(ordinaryResumed.daemonOrdinaryRefusal, null);
       await plain();
-      const beforeLoss = await sample(memory.daemonWebSocketResumeBytes);
+      const beforeLoss = await sample(memory.stopExpansionBytes - 1, 0);
       await publishSample(cluster, 0);
       const stale = await eventually('the last good daemon sample expires', async () => {
         const state = await cluster.state(node);
-        assert.ok(state.memory.daemonSampleAgeMs > memory.daemonSampleMaxAgeMs);
-        assert.equal(state.memory.daemonAdmissionBytes, beforeLoss.daemonAdmissionBytes);
+        assert.ok(state.memory.sampleAgeMs > memory.sampleMaxAgeMs);
+        assert.equal(state.memory.serviceBytes, beforeLoss.serviceBytes);
         assert.equal(state.webSockets.inUse, 1);
         return state.memory;
       }, { timeout: 3000, interval: 25 });
@@ -222,7 +213,7 @@ export async function webSocketResourceAdmission(cluster, resource) {
       const echo = once(socket, 'message', { signal: AbortSignal.timeout(5000) });
       socket.send('open during sample loss');
       assert.equal((await echo)[0].toString(), 'open during sample loss');
-      const fresh = await sample(memory.daemonWebSocketResumeBytes - 1);
+      const fresh = await sample(memory.stopExpansionBytes - 1, 0);
       assert.equal(fresh.daemonOrdinaryRefusal, null);
       assert.equal(fresh.daemonWebSocketRefusal, null);
       await plain();
@@ -298,24 +289,26 @@ export async function forwardedWebSocketAdmission(cluster) {
   try {
     const held = await open();
     assert.equal(held.owner, execution);
-    const pressure = await sampleDaemon(cluster, execution,
-      baseline.daemonBudgetBytes - baseline.daemonWebSocketClaimHeadroomBytes + 1);
+    const pressure = await sampleDaemon(cluster, execution, baseline.stopOrdinaryBytes, 2);
     assert.equal(pressure.daemonWebSocketRefusal, 'node memory');
-    assert.equal(pressure.daemonOrdinaryRefusal, null);
-    assert.deepEqual(await plain(), { status: 200, text: execution });
+    assert.equal(pressure.daemonOrdinaryRefusal, 'node memory');
     const alternate = await open();
     assert.notEqual(alternate.owner, execution, 'the pressured execution peer refuses the new upgrade');
     const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', execution]);
     const refusals = logs.split('\n').filter(line => line.startsWith('[refusal] '))
       .map(line => JSON.parse(line.slice('[refusal] '.length)));
     assert.ok(refusals.some(row => row.source === 'peerIngress' && row.failure.code === 'OVERLOADED' &&
-      row.failure.reason === 'node memory' && row.failure.dispatched === false && row.failure.avoidMs === 0));
-    assert.deepEqual(await plain(), { status: 200, text: execution });
+      row.failure.reason === 'node memory' && row.failure.dispatched === false && row.failure.retryable));
+    const alternateHttp = await plain();
+    assert.equal(alternateHttp.status, 200);
+    assert.ok(cluster.nodes.includes(alternateHttp.text) && alternateHttp.text !== execution);
     const echo = once(held.socket, 'message', { signal: connectionSignal(cluster) });
     held.socket.send('held on the execution peer');
     assert.equal((await echo)[0].toString(), 'held on the execution peer');
     await closeNormally(cluster, alternate.socket);
-    await sampleDaemon(cluster, execution, baseline.daemonWebSocketResumeBytes - 1);
+    await sampleDaemon(cluster, execution, baseline.stopExpansionBytes - 1, 0);
+    await eventually('the execution peer is eligible after recovery', async () =>
+      assert.deepEqual(await plain(), { status: 200, text: execution }));
     const resumed = await open();
     assert.equal(resumed.owner, execution);
     await closeNormally(cluster, resumed.socket);
@@ -358,21 +351,22 @@ export async function durableWebSocketAdmission(cluster) {
   try {
     await once(socket, 'open', { signal: connectionSignal(cluster) });
     const { memory } = await cluster.state(node);
-    const pressure = await sampleDaemon(cluster, node,
-      memory.daemonBudgetBytes - memory.daemonWebSocketClaimHeadroomBytes + 1);
-    assert.equal(pressure.daemonWebSocketRefusal, 'node memory');
-    assert.equal(pressure.daemonOrdinaryRefusal, null);
-    const refusal = await request(cluster.urls[node], path + '/probe');
-    assert.equal(refusal.status, 503);
-    const failure = JSON.parse(refusal.text);
-    assert.equal(failure.code, 'OVERLOADED');
-    assert.equal(failure.reason, 'node memory');
-    assert.equal(failure.dispatched, false);
-    assert.equal(failure.avoidMs, 0);
+    await sampleDaemon(cluster, node, memory.stopExpansionBytes, 1);
+    assert.deepEqual(await request(cluster.urls[node], path + '/probe'), { status: 200, text: 'ready' });
+    const pressure = await sampleDaemon(cluster, node, memory.stopOrdinaryBytes, 2);
+    assert.equal(pressure.daemonOrdinaryRefusal, 'node memory');
+    // The existing endpoint still delivers object events at this level.
     const echo = once(socket, 'message', { signal: connectionSignal(cluster) });
     socket.send('held at the home');
     assert.equal((await echo)[0].toString(), 'held at the home');
-    await sampleDaemon(cluster, node, memory.daemonWebSocketResumeBytes - 1);
+    await sampleDaemon(cluster, node, memory.stopObjectsBytes, 3);
+    const denied = await request(cluster.urls[node], path + '/probe');
+    assert.equal(denied.status, 503);
+    const failure = JSON.parse(denied.text);
+    assert.equal(failure.code, 'OVERLOADED');
+    assert.equal(failure.reason, 'node memory');
+    assert.equal(failure.dispatched, false);
+    await sampleDaemon(cluster, node, memory.stopExpansionBytes - 1, 0);
     assert.deepEqual(await request(cluster.urls[node], path + '/probe'), { status: 200, text: 'ready' });
     await closeNormally(cluster, socket);
   } finally {

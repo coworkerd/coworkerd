@@ -203,9 +203,10 @@ int runSelfCheck(const std::vector<std::string>& args) {
         c.suspectProbation && c.processPool.quarantineProcesses > 0);
     c.processPool.heatIdleMs = c.idleMs;
     const auto run = directory / "run";
+    coworkerd::MemoryWatermark memory(c.memoryBudgetBytes, c.processPool.memoryPressure);
     coworkerd::ProcessPool pool(c.processPool, directory.string(),
         "unix:" + (run / "binding.sock").string(), "unix:" + (run / "source.sock").string(), *io.provider, io.unixEventPort,
-        *headerTable, suspects);
+        *headerTable, suspects, memory);
     report("sandbox", true, ",\"mode\":\"" + jsonEscape(c.processPool.sandboxMode) + "\",\"syscalls\":\"" +
         jsonEscape(c.processPool.syscallsMode) + "\",\"threadedExecutable\":\"" +
         jsonEscape(c.processPool.threadedExecutable) + "\"");

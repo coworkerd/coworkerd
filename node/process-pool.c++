@@ -231,13 +231,14 @@ int anonymousMemory(const char* name, size_t size, bool fixed = false) {
   guard.release();
   return raised(fd);
 }
-// All ordinary processes can grow between RSS samples. Only usage in bytes
-// crosses this mapping. Each process writes its own page. Page zero holds the
-// measured RSS of the other classes, which keep their own slot limits.
+// Private protocol 11. Page zero publishes one node decision and the
+// space left at that sample. Page one is the daemon's transport, followed
+// by one page per child. Each owner writes a proposal and committed bytes.
+// The node marks which committed bytes the physical sample already covers.
 class ExecutionUsage {
 public:
   explicit ExecutionUsage(size_t count)
-      : stride(sysconf(_SC_PAGESIZE)), size((1 + count) * stride),
+      : stride(sysconf(_SC_PAGESIZE)), size((2 + count) * stride),
         fd(anonymousMemory("coworkerd-execution-usage", size, true)) {
     auto mapping = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
     KJ_REQUIRE(mapping != MAP_FAILED, "cannot map measured execution usage");
@@ -246,11 +247,59 @@ public:
   ExecutionUsage(const ExecutionUsage&) = delete;
   ~ExecutionUsage() { munmap(bytes, size); }
   int descriptor() const { return fd.get(); }
-  void publish(size_t index, uint64_t value) {
-    KJ_REQUIRE(index < size / stride);
-    __atomic_store_n(reinterpret_cast<uint64_t*>(bytes + index * stride), value, __ATOMIC_SEQ_CST);
+  void reset(size_t page) {
+    for (size_t field = 0; field < 4; ++field) store(page, field, 0);
+  }
+  std::vector<uint64_t> committed() const {
+    std::vector<uint64_t> result(size / stride);
+    for (size_t i = 1; i < result.size(); ++i) result[i] = read(i, 1);
+    return result;
+  }
+  uint64_t coveredBytes(size_t page) const {
+    return read(page, 2 + ((read(0, 0) >> 2) & 1));
+  }
+  void publish(const MemoryWatermark& memory, const std::vector<uint64_t>& covered) {
+    // Write the inactive bank first, so readers can still use the previous
+    // complete sample even if the sampler is descheduled during publication.
+    const auto next = (read(0, 0) ^ 4) & 4;
+    const auto bank = 2 + (next >> 2);
+    for (size_t i = 1; i < covered.size(); ++i) store(i, bank, std::min(covered[i], read(i, 1)));
+    store(0, bank, memory.remaining());
+    store(0, 0, (memory.stamp() & ~uint64_t(4)) | next);
+  }
+  bool transport(uint64_t before, uint64_t after) {
+    if (before == after) return true;
+    store(1, 0, after);
+    if (after > before && !fits()) {
+      store(1, 0, before);
+      return false;
+    }
+    store(1, 1, after);
+    return true;
   }
 private:
+  bool fits() const {
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      const auto sequence = read(0, 0);
+      const auto bank = 2 + ((sequence >> 2) & 1);
+      auto room = read(0, bank);
+      bool ok = true;
+      for (size_t i = 1; ok && i < size / stride; ++i) {
+        auto value = read(i, 0);
+        auto growth = value - std::min(value, read(i, bank));
+        ok = growth <= room;
+        if (ok) room -= growth;
+      }
+      if (sequence == read(0, 0)) return ok;
+    }
+    return false;
+  }
+  uint64_t read(size_t index, size_t field) const {
+    return __atomic_load_n(reinterpret_cast<uint64_t*>(bytes + index * stride) + field, __ATOMIC_SEQ_CST);
+  }
+  void store(size_t index, size_t field, uint64_t value) {
+    __atomic_store_n(reinterpret_cast<uint64_t*>(bytes + index * stride) + field, value, __ATOMIC_SEQ_CST);
+  }
   const size_t stride, size;
   kj::OwnFd fd;
   char* bytes;
@@ -286,25 +335,14 @@ public:
   LifecycleView() = default;
   LifecycleView(const LifecycleView&) = delete;
   ~LifecycleView() { if (base) munmap(base, mapped); }
-  // Optional trailer after the unchanged snapshots. An older runtime maps only
-  // SIZE and keeps its original per-process limit from the environment.
-  int create(uint64_t poolBytes) {
-    if (poolBytes) mapped = SIZE + 3 * sizeof(uint64_t);
+  int create() {
     int fd = anonymousMemory("coworkerd-lifecycle", mapped);
     auto mapping = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (mapping == MAP_FAILED) { ::close(fd); KJ_FAIL_REQUIRE("cannot map the lifecycle channel"); }
     base = static_cast<char*>(mapping);
     __atomic_store_n(reinterpret_cast<uint32_t*>(base + 8), MAGIC, __ATOMIC_RELAXED);
     __atomic_store_n(reinterpret_cast<uint32_t*>(base + 12), CAPACITY, __ATOMIC_RELEASE);
-    if (poolBytes) __atomic_store_n(reinterpret_cast<uint64_t*>(base + SIZE), poolBytes, __ATOMIC_RELEASE);
     return fd;
-  }
-  void publishPeers(uint64_t sampledAtNs, uint64_t bytes) {
-    if (mapped == SIZE) return;
-    auto* pool = reinterpret_cast<uint64_t*>(base + SIZE);
-    __atomic_store_n(pool + 1, uint64_t(0), __ATOMIC_SEQ_CST);
-    __atomic_store_n(pool + 2, bytes, __ATOMIC_RELAXED);
-    __atomic_store_n(pool + 1, sampledAtNs, __ATOMIC_RELEASE);
   }
   // The latest snapshot; empty before the first one, or while publications overtake every copy.
   // A caller watching for new publications can pass its last successful publication number.
@@ -915,6 +953,7 @@ struct ProcessGeneration {
   uint32_t admissionInFlight() const { return inFlight - completedDurableResponses; }
   uint64_t dispatched = 0;
   ProcessRssWarning rssWarning;
+  MemoryWatermark::ProcessSample rssSample;
   std::map<std::string, ProcessCall*> calls;
   // RPC failure may finish the calls before waitpid observes the crash. This is
   // diagnostic data only: it never holds a ProcessCall or delays its release.
@@ -1308,8 +1347,8 @@ void ProcessCall::discardUntrackedPreparation() {
 void ProcessCall::noteNativeRefused(PreExecutionRefusal reason, kj::StringPtr message) {
   KJ_REQUIRE(executionTracked, "native refusal has no control record");
   preExecutionRefusal = reason;
-  if (reason == PreExecutionRefusal::CAPACITY && message == ORDINARY_PROCESS_MEMORY_REFUSAL)
-    process->rssWarning.memoryRefused();
+  memoryRefused = reason == PreExecutionRefusal::CAPACITY && message == ORDINARY_PROCESS_MEMORY_REFUSAL;
+  if (memoryRefused) process->rssWarning.memoryRefused();
   if (threadedDurableRole()) dispatched = false;
   if (onNativeRefused) onNativeRefused(reason, message);
 }
@@ -1520,8 +1559,9 @@ public:
   DurableLogConfig durableLog;
   std::shared_ptr<TenantCpu> cpuUsage = std::make_shared<TenantCpu>();
   std::vector<Slot> slots;
-  std::unique_ptr<ExecutionUsage> executionUsage;
-  size_t usagePage(const Slot& s) const { return size_t(&s - slots.data()) + 1; }
+  MemoryWatermark& pressure;
+  std::shared_ptr<ExecutionUsage> executionUsage;
+  size_t usagePage(const Slot& s) const { return size_t(&s - slots.data()) + 2; }
   std::deque<std::string> kills;
   std::deque<std::string> memoryCrashes;
   std::map<int, uint64_t> summaryResidentBytes;  // by pid, as the node summary last said it
@@ -1652,17 +1692,14 @@ public:
   Impl(ProcessPoolConfig config,
       std::string directory, std::string bindingAddress, std::string sourceAddress,
       kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
-      Suspects& suspects, uint64_t configuredNodeMemory, std::vector<std::string> bindingAddresses)
+      Suspects& suspects, MemoryWatermark& memory, std::vector<std::string> bindingAddresses)
       : config(std::move(config)),
         ordinaryBudget(std::make_shared<InvocationSocketBudget>(this->config.ordinaryNodeDescriptors,
             OTHER_ACCEPTED_STREAM_DESCRIPTORS, OTHER_PEER_SESSION_DESCRIPTORS)),
-        // Bound in-flight data by the daemon share. Admission also checks
-        // the actual allocator watermark before accepting new work.
-        sharedMemory(std::make_shared<NativeExecutionByteBudget>(
-            MemoryWatermark::nodeMemory(configuredNodeMemory).first / 5)),
+        sharedMemory(std::make_shared<NativeExecutionByteBudget>(memory.limit())),
         nativeStarts(std::make_shared<ControlNativeStarts>(sharedMemory)),
         directory(std::move(directory)), runDirectory(this->directory + "/run"), bindingAddress(std::move(bindingAddress)),
-        sourceAddress(std::move(sourceAddress)), provider(provider), eventPort(eventPort), headers(headers), suspects(suspects) {
+        sourceAddress(std::move(sourceAddress)), provider(provider), eventPort(eventPort), headers(headers), suspects(suspects), pressure(memory) {
     if (!bindingAddresses.empty()) {
       KJ_REQUIRE(bindingAddresses.front() == this->bindingAddress, "first Binding address must belong to CONTROL");
       bindingAddressesJson = "[";
@@ -1709,8 +1746,6 @@ public:
       std::filesystem::create_directories(durableDirectory());
       std::filesystem::permissions(durableDirectory(), std::filesystem::perms::owner_all, std::filesystem::perm_options::replace);
     }
-    if (this->config.executionPoolBytes)
-      executionUsage = std::make_unique<ExecutionUsage>(this->config.count);
     for (uint32_t i = 0; i < this->config.count; ++i) slots.push_back({"p" + std::to_string(i)});
     for (uint32_t i = 0; i < this->config.quarantineProcesses; ++i) slots.push_back({"q" + std::to_string(i), true});
     for (uint32_t i = 0; i < this->config.durableProcesses; ++i) {
@@ -1719,6 +1754,11 @@ public:
       slot.durable = true;
       slots.push_back(std::move(slot));
     }
+    executionUsage = std::make_shared<ExecutionUsage>(slots.size());
+    executionUsage->publish(pressure, executionUsage->committed());
+    sharedMemory->grow = [usage = executionUsage](uint64_t before, uint64_t after) {
+      return usage->transport(before, after);
+    };
     // Sockets a previous Server in this stack left behind (generation numbers start again at 1): removed only
     // when nothing listens on them. A socket a process still accepts connections on belongs to a Server that
     // runs in this stack, and this one does not start.
@@ -2343,9 +2383,7 @@ public:
     KJ_REQUIRE(p->eventDigest && EVP_DigestInit_ex(p->eventDigest, EVP_sha256(), nullptr) == 1, "cannot hash the event channel");
     const int listener = listenUnix(p->socketPath, SOMAXCONN);
     auto closeListener = kj::defer([listener] { ::close(listener); });
-    const int lifecycle = p->lifecycle.create(s.durable || s.quarantine ? 0 : config.executionPoolBytes);
-    // The last sample may still include the previous PID, but never this new one.
-    if (executionSampleNs) p->lifecycle.publishPeers(executionSampleNs, executionRssBytes);
+    const int lifecycle = p->lifecycle.create();
     auto closeLifecycle = kj::defer([lifecycle] { ::close(lifecycle); });
     if (p->generation > 1) ++s.restarts;
     auto signal = kj::newPromiseAndFulfiller<void>();
@@ -2385,8 +2423,7 @@ public:
     inherit<EVENT_FD>(actions, eventWrite);
     inherit<LISTEN_FD>(actions, listener);
     inherit<LIFECYCLE_FD>(actions, lifecycle);
-    const bool publishesUsage = executionUsage && !s.durable && !s.quarantine;
-    if (publishesUsage) inherit<EXECUTION_RSS_FD>(actions, executionUsage->descriptor());
+    inherit<EXECUTION_RSS_FD>(actions, executionUsage->descriptor());
     inherit<PARENT_FD>(actions, parentRead);
     KJ_IF_SOME(roots, egressRoots) inherit<EGRESS_ROOTS_FD>(actions, roots.get());
     // The Durable Object log channel: the node keeps its own end and reads the frames the process ships.
@@ -2445,10 +2482,9 @@ public:
     childEnvironment.push_back("COWORKERD_MEMORY_LIMIT_MIB=" + std::to_string(config.memoryLimitMiB));
     childEnvironment.push_back("COWORKERD_EVENT_FD=" + std::to_string(EVENT_FD));
     childEnvironment.push_back("COWORKERD_LIFECYCLE_FD=" + std::to_string(LIFECYCLE_FD));
-    if (publishesUsage) {
-      childEnvironment.push_back("COWORKERD_EXECUTION_USAGE_FD=" + std::to_string(EXECUTION_RSS_FD));
-      childEnvironment.push_back("COWORKERD_EXECUTION_USAGE_PAGE=" + std::to_string(usagePage(s)));
-    }
+    childEnvironment.push_back("COWORKERD_EXECUTION_USAGE_FD=" + std::to_string(EXECUTION_RSS_FD));
+    childEnvironment.push_back("COWORKERD_EXECUTION_USAGE_PAGE=" + std::to_string(usagePage(s)));
+    if (!config.executionPoolBytes) childEnvironment.push_back("COWORKERD_EXPLICIT_PROCESS_LIMIT=1");
     childEnvironment.push_back("COWORKERD_PARENT_FD=" + std::to_string(PARENT_FD));
     if (p->durable && config.alarmWallMsForTest) {
       childEnvironment.push_back("COWORKERD_INTERNAL_TEST_ALARM_WALL_MS=" +
@@ -3190,7 +3226,7 @@ public:
     event(*p, "reap", p->exitStatus);
     // waitpid has completed. A crashed process need not return its last
     // allocation, and its successor will start on an empty page.
-    if (executionUsage && !s.quarantine && !s.durable) executionUsage->publish(usagePage(s), 0);
+    executionUsage->reset(usagePage(s));
     p->pid = 0; p->state = "exited"; p->lastReason = reason;
     if (summaryChangeCallback) summaryChangeCallback();
     p->exitedAt = mono(); p->exitedAtUnixMs = wall();
@@ -3233,18 +3269,8 @@ public:
       if (p->pid > 0) reap(s, p);
     });
   }
-  uint64_t executionRssBytes = 0, executionSampleNs = 0;
-  static uint64_t monotonicNs() {
-    timespec time{};
-    KJ_SYSCALL(clock_gettime(CLOCK_MONOTONIC, &time));
-    return uint64_t(time.tv_sec) * 1000000000 + time.tv_nsec;
-  }
+  uint64_t executionRssBytes = 0;
   bool readyForDispatch(const ProcessGeneration& p) const {
-    // Ordinary children perform this check locally and initiate idle eviction.
-    // Keep the other roles within both their own limits and the shared envelope.
-    if (config.executionPoolBytes && (p.durable || p.quarantine) &&
-        (executionRssBytes > ordinaryProcessRssAdmissionLine(config.executionPoolBytes) ||
-            (executionSampleNs && monotonicNs() - executionSampleNs > 1500000000))) return false;
     return p.pid > 0 && reportedState(p) == "ready" && p.runtime &&
         (!p.durableBudgets || p.durableBudgets->control->isConnected());
   }
@@ -3356,65 +3382,71 @@ public:
   }
 
   kj::Promise<void> watchProcessRss() {
-    const auto processBudget = config.threadedMemoryBytes;
-    const auto ordinaryLine = ordinaryProcessRssAdmissionLine(processBudget);
     auto& timer = provider.getTimer();
-    // During graceful drain, admitted calls can still invoke local services.
-    // Their pooled admission needs fresh peer RSS until we close the children.
+    // Boot can take longer than a sampling interval. Refresh immediately when
+    // the pool starts and keep sampling while admitted work drains.
     while (!closingAll) {
-      const bool pooled = config.executionPoolBytes > 0;
-      co_await timer.afterDelay((pooled ? (executionSampleNs ? 500 : 10) : 1000) * kj::MILLISECONDS);
-      if (closingAll) break;
       std::vector<std::shared_ptr<ProcessGeneration>> processes;
       std::vector<int> pids;
+      std::vector<size_t> pages;
       for (const auto& slot : slots) {
         const auto& p = slot.current;
-        if (!p || p->pid <= 0 || (!pooled && p->state != "ready")) continue;
+        if (!p || p->pid <= 0) continue;
         processes.push_back(p);
         pids.push_back(p->pid);
+        pages.push_back(usagePage(slot));
       }
-      if (pids.empty()) continue;
-      const auto sampledAtNs = monotonicNs();
-      auto samples = co_await backgroundValue([pids] {
+      auto covered = executionUsage->committed();
+      struct Sample {
+        uint64_t sampledAtNs;
         std::vector<uint64_t> rss;
-        rss.reserve(pids.size());
-        for (int pid : pids) rss.push_back(MemoryWatermark::residentBytes(pid));
-        return rss;
+        uint64_t daemon;
+        std::optional<uint64_t> service;
+      };
+      auto sample = co_await backgroundValue([pids, source = pressure.source()] {
+        Sample result;
+        // Timestamp the measurement, excluding the wait for a background thread.
+        const auto start = std::chrono::steady_clock::now().time_since_epoch();
+        result.sampledAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(start).count();
+        result.rss.reserve(pids.size());
+        for (int pid : pids) result.rss.push_back(MemoryWatermark::residentBytes(pid));
+        result.daemon = MemoryWatermark::residentBytes(getpid());
+        result.service = source.read();
+        return result;
       });
       if (closingAll) break;
       const auto now = mono();
-      if (pooled) {
-        uint64_t total = 0, other = 0;
-        bool complete = true;
-        for (size_t i = 0; i < samples.size(); ++i) {
-          if (!samples[i] || processes[i]->pid != pids[i] || samples[i] > UINT64_MAX - total) {
-            complete = false;
-            break;
-          }
-          total += samples[i];
-          if (processes[i]->durable || processes[i]->quarantine) other += samples[i];
-        }
-        if (complete) {
-          executionUsage->publish(0, other);
-          executionRssBytes = total;
-          executionSampleNs = sampledAtNs;
-          for (size_t i = 0; i < samples.size(); ++i)
-            processes[i]->lifecycle.publishPeers(sampledAtNs, total - samples[i]);
-        }
-      }
+      const auto& samples = sample.rss;
+      const auto daemon = sample.daemon;
+      covered[1] = std::min(covered[1], daemon);
+      uint64_t total = 0;
       for (size_t i = 0; i < processes.size(); ++i) {
         auto& p = *processes[i];
-        if (p.pid != pids[i] || p.state != "ready") continue;
-        const auto limit = p.durable ? processBudget : (pooled && !p.quarantine
-            ? ordinaryProcessRssAdmissionLine(config.executionPoolBytes) : ordinaryLine);
+        if (p.pid != pids[i]) {
+          covered[pages[i]] = 0;
+          continue;
+        }
+        const auto page = pages[i];
+        covered[page] = p.rssSample.observe(samples[i], sample.service.has_value(), covered[page],
+            executionUsage->coveredBytes(page));
+        total += std::min(p.rssSample.resident, UINT64_MAX - total);
+        if (p.state != "ready") continue;
+        const auto limit = config.threadedMemoryBytes;
         if (auto elapsed = p.rssWarning.observe(now, samples[i], limit, !p.durable)) {
           std::cout << "[process-rss] {\"event\":\"sustained\",\"processId\":\"" << p.id
               << "\",\"processClass\":\"" << processClass(p) << "\",\"generation\":" << p.generation << ",\"pid\":" << p.pid
               << ",\"rssBytes\":" << samples[i] << ",\"limitBytes\":" << limit
-              << ",\"limitKind\":\"" << (p.durable ? "slot-budget" : "admission") << "\",\"aboveMs\":" << uint64_t(*elapsed)
+              << ",\"limitKind\":\"" << (config.executionPoolBytes ? "service" : "process") << "\",\"aboveMs\":" << uint64_t(*elapsed)
               << ",\"observedAtUnixMs\":" << wall() << "}" << std::endl;
         }
       }
+      executionRssBytes = total;
+      const auto bytes = sample.service.value_or(daemon ? daemon + std::min(total, UINT64_MAX - daemon) : 0);
+      if (bytes) {
+        pressure.observe(bytes, sample.sampledAtNs);
+        executionUsage->publish(pressure, covered);
+      }
+      co_await timer.afterDelay(500 * kj::MILLISECONDS);
     }
   }
   // The close of every generation of the slots `which` picks: the Server's connections first, then SIGTERM, then SIGKILL
@@ -3475,9 +3507,9 @@ public:
 ProcessPool::ProcessPool(ProcessPoolConfig config,
     std::string directory, std::string bindingAddress, std::string sourceAddress,
     kj::AsyncIoProvider& provider, kj::UnixEventPort& eventPort, const kj::HttpHeaderTable& headers,
-    Suspects& suspects, uint64_t configuredNodeMemory, std::vector<std::string> bindingAddresses)
+    Suspects& suspects, MemoryWatermark& memory, std::vector<std::string> bindingAddresses)
     : impl(std::make_unique<Impl>(std::move(config), std::move(directory),
-        std::move(bindingAddress), std::move(sourceAddress), provider, eventPort, headers, suspects, configuredNodeMemory, std::move(bindingAddresses))) {}
+        std::move(bindingAddress), std::move(sourceAddress), provider, eventPort, headers, suspects, memory, std::move(bindingAddresses))) {}
 ProcessPool::~ProcessPool() noexcept(false) = default;
 void ProcessPool::dropPendingAdmissions() {
   impl->pendingAdmissions.clear();

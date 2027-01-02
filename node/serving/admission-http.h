@@ -650,7 +650,8 @@ public:
     // The executing peer and the Durable Object home can keep a relay after
     // this HTTP call. Check the current socket headroom before entering workerd.
     if (upgrade && slot->server != nullptr && (slot->durable || slot->peerIngressUpgrade.has_value())) {
-      if (auto refused = slot->server->nodeDaemonMemoryRefusal(slot->root, true)) {
+      if (auto refused = slot->server->nodeMemoryRefusal(slot->durable ?
+              ServerCore::MemoryWork::OBJECT : ServerCore::MemoryWork::ORDINARY)) {
         co_return co_await refuseBeforeDispatch(response, *refused,
             slot->durable ? "durableWebSocket" : "peerIngress");
       }

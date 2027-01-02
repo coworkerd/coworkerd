@@ -69,42 +69,40 @@ Use the same termination boundary as homes. The limits thread holds the registra
 
 ### Resource admission and lifetime of a process generation
 
-The whole-node memory band and the Worker-isolate saturation gate are removed; the process
-that owns a resource decides admission. Tracked descriptor and byte reservations cover local,
-forwarded and nested traffic.
+The node makes one admission decision from measured service memory. The
+[operator settings](guide/install.md#node-memory-pressure) control when to stop
+ordinary expansion, local ordinary work and binding calls to object owners.
+Automatic sizing uses the full service limit for all execution roles, including
+single-slot deployments. An explicit `processPool.threadedMemoryBytes` remains
+a local ceiling. Descriptor, address space, mailbox, per-application and CPU
+limits are independent constraints.
 
-The ordinary child checks the latest RSS sample before ownership acceptance. It leaves 10% of the applicable memory budget as headroom, capped at 512 MiB (`min(budget / 10, 512 MiB)`), independently of the call-thread count. A separate sampler reads the resident-page field in `statm` about every 500 ms. A missing sample or one older than 1.5 seconds gives a proven pre-execution unavailable result. A sample above the admission line gives a proven memory refusal and asks the manager to reclaim idle isolates. The manager fences idle owners and waits for their joins before it concludes that no idle isolate can be reclaimed.
+An ordinary execution owner can reuse a loaded isolate even if its original
+thread has exited. The owner stops adding copies under pressure. The manager
+can reclaim an idle copy even with no traffic to that process. A retained
+WebSocket or active call prevents idle reclamation. A capacity refusal does
+not put a healthy object process through restart recovery.
 
-In automatic mode with multiple execution slots, ordinary children share the 80% execution pool. The node samples each slot with a live process, including processes starting up or shutting down. It publishes the sum excluding the receiving child and a monotonic timestamp in an optional 24-byte extension to the lifecycle mapping. The child adds its own latest RSS. The ordinary sampler also asks its local manager to reclaim idle copies when fresh readings cross the admission line. This works even if every new request goes to a different process. The manager skips pinned endpoints, active calls and unfinished loads. It measures its own RSS again after each eviction and stops once the reading is back within the limit. Shared file pages can appear in multiple processes' RSS. Sample delay and growth of work already admitted can let memory use overshoot the line. The control group enforces its hard limit separately.
+The node publishes the decision and remaining bytes on a shared page. Each
+execution process and the node's transport have their own counters. On a
+tracked allocation the owner publishes a proposal before checking concurrent
+increases against the remaining bytes. A rejected proposal rolls back. A
+sample credits only previously committed bytes still present at publication,
+bounded by resident memory. This avoids counting the entire sampled allocation
+again. Release returns tracked credit immediately. A process exit clears its
+page after reap. Concurrent proposals may both fail. This path uses no RPC
+and takes no cross-process lock.
 
-Quarantine and durable children keep their individual slot limits. New work for them also observes execution pool pressure at the node. The equal share in `processes.configuration.threadedMemoryBytes` remains the compatibility limit for older children. Explicit caps and single-slot deployments use the per-process check. `executionPoolBytes` is positive when automatic pooling is active. `executionRssBytes` reports its last sample. Both fields are in `processes.configuration`.
-
-Calls that have already started can grow between two RSS samples. With a paired
-runtime, each ordinary process publishes one usage count for the pool on a shared
-page. The node supplies measured RSS for the other process classes and clears a
-departed process's counter after reaping it. Each process counts the larger of
-resident bytes and tracked bytes at the sample, then adds any net increase in
-tracked memory. The count includes no allowance for future stack or socket growth.
-
-Before accepting growth the process publishes the proposed increase, checks
-the sum against the execution ceiling, and removes a refused increase. Concurrent
-allocations can both be refused. The allocation path takes no cross-process lock.
-In-flight work can still use the space above the admission watermark. Releasing
-a buffer returns its tracked bytes immediately. Resident pages count until a
-later sample observes their release. An over-limit allocation can interrupt the
-growing call with `PROCESS_MEMORY_PRESSURE`. Its execution may have already
-produced effects.
-
-This check does not enforce a hard RSS cap. Sums of per-process RSS can include
-shared mappings more than once. Native allocations outside the tracked paths and
-growth observable only after allocation can exceed the ceiling before sampling.
-Use a cgroup limit for the node's outer boundary.
+An in-flight allocation can still fail with `PROCESS_MEMORY_PRESSURE`.
+Effects are uncertain and must not be replayed. Untracked allocations and
+growth first observable after allocation can overshoot before the next sample.
+Use a cgroup limit for the outer boundary.
 
 An ordinary owner holds its descriptors until join. Stack pages, event-loop allocations and process startup costs enter RSS as they become resident. The owner carries no fixed stack or event-loop memory charge. Cold preparation accounts for a starting heap until the first V8 measurement. Actual heap capacity, external buffers, stored source and log records continue to count. An isolate's application limit still applies independently.
 
-The daemon admits ordinary ingress, Binding and forwarded calls against its 20% node memory share. Every 500 ms it samples live allocator bytes on glibc and RSS on other supported hosts. A valid sample expires after 1.5 seconds. Ordinary calls leave 10% of the daemon budget as headroom, capped at 512 MiB. Ingress WebSocket upgrades leave 20%, capped at 1,024 MiB, so long-lived sockets leave room for short calls. Both lines resume after usage falls a further 5% of budget, capped at 256 MiB. A refusal names node memory and carries proof before dispatch. Established sockets deliver frames under their own budgets.
-
-RSS over the WebSocket memory line requests allocator trimming even during durable appends. The interval starts at one second and doubles to at most a minute when trimming releases no pages. Live allocator bytes can fall when calls close even while the allocator retains resident pages. The status endpoint reports the cached reading and the admission lines.
+The daemon requests allocator trimming under node pressure even during
+durable appends. When trimming releases no pages the interval doubles from
+one second up to a minute. Allocator diagnostics remain visible separately.
 
 The ordinary child raises its descriptor soft limit to the hard limit. Its admission count reserves 256 descriptors for process infrastructure, plus six per owner and one per acknowledged or locally waiting invocation socket. Owner reservations return after join and socket reservations return after closure. The daemon counts actual ingress sockets, Binding sockets, and idle and live native connections. Accepted HTTP and Binding streams use up to 32 descriptors from the existing 256-descriptor miscellaneous reserve. Any further accepted sockets draw on the same demand allowance as live native connections. The remaining miscellaneous reserve covers listeners, storage and other files. Speculative preconnects use spare descriptors above the planned demand reserve for WebSocket places and ordinary generations. With the default WebSocket setting, the node can also raise its own soft limit for up to 32 speculative sockets per configured ordinary or quarantine process, up to the hard limit. One ordinary and two quarantine processes add up to 96 descriptors. An explicit WebSocket setting raises the soft limit for demand only. A native socket creation failure for descriptors before the preface is sent can also prove refusal. A later failure to open an upstream connection is that call's egress failure. The ordinary process retains its concurrent subrequest guard pending the shared-session work.
 
