@@ -43,21 +43,42 @@ Use `build/profile-input` for profiling. Only the threaded binary uses the compi
 for the node's default Wasm page cap. A different runtime cap keeps its own limit and
 falls back to compilation if V8 rejects the cache.
 
-Generate the allowlist on the target architecture using profiles from `scripts/syscall-profile.mjs` and
-`scripts/syscall-allowlist.py` as described in the system call allowlist section of the
-[installation guide](docs/guide/install.md). Run the generator from a directory where you can pass relative
-paths for every `--workerd` and `--profile` input, because it writes those paths into `allowlist.json`.
-The profiling binary directory must contain both `workerd` and its sibling `coworkerd-threaded`.
-The profiler records their separate hashes and selects the traced program by process role. A legacy GC
-counter absent from the threaded lifecycle is recorded as unobserved, not as a successful collection.
-The generated allowlist must name the exact `workerd` being packaged; keep the paired threaded hash
-in the profile provenance with the archive record.
+On a native Linux host with Docker Compose and the [product build dependencies](scripts/toolchain/),
+use the profiling and verification steps in [the kernel build](scripts/test-hosted-kernel.sh).
+Set `raw=build/profile-input` and use a fresh stage directory for the traces, profiles and allowlist.
+The profiler also needs the product daemons, launcher and CLI dependencies. Build them from the
+product checkout before collecting traces.
 
-When running `scripts/syscall-profile.mjs` directly in the profiling container, set
-`COWORKERD_PROFILE_BIN_DIR` to the directory containing the profiling binaries. The optional
-`COWORKERD_PROFILE_STACK_DIR` sets the disposable stack directory (default `/tmp/coworkerd-lab-stack`),
-`COWORKERD_PROFILE_SERVER_LOG` mirrors node output to a file, and `COWORKERD_PROFILE_MACHINE` labels
-the machine in the profile record. See the usage in [the script](scripts/syscall-profile.mjs).
+```bash
+set -euo pipefail
+raw=build/profile-input
+stage=$(mktemp -d build/kernel-profile.XXXXXX)
+ALLOWLIST="$stage/allowlist"
+npm ci --prefix cli
+bash scripts/build.sh -DCOWORKERD_TEST_WORKERD=
+mkdir -p "$raw/allowlist"
+for phase in startup steady; do
+  : > "$raw/allowlist/coworkerd-syscalls-$phase.txt"
+done
+bash scripts/with-launcher-sandbox.sh node scripts/profile-kernel.mjs "$raw" "$stage/traces"
+python3 scripts/summarise-kernel-profile.py "$stage/traces" "$raw" "$stage/profiles"
+profiles=()
+for profile in "$stage/profiles/"*.json; do
+  profiles+=(--profile "$profile")
+done
+python3 scripts/syscall-allowlist.py --workerd "$raw/coworkerd-threaded" --out "$ALLOWLIST" "${profiles[@]}"
+digest=$(sha256sum "$raw/coworkerd-threaded" | cut -d' ' -f1)
+python3 scripts/syscall-allowlist-check.py "$ALLOWLIST" "$digest"
+install -m 0644 "$ALLOWLIST"/coworkerd-syscalls-{startup,steady}.txt "$raw/allowlist/"
+for mode in observe enforce; do
+  bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$raw" "syscalls-$mode"
+done
+```
+
+Both tables must cover the exact `coworkerd-threaded` being packaged. Regenerate them on each
+target architecture when that binary changes. Keep paths relative to the repository root because
+they are recorded in `allowlist.json`. For the full pre-merge checks see [the kernel guide](docs/kernel.md).
+
 If `ALLOWLIST` is the generated directory, package and unpack your build into the same layout as the fetch command:
 
 ```bash
