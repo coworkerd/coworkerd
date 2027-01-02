@@ -584,6 +584,24 @@ async function sqlAtomicity(cluster) {
   assert.equal(refused[0]?.success, false, 'the duplicate primary key must reject the transaction');
   assert.match(refused[0].error, /UNIQUE constraint failed/);
   assert.deepEqual(await read(), rows, 'the failed transaction left the committed rows intact');
+
+  // Each blob fits on its own. Building the row exceeds SQLite's limit and can roll back the savepoint.
+  assert.equal((await query({ sql: 'CREATE TABLE wide(id INTEGER PRIMARY KEY, a BLOB, b BLOB)' })).success, true);
+  const oversized = { sql: 'INSERT INTO wide VALUES (4, zeroblob(5500000), zeroblob(5500000))' };
+  const normal = { sql: 'INSERT INTO wide(id) VALUES (2)' };
+  const ids = async () => (await query({ sql: 'SELECT id FROM wide ORDER BY id' })).results;
+  const tooBig = result => {
+    assert.equal(result.success, false);
+    assert.match(result.error, /SQLITE_TOOBIG/);
+  };
+  tooBig(await query(oversized));
+  assert.deepEqual(await ids(), []);
+  const rejected = await query([normal, oversized]);
+  assert.ok(Array.isArray(rejected) && rejected.length === 1);
+  tooBig(rejected[0]);
+  assert.deepEqual(await ids(), [], 'the failed batch rolled back its first write');
+  assert.equal((await query(normal)).success, true);
+  assert.deepEqual(await ids(), [{ id: 2 }]);
   return created;
 }
 
