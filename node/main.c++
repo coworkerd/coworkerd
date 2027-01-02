@@ -1,3 +1,4 @@
+#include "resident-http-call.h"
 #include "asset-layer.h"
 #include "caller-lease.h"
 #include "catalog/file-cache.h"
@@ -965,6 +966,7 @@ int run(Launch launch) {
       .exclusiveJoin(suspects.run())
       .exclusiveJoin(summaryPublisher ? summaryPublisher->run() : kj::Promise<void>(kj::NEVER_DONE))
       .exclusiveJoin(tenantUsage.run())
+      .exclusiveJoin(server.watchDirectHealth())
       .exclusiveJoin(runLeaseReaper(server, timer))
       .exclusiveJoin(sampleNodeCpu(server, timer))
       .exclusiveJoin(runLogClock(timer))

@@ -91,7 +91,7 @@ else()
 endif()
 foreach(patch IN ITEMS kj-http-abort.diff kj-peer-half-close.diff kj-epoll-stream-disconnect.diff kj-tsan-refcount.diff kj-unix-listen-addresses.diff
     capnp-rpc-result-lifetime.diff ${kj_receive_patch} ${kj_upgrade_patches}
-    ${capnp_http_patches} capnp-http-ingress-events.diff capnp-http-inline-response.diff)
+    ${capnp_http_patches} capnp-http-ingress-events.diff capnp-http-inline-response.diff kj-http-small-response.diff)
   set(patch_file "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
   execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_file}"
     WORKING_DIRECTORY "${capnproto_SOURCE_DIR}" RESULT_VARIABLE patch_check
@@ -229,6 +229,18 @@ add_executable(coworkerd-platform-definition-test EXCLUDE_FROM_ALL
   node/platform-definition-test.c++ node/platform-definition.c++ node/platform-fixture.c++)
 target_link_libraries(coworkerd-platform-definition-test PRIVATE common)
 add_test(NAME node-platform-definition COMMAND coworkerd-platform-definition-test)
+add_executable(coworkerd-resident-http-test EXCLUDE_FROM_ALL node/resident-http-test.c++)
+target_link_libraries(coworkerd-resident-http-test PRIVATE kj-async)
+target_compile_features(coworkerd-resident-http-test PRIVATE cxx_std_23)
+add_test(NAME node-resident-http COMMAND coworkerd-resident-http-test)
+set_tests_properties(node-resident-http PROPERTIES TIMEOUT 15)
+
+add_executable(coworkerd-kj-http-small-response-test EXCLUDE_FROM_ALL node/kj-http-small-response-test.c++)
+target_link_libraries(coworkerd-kj-http-small-response-test PRIVATE kj-http)
+target_compile_features(coworkerd-kj-http-small-response-test PRIVATE cxx_std_23)
+add_test(NAME node-kj-http-small-response COMMAND coworkerd-kj-http-small-response-test)
+set_tests_properties(node-kj-http-small-response PROPERTIES TIMEOUT 15)
+
 add_executable(coworkerd-kj-http-websocket-detach-test EXCLUDE_FROM_ALL node/kj-http-websocket-detach-test.c++)
 target_link_libraries(coworkerd-kj-http-websocket-detach-test PRIVATE kj-http)
 target_compile_features(coworkerd-kj-http-websocket-detach-test PRIVATE cxx_std_23)
@@ -614,7 +626,8 @@ endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
   DEPENDS coworkerd-egress-outbound-test coworkerd-egress-records-test coworkerd-egress-tcp-test coworkerd-egress-roots-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-worker-history-test coworkerd-config-test
-    coworkerd-kj-http-websocket-detach-test coworkerd-websocket-call-test coworkerd-websocket-transport-test coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
+    coworkerd-resident-http-test coworkerd-kj-http-small-response-test coworkerd-kj-http-websocket-detach-test
+    coworkerd-websocket-call-test coworkerd-websocket-transport-test coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-loop-mailbox-test coworkerd-ingress-control-test coworkerd-peer-sessions-test coworkerd-native-rpc-session-test coworkerd-binding-rpc-test coworkerd-native-grant-test coworkerd-durable-parent-control-test
   USES_TERMINAL)
 

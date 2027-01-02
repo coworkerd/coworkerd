@@ -158,6 +158,7 @@ public:
   // increment foreign, rather than evidence against a workerd SIGKILL exit.
   void setHostCheckOomGuard(std::function<bool()> guard);
   // The limits in force for one Worker here: what it names, else this node's own.
+  void recordInstalledPeak(const std::string& worker, uint64_t memoryMiB, uint64_t peak);
   WorkerLimits effectiveLimits(const std::string& workerId, bool durable = false) const;
   bool hot(const std::string& worker, const std::string& hash, uint32_t idleMs) const;
   std::shared_ptr<ProcessCall> select(const std::string& worker);

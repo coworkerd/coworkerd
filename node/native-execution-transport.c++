@@ -1,3 +1,4 @@
+#include "resident-http-channel.h"
 #include "native-execution-transport.h"
 #include "durable-budget-registry.h"
 #include "request-lease.h"
@@ -781,11 +782,15 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
       // the exact native receipt, never by reinterpreting an uncertain send.
       if (isRetiring())
         refuseOwner("shared execution generation is retiring", PreExecutionRefusal::RETIRING);
+      const auto* httpLoad = load && nodeOwner && !threadedDurable && resident && !checkingLoad &&
+          !preparation && !object && operation->delivery == NativeExecutionState::Delivery::PUBLIC_HTTP
+          ? std::get_if<OrdinaryLoad>(&input) : nullptr;
+      const bool installHttp = httpLoad && httpLoad->httpAdmission && !connection->residentHttp;
       auto submitted = connection->prepareOpen(invocationId, wire, props,
           kj::mv(budgetToken), budgetTicket, kj::mv(nativeLease), !threadedDurable && operation->ordinaryCpuHeadroom,
           !threadedDurable && reselected, resident,
           operation->delivery == NativeExecutionState::Delivery::PUBLIC_UPGRADE,
-          operation->delivery != NativeExecutionState::Delivery::EVENT, action, route)
+          operation->delivery != NativeExecutionState::Delivery::EVENT, action, route, installHttp)
           .send([&](const NativeExecutionAttempt& attempt) {
         endpoint = attempt.endpoint;
         sequence = attempt.sequence;
@@ -1021,6 +1026,19 @@ kj::Promise<NativeExecutionPrepared> NativeExecutionTransport::openThreaded(std:
           connection->noteResident(*current, sequence, prepared.residentInstance, prepared.objectTree);
       } else if (load) {
         connection->noteResident(sharedKey, sequence, prepared.residentInstance);
+        if (installHttp && prepared.residentHttpReady && !connection->residentHttp &&
+            resident == prepared.residentInstance &&
+            connection->residentInstance(sharedKey) == resident) {
+          auto report = std::make_shared<resident_http::Report>(httpLoad->httpWorker,
+              destination->processId, endpoint.processGeneration, resident);
+          auto channel = std::make_shared<resident_http::Channel>(httpLoad->httpAdmission,
+              std::move(report), endpoint.sessionIncarnation);
+          connection->residentHttp = channel;
+          auto& index = resident_http::installed;
+          if (!index.contains(sharedKey) && index.size() >= 512) index.erase(index.begin());
+          index.insert_or_assign(sharedKey, resident_http::Installation{connection.weak(), weak_from_this()});
+          channel->start(*this, endpoint, sharedKey);
+        }
       }
       KJ_REQUIRE(!threadedSql || !operation->lifetime->sqlClientGone, "SQL client disconnected before native application entry");
       cancelPendingSql.cancel();

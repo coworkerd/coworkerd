@@ -20,6 +20,8 @@
 
 namespace coworkerd {
 
+namespace resident_http { class Channel; }
+
 struct NativeExecutionEndpoint {
   uint64_t nodeOwner;
   std::string nodeIncarnation;
@@ -78,6 +80,7 @@ struct NativeExecutionPrepared {
   uint64_t residentInstance = 0;
   kj::Maybe<capnp::HttpService::Client> http;
   uint64_t objectTree = 0;
+  bool residentHttpReady = false;
 };
 
 struct NativeExecutionRefused {
@@ -99,6 +102,7 @@ class NativeRpcSession final: public std::enable_shared_from_this<NativeRpcSessi
 
 public:
   ~NativeRpcSession() { writes.sample = kj::none; }
+  std::shared_ptr<resident_http::Channel> residentHttp;
 
   // A transport-local use pins both the socket and its explicit activity.
   // Copies represent independent waiters; no ownership heuristic is used.
@@ -344,7 +348,7 @@ public:
       kj::Maybe<v1::rpc::NativeLeaseControl::Client> lease = kj::none, bool ordinaryCpuHeadroom = false,
       bool ordinaryReselected = false, uint64_t residentInstance = 0, bool offerSocketUpgrade = false,
       bool ingressHttp = false, kj::Maybe<v1::rpc::NativeObjectAction::Reader> action = kj::none,
-      const ObjectRoute* object = nullptr) {
+      const ObjectRoute* object = nullptr, bool installResidentHttp = false) {
     KJ_REQUIRE(execution.get() != nullptr, "native execution session has not started");
     KJ_REQUIRE(invocationId.size() > 0, "native invocation needs an identity");
     if (object) {
@@ -387,6 +391,7 @@ public:
     if (ingressHttp) {
       KJ_REQUIRE(!execution->durable && request.hasLease(), "HTTP delivery requires an ordinary request lease");
       request.setIngressHttp(true);
+      if (installResidentHttp) request.setInstallResidentHttp(true);
       request.setFixedResponse(bulk != nullptr);
       request.setDirectResponse(bulk != nullptr);
     }
@@ -647,7 +652,7 @@ private:
                 instance, kj::none, objectTree};
           }
           return NativeExecutionPrepared{nullptr, prepared.getBudgetAccepted(),
-              instance, kj::mv(http)};
+              instance, kj::mv(http), 0, prepared.getResidentHttpReady()};
         }
         // A legacy peer ignores ingressHttp. Consume the same prepared event,
         // never issue another open when the HTTP field is absent.
