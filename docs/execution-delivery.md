@@ -36,6 +36,62 @@ With `ctx.acceptWebSocket()`, the node can instead retain a parked socket and
 wake the object for a new event. See [Durable Object homes](execution-model.md#durable-object-homes)
 and the [session schema](../common/schema/coworkerd.capnp) for the separate paths.
 
+## Local GETs on an installed Worker
+
+`ingress.residentHttpMaxInFlight` opts a node into this path. The default is
+zero. Values from 1 through 192 bound concurrent direct calls across accepting
+loops, including calls that still have background work. For example, to try a
+limit of 48 with an upgraded kernel, set the following field alongside the
+other ingress settings and restart the node.
+
+```json
+{
+  "ingress": {
+    "residentHttpMaxInFlight": 48
+  }
+}
+```
+
+The first requests follow ordinary placement and native execution. With a
+single live member, control can publish an exact authority and path after
+ordinary selection. This requires a plain Worker with no bindings, assets,
+secrets, declared classes or outbound policy. Catalog invalidation, an expired
+route proof, a changed member set or an unavailable executor forces a new
+ordinary selection. A hot request still carries its own URL including query,
+headers, invocation identity, deadline and subrequest limit.
+
+A warm ordinary Open can ask the threaded kernel to install the selected
+descriptor. The kernel must confirm the installation before the node attaches
+one multiplexed stream to the same native session and resident instance. Both
+ends check the endpoint identity. An older kernel leaves the confirmation bit
+clear and continues to serve ordinary requests. The existing RPC session
+remains the owner. Registration and the ordinary path still use Cap'n Proto.
+
+For a bodyless GET with a matching publication, ingress checks local capacity
+and sends one request without a separate prepare exchange. A full direct
+limit returns HTTP 503. A miss before dispatch can use the ordinary path.
+After dispatch, refusal, cancellation or channel loss never retries the call.
+The executor checks its local generation, deadline, memory and admission
+state before entering the Worker. Each response has an independent credit
+window. A response with outstanding `waitUntil` work holds its lane and
+outbound budget until completion. Uploads, upgrades and other methods keep
+their existing delivery paths.
+
+With the option enabled, inspect `residentHttp` under `/__coworkerd/state`.
+Look for increases in `starts` and `responses` for a warmed route. The usage
+collector applies cumulative start and CPU deltas per registration. It samples
+health every 25 ms. These observations can lag, and outstanding direct calls
+use a separate limit from ordinary placement. A child crash can lose the
+last usage sample. On closure, `unconfirmed` counts submissions for which
+the kernel reported neither a start nor a refusal. These calls are never
+automatically replayed or billed as confirmed starts.
+
+Run `ctest --test-dir build -R '^node-resident-http$'` after building
+`coworkerd-resident-http-test`. With the paired kernel installed, run the
+[cluster case](../tests/cluster/README.md) named `resident-http`. It checks
+direct responses across a version change, concurrent header and query
+isolation, POST fallback, and settled accounting.
+
 ## Measurements for the paired implementation
 
 These Linux arm64 measurements used [coworkerd 7291db43](https://github.com/coworkerd/coworkerd/commit/7291db43f904d32c66ec345b794eab50b3b0a256)

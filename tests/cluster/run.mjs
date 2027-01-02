@@ -1,4 +1,5 @@
 import { membershipGeneration } from './membership-generation.mjs';
+import { residentHttp } from './resident-http.mjs';
 import { nativeSessionWorkingSet } from './native-session-working-set.mjs';
 import assert from 'node:assert/strict';
 import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
@@ -905,6 +906,7 @@ export async function main(args, executeSuite = runSuite) {
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER ??= '1';
   let suites = defaultSuites();
   const namedOnly = [
+    'resident-http',
     'durable-drain-traffic-50ms',
     'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-recovery',
     'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting',
@@ -945,6 +947,14 @@ export async function main(args, executeSuite = runSuite) {
     const suite = suites.find(({ selected }) => selected[0][0] === 'durable-drain-traffic');
     const [[, runDrain]] = suite.selected;
     suites = [{ ...suite, selected: [[selection, cluster => runDrain(cluster, 50)]] }];
+  } else if (args.length === 2 && !list && selection === 'resident-http') {
+    suites = [{ selected: [[selection, residentHttp]], options: {
+      singleNode: true,
+      configureNode: () => ({
+        ingressPlacement: true, ingress: { residentHttpMaxInFlight: 48 },
+        processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+      }),
+    } }];
   } else if (args.length === 2 && !list && selection === 'outbound-worker-cold-cancel') {
     const testBinary = process.env.COWORKERD_CLUSTER_ORDINARY_TEST_BINARY;
     if (!testBinary) throw new Error(`${selection} requires COWORKERD_CLUSTER_ORDINARY_TEST_BINARY`);
