@@ -74,10 +74,18 @@ one multiplexed stream to the same native session and resident instance. Both
 ends check the endpoint identity. An older kernel leaves the confirmation bit
 clear and continues to serve ordinary requests. The existing RPC session
 remains the owner. Registration and the ordinary path still use Cap'n Proto.
+If attachment fails, an otherwise healthy session can remain on ordinary
+delivery until session replacement. A run with successful GETs alone does
+not establish that the direct path was active.
 
-For a bodyless GET with a matching publication, ingress checks local capacity
-and sends one request without a separate prepare exchange. A full direct
-limit returns HTTP 503. A miss before dispatch can use the ordinary path.
+For a bodyless GET with a matching publication, ingress acquires a waiting
+slot, checks local capacity and sends one request without a separate prepare
+exchange. Closing the shared ingress budget immediately blocks new direct
+calls, even before each forwarding loop receives its drain notification. A
+new local root refused at this point receives 503 `SERVER_DRAINING` with
+`dispatched: false` and `retryable: true`. An admitted stream can finish
+until the drain deadline. Hitting the direct limit returns HTTP 503.
+A miss before dispatch can use the ordinary path.
 After dispatch, refusal, cancellation or channel loss never retries the call.
 The executor checks its local generation, deadline, memory and admission
 state before entering the Worker. Each response has an independent credit
@@ -93,6 +101,13 @@ use a separate limit from ordinary placement. A child crash can lose the
 last usage sample. On closure, `unconfirmed` counts submissions for which
 the kernel reported neither a start nor a refusal. These calls are never
 automatically replayed or billed as confirmed starts.
+
+A path route can depend on the absence of a hostname claim or a competing
+tenant. When the catalog's one-second negative cache entry expires, that
+route cannot use direct dispatch until the ordinary path verifies and
+publishes it again. This can account for short bursts of ordinary GETs
+even with an active attachment. Check `sent` and `starts` when comparing
+paths.
 
 ### Calling an active Durable Object
 
@@ -142,21 +157,30 @@ This is the protocol proposed for review following the
 The [node](../node/resident-http-stream.h) and
 [threaded kernel](https://github.com/coworkerd/workerd/pull/108) use the
 same local, native-endian stream. The registration reply contains four
-64-bit values in order, protocol version 2, session cookie, resident instance
+64-bit values in order, protocol version 3, session cookie, resident instance
 and subrequest allowance. A missing confirmation or a mismatched reply
 prevents direct dispatch. No shared memory or remote protocol is involved.
 
-Each lane carries one GET at a time. An `H` frame supplies the status and
-headers and may also carry body bytes. It must make progress even when the
-producer waits for the client to open an event stream. Further bytes use
-`B`. A five-byte frame header precedes up to 32,768 payload bytes. A full
-frame leaves the next byte for a subsequent frame.
+Each lane carries one GET at a time. Each frame has a five-byte header
+and up to 32,768 payload bytes. An `H` frame supplies the status and
+headers and can also carry the first body bytes. Larger heads use full
+`h` continuation frames followed by one final `H`. In this case all body
+bytes use separate `B` frames. A producer can wait for the client to see
+the headers before sending any body data. Field lengths use 16 bits.
+A value of 65,535 introduces a 32-bit length.
+
+The receiver accumulates only the fragments received and validates the
+whole head before forwarding it. The encoded head is limited to 64 MiB,
+matching the size budget of the local RPC reader. Large heads can consume
+more memory than the per-lane flow-control window during assembly. Both
+ends release that storage after the headers are sent.
 
 | Terminal evidence | Node action |
 | --- | --- |
 | `N` capacity, `R` owner retiring | Return retryable 503 with `dispatched: false`. For `R`, withdraw only the matching installation for future GETs. |
 | `E` admission expired | Return 410 with `dispatched: false` and `retryable: false`. |
 | `C`, `M`, `P` | Report the known CPU, isolate memory or process pressure [error](guide/errors.md). |
+| `U` native unsupported operation | Return 501 `NOT_SUPPORTED` with up to 256 bytes of feature name. JavaScript error text cannot select this result. |
 | `X` or lost reply | Use independently observed termination evidence when available. Otherwise report `RESULT_UNCERTAIN`. |
 | `Z`, `W` | Complete the response. With `W`, keep the lane until the final `F` or drain timeout. |
 
@@ -173,7 +197,9 @@ lanes per registration, leaving room for closing lanes even if all 192
 active calls use one session. Each lane has a 128 KiB window per direction.
 192 full windows total 24 MiB in one direction before other buffers. Memory
 is allocated as bytes arrive. Parking a drained lane frees receive buffers
-larger than 4 KiB. Idle lanes can remain across multiple registrations.
+larger than 4 KiB. After the last write completes, the sender releases any
+batch buffer whose capacity exceeds 128 KiB. Idle lanes can remain across
+multiple registrations.
 
 The immediate limit counts calls across tenants, including background work.
 One tenant can exhaust it and cause 503s for another. It provides no tenant
@@ -191,7 +217,9 @@ persisted data needs conversion.
 Run `ctest --test-dir build -R '^node-resident-http$'` after building
 `coworkerd-resident-http-test`. After updating the kernel pin, explicitly run
 the [cluster case](../tests/cluster/README.md) with
-`node tests/cluster/run.mjs "$kernel" resident-http`. It checks direct starts
+`node tests/cluster/run.mjs "$kernel" resident-http`. The case compares header fields,
+body bytes and public error responses with the option off and on. It
+checks the shared drain cutoff before loop notification, direct starts
 across a version change, header and query isolation, POST fallback,
 headers before the first event, a connected response past its admission
 deadline and background completion after a truncated body.

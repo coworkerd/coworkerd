@@ -48,6 +48,9 @@ public:
     servingAsset = false;
     if (decision != InvocationSocketBudget::IngressDecision::WAITING) budget.reset();
   }
+  bool waiting() const {
+    return decision == InvocationSocketBudget::IngressDecision::WAITING && budget && !servingAsset;
+  }
   bool overBudget() const { return decision == InvocationSocketBudget::IngressDecision::OVER_BUDGET; }
   void finish() const {
     if (budget) {

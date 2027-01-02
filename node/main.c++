@@ -949,8 +949,16 @@ int run(Launch launch) {
             << " egress=" << (egressOn ? "unix:" + egressSocket : std::string("off"))
             << " threadedExecutable=" << serverConfig.processPool.threadedExecutable << std::endl;
 
+  auto notifyForwarding = drain.started();
+  // The resident HTTP test holds the loop notification after the shared
+  // cutoff so that a new request can exercise the interval deterministically.
+  if (auto delay = environmentUnsigned("COWORKERD_FORWARDING_DRAIN_DELAY_MS_FOR_TEST", 0, 60000)) {
+    notifyForwarding = notifyForwarding.then([&timer, delay] {
+      return timer.afterDelay(static_cast<int64_t>(delay) * kj::MILLISECONDS);
+    });
+  }
   auto ingress = forwarding->run(timer)
-      .exclusiveJoin(drain.started().then([&]() -> kj::Promise<void> {
+      .exclusiveJoin(notifyForwarding.then([&]() -> kj::Promise<void> {
     forwarding->beginDrain();
     return kj::NEVER_DONE;
   })).exclusiveJoin(drain.ingressClosed().then([&]() -> kj::Promise<void> {

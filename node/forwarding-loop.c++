@@ -4622,6 +4622,7 @@ HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEve
 
 struct WireResult {
   resident_http::Outcome outcome = resident_http::Outcome::UNCERTAIN;
+  std::string feature;
   bool sent = false;
   bool pending = false;
   bool released = false;
@@ -4630,8 +4631,9 @@ struct WireResult {
 kj::Promise<void> receiveWire(kj::AsyncIoStream& stream, kj::HttpService::Response& out,
                               const kj::HttpHeaderTable& table, WireResult& result, resident_http::Report& epoch) {
   constexpr size_t prefix = 5;
-  constexpr size_t maxPayload = 32768;
-  constexpr size_t maxHead = maxPayload;
+  constexpr size_t maxPayload = resident_http::FRAME_PAYLOAD;
+  constexpr size_t maxHead = resident_http::MAX_RESPONSE_HEAD;
+  std::vector<kj::byte> partial;
   kj::byte buffer[prefix + maxPayload];
   size_t pos = 0, limit = 0;
   kj::Own<kj::AsyncOutputStream> body;
@@ -4658,6 +4660,21 @@ kj::Promise<void> receiveWire(kj::AsyncIoStream& stream, kj::HttpService::Respon
     KJ_REQUIRE(size <= maxPayload, "oversized response frame");
     using resident_http::Outcome;
     const auto outcome = static_cast<Outcome>(tag);
+    KJ_REQUIRE(partial.empty() || tag == 'h' || tag == 'H', "incomplete response head");
+    if (outcome == Outcome::UNSUPPORTED) {
+      KJ_REQUIRE(!result.sent && size <= resident_http::MAX_FEATURE && limit - pos <= size,
+                 "invalid unsupported-operation result");
+      result.feature.resize(size);
+      const size_t have = limit - pos;
+      if (have) std::memcpy(result.feature.data(), buffer + pos, have);
+      if (have < size) {
+        co_await stream.read(kj::arrayPtr(result.feature.data() + have, size - have).asBytes());
+      }
+      KJ_REQUIRE(std::all_of(result.feature.begin(), result.feature.end(),
+          [](unsigned char ch) { return ch >= ' ' && ch <= '~'; }), "invalid feature name");
+      result.outcome = outcome;
+      co_return;
+    }
     if (resident_http::refused(outcome) || outcome == Outcome::UNCERTAIN ||
         outcome == Outcome::CPU || outcome == Outcome::MEMORY || outcome == Outcome::PRESSURE) {
       KJ_REQUIRE(!result.sent && size == 0 && pos == limit, "worker failed after HTTP headers");
@@ -4677,7 +4694,8 @@ kj::Promise<void> receiveWire(kj::AsyncIoStream& stream, kj::HttpService::Respon
       abortIncomplete.cancel();
       co_return;
     }
-    KJ_REQUIRE((tag == 'H' && !result.sent) || (tag == 'B' && result.sent), "unexpected response frame");
+    KJ_REQUIRE(((tag == 'h' || tag == 'H') && !result.sent) || (tag == 'B' && result.sent),
+               "unexpected response frame");
     if (limit - pos < size) {
       size_t kept = limit - pos;
       if (kept != 0) std::memmove(buffer, buffer + pos, kept);
@@ -4689,9 +4707,21 @@ kj::Promise<void> receiveWire(kj::AsyncIoStream& stream, kj::HttpService::Respon
     auto p = buffer + pos;
     pos += size;
     auto end = buffer + pos;
+    if (tag == 'h' || !partial.empty()) {
+      // Grow only for bytes we actually received. A continuation is always a
+      // full frame. The final H completes the head before send() can run.
+      KJ_REQUIRE(size > 0 && size <= maxHead - partial.size(), "invalid response head size");
+      partial.insert(partial.end(), p, end);
+      if (tag == 'h') {
+        KJ_REQUIRE(size == maxPayload && partial.size() < maxHead, "invalid header continuation");
+        continue;
+      }
+      p = partial.data();
+      end = p + partial.size();
+    }
     if (tag == 'H') {
-      KJ_REQUIRE(size >= 14 + sizeof(uint64_t), "truncated response head");
-      auto headEnd = p + (size < maxHead ? size : maxHead);
+      KJ_REQUIRE(end - p >= 14 + sizeof(uint64_t), "truncated response head");
+      auto headEnd = end;
       uint64_t observed;
       std::memcpy(&observed, p, sizeof(observed));
       p += sizeof(observed);
@@ -4704,11 +4734,18 @@ kj::Promise<void> receiveWire(kj::AsyncIoStream& stream, kj::HttpService::Respon
       p += sizeof(remaining);
       KJ_REQUIRE(status >= 100 && status <= 599, "invalid response status");
       auto readText = [&]() -> kj::StringPtr {
-        uint16_t length;
-        KJ_REQUIRE(static_cast<size_t>(headEnd - p) >= sizeof(length), "missing field length");
-        std::memcpy(&length, p, sizeof(length));
-        p += sizeof(length);
-        KJ_REQUIRE(headEnd - p >= length, "invalid response field length");
+        uint16_t shortLength;
+        KJ_REQUIRE(static_cast<size_t>(headEnd - p) >= sizeof(shortLength), "missing field length");
+        std::memcpy(&shortLength, p, sizeof(shortLength));
+        p += sizeof(shortLength);
+        uint32_t length = shortLength;
+        if (shortLength == UINT16_MAX) {
+          KJ_REQUIRE(static_cast<size_t>(headEnd - p) >= sizeof(length), "missing extended length");
+          std::memcpy(&length, p, sizeof(length));
+          p += sizeof(length);
+          KJ_REQUIRE(length >= UINT16_MAX, "invalid extended length");
+        }
+        KJ_REQUIRE(static_cast<size_t>(headEnd - p) >= length, "invalid response field length");
         // Reuse one byte of the length prefix to make room for the NUL required
         // by StringPtr. send() consumes all header views before we reuse buffer.
         auto text = reinterpret_cast<char*>(p - 1);
@@ -4732,8 +4769,13 @@ kj::Promise<void> receiveWire(kj::AsyncIoStream& stream, kj::HttpService::Respon
         KJ_REQUIRE(static_cast<uint64_t>(end - p) <= remaining, "response exceeds content length");
         expected = remaining;
       }
+      KJ_REQUIRE(partial.empty() || p == end, "unexpected body in a fragmented head");
       result.sent = true;
       body = out.send(status, statusText, headers, expected);
+      if (!partial.empty()) {
+        std::vector<kj::byte>().swap(partial);
+        continue;
+      }
     }
     size_t count = end - p;
     if (remaining != UINT64_MAX) {
@@ -4882,7 +4924,10 @@ public:
     // A miss is free to take ordinary admission only until the first send.
     // Once submitted, neither a disconnect nor a refusal triggers a replay.
     const auto target = std::string_view(url.cStr(), url.size());
-    if (policyMemory && !reader && residentAssets && !resident_http::installed.empty() &&
+    // CONTROL closes the shared ingress budget before notifying this loop.
+    // Only the acquired credit covers the interval up to direct admission.
+    // A draining arrival must still receive the normal gateway refusal.
+    if (wait.waiting() && policyMemory && !reader && residentAssets && !resident_http::installed.empty() &&
         method == kj::HttpMethod::GET && target.starts_with('/') && !headers.isWebSocket() &&
         body.tryGetLength().orDefault(1) == 0) {
       KJ_IF_SOME(raw, headers.get(kj::HttpHeaderId::HOST)) {
@@ -4970,13 +5015,14 @@ public:
                   auto evidence = resident_http::takeLimit("http-invocation-" + std::string(ids.text, 32));
                   if (result.outcome == Outcome::UNCERTAIN) result.outcome = evidence;
                 }
-                auto rejection = resident_http::rejection(result.outcome);
+                auto rejection = resident_http::rejection(result.outcome, result.feature);
                 auto outHeaders = headers.cloneShallow();
                 outHeaders.clear();
                 outHeaders.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
                 const auto msg = invocationRefusalBody(rejection, deadline, rejection.reason);
-                auto out = traced.send(rejection.status, rejection.status == 410 ? "Gone" : "Service Unavailable",
-                                       outHeaders, msg.size());
+                auto statusText = rejection.status == 410 ? "Gone" :
+                    rejection.status == 501 ? "Not Implemented" : "Service Unavailable";
+                auto out = traced.send(rejection.status, statusText, outHeaders, msg.size());
                 co_return co_await out->write(kj::arrayPtr(msg.data(), msg.size()).asBytes());
               }
             }

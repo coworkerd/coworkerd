@@ -342,6 +342,9 @@ void exerciseResidentFailureEvidence() {
     KJ_REQUIRE(refused.status == 503 && refused.code == "OVERLOADED");
     KJ_REQUIRE(refused.json().find("\"dispatched\":false,\"retryable\":true") != std::string::npos);
   }
+  auto unsupported = rejection(Outcome::UNSUPPORTED, "cache");
+  KJ_REQUIRE(unsupported.status == 501 && unsupported.code == "NOT_SUPPORTED" &&
+             unsupported.reason == "NOT_SUPPORTED: cache" && !unsupported.retryable);
   auto expired = rejection(Outcome::EXPIRED);
   KJ_REQUIRE(expired.status == 410 && expired.code == "LEASE_EXPIRED");
   KJ_REQUIRE(expired.json().find("\"dispatched\":false,\"retryable\":false") != std::string::npos);

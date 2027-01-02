@@ -953,14 +953,20 @@ export async function main(args, executeSuite = runSuite) {
     const [[, runDrain]] = suite.selected;
     suites = [{ ...suite, selected: [[selection, cluster => runDrain(cluster, 50)]] }];
   } else if (args.length === 2 && !list && selection === 'resident-http') {
-    suites = [{ selected: [[selection, residentHttp]], options: {
-      singleNode: true,
-      nodeEnvironment: () => ({ COWORKERD_LEASE_TTL_MS: '500', COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
-      configureNode: () => ({
-        ingressPlacement: true, ingress: { residentHttpMaxInFlight: 48 },
-        processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
-      }),
-    } }];
+    suites = [false, true].map(enabled => ({
+      selected: [[selection, cluster => residentHttp(cluster, enabled)]],
+      options: {
+        singleNode: true,
+        nodeEnvironment: () => ({
+          COWORKERD_LEASE_TTL_MS: '500', COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1',
+          COWORKERD_FORWARDING_DRAIN_DELAY_MS_FOR_TEST: '1500',
+        }),
+        configureNode: () => ({
+          ingressPlacement: true, ingress: { residentHttpMaxInFlight: enabled ? 48 : 0 },
+          processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+        }),
+      },
+    }));
   } else if (args.length === 2 && !list && selection === 'outbound-worker-cold-cancel') {
     const testBinary = process.env.COWORKERD_CLUSTER_ORDINARY_TEST_BINARY;
     if (!testBinary) throw new Error(`${selection} requires COWORKERD_CLUSTER_ORDINARY_TEST_BINARY`);
