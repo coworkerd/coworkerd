@@ -52,14 +52,21 @@ other ingress settings and restart the node.
 }
 ```
 
-The first requests follow ordinary placement and native execution. With a
-single live member, control can publish an exact authority and path after
-ordinary selection. This requires a plain Worker with no bindings, assets,
-secrets, declared classes or outbound policy. Catalog invalidation, an expired
-route proof, a changed member set or an unavailable executor forces a new
-ordinary selection. A delayed publication must still win against the current
-default tenant's routes. A hot request still carries its own URL including query,
-headers, invocation identity, deadline and subrequest limit.
+The first requests use ordinary selection and native execution. In a
+single-member deployment, control can publish an exact authority and path
+for a plain Worker. With `ingressPlacement: false` the public Worker stays
+on its ingress node even in a cluster. In that mode a Worker can also use
+Durable Object bindings to its own pinned version, provided the class maps
+to a known namespace and the binding has no platform database. Service
+bindings, assets, secrets, attached sources, multiple version pins and
+outbound policies still prevent publication.
+
+Control checks active local membership, the deployment catalog and the
+selected Worker before publication. A route miss, expired proof or retired
+executor requires ordinary selection again. Every matched request has its
+own URL including query, headers, invocation identity, deadline and
+subrequest limit. The published route only selects the public Worker.
+The owner of a Durable Object is determined separately for each call.
 
 A warm ordinary Open can ask the threaded kernel to install the selected
 descriptor. The kernel must confirm the installation before the node attaches
@@ -86,6 +93,38 @@ use a separate limit from ordinary placement. A child crash can lose the
 last usage sample. On closure, `unconfirmed` counts submissions for which
 the kernel reported neither a start nor a refusal. These calls are never
 automatically replayed or billed as confirmed starts.
+
+### Calling an active Durable Object
+
+The first subrequest that needs the parent on the control loop materializes
+its budget. Concurrent children, loopback calls and work during drain share
+the same allowance for this invocation. Control validates the invocation,
+tree, version pin and source. A missing or expired parent cannot grant a
+new budget. A separate request gets its own allowance even if both calls
+use the same registered copy.
+
+A paired kernel can send a bodyless object GET or start a JS session on
+the binding channel directly. A JS session can pipeline its first method
+while the node checks placement. A peer that negotiated combined delivery
+receives the operation with the invocation. The owner checks membership,
+shard ownership, order, admission and the caller's deadline. A confirmed
+resident instance and object tree allow the owner to submit the operation
+to the existing execution session. A new admission is still required for
+each call. Loop-local registrations are withdrawn on cancellation. After
+commit, losing a receipt cannot authorize another execution.
+
+If the operation finishes within the receipt budget, the native session
+can include a bounded HTTP response or a JS result with its original live
+pipeline. The JS optimization excludes application disposers, externally
+pushed values and other capabilities. The caller can issue a speculative
+property read before the method returns. A slow result, stream or error
+continues on the original invocation. The shared caller lease still
+covers cancellation and outstanding background work.
+
+The node and kernel negotiate this local interface at installation. Deploy
+the pair together when enabling direct object bindings. Setting
+`residentHttpMaxInFlight` to zero disables direct public GETs. It leaves
+the object delivery protocol available to calls from ordinary Workers.
 
 ### Local GET wire decision
 
