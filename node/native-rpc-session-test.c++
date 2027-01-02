@@ -550,25 +550,24 @@ void exerciseDurableExecutionRefusals() {
       session->registerExecution({}, "fixture:42", requested, "route", true)).wait(io.waitScope);
   KJ_REQUIRE(KJ_REQUIRE_NONNULL(registered).endpoint == endpoint);
   {
-    const std::string key = "namespace\nobject\n11\n11\n1\nrevision";
-    const std::string newEpoch = "namespace\nobject\n12\n12\n1\nrevision";
-    KJ_REQUIRE(session->residentInstance("route") == 0 && session->residentInstance(key) == 0);
+    auto route = session->newObjectRoute();
+    KJ_REQUIRE(route.residentInstance() == 0 && route.objectTree() == 0);
     auto submit = [&](kj::StringPtr id, kj::StringPtr descriptor, uint64_t instance) {
-      auto pending = session->prepareOpen(id, descriptor, kj::none, nullptr, 0, kj::none, false, false, instance);
+      auto pending = session->prepareOpen(id, descriptor, kj::none, nullptr, 0, kj::none, false, false,
+          instance, false, false, kj::none, &route);
       auto result = timer.timeoutAfter(5 * kj::SECONDS,
           pending.send([](const auto&) {})).wait(io.waitScope);
       return result.get<coworkerd::NativeExecutionPrepared>().residentInstance;
     };
     const auto instance = submit("A", "accepted", 0);
     KJ_REQUIRE(instance == 37);
-    session->noteResident(key, 1, instance);
-    KJ_REQUIRE(session->residentInstance(key) == 37 && session->residentInstance(newEpoch) == 0 &&
-        session->residentInstance(key + "-new-version") == 0);
-    auto oldPeer = submit("compact", "compact", session->residentInstance(key));
+    session->noteResident(route, 1, instance);
+    KJ_REQUIRE(route.residentInstance() == 37 && session->newObjectRoute().residentInstance() == 0);
+    auto oldPeer = submit("compact", "compact", route.residentInstance());
     KJ_REQUIRE(oldPeer == 0);
-    session->noteResident(key, 2, oldPeer);
-    session->noteResident(key, 1, instance);
-    KJ_REQUIRE(session->residentInstance(key) == 0, "delayed proof must not restore a stale route");
+    session->noteResident(route, 2, oldPeer);
+    session->noteResident(route, 1, instance);
+    KJ_REQUIRE(route.residentInstance() == 0, "delayed proof must not restore a stale route");
   }
   auto open = [&](kj::StringPtr descriptor) {
     auto request = session->prepareOpen("unready-wal", descriptor);
@@ -1329,6 +1328,202 @@ private:
   size_t& calls;
 };
 
+class ObjectOwner final: public rpc::NativeExecutionSession::Server {
+public:
+  ObjectOwner(coworkerd::NativeExecutionEndpoint endpoint, ExecutionBootstrap::Opens& received,
+      kj::Maybe<int> fd): endpoint(endpoint), received(received),
+      bulk(std::make_shared<coworkerd::native::BulkTransport>(fd,
+          [](size_t bytes, bool) -> kj::Own<void> { return kj::heap<size_t>(bytes); })) {}
+
+  kj::Promise<void> open(OpenContext context) override {
+    auto attempt = context.getParams().getAttempt();
+    record(attempt);
+    const bool other = attempt.getInvocationId() == "B/load";
+    KJ_REQUIRE(other || attempt.getInvocationId() == "load", "delivery fell back to open");
+    auto result = context.getResults().initResult();
+    result.setAttempt(attempt);
+    auto prepared = result.initPrepared();
+    prepared.setDispatcher(kj::heap<Dispatcher>(dispatches));
+    prepared.setResidentInstance(other ? 38 : 37);
+    prepared.setObjectTree(other ? 92 : 91);
+    return kj::READY_NOW;
+  }
+
+  kj::Promise<void> deliver(DeliverContext context) override {
+    auto params = context.getParams();
+    auto attempt = params.getAttempt();
+    record(attempt);
+    auto id = attempt.getInvocationId();
+    const bool other = id.startsWith("B/");
+    KJ_REQUIRE(params.getObjectTree() == (other ? 92 : 91) && params.getResidentInstance() == (other ? 38 : 37) &&
+        params.getBudgetTicket() == 100 + attempt.getSequence() && params.getCfBlobJson() == "compact");
+    auto result = context.getResults().initResult();
+    result.setAttempt(attempt);
+    if (id == "fenced") {
+      result.initRefused().setReason(rpc::NativeExecutionRefusal::FENCED);
+      return kj::READY_NOW;
+    }
+    if (id == "stale") result.getAttempt().setSequence(attempt.getSequence() - 1);
+    auto prepared = result.initPrepared();
+    prepared.setResidentInstance(id == "wrong-instance" ? 38 : params.getResidentInstance());
+    prepared.setObjectTree(id == "wrong-tree" ? 92 : params.getObjectTree());
+    prepared.setBudgetAccepted(id != "no-budget");
+    if (id == "mixed") prepared.setDispatcher(kj::heap<Dispatcher>(dispatches));
+    auto action = params.getAction();
+    if (action.isMethod()) {
+      KJ_REQUIRE(action.getMethod().getMethodName() == "read" && action.totalSize().capCount == 0);
+      rpc::JsRpcTarget::Client method = kj::heap<Continuation>();
+      prepared.setMethod(capnp::membrane(kj::mv(method),
+          kj::refcounted<coworkerd::native::ValueMembrane>(bulk)));
+      class Session final: public rpc::JsRpcSession::Server {};
+      if (id != "no-session") prepared.setSession(kj::heap<Session>());
+    } else {
+      KJ_REQUIRE(action.getGet().getUrl() == "https://object/read");
+      class Http final: public capnp::HttpService::Server {};
+      prepared.setHttp(kj::heap<Http>());
+    }
+    return kj::READY_NOW;
+  }
+
+private:
+  // The action already carried the arguments. Only the real result pusher
+  // is needed to release this running answer, including its large JS value.
+  class Continuation final: public rpc::JsRpcTarget::Server {
+    kj::Promise<void> call(CallContext context) override {
+      auto params = context.getParams();
+      KJ_REQUIRE(!params.hasMethodName() && !params.getOperation().hasCallWithArgs());
+      auto callback = params.getResultsStreamHandler().getExternalPusher().castAs<rpc::JsRpcTarget>();
+      auto result = co_await callback.callRequest().send();
+      KJ_REQUIRE(result.getResult().getAs<capnp::Text>() == "callback");
+      auto data = context.getResults().getResult().initAs<capnp::Data>(1'048'593);
+      data[data.size() - 1] = 71;
+    }
+  };
+
+  void record(rpc::NativeExecutionAttempt::Reader attempt) {
+    received.emplace_back(attempt.getInvocationId().cStr(), attempt.getSequence());
+    KJ_REQUIRE(coworkerd::NativeExecutionEndpoint::read(attempt.getEndpoint()) == endpoint &&
+        attempt.getSequence() == received.size());
+  }
+
+  coworkerd::NativeExecutionEndpoint endpoint;
+  ExecutionBootstrap::Opens& received;
+  std::shared_ptr<coworkerd::native::BulkTransport> bulk;
+  uint dispatches = 0;
+};
+
+void exerciseObjectDelivery() {
+  using Prepared = coworkerd::NativeExecutionPrepared;
+  auto io = kj::setupAsyncIo();
+  auto wait = [&](auto promise) {
+    return io.provider->getTimer().timeoutAfter(5 * kj::SECONDS, kj::mv(promise)).wait(io.waitScope);
+  };
+  auto fails = [](auto run, kj::StringPtr expected) {
+    auto error = kj::runCatchingExceptions(run);
+    KJ_REQUIRE(KJ_REQUIRE_NONNULL(error).getDescription().contains(expected), expected);
+  };
+  TaskErrors errors;
+  kj::TaskSet deferredDeletes(errors);
+  ExecutionBootstrap::Opens registered, received;
+  int fds[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+  auto session = coworkerd::NativeRpcSession::create(deferredDeletes);
+  session->setStream(io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[0])));
+  auto peer = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fds[1]));
+  const coworkerd::NativeExecutionEndpoint endpoint{0, "fixture-epoch", 42, 3, 2, 1};
+  coworkerd::CoarseTwoPartyServer server(rpc::NativeExecutionSession::Client(
+      kj::heap<ObjectOwner>(endpoint, received, peer->getFd())));
+  auto listening = acknowledgeRegistration(*peer, endpoint, false, true)
+      .then([&] { return server.accept(*peer); }).eagerlyEvaluate(nullptr);
+  const coworkerd::NativeExecutionEndpoint requested{0, "fixture-epoch", 42, 0, 0, 0};
+  auto registration = wait(session->registerExecution({}, "fixture:42", requested, "route", true));
+  KJ_REQUIRE(KJ_REQUIRE_NONNULL(registration).endpoint == endpoint);
+  session->enableBulkTransfer(std::make_shared<coworkerd::NativeExecutionByteBudget>(32 << 20));
+  auto record = [&](const coworkerd::NativeExecutionAttempt& attempt) {
+    KJ_REQUIRE(attempt.endpoint == endpoint && attempt.sequence == registered.size() + 1);
+    registered.emplace_back(attempt.invocationId.cStr(), attempt.sequence);
+  };
+  auto route = session->newObjectRoute();
+  auto other = session->newObjectRoute();
+  auto prepare = [&](kj::StringPtr id, bool method = false, bool budget = true) {
+    capnp::MallocMessageBuilder message;
+    auto action = message.initRoot<rpc::NativeObjectAction>();
+    if (method) action.initMethod().setMethodName("read");
+    else action.initGet().setUrl("https://object/read");
+    const auto& receiver = id.startsWith("B/") ? other : route;
+    return session->prepareOpen(id, "compact", kj::none, nullptr, budget ? 101 + registered.size() : 0,
+        kj::none, false, false, receiver.residentInstance(), false, false, action.asReader(), &receiver);
+  };
+  fails([&] { (void)prepare("cold"); }, "resident object tree");
+  {
+    auto result = wait(session->prepareOpen("load", "full").send(record));
+    auto& loaded = result.get<Prepared>();
+    session->noteResident(route, 1, loaded.residentInstance, loaded.objectTree);
+    KJ_REQUIRE(route.objectTree() == 91 && other.objectTree() == 0);
+  }
+  fails([&] { (void)prepare("unticketed", false, false); }, "budget ticket");
+  {
+    auto delayed = session->prepareOpen("B/load", "full").send(record);
+    auto result = wait(prepare("get").send(record));
+    auto& get = result.get<Prepared>();
+    KJ_REQUIRE(get.budgetAccepted && get.residentInstance == 37 && get.objectTree == 91 && get.http == kj::none);
+    session->noteResident(route, 3, get.residentInstance, get.objectTree);
+    auto previous = wait(kj::mv(delayed));
+    auto& loaded = previous.get<Prepared>();
+    KJ_REQUIRE(session->noteResident(other, 2, loaded.residentInstance, loaded.objectTree));
+    KJ_REQUIRE(route.objectTree() == 91 && other.objectTree() == 92);
+    // A new registration for a previously evicted key must ignore every
+    // reply to attempts already issued when that registration was installed.
+    auto replacement = session->newObjectRoute();
+    KJ_REQUIRE(!session->noteResident(replacement, 3, 37, 91) && replacement.objectTree() == 0);
+    auto service = wait(get.dispatcher.getHttpServiceRequest().send());
+    KJ_REQUIRE(service.hasHttp());
+    fails([&] { wait(get.dispatcher.getHttpServiceRequest().send()); }, "already consumed");
+  }
+  auto checkOther = [&](kj::StringPtr id) {
+    auto result = wait(prepare(id).send(record));
+    auto& get = result.get<Prepared>();
+    KJ_REQUIRE(get.residentInstance == 38 && get.objectTree == 92);
+    session->noteResident(other, registered.back().second, get.residentInstance, get.objectTree);
+    KJ_REQUIRE(wait(get.dispatcher.getHttpServiceRequest().send()).hasHttp());
+  };
+  checkOther("B/get");
+  {
+    size_t callbacks = 0;
+    auto result = wait(prepare("method", true).send(record));
+    auto& dispatcher = result.get<Prepared>().dispatcher;
+    auto started = wait(dispatcher.jsRpcSessionRequest().send());
+    KJ_REQUIRE(started.hasSession() && started.hasTopLevel());
+    auto target = started.getTopLevel();
+    auto request = target.callRequest();
+    request.setMethodName("read");
+    request.getResultsStreamHandler().setExternalPusher(kj::heap<SmallJsCall>(callbacks));
+    auto answer = wait(request.send());
+    auto data = answer.getResult().getAs<capnp::Data>();
+    KJ_REQUIRE(data.size() == 1'048'593 && data[data.size() - 1] == 71 && callbacks == 1);
+    fails([&] { wait(target.callRequest().send()); }, "already taken");
+    fails([&] { wait(dispatcher.jsRpcSessionRequest().send()); }, "already consumed");
+  }
+  for (kj::StringPtr id: {"stale", "wrong-tree", "wrong-instance", "no-budget", "mixed", "no-session"}) {
+    auto pending = prepare(id, id == "no-session");
+    fails([&] { wait(pending.send(record)); },
+        id == "stale" ? "different attempt" : "invalid native object delivery receipt");
+    fails([&] { (void)pending.send(record); }, "already submitted");
+    KJ_REQUIRE(received == registered, "invalid delivery must not trigger a retry", id);
+  }
+  auto result = wait(prepare("fenced").send(record));
+  KJ_REQUIRE(result.get<coworkerd::NativeExecutionRefused>().reason == rpc::NativeExecutionRefusal::FENCED);
+  session->noteResident(route, registered.back().second, 0);
+  KJ_REQUIRE(!session->noteResident(route, 3, 37, 91));
+  KJ_REQUIRE(route.objectTree() == 0 && route.residentInstance() == 0);
+  fails([&] { (void)prepare("revoked"); }, "resident object tree");
+  KJ_REQUIRE(!session->noteResident(other, 2, 0), "a delayed fence cannot evict a fresh receiver");
+  checkOther("B/survives");
+  KJ_REQUIRE(received == registered && received.size() == 13);
+  session.reset();
+  wait(deferredDeletes.onEmpty());
+}
+
 class LargeJsCall final: public rpc::JsRpcTarget::Server {
 public:
   explicit LargeJsCall(rpc::JsRpcTarget::Client next): next(kj::mv(next)) {}
@@ -1414,6 +1609,7 @@ int main() {
   run("idle eviction", exerciseIdleEviction);
   run("execution receipts", exerciseExecutionReceipts);
   run("durable execution refusals", exerciseDurableExecutionRefusals);
+  run("object delivery", exerciseObjectDelivery);
   run("existing execution hint", exerciseExistingExecutionHint);
   run("stale registration", rejectStaleRegistration);
   run("registration resource", reportRegistrationResource);

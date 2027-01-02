@@ -1226,7 +1226,8 @@ private:
   using ObjectAdmission = std::variant<InvocationRejection, kj::Own<LoopPeerObjectDispatcher>>;
   kj::Promise<ObjectAdmission> admitObject(v1::rpc::ObjectInvocation::Reader remote,
       CallerLeaseSnapshot callerState, std::shared_ptr<RequestLease> caller,
-      OpenObjectInvocationContext* original, SelectedIngressRequest::Delivery delivery);
+      OpenObjectInvocationContext* original, SelectedIngressRequest::Delivery delivery,
+      std::shared_ptr<capnp::MallocMessageBuilder> objectAction = {});
 
   v1::rpc::PeerServer::Client& legacy() {
     KJ_IF_SOME(client, legacyClient) { return client; }
@@ -1819,7 +1820,7 @@ public:
       using Delivery = NativeExecutionState::Delivery;
       const auto kind = selected->isInternalCall() || peerCaller ? Delivery::EVENT
           : selected->socketReports ? Delivery::PUBLIC_UPGRADE : Delivery::PUBLIC_HTTP;
-      opened = transport->openGranted(std::move(delivery->grant), props, lease, {}, kind);
+      opened = transport->openGranted(std::move(delivery->grant), props, lease, {}, kind, objectAction);
       release = std::exchange(opened.requestReleased, {});
       co_await kj::mv(opened.ready);
     };
@@ -2322,6 +2323,9 @@ public:
   std::optional<BindingFrameRoute> frameRoute;
   bool peerObject = false;
   std::shared_ptr<PendingBindingHttp> pendingHttp;
+  // Owned by the forwarding loop. CONTROL still has to observe the peer's
+  // dispatch gate and grant this attempt before the action can reach a worker.
+  std::shared_ptr<capnp::MallocMessageBuilder> objectAction;
   std::shared_ptr<short_method::Pending> pendingMethod;
   std::function<void()> notifyPeerFinish;
   BindingPreparationOwner::Props fallbackProps() const { return props; }
@@ -2672,7 +2676,8 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
 // session and watching that capability would create a second lease.
 kj::Promise<LoopPeerBootstrap::ObjectAdmission> LoopPeerBootstrap::admitObject(
     v1::rpc::ObjectInvocation::Reader remote, CallerLeaseSnapshot callerState,
-    std::shared_ptr<RequestLease> caller, OpenObjectInvocationContext* original, SelectedIngressRequest::Delivery delivery) {
+    std::shared_ptr<RequestLease> caller, OpenObjectInvocationContext* original, SelectedIngressRequest::Delivery delivery,
+    std::shared_ptr<capnp::MallocMessageBuilder> objectAction) {
   const auto receivedAt = monotonicTimeMs();
   const auto remainingMs = remote.getRemainingMs();
   const auto deadline = receivedAt + remainingMs;
@@ -2703,6 +2708,7 @@ kj::Promise<LoopPeerBootstrap::ObjectAdmission> LoopPeerBootstrap::admitObject(
   }
   auto attempt = std::make_shared<AcceptingIngressAttempt>(selected, native, factory, timer, background,
       memory, std::move(reservation));
+  attempt->objectAction = std::move(objectAction);
   if (caller) attempt->followPeerCaller(caller);
   if (peerCallerLeases && shortHttp)
     attempt->notifyPeerFinish = peerCallerLeases->notifyHttpFinished();
@@ -2791,7 +2797,14 @@ kj::Promise<void> LoopPeerBootstrap::shortObject(ShortObjectContext context) {
   {
     using Delivery = SelectedIngressRequest::Delivery;
     auto delivery = !method ? Delivery::GET : joined ? Delivery::METHOD : Delivery::BIND;
-    auto admission = co_await admitObject(remote, callerState, entry->lease, nullptr, delivery);
+    std::shared_ptr<capnp::MallocMessageBuilder> first;
+    if (!method || joined) {
+      first = std::make_shared<capnp::MallocMessageBuilder>();
+      auto action = first->initRoot<v1::rpc::NativeObjectAction>();
+      if (method) action.setMethod(params.getOperation());
+      else action.setGet(params.getHttp());
+    }
+    auto admission = co_await admitObject(remote, callerState, entry->lease, nullptr, delivery, std::move(first));
     if (auto* refusal = std::get_if<InvocationRejection>(&admission)) {
       // This owner alone can prove the dispatch gate was never opened.
       refusal->notExecuted = true;

@@ -782,10 +782,12 @@ private:
       }
       auto preparation = server.prepareDurableExecution(version, target, request.allocation, slot, std::move(prepared), kj::mv(place),
           retired.get(), bool(request.localOpen), request.eventPins);
+      // A granted operation may enter the actor before the native receipt
+      // returns. Nested bindings must already see this parent in objectHops().
+      // The slot owns the matching objectEnd(), including refusals and drops.
+      slot->beginObjectActivity(target.key(), target.hops);
       auto opened = request.localOpen ? co_await request.localOpen(kj::mv(preparation), slot)
           : server.startExecutionPreparation(kj::mv(preparation));
-      // A durable HTTP response can return admission before this activity ends.
-      slot->beginObjectActivity(target.key(), target.hops);
       slot->outcome = [this, line, target, process = slot->process, started](uint status, const std::string& code) {
         log(line, target, process.get(), status, code, started);
       };
