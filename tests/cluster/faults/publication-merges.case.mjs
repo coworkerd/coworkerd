@@ -146,9 +146,6 @@ async function run(cluster) {
     });
     await verify();
     const { records } = await fixtureStore(cluster, 'chains', 'do/');
-    const replay = stage === 'restart'
-      ? (await cluster.compose(['logs', '--no-color', owner], { maxBuffer: 16 << 20 })).split('\n')
-      : [];
     for (const [name, { small, merged }] of Object.entries(result)) {
       const record = records[(name === 'd1' ? databaseTerms : rootTerms) + merged.term];
       if (stage === 'takeover') assert.notEqual(record.nodeId, owner);
@@ -160,11 +157,16 @@ async function run(cluster) {
       }
       if (stage === 'restart') {
         const tip = Math.max(...logs(before, scopes[name], 0).map(f => f.end));
-        assert.ok(replay.some(line => {
-          if (!line.includes('publication-merge-replay') || !line.includes(scopes[name])) return false;
-          const event = JSON.parse(line.slice(line.indexOf('{')));
-          return event.openedThrough === tip && event.verifiedThrough >= merged.end;
-        }), 'missing restart replay for ' + name);
+        // The node's data threads queue their lines for the control loop. The
+        // merged file can be listed a moment before its line can be read.
+        await eventually('restart replay for ' + name, async () => {
+          const replay = (await cluster.compose(['logs', '--no-color', owner], { maxBuffer: 16 << 20 })).split('\n');
+          assert.ok(replay.some(line => {
+            if (!line.includes('publication-merge-replay') || !line.includes(scopes[name])) return false;
+            const event = JSON.parse(line.slice(line.indexOf('{')));
+            return event.openedThrough === tip && event.verifiedThrough >= merged.end;
+          }), 'missing restart replay for ' + name);
+        }, { timeout: 10000 });
       }
       previousTerm[name] = merged.term;
       console.log('publication-merges', stage, name, record.nodeId, small, merged.key.slice(scopes[name].length));
