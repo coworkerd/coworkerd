@@ -23,11 +23,14 @@ series; Coworkerd adds what a shared, multi-tenant cluster needs around it:
 
 Accounts, billing and user interfaces are left to the platform on top. [Components and boundaries](docs/components.md) describes how the pieces fit together.
 
-## Status: 0.7.19
+## Status: 0.7.20
 
-[0.7.19](docs/releases/0.7.19.md) separates HTTP delivery, Worker execution and the ownership of a WebSocket, with
-a new kernel, lets ordinary processes share the execution memory, and repairs one defect of the data layer. A
-cluster on 0.7.18 is upgraded one node at a time.
+In [0.7.20](docs/releases/0.7.20.md) a node decides about new work from one reading of its service's memory, at
+three thresholds that an operator can set, with a new kernel. A cluster on 0.7.19 is upgraded one node at a time.
+
+[0.7.19](docs/releases/0.7.19.md) separated HTTP delivery, Worker execution and the ownership of a WebSocket, with
+a new kernel, let ordinary processes share the execution memory, and repaired one defect of the data layer. A
+cluster on 0.7.18 is upgraded to it one node at a time.
 
 In [0.7.18](docs/releases/0.7.18.md) running work keeps its Durable Objects when something else in its tenant
 changes, a deleted tenant's running work ends, and a node serves as many tenants as fit into a memory budget
@@ -118,11 +121,11 @@ Boundaries to know about:
 ## Trying it
 
 With Docker Engine 28 or newer, Docker Compose v2 and Node.js 22.5 or newer, a cluster, a tenant and a first deployed
-Worker from the current 0.7.19 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
+Worker from the current 0.7.20 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
 
 ```bash
-tar -xzf coworkerd-0.7.19-linux-arm64.tar.gz
-cd coworkerd-0.7.19-linux-arm64 && export PATH="$PWD/bin:$PATH"
+tar -xzf coworkerd-0.7.20-linux-arm64.tar.gz
+cd coworkerd-0.7.20-linux-arm64 && export PATH="$PWD/bin:$PATH"
 (cd docker && docker compose --profile cluster up -d --wait)
 ```
 
