@@ -1990,14 +1990,6 @@ fixtureRun: try {
       samples.push({iterations, cpuMs});
       return cpuMs;
     };
-    await measure(1000000);
-    let iterations = 10000000, sliceCpuMs;
-    for (let attempt = 0; attempt < 5; ++attempt) {
-      sliceCpuMs = await measure(iterations);
-      if (sliceCpuMs >= 75 && sliceCpuMs <= 100) break;
-      iterations = Math.min(200000000, Math.max(100000, Math.round(iterations * 85 / sliceCpuMs)));
-    }
-    assert.ok(sliceCpuMs >= 75 && sliceCpuMs <= 100, JSON.stringify(samples));
     const waiting = async (part, ended = () => false) => {
       for (const until = performance.now() + 2000; performance.now() < until;) {
         if (ended()) return false;
@@ -2008,6 +2000,22 @@ fixtureRun: try {
       }
       assert.fail('the sliced event did not suspend at part ' + part);
     };
+    // Exercise the suspended path before choosing the loop count. The first
+    // yield can change the cost of subsequent turns on the same actor.
+    const warm = request('/event-owner?sliceWork=1000000&parts=2');
+    warm.catch(() => {});
+    assert.ok(await waiting(1));
+    await request('/event-owner?sliceRelease');
+    assert.deepEqual((await warm).value, original);
+    await waitForAdmission(socketPath, 0);
+    await measure(1000000);
+    let iterations = 10000000, sliceCpuMs;
+    for (let attempt = 0; attempt < 5; ++attempt) {
+      sliceCpuMs = await measure(iterations);
+      if (sliceCpuMs >= 75 && sliceCpuMs <= 100) break;
+      iterations = Math.min(200000000, Math.max(100000, Math.round(iterations * 85 / sliceCpuMs)));
+    }
+    assert.ok(sliceCpuMs >= 75 && sliceCpuMs <= 100, JSON.stringify(samples));
     // Four calibrated slices in total exceed the actor's 250 ms budget, but no event does.
     const cpuStart = (await cpuTurns()).length;
     const within = request(`/event-owner?sliceWork=${iterations}&parts=2`);
