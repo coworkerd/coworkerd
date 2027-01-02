@@ -111,8 +111,8 @@ class Misses {
   uint64_t since = 0, used = 0;
 
 public:
-  std::optional<TenantCatalog::PathProof> proof(const std::string& host, const CatalogLimits& limits) {
-    auto it = entries.find({Name::HOST, host});
+  std::optional<TenantCatalog::PathProof> proof(const Name& name, const CatalogLimits& limits) {
+    auto it = entries.find(name);
     if (it == entries.end()) return {};
     auto& entry = *it->second;
     if (!entry.lifetime) entry.lifetime = std::make_shared<char>();
@@ -1277,7 +1277,12 @@ kj::Promise<Lookup> TenantCatalog::trialBase(std::string id, uint64_t minimum, T
 std::optional<TenantCatalog::PathProof> TenantCatalog::pathProof(const std::string& host) const {
   if (host == state->defaultHost || !hostnameValid(host)) return PathProof{};
   if (state->owners.contains(host)) return {};
-  return state->misses.proof(host, state->limits);
+  return state->misses.proof({Name::HOST, host}, state->limits);
+}
+
+std::optional<TenantCatalog::PathProof> TenantCatalog::absentPathTenant(const std::string& id) const {
+  if (state->residents.contains(id)) return {};
+  return state->misses.proof({Name::ID, id}, state->limits);
 }
 
 kj::Promise<Lookup> TenantCatalog::route(std::string hostname, std::string path) {

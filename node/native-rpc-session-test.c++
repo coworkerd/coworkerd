@@ -1,4 +1,6 @@
 #include "native-rpc-session.h"
+#include "resident-http-channel.h"
+#include "resident-http-limits.h"
 #include "native-resource-plan.h"
 
 #include <capnp/rpc.capnp.h>
@@ -306,6 +308,56 @@ kj::Promise<void> acknowledgeRegistration(kj::AsyncIoStream& stream, coworkerd::
   // A registration hint is not proof for a particular tenant object's route.
   if (accepted == 'A') receipt.setRegistrationResident(26);
   co_await capnp::writeMessage(stream, reply);
+}
+
+void exerciseRetiredHttpOwner() {
+  using namespace coworkerd::resident_http;
+  auto io = kj::setupAsyncIo();
+  TaskErrors errors;
+  kj::TaskSet deletes(errors);
+  auto gate = std::make_shared<Admission>(2);
+  auto old = coworkerd::NativeRpcSession::create(deletes);
+  auto next = coworkerd::NativeRpcSession::create(deletes);
+  auto slow = old->use();
+  auto channel = old->residentHttp =
+      std::make_shared<Channel>(gate, std::make_shared<Report>("w", "p", 1, 1), 1);
+  next->residentHttp = std::make_shared<Channel>(gate, std::make_shared<Report>("w", "p", 1, 2), 2);
+  installed["route"] = {old, {}};
+  withdrawRetired("route", old, channel);
+  KJ_REQUIRE(!installed.contains("route") && slow->residentHttp == channel && !channel->bus->dead);
+  installed["route"] = {next, {}};
+  withdrawRetired("route", old, channel);
+  KJ_REQUIRE(installed.at("route").session.lock() == next);
+  installed.erase("route");
+  slow.reset();
+  old.reset();
+  next.reset();
+  deletes.onEmpty().wait(io.waitScope);
+}
+
+void exerciseResidentFailureEvidence() {
+  using namespace coworkerd::resident_http;
+  for (auto cause : {Outcome::CAPACITY, Outcome::RETIRED}) {
+    auto refused = rejection(cause);
+    KJ_REQUIRE(refused.status == 503 && refused.code == "OVERLOADED");
+    KJ_REQUIRE(refused.json().find("\"dispatched\":false,\"retryable\":true") != std::string::npos);
+  }
+  auto unsupported = rejection(Outcome::UNSUPPORTED, "cache");
+  KJ_REQUIRE(unsupported.status == 501 && unsupported.code == "NOT_SUPPORTED" &&
+             unsupported.reason == "NOT_SUPPORTED: cache" && !unsupported.retryable);
+  auto expired = rejection(Outcome::EXPIRED);
+  KJ_REQUIRE(expired.status == 410 && expired.code == "LEASE_EXPIRED");
+  KJ_REQUIRE(expired.json().find("\"dispatched\":false,\"retryable\":false") != std::string::npos);
+  for (auto cause : {Outcome::CPU, Outcome::MEMORY, Outcome::PRESSURE}) {
+    recordLimit("first", cause);
+    KJ_REQUIRE(takeLimit("other") == Outcome::UNCERTAIN);
+    auto failure = rejection(takeLimit("first"));
+    KJ_REQUIRE(failure.code == (cause == Outcome::CPU ? "CPU_LIMIT_EXCEEDED" :
+        cause == Outcome::MEMORY ? "MEMORY_LIMIT_EXCEEDED" : "PROCESS_MEMORY_PRESSURE"));
+    KJ_REQUIRE(failure.json().find("retryable") == std::string::npos);
+    auto lost = rejection(takeLimit("first"));
+    KJ_REQUIRE(lost.code == "RESULT_UNCERTAIN" && !lost.notExecuted);
+  }
 }
 
 void exerciseIdleEviction() {
@@ -1411,6 +1463,8 @@ int main() {
   };
   run("write observation", exerciseWriteObservation);
   run("session", exerciseSession);
+  run("retired resident HTTP owner", exerciseRetiredHttpOwner);
+  run("resident HTTP failure evidence", exerciseResidentFailureEvidence);
   run("idle eviction", exerciseIdleEviction);
   run("execution receipts", exerciseExecutionReceipts);
   run("durable execution refusals", exerciseDurableExecutionRefusals);

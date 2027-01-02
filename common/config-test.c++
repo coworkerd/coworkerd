@@ -173,6 +173,12 @@ void rotationConfiguration(Fixture& fixture) {
 
 void webSocketConfiguration(Fixture& fixture) {
   const auto defaults = fixture.load("{}");
+  KJ_REQUIRE(defaults.residentHttpMaxInFlight == 0);
+  KJ_REQUIRE(fixture.load(R"({"ingress":{"residentHttpMaxInFlight":48}})").residentHttpMaxInFlight == 48);
+  bool tooMany = false;
+  try { fixture.load(R"({"ingress":{"residentHttpMaxInFlight":193}})"); }
+  catch (const kj::Exception&) { tooMany = true; }
+  KJ_REQUIRE(tooMany);
   KJ_REQUIRE(defaults.webSocketsPerNode == 0 && defaults.durableSocketFrameBytesPerNode == (128ull << 20));
   KJ_REQUIRE(fixture.load(R"({"ingress":{"webSocketsPerNode":2}})").webSocketsPerNode == 2);
   KJ_REQUIRE(fixture.load(R"({"durableObjects":{"socketFrameBytesPerNode":8}})").durableSocketFrameBytesPerNode == 8);

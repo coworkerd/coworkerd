@@ -252,6 +252,7 @@ public:
     uint64_t at = 0, ttl = 0;
     bool valid(uint64_t now) const { return !ttl || (now - at < ttl && !miss.expired()); }
   };
+  std::optional<PathProof> absentPathTenant(const std::string& id) const;
   std::optional<PathProof> pathProof(const std::string& canonicalHost) const;
   // Record the cursor before first load. Treat an in-flight load as loaded
   // and reread its latest revision if named during loading. Invalidate both

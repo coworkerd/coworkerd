@@ -396,6 +396,28 @@ kj::Promise<std::string> ServerCore::stateJson(std::string peerConnectionsJson, 
          << ",\"drain\":" << drainJson()
          << ",\"tenants\":" << tenantsJson()
          << ",\"usage\":" << usageJson();
+  if (httpAdmission) {
+    output << ",\"residentHttp\":{\"limit\":" << httpAdmission->limit
+           << ",\"inFlight\":" << httpAdmission->running.load()
+           << ",\"registrations\":" << httpAdmission->registrations.load()
+           << ",\"sent\":" << httpAdmission->attempted.load()
+           << ",\"responses\":" << httpAdmission->responses.load()
+           << ",\"rejected\":" << httpAdmission->rejected.load()
+           << ",\"failed\":" << httpAdmission->failures.load()
+           << ",\"unconfirmed\":" << httpUnconfirmed << ",\"refused\":" << httpRefused
+           << ",\"starts\":" << httpStarts << ",\"cpuNs\":" << httpCpuNs << ",\"sessions\":[";
+    bool first = true;
+    for (const auto& item: reports) {
+      if (!first) output << ',';
+      first = false;
+      output << "{\"worker\":\"" << jsonEscape(item->worker)
+             << "\",\"process\":\"" << jsonEscape(item->process)
+             << "\",\"generation\":" << item->generation << ",\"resident\":" << item->resident
+             << ",\"starts\":" << item->collected << ",\"cpuNs\":" << item->chargedCpu
+             << ",\"ready\":" << (item->available.load() ? "true" : "false") << "}";
+    }
+    output << "]}";
+  }
   co_await timer.afterDelay(1 * kj::MICROSECONDS);
   auto processes = co_await runtime.stateJson(serverConfig.idleMs, timer);
   output << ",\"processes\":" << processes;

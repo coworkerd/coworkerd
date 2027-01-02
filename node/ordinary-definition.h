@@ -41,9 +41,14 @@ struct LoadFallback {
   }
 };
 
+namespace resident_http { struct Admission; }
+
 struct OrdinaryLoad: LoadFallback {
   // CONTROL identified the deployment and issued the lease. Transport must not
   // rediscover those inputs by parsing the generated wire descriptor.
+  // Non-empty only for a catalog-authorized plain HTTP target.
+  std::shared_ptr<resident_http::Admission> httpAdmission;
+  std::string httpWorker;
   std::string route;
   double expiresAtMonotonicMs = 0;
 };
