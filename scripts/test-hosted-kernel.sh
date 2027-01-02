@@ -12,7 +12,7 @@ raw="$stage/raw"
 fatal_test="$PWD/workerd/bazel-bin/src/workerd/threaded/coworkerd-threaded-fatal-test"
 test -x "$fatal_test"
 mkdir -p "$raw/allowlist"
-install -m 0755 workerd/bazel-bin/src/workerd/server/workerd "$raw/workerd"
+install -m 0755 "$RUNNER_TEMP/kernel-stock-workerd" "$raw/workerd"
 install -m 0755 workerd/bazel-bin/src/workerd/threaded/coworkerd-threaded "$raw/coworkerd-threaded"
 touch "$raw/allowlist/coworkerd-syscalls-"{startup,steady}.txt
 sudo apt-get install -y --no-install-recommends clang-19 libstdc++-14-dev cmake ninja-build libssl-dev libsqlite3-dev

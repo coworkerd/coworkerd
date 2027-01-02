@@ -66,6 +66,13 @@ object trees per process.
 
 After a declared secret or binding changes, or the Worker's CPU or memory limit, the object's next request selects the updated definition. This uses the same bounded drain as a code update. Other objects reopen on their own next requests. Stateless Workers keep their loaded values until their isolates are evicted.
 
+### Storing exception details
+
+For `ctx.storage.put()` and `ws.serializeAttachment()`, copy the fields you need into a plain
+record, for example `{ name: String(err.name), message: String(err.message) }`. For a quota error,
+copy the numeric `quota` and `requested` fields if present. This also lets older kernels read the
+record after a rollback.
+
 ## 2. Declare the namespace
 
 Add to the Worker project's Wrangler configuration:
