@@ -2,6 +2,8 @@
 
 #include <kj/async.h>
 #include <array>
+#include <barrier>
+#include <thread>
 
 namespace {
 using namespace coworkerd::resident_http;
@@ -55,6 +57,11 @@ void flowControl(kj::WaitScope& wait) {
   slow->read(read.asPtr()).wait(wait);
   for (auto byte : read) KJ_REQUIRE(byte == 21);
   blocked.wait(wait);
+  slow->read(read.asPtr()).wait(wait);
+  slow->read(read.asPtr().first(payload)).wait(wait);
+  auto& idle = static_cast<Lane&>(*slow);
+  idle.releaseIdleBuffer();
+  KJ_REQUIRE(idle.queued.capacity() <= 4096);
 
   auto ending = accepted[1]->whenWriteDisconnected();
   fast->shutdownWrite();
@@ -99,6 +106,44 @@ void accounting() {
   KJ_REQUIRE(row->sample().starts == 2 && row->sample().cpuNs == 50);
 }
 
+// All contenders must finish admission before anyone can release a slot.
+// The collector may observe the last publication concurrently with closure.
+void concurrentAccounting() {
+  Admission gate(2);
+  std::barrier start(5), admitted(5), release(5);
+  std::array<std::thread, 4> loops;
+  for (size_t i = 0; i < loops.size(); ++i) {
+    loops[i] = std::thread([&, i] {
+      auto row = std::make_shared<Report>("service", "p0", 1, i + 1);
+      gate.announce(row);
+      start.arrive_and_wait();
+      bool entered = gate.enter();
+      admitted.arrive_and_wait();
+      release.arrive_and_wait();
+      if (entered) {
+        ++row->sent;
+        row->publish({1, 12, 0, 0, 0});
+        --gate.running;
+      }
+      row->closed = true;
+    });
+  }
+  start.arrive_and_wait();
+  std::vector<std::shared_ptr<Report>> rows;
+  gate.collect(rows);
+  admitted.arrive_and_wait();
+  auto running = gate.running.load();
+  release.arrive_and_wait();
+  uint64_t starts = 0;
+  for (auto& row : rows) {
+    while (!row->closed.load()) std::this_thread::yield();
+    starts += row->sample().starts;
+  }
+  for (auto& loop : loops) loop.join();
+  KJ_REQUIRE(rows.size() == loops.size() && running == 2 && gate.running.load() == 0);
+  KJ_REQUIRE(starts == 2 && gate.rejected.load() == 2);
+}
+
 void invalidFrames(kj::WaitScope& wait) {
   for (auto length : {uint32_t(9), uint32_t(MAX_PART + 1)}) {
     auto bus = std::make_shared<Bus>();
@@ -120,5 +165,6 @@ int main() {
   kj::WaitScope wait(loop);
   flowControl(wait);
   accounting();
+  concurrentAccounting();
   invalidFrames(wait);
 }

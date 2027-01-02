@@ -88,7 +88,7 @@ public:
       co_return;
     }
     const auto mode = trace.mode;
-    uint status = mode == Mode::NO_CONTENT ? 204 : mode == Mode::RESET ? 205 :
+    unsigned status = mode == Mode::NO_CONTENT ? 204 : mode == Mode::RESET ? 205 :
         mode == Mode::NOT_MODIFIED ? 304 : 200;
     kj::Maybe<uint64_t> length = trace.body.size();
     if (mode == Mode::CHUNKED) length = kj::none;

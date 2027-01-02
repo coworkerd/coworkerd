@@ -1235,8 +1235,11 @@ struct ProcessGeneration {
           auto key = callKey(report.getPid(), report.getInvocationId().cStr(),
               report.getWorkerId().cStr(), report.getVersionId().cStr());
           if (terminatedCalls[cause].insert(key).second) {
-            if (!cause && std::string_view(report.getInvocationId().cStr()).starts_with("http-invocation-"))
-              resident_http::recordLimit(report.getInvocationId().cStr());
+            if (std::string_view(report.getInvocationId().cStr()).starts_with("http-invocation-")) {
+              using resident_http::Outcome;
+              resident_http::recordLimit(report.getInvocationId().cStr(),
+                  cause == 0 ? Outcome::CPU : cause == 1 ? Outcome::MEMORY : Outcome::PRESSURE);
+            }
             auto& order = terminatedCallOrder[cause];
             order.emplace_back(std::move(key), report.getInvocationId().cStr());
             // Retain all active calls and at most 4096 completed identities.

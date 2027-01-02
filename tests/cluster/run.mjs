@@ -950,6 +950,7 @@ export async function main(args, executeSuite = runSuite) {
   } else if (args.length === 2 && !list && selection === 'resident-http') {
     suites = [{ selected: [[selection, residentHttp]], options: {
       singleNode: true,
+      nodeEnvironment: () => ({ COWORKERD_LEASE_TTL_MS: '500', COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
       configureNode: () => ({
         ingressPlacement: true, ingress: { residentHttpMaxInFlight: 48 },
         processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },

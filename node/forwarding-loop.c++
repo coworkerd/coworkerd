@@ -3776,7 +3776,7 @@ HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEve
 }
 
 struct WireResult {
-  bool refused = false;
+  resident_http::Outcome outcome = resident_http::Outcome::UNCERTAIN;
   bool sent = false;
   bool pending = false;
   bool released = false;
@@ -3811,19 +3811,18 @@ kj::Promise<void> receiveWire(kj::AsyncIoStream& stream, kj::HttpService::Respon
     std::memcpy(&size, buffer + pos, sizeof(size));
     pos += sizeof(size);
     KJ_REQUIRE(size <= maxPayload, "oversized response frame");
-    if (tag == 'N') {
-      KJ_REQUIRE(!result.sent && size == 0 && pos == limit);
-      result.refused = true;
+    using resident_http::Outcome;
+    const auto outcome = static_cast<Outcome>(tag);
+    if (resident_http::refused(outcome) || outcome == Outcome::UNCERTAIN ||
+        outcome == Outcome::CPU || outcome == Outcome::MEMORY || outcome == Outcome::PRESSURE) {
+      KJ_REQUIRE(!result.sent && size == 0 && pos == limit, "worker failed after HTTP headers");
+      result.outcome = outcome;
       co_return;
     }
-    if (tag == 'X') {
-      KJ_REQUIRE(!result.sent && size == 0 && pos == limit, "unexpected worker failure frame");
-      co_return;
-    }
-    if (tag == 'Z' || tag == 'W') {
+    if (outcome == Outcome::COMPLETE || outcome == Outcome::DRAINING) {
       KJ_REQUIRE(result.sent && size == 0, "unexpected response end");
       KJ_REQUIRE(remaining == 0 || remaining == UINT64_MAX, "truncated response body");
-      result.pending = tag == 'W';
+      result.pending = outcome == Outcome::DRAINING;
       // Never wait for F here. The caller owns the stream until the worker is released.
       if (pos != limit) {
         KJ_REQUIRE(result.pending && limit - pos == 1 && buffer[pos] == 'F',
@@ -3919,13 +3918,15 @@ struct ResidentRun {
     }
   }
   static kj::Promise<void> cancel(resident_http::Stream peer, ResidentRun lifetime) {
+    lifetime.call->beginDrain(monotonicTimeMs());
     peer->shutdownWrite();
     kj::NullStream sink;
-    co_await peer->pumpTo(sink);
+    co_await lifetime.transport->timer->timeoutAfter(REQUEST_DRAIN_LIMIT, peer->pumpTo(sink));
   }
   static kj::Promise<void> drain(resident_http::Stream peer, ResidentRun lifetime) {
+    lifetime.call->beginDrain(monotonicTimeMs());
     char end;
-    co_await peer->read(kj::arrayPtr(&end, 1).asBytes());
+    co_await lifetime.transport->timer->timeoutAfter(REQUEST_DRAIN_LIMIT, peer->read(kj::arrayPtr(&end, 1).asBytes()));
     KJ_REQUIRE(end == 'F');
     lifetime.channel->park(kj::mv(peer));
   }
@@ -4093,46 +4094,45 @@ public:
                   ++gate.attempted;
                   ++channel->report->sent;
                   co_await peer->write(kj::arrayPtr(frame.data(), frame.size()).asBytes());
-                  co_await timer.timeoutAfter(int64_t(match->ttl) * kj::MILLISECONDS,
-                                              receiveWire(*peer, traced, errorHeaders, result, *channel->report));
-                  if (result.refused) {
-                    channel->park(kj::mv(peer));
-                    co_return co_await traced.sendError(503, "Service Unavailable", errorHeaders);
+                  // The executor checks the preparation deadline before entry.
+                  // A connected response has no preparation time limit.
+                  co_await receiveWire(*peer, traced, errorHeaders, result, *channel->report);
+                  if (result.sent) {
+                    ++gate.responses;
+                    if (result.pending && !result.released) {
+                      background.add(ResidentRun::drain(kj::mv(peer), std::move(active))
+                          .catch_([](kj::Exception&&) {}));
+                    } else {
+                      channel->park(kj::mv(peer));
+                    }
+                    co_return;
                   }
-                  KJ_REQUIRE(result.sent, "worker failed before resident HTTP response");
-                  ++gate.responses;
-                  if (result.pending && !result.released)
-                    background.add(
-                        ResidentRun::drain(kj::mv(peer), std::move(active)).catch_([](kj::Exception&&) {}));
-                  else
-                    channel->park(kj::mv(peer));
-                  co_return;
+                  if (resident_http::refused(result.outcome)) channel->park(kj::mv(peer));
                 } catch (const kj::Exception&) {
-                  ++gate.failures;
-                  if (result.sent) throw;
-                }
-                // CPU-limit events arrive on the process supervisor pipe,
-                // independently of the response. Never infer one from JS text.
-                const auto id = std::string("http-invocation-") + std::string(ids.text, 32);
-                for (unsigned i = 0; i <= 10; ++i) {
-                  if (resident_http::takeLimit(id)) {
-                    auto outHeaders = headers.cloneShallow();
-                    outHeaders.clear();
-                    outHeaders.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
-                    const auto at = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::system_clock::now().time_since_epoch())
-                                        .count();
-                    auto message = kj::str(
-                        "{\"error\":\"CPU limit exceeded during execution\","
-                        "\"reason\":\"CPU limit exceeded during execution\",\"code\":\"CPU_LIMIT_EXCEEDED\","
-                        "\"observedAtUnixMs\":",
-                        at, ",\"expiresAtMonotonicMs\":", deadline, "}");
-                    auto out = traced.send(503, "Service Unavailable", outHeaders, message.size());
-                    co_return co_await out->write(message.asBytes());
+                  if (result.sent) {
+                    ++gate.failures;
+                    throw;
                   }
-                  if (i < 10) co_await timer.afterDelay(kj::MILLISECONDS);
                 }
-                co_return co_await traced.sendError(503, "Service Unavailable", errorHeaders);
+                using resident_http::Outcome;
+                if (result.outcome == Outcome::RETIRED) {
+                  resident_http::withdrawRetired(match->route, session, channel);
+                }
+                if (resident_http::refused(result.outcome)) {
+                  refusals.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                  ++gate.failures;
+                  auto evidence = resident_http::takeLimit("http-invocation-" + std::string(ids.text, 32));
+                  if (result.outcome == Outcome::UNCERTAIN) result.outcome = evidence;
+                }
+                auto rejection = resident_http::rejection(result.outcome);
+                auto outHeaders = headers.cloneShallow();
+                outHeaders.clear();
+                outHeaders.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+                const auto msg = invocationRefusalBody(rejection, deadline, rejection.reason);
+                auto out = traced.send(rejection.status, rejection.status == 410 ? "Gone" : "Service Unavailable",
+                                       outHeaders, msg.size());
+                co_return co_await out->write(kj::arrayPtr(msg.data(), msg.size()).asBytes());
               }
             }
           }

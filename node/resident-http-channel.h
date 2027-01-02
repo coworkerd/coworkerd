@@ -47,6 +47,7 @@ class Channel {
   }
   void park(Stream stream) {
     auto& lane = static_cast<Lane&>(*stream);
+    lane.releaseIdleBuffer();
     if (!bus->dead && !lane.incomingDone && idle.size() < admission->limit) idle.push_back(kj::mv(stream));
   }
 
@@ -84,4 +85,13 @@ struct Installation {
   std::weak_ptr<NativeExecutionTransport> transport;
 };
 inline thread_local std::map<std::string, Installation> installed;
+
+// The old session can still own slow requests. Withdraw only its routing
+// hint, and only if a replacement did not win while awaiting the response.
+inline void withdrawRetired(const std::string& route, const std::shared_ptr<NativeRpcSession>& session,
+                            const std::shared_ptr<Channel>& channel) {
+  auto current = installed.find(route);
+  if (current != installed.end() && current->second.session.lock() == session &&
+      session->residentHttp == channel) installed.erase(current);
+}
 }  // namespace coworkerd::resident_http

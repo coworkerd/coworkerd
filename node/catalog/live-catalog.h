@@ -201,7 +201,13 @@ public:
     TenantCatalog::PathProof pathProof;
     auto id = state::pathTenant(path);
     if (tenant->manifest.tenantId != DEFAULT_TENANT) {
-      if (!id || *id != tenant->manifest.tenantId || !catalog.resident(DEFAULT_TENANT)) return;
+      if (!id || *id != tenant->manifest.tenantId) return;
+      // A request admitted before a catalog change may publish after it.
+      // Repeat the ordinary path contest without yielding to another update.
+      auto system = catalog.resident(DEFAULT_TENANT);
+      if (!system) return;
+      const Tenant candidates[] = {tenant, system};
+      if (source.selectRoute(host, path, candidates) != tenant) return;
     } else if (id && *id != DEFAULT_TENANT) {
       auto miss = catalog.absentPathTenant(*id);
       if (!miss || !miss->valid(now)) return;

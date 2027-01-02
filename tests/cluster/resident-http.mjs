@@ -16,10 +16,41 @@ export async function residentHttp(cluster) {
   };
   const deploy = async version => {
     const change = await cluster.deploy(tenant, 'probe', `
+      let release = false, completed = 0, started = 0;
+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const encode = text => new TextEncoder().encode(text);
       export default {
-        async fetch(request) {
+        async fetch(request, env, ctx) {
           if (request.method === 'POST') return new Response(await request.text());
           const url = new URL(request.url);
+          switch (url.search) {
+            case '?sse':
+              return new Response(new ReadableStream({ async start(controller) {
+                while (!release) await sleep(10);
+                controller.enqueue(encode('event'));
+                controller.close();
+              } }), { headers: { 'content-type': 'text/event-stream' } });
+            case '?release':
+              release = true;
+              return new Response('released');
+            case '?slow':
+              return new Response(new ReadableStream({ async start(controller) {
+                controller.enqueue(encode('head'));
+                await sleep(850);
+                controller.enqueue(encode('tail'));
+                controller.close();
+              } }));
+            case '?broken':
+              ++started;
+              ctx.waitUntil(sleep(900).then(() => { ++completed; }));
+              return new Response(new ReadableStream({ async start(controller) {
+                controller.enqueue(encode('chunk'));
+                await sleep(100);
+                controller.error(new Error('broken response'));
+              } }));
+            case '?count':
+              return Response.json({ started, completed });
+          }
           return new Response('${version}:' + url.search + ':' + request.headers.get('x-value'));
         }
       };`, { version });
@@ -57,4 +88,41 @@ export async function residentHttp(cluster) {
     assert.equal(await send('', { method: 'POST', body: 'not a GET' }), 'not a GET');
     assert.equal((await read()).sent, done.sent);
   }
+
+  // A fallback could pass all the streaming assertions. Confirm each dispatch.
+  const direct = async query => {
+    await eventually('confirmed channel for ' + query, async () => {
+      const before = await read();
+      await send('?warm');
+      assert.equal((await read()).sent, before.sent + 1);
+    });
+    const before = await read();
+    const response = await fetch(url + query, { signal: AbortSignal.timeout(5000) });
+    assert.equal(response.status, 200);
+    assert.equal((await read()).sent, before.sent + 1);
+    return response;
+  };
+  const sse = await direct('?sse');
+  assert.equal(sse.headers.get('content-type'), 'text/event-stream');
+  // The producer waits until the client sees the status and headers.
+  assert.equal(await send('?release'), 'released');
+  assert.equal(await sse.text(), 'event');
+
+  // The test node has a 500 ms admission deadline. Both the producer and
+  // the connected reader outlive it.
+  const slow = await direct('?slow');
+  await new Promise(resolve => setTimeout(resolve, 950));
+  assert.equal(await slow.text(), 'headtail');
+
+  const broken = await direct('?broken');
+  const reader = broken.body.getReader();
+  assert.equal(new TextDecoder().decode((await reader.read()).value), 'chunk');
+  await assert.rejects(reader.read());
+  await eventually('one background completion after truncation', async () => {
+    assert.deepEqual(JSON.parse(await send('?count')), { started: 1, completed: 1 });
+    const done = await read();
+    assert.equal(done.inFlight, 0);
+    assert.equal(done.failed, 1);
+    assert.equal(done.unconfirmed, 0);
+  });
 }

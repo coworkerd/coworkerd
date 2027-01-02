@@ -20,7 +20,17 @@ using Pieces = kj::ArrayPtr<const Bytes>;
 using Stream = kj::Own<kj::AsyncIoStream>;
 // Both endpoints are local to the same node. The registration preface
 // negotiates this native-endian version before either side can send a GET.
-constexpr uint64_t VERSION = 1;
+constexpr uint64_t VERSION = 2;
+// Before entry only the first three results prove that the Worker did not run.
+// A failure after response headers always truncates that response.
+enum class Outcome : uint8_t {
+  CAPACITY = 'N', RETIRED = 'R', EXPIRED = 'E',
+  UNCERTAIN = 'X', CPU = 'C', MEMORY = 'M', PRESSURE = 'P',
+  COMPLETE = 'Z', DRAINING = 'W'
+};
+inline bool refused(Outcome code) {
+  return code == Outcome::CAPACITY || code == Outcome::RETIRED || code == Outcome::EXPIRED;
+}
 struct Totals {
   uint64_t starts, cpuNs, peak, memoryMiB, refused;
 };
@@ -155,6 +165,9 @@ struct Lane final : kj::AsyncIoStream {
       f->fulfill();
       f = nullptr;
     }
+  }
+  void releaseIdleBuffer() {
+    if (queued.empty() && queued.capacity() > 4096) std::vector<kj::byte>().swap(queued);
   }
   void stop() {
     incomingDone = true;

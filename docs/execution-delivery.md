@@ -57,7 +57,8 @@ single live member, control can publish an exact authority and path after
 ordinary selection. This requires a plain Worker with no bindings, assets,
 secrets, declared classes or outbound policy. Catalog invalidation, an expired
 route proof, a changed member set or an unavailable executor forces a new
-ordinary selection. A hot request still carries its own URL including query,
+ordinary selection. A delayed publication must still win against the current
+default tenant's routes. A hot request still carries its own URL including query,
 headers, invocation identity, deadline and subrequest limit.
 
 A warm ordinary Open can ask the threaded kernel to install the selected
@@ -86,11 +87,66 @@ last usage sample. On closure, `unconfirmed` counts submissions for which
 the kernel reported neither a start nor a refusal. These calls are never
 automatically replayed or billed as confirmed starts.
 
+### Local GET wire decision
+
+This is the protocol proposed for review following the
+[execution boundary discussion](https://github.com/coworkerd/coworkerd/issues/1157#issuecomment-8123800850).
+The [node](../node/resident-http-stream.h) and
+[threaded kernel](https://github.com/coworkerd/workerd/pull/108) use the
+same local, native-endian stream. The registration reply contains four
+64-bit values in order, protocol version 2, session cookie, resident instance
+and subrequest allowance. A missing confirmation or a mismatched reply
+prevents direct dispatch. No shared memory or remote protocol is involved.
+
+Each lane carries one GET at a time. An `H` frame supplies the status and
+headers and may also carry body bytes. It must make progress even when the
+producer waits for the client to open an event stream. Further bytes use
+`B`. A five-byte frame header precedes up to 32,768 payload bytes. A full
+frame leaves the next byte for a subsequent frame.
+
+| Terminal evidence | Node action |
+| --- | --- |
+| `N` capacity, `R` owner retiring | Return retryable 503 with `dispatched: false`. For `R`, withdraw only the matching installation for future GETs. |
+| `E` admission expired | Return 410 with `dispatched: false` and `retryable: false`. |
+| `C`, `M`, `P` | Report the known CPU, isolate memory or process pressure [error](guide/errors.md). |
+| `X` or lost reply | Use independently observed termination evidence when available. Otherwise report `RESULT_UNCERTAIN`. |
+| `Z`, `W` | Complete the response. With `W`, keep the lane until the final `F` or drain timeout. |
+
+After headers a failure truncates the existing response. The admission
+deadline applies before Worker entry. Connected streams can outlive it.
+Completion, body failure or disconnect starts the bounded 30-second drain
+for pending work. The original identity and remaining subrequest allowance
+stay in force during this interval. No failure triggers a second dispatch.
+
+### Capacity and rollback
+
+192 is a conservative configuration ceiling. The transport permits 256
+lanes per registration, leaving room for closing lanes even if all 192
+active calls use one session. Each lane has a 128 KiB window per direction.
+192 full windows total 24 MiB in one direction before other buffers. Memory
+is allocated as bytes arrive. Parking a drained lane frees receive buffers
+larger than 4 KiB. Idle lanes can remain across multiple registrations.
+
+The immediate limit counts calls across tenants, including background work.
+One tenant can exhaust it and cause 503s for another. It provides no tenant
+reservation or node memory guarantee. Before enabling, test the intended
+mix of slow readers and background work. Sampled health can briefly admit
+more work after a load change. Route invalidation and identity fencing do
+not wait for this sample.
+
+To disable direct dispatch, set the option to zero and restart. Before
+downgrading the node, remove `ingress.residentHttpMaxInFlight` entirely
+from its configuration. Older nodes may reject the field even at zero.
+Restart with the matching kernel package and syscall allowlists. No
+persisted data needs conversion.
+
 Run `ctest --test-dir build -R '^node-resident-http$'` after building
-`coworkerd-resident-http-test`. With the paired kernel installed, run the
-[cluster case](../tests/cluster/README.md) named `resident-http`. It checks
-direct responses across a version change, concurrent header and query
-isolation, POST fallback, and settled accounting.
+`coworkerd-resident-http-test`. After updating the kernel pin, explicitly run
+the [cluster case](../tests/cluster/README.md) with
+`node tests/cluster/run.mjs "$kernel" resident-http`. It checks direct starts
+across a version change, header and query isolation, POST fallback,
+headers before the first event, a connected response past its admission
+deadline and background completion after a truncated body.
 
 ## Measurements for the paired implementation
 

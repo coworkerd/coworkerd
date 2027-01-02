@@ -8,6 +8,8 @@
 #include "state/tenant-ids.h"
 #include "worker-loads.h"
 #include "../ordinary-routing.h"
+#include "../egress-lease.h"
+#include "../resident-http-call.h"
 #include "trial-input.h"
 
 #include <capnp/message.h>
@@ -3585,6 +3587,74 @@ void directoryOnce(kj::WaitScope& wait) {
   check(second && second->assets.find("/more") && first.expired(), "the old list outlived its revision and requests");
 }
 
+void residentHttpLatePublication(kj::WaitScope& wait) {
+  Node n(wait);
+  n.contents.assets.clear();
+  n.add("site", "two", package("a", n.contents));
+  n.tenant.workers.at("site").routes = {{"*", "/a"}};
+  n.store.publish(n.tenant);
+  MembershipView view;
+  view.epoch = "3";
+  view.members.emplace("node", Member{"node", "host:1234", "3", 1});
+  n.live.observeMembers("node", view);
+  Gateway gateway(n);
+  auto select = [&] {
+    auto result = gateway.fetch(kj::HttpMethod::GET, "/a/b", "entry.test").wait(wait);
+    check(result.status == 204 && gateway.worker.has_value(), "missing ordinary winner");
+    return gateway.worker->selection.workerId;
+  };
+  check(select() == "a/site", "tenant route should win initially");
+  auto tenant = std::get<Tenant>(n.live.tenants().byId("a").wait(wait));
+  auto publish = [&] {
+    n.live.publishGet(tenant, "entry.test", "/a/b", "tenant-copy", 10, 100, {});
+  };
+  auto hit = [&] {
+    bool expired = false;
+    return n.live.residentAssets().matchGet("entry.test", "/a/b", 0, expired);
+  };
+  publish();
+  check(hit() && hit()->route == "tenant-copy", "direct publication never warmed");
+  check(select() == "a/site", "second selection did not hold the original route");
+
+  // Keep the admitted identity after the preparation deadline. The drain
+  // changes its lifetime exactly once and cannot mint another subrequest.
+  auto source = gateway.worker->takeSource();
+  auto report = std::make_shared<resident_http::Report>("a/site", "p0", 1, 3);
+  report->allowance = 2;
+  auto& pin = source->loaderPin();
+  const std::string nonce(32, 'd');
+  EgressInvocation event{{pin.workerId, pin.versionId, "p0", 1}, "http-invocation-" + nonce};
+  using resident_http::DirectCall;
+  {
+    DirectCall call(nonce.data(), source, report, 30000);
+    auto debit = [&](double now) {
+      return debitEgressEvent(event, DirectCall::lookup(event).get(), false, false, now);
+    };
+    check(debit(25000) == EgressDebit::charged, "initial debit was refused");
+    call.beginDrain(25000);
+    check(debit(35000) == EgressDebit::charged, "drain inherited the preparation deadline");
+    check(debit(36000) == EgressDebit::exhausted, "drain refreshed the subrequest quota");
+    call.beginDrain(54000);
+    check(debit(55000) == EgressDebit::expired, "a second drain extended the lease");
+  }
+  check(!DirectCall::lookup(event), "settled invocation survived in the live parent table");
+
+  Fixture system("default");
+  system.add("system", "one", package("default", system.contents));
+  system.tenant.workers.at("system").routes = {{"*", "/a/b"}};
+  system.tenant.revision = 2;
+  system.tenant.computation[0] = 2;
+  n.store.data.insert(system.store.data.begin(), system.store.data.end());
+  n.store.publish(system.tenant);
+  n.feed.records[key(ChangeKey{n.feed.a, 2})].revisions = {{"default", 2}};
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  check(!hit() && select() == "default/system" && n.live.tenants().isCurrent(tenant),
+      "fixture did not change only the competing tenant");
+  publish();
+  check(!hit() && select() == "default/system", "a delayed publication resurrected a losing route");
+}
+
 void residentAssetAdmission(kj::WaitScope& wait) {
   Node n(wait);
   n.contents.assets = {{"/a/file", n.asset.key.hash, "text/plain", n.asset.bytes.size()}};
@@ -5757,6 +5827,7 @@ int main(int argc, char** argv) {
   filesOnDemand(wait);
   checkDuringRefresh(wait);
   directoryOnce(wait);
+  residentHttpLatePublication(wait);
   residentAssetAdmission(wait);
   httpAdmission(wait);
   workerSources(wait);

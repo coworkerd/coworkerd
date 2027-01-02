@@ -21,6 +21,8 @@ class DirectCall final {
   const Source source;
   const std::shared_ptr<Report> instance;
   const double deadline;
+  // Ingress publishes the transition. Only CONTROL ever mutates the lease.
+  double drainDeadline = 0;
   std::shared_ptr<Lease> lease;
 
  public:
@@ -34,6 +36,11 @@ class DirectCall final {
   ~DirectCall() {
     std::lock_guard lock(mutex);
     active.erase(std::string_view(key, sizeof(key)));
+  }
+
+  void beginDrain(double now) {
+    std::lock_guard lock(mutex);
+    if (!drainDeadline) drainDeadline = now + REQUEST_DRAIN_LIMIT / kj::MILLISECONDS;
   }
 
   // Recheck the exact live parent at debit time. Derive every identity
@@ -60,6 +67,10 @@ class DirectCall final {
       entry.lease = std::make_shared<Lease>(std::move(root));
     }
     if (!entry.lease->matchesExecution(call.execution)) return {};
+    auto& lease = *entry.lease;
+    lease.presentedExpiresAtMonotonicMs = entry.deadline;
+    lease.held = !entry.drainDeadline;
+    if (entry.drainDeadline) lease.expiresAtMonotonicMs = entry.drainDeadline;
     return entry.lease;
   }
 };

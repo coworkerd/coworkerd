@@ -78,11 +78,14 @@ cmake --build "$build" --target coworkerd-node-contract-test coworkerd-forwardin
   coworkerd-durable-channel-test coworkerd-peer-sessions-test coworkerd-worker-history-test \
   coworkerd-websocket-transport-test coworkerd-native-grant-test coworkerd-ingress-control-test \
   coworkerd-data-owner-publication-test coworkerd-data-node-restore-test coworkerd-data-node-sessions-test \
+  coworkerd-resident-http-test coworkerd-native-rpc-session-test coworkerd-usage-sampler-test \
   coworkerd-namespace-owner-test coworkerd-bucket-source-test coworkerd-manifest-cache-test \
   coworkerd-data-partner-files-test coworkerd-data-partner-log-test coworkerd-data-append-transfer-test
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R \
   '^node-(worker-history-slow|websocket-transport-(relay-coalesced-observation|peer-transfer)|websocket-binding-refill|managed-websocket-(input|grant)|invocation-lease-lifecycle)$'
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^node-(ingress-routing-|forwarding-loop-|asset-package-|peer-sessions-(binding-peer-attempt-races|peer-object-dispatch-races|published-peer-metrics)$)'
+# Resident HTTP admission, sampled usage and replacement while old calls drain.
+ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^(node-(resident-http|native-rpc-session)|catalog-usage-sampler)$'
 # Directory reads on serving loops and the manifest cache's I/O owner.
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^catalog-(bucket-source|manifest-cache)$'
 # A grant can cross to the accepting loop as its caller disconnects or its session retires.
