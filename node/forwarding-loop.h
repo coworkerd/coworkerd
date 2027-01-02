@@ -70,6 +70,14 @@ std::unique_ptr<IngressAttemptOpener> newControlIngressAttemptOpener(
 
 using ObjectCallerLeaseFactory = kj::Own<CallerLeaseServer>(*)(kj::Timer&, std::shared_ptr<RequestLease>);
 
+// Lives entirely on CONTROL. The caller owns the metadata until admission
+// settles. Only a real fallback needs to export a capability to the peer loop.
+struct ShortObjectAdmission {
+  using Params = v1::rpc::PeerControl::PreparePeerObjectParams;
+  virtual kj::Promise<void> admitShort(Params::Reader, v1::rpc::InvocationOpenResult::Builder) = 0;
+  virtual ~ShortObjectAdmission() noexcept(false) = default;
+};
+
 // Optional peer listener & outbound peer-session configuration for
 // ForwardingLoops. When omitted, ForwardingLoops handles only public ingress.
 struct ForwardingPeerConfig {
@@ -83,6 +91,7 @@ struct ForwardingPeerConfig {
   ObjectCallerLeaseFactory newObjectCallerLease = nullptr;
   std::function<v1::rpc::PeerControl::Client()> createPeerControl;
   PeerCapabilities advertisedCapabilities = 0;
+  std::function<kj::Own<ShortObjectAdmission>()> createShortAdmission;
 };
 
 // Bootstrap for a private node-internal channel. Its server and factory stay

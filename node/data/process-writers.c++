@@ -120,6 +120,7 @@ struct ProcessWriters::Slot {
         sizes(sizes), owner(owner), gate(writes), beforeProposal(std::move(beforeProposal)),
         attached(kj::mv(attached)), reports(std::move(reports)) {}
 
+  void seal() const { if (reports.activation) reports.activation->seal(); }
   const Database& database() const { return image.image->history.database(); }
 
   void select(Output& out) {
@@ -312,7 +313,9 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   // Stop admission immediately. The read loop still owns the complete
   // deliveries and their grants until they settle or the child is reaped.
   void failed(const char* reason) {
-    if (std::exchange(broken, true)) return;
+    if (broken) return;
+    for (auto& [_, slot]: process.routes) slot->seal();
+    broken = true;
     if (!ended && !draining)
       KJ_LOG(WARNING, "durable writer channel ended", process.pid, process.generation, reason);
     // A failed channel cannot supply the remaining CLOSE receipts.
@@ -392,6 +395,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   enum Close: uint8_t { ASKED = 6, FOR_CODE_UPDATE = 8, BROKEN = 11 };
   void askClose(Slot& slot, Close why = ASKED) {
     if (slot.route.facet || !slot.receiver.get()) return;
+    slot.seal();
     if (!asked.insert(slot.open).second && why == ASKED) return;
     if (why != ASKED && !resets.insert(slot.open).second) return;
     Output request;
@@ -535,6 +539,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
           slot.checkDeliveryBytes(lane.queued, bytes);
           lane.queued += bytes;
         } else {
+          slot.seal();
           lane.closing = true;
         }
         lane.tail = deliver(lane.tail.addBranch(), lane, slot, bytes, std::move(body), deadline()).fork();
@@ -722,6 +727,26 @@ kj::Promise<UploadSource::Snapshot> ProcessWriters::pin(
   };
 }
 
+bool ProcessWriters::stableRoot(const WriterRoute& route) const {
+  if (route.facet) return false;
+  auto it = routes.find(route.objectName + "/0");
+  if (it == routes.end()) return false;
+  auto& slot = *it->second;
+  // A child database can invalidate the root independently. Keep the
+  // whole tree on LOG once a facet has been selected.
+  auto next = std::next(it);
+  if (next != routes.end() && next->second->route.objectName == route.objectName) return false;
+  // A verified ATTACH may finish after revocation. Use the same live
+  // authority check as socket opens, including writerCurrent().
+  if (!slot.open || !attached(route, slot.open) || slot.attached.get() ||
+      slot.openingFacet || slot.reopening || slot.abandoned || slot.clear || slot.retirement ||
+      slot.reload || slot.copying || slot.preserved || slot.gate.pending() ||
+      !slot.writes.empty() || slot.writes.fenced()) return false;
+  auto lane = running->deliveries.find(slot.open);
+  return lane != running->deliveries.end() && !lane->second.closing &&
+      !lane->second.recording && !lane->second.queued;
+}
+
 bool ProcessWriters::available(const WriterRoute& route) const {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   return it != routes.end() && it->second->route == route && !it->second->closed;
@@ -753,6 +778,7 @@ kj::Maybe<kj::Promise<void>> ProcessWriters::pendingClose(const WriterRoute& rou
       return facet.reload->closed.addBranch().exclusiveJoin(running->disconnected.addBranch());
     }
   } else if (!slot.closed && (slot.retirement || slot.open == parkedOpen)) {
+    slot.seal();
     if (!slot.retirement) slot.retirement.emplace(Slot::Retirement{});
     return slot.retirement->closed.addBranch();
   }
@@ -912,6 +938,7 @@ void ProcessWriters::settle(Slot& slot) {
 void ProcessWriters::drain(std::function<void()> closed) {
   if (!running) return;
   KJ_REQUIRE(!running->draining);
+  for (auto& [_, slot]: routes) slot->seal();
   running->draining = true;
   running->closed = std::move(closed);
   running->checkDrained();
@@ -941,6 +968,7 @@ bool ProcessWriters::canContinue(const WriterRoute& route) const {
 void ProcessWriters::preserve(const WriterRoute& route, Continuation state) {
   KJ_REQUIRE(canContinue(route) && state.ledger, "writer changed during continuation");
   auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
+  slot.seal();
   slot.preserved = std::move(state);
   slot.rebound = false;
 }
@@ -969,6 +997,7 @@ void ProcessWriters::cancelInstall(const WriterRoute& route, Continuation state)
   // before it serves even one event. Pin this fenced ledger too. Only
   // this unserved selection may be retried at the very same term.
   KJ_REQUIRE(slot.route == route && !slot.image.writerCurrent() && state.ledger);
+  slot.seal();
   slot.preserved = std::move(state);
 }
 
@@ -1054,6 +1083,7 @@ void ProcessWriters::discardUnused(const WriterRoute& route) {
 
 void ProcessWriters::disconnect() noexcept {
   if (stopped) return;
+  for (auto& [_, slot]: routes) slot->seal();
   stopped = true;
   for (auto& [id, slot]: bindings) slot->gate.disconnect();
 }
@@ -1108,6 +1138,7 @@ void ProcessWriters::closeTree(const std::string& objectName) {
   if (it == routes.end()) return;
   auto& root = *it->second;
   if (root.closed || root.reload || !root.receiver.get()) return;
+  root.seal();
   root.reload.emplace(Slot::Retirement{});
   if (root.reports.retireSockets) root.reports.retireSockets();
   running->askClose(root, Channel::BROKEN);
@@ -1116,6 +1147,7 @@ void ProcessWriters::closeTree(const std::string& objectName) {
 // The object would go on otherwise, with one database that refuses every
 // write for as long as requests keep coming.
 void ProcessWriters::lose(Slot& slot) {
+  slot.seal();
   slot.unconfirmed = true;
   closeTree(slot.route.objectName);
 }
@@ -1229,6 +1261,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
           out.bytes.back() = 1;
           co_return std::move(out.bytes);
         }
+        parent.seal();
         parent.openingFacet = true;
         KJ_DEFER(parent.openingFacet = false);
         try {
@@ -1348,6 +1381,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
             out.bytes.back() = 1;
             break;
           }
+          slot.seal();
           slot.openingFacet = true;
           KJ_DEFER(slot.openingFacet = false);
           try {
@@ -1497,6 +1531,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       auto code = in.text();
       in.end();
       if (object == name) {
+        slot.seal();
         if (!slot.retirement) slot.retirement.emplace(Slot::Retirement{});
         if (slot.reports.reset) slot.reports.reset(code);
       }
@@ -1504,6 +1539,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
   } else if (type == 13) {
     auto& slot = *bindings.at(id);
     KJ_REQUIRE(slot.receiver.get() == nullptr);
+    slot.seal();
     slot.closed = slot.abandoned = true;
     bindings.erase(id);
     if (slot.open) opens.erase(slot.open);
@@ -1514,6 +1550,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     KJ_REQUIRE(!slot.closed && in.text() == slot.route.objectName + "/" + std::to_string(slot.route.facet));
     in.take(16);
     in.end();
+    slot.seal();
     slot.closed = true;
     slot.closedAt = slot.owner.monotonicMs();
     slot.gate.disconnect();

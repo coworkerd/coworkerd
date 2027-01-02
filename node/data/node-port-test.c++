@@ -3671,9 +3671,9 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(objects.createOnce(name, state::encodeRegistration(namespaces.record)).wait(wait).created);
     namespaces.bucket = &objects;
   }
-  static double leaseAheadMs;
+  static std::atomic<double> leaseAheadMs;
   leaseAheadMs = 0;
-  auto lease = std::make_shared<NodeLease>(60000, 5000, [] { return leaseClockMs() + leaseAheadMs; });
+  auto lease = std::make_shared<NodeLease>(60000, 5000, [] { return leaseClockMs() + leaseAheadMs.load(); });
   coworkerd::MembershipView membership;
   membership.conditionalPutAtomic = "true";
   auto registerNode = [&](uint64_t epoch) {
@@ -4352,11 +4352,82 @@ void nodePortTest(std::string_view mode) {
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;
     }
+    if (scenario == "activation" || scenario == "activation-exit") {
+      catalog::NamespaceOwner selected;
+      KJ_REQUIRE(port.openObject(object, 1, &selected).wait(wait).ready);
+      auto claim = [&] { return port.claimActiveRoot(object, 1, "empty", 7, "v1", selected); };
+      auto first = writer.reserve(1, 7);
+      first.hold.sent();
+      writer.attach(false);
+      KJ_REQUIRE(!claim().activated(), "an ATTACH is not proof of a dispatched request");
+      first.hold.finish();
+      writer.reserve(1, 7).hold.neverSent();  // LOG sees a stable, previously dispatched root.
+      KJ_REQUIRE(claim().activated());
+      // The clock can put a lease in doubt before CONTROL or LOG gets
+      // an event. The same open can be used again after a fresh grant.
+      leaseAheadMs = 60000;
+      KJ_REQUIRE(lease->judge(1).verdict == LeaseTracker::Verdict::WAIT && !claim().activated());
+      KJ_REQUIRE(lease->settled(lease->sent(1, true, 0, 60000), true));
+      writer.reserve(1, 7).hold.neverSent();
+      auto live = claim();
+      KJ_REQUIRE(live.activated());
+      live.sent();
+      if (scenario == "activation-exit") {
+        // A local claim keeps the root occupied without retaining a
+        // Process. Reaping must not let maintenance retire it early.
+        writer.peer = nullptr;
+        channel->ended("empty-7").wait(wait);
+        std::vector<std::string> names{object.namespaceId};
+        KJ_REQUIRE(!claim().activated() && port.closeNamespaces(names).wait(wait).empty());
+        live.finish();
+        KJ_REQUIRE(port.closeNamespaces(names).wait(wait) == names);
+        shards.dropAll("finished the exit during an activation");
+        KJ_REQUIRE(port.stop(0).wait(wait));
+        return;
+      }
+      for (auto change: {0, 1, 2, 3, 4}) {
+        auto wrong = object;
+        if (change == 0) ++wrong.dataEpoch;
+        if (change == 1) ++wrong.shardEpoch;
+        if (change == 2) ++wrong.shard;
+        if (change == 3) wrong.tenant = "other";
+        if (change == 4) wrong.objectId.back() = 'c';
+        KJ_REQUIRE(!port.claimActiveRoot(wrong, 1, "empty", 7, "v1", selected).activated());
+      }
+      KJ_REQUIRE(!port.claimActiveRoot(object, 2, "empty", 7, "v1", selected).activated() &&
+          !port.claimActiveRoot(object, 1, "empty", 8, "v1", selected).activated() &&
+          !port.claimActiveRoot(object, 1, "empty", 7, "v2", selected).activated());
+      auto last = claim();
+      KJ_REQUIRE(last.activated());
+      auto drained = channel->drain("empty-7");
+      live.finish();
+      // The LOG answer orders this check after retirement. The last local
+      // claim must prevent CLOSE, even though no LOG reservation remains.
+      KJ_REQUIRE(!port.reserveObject(object, 1, "empty", 7, "v1").wait(wait).ready);
+      char frame[4 + 9];
+      auto close = writer.peer->read(kj::arrayPtr(frame, sizeof(frame)).asBytes());
+      KJ_REQUIRE(!claim().activated() && !drained.poll(wait) && !close.poll(wait));
+      last.neverSent();
+      timer.timeoutAfter(kj::SECONDS, kj::mv(close)).wait(wait);
+      KJ_REQUIRE(std::string_view(frame, sizeof(frame)) == little(9, 4) + little(6, 1) + little(1, 8));
+      auto name = durableHostName(object.namespaceId, object.objectId, object.dataEpoch) + "/0";
+      auto body = little(7, 1) + little(1, 8) + little(name.size(), 2) + name + std::string(16, 0);
+      auto reply = little(body.size(), 4) + body;
+      writer.peer->write(kj::arrayPtr(reply.data(), reply.size()).asBytes()).wait(wait);
+      timer.timeoutAfter(kj::SECONDS, kj::mv(drained)).wait(wait);
+      writer.peer = nullptr;
+      channel->ended("empty-7").wait(wait);
+      shards.dropAll("finished the activation");
+      KJ_REQUIRE(port.stop(0).wait(wait));
+      return;
+    }
     if (scenario == "attach-namespace") {
       // The namespace goes after the process verified and opened the file and
       // before its ATTACH. The process did nothing wrong: its channel, which
       // every other object of the process uses, has to stay.
       const auto target = object;
+      catalog::NamespaceOwner selected;
+      KJ_REQUIRE(port.openObject(target, 1, &selected).wait(wait).ready);
       auto neighbor = target;
       neighbor.objectId.back() = 'c';
       writer.root = neighbor;
@@ -4372,6 +4443,8 @@ void nodePortTest(std::string_view mode) {
         kj::evalLast([] {}).wait(wait);
       });
       KJ_REQUIRE(channel->current("empty", 7), "a deleted namespace ended the channel of its process");
+      KJ_REQUIRE(!port.claimActiveRoot(target, 1, "empty", 7, "v1", selected).activated(),
+          "a late ATTACH authorized a deleted namespace");
       // The neighbor is still answered on that channel.
       writer.root = neighbor;
       writer.firstOpen = 1;

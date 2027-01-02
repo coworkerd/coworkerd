@@ -14,6 +14,8 @@ class PublicExecution {
 public:
   virtual ~PublicExecution() noexcept(false) = default;
   virtual kj::Promise<void> watchExit() = 0;
+  using RpcFailures = std::vector<std::pair<std::string, uint64_t>>;
+  virtual kj::Promise<void> observeRpc(ExecutionRpcEvent event, uint64_t calls, RpcFailures failures) = 0;
   virtual void complete(int64_t at, uint64_t wall) = 0;
   virtual void late(IngressExecutionFailure failure, uint64_t wall) = 0;
   struct Socket {
@@ -87,6 +89,7 @@ public:
         .catch_([](kj::Exception&&) {}).attach(shared_from_this()));
   }
   kj::Promise<void> startRpc() {
+    if (local) return local->observeRpc(ExecutionRpcEvent::STARTED, 0, {});
     auto request = control.rpcEventRequest();
     request.setEvent(v1::rpc::IngressExecutionControl::RpcEvent::STARTED);
     return request.send().ignoreResult();
@@ -193,18 +196,27 @@ private:
       const bool released = rpcReleased;
       auto failures = std::exchange(rpcFailures, {});
       const auto plainFailures = std::exchange(rpcPlainFailures, 0);
-      auto request = control.rpcEventRequest();
-      request.setEvent(released ? Event::RELEASED : Event::CALL);
-      request.setCalls(count);
-      auto encoded = request.initFailures(failures.size() + (plainFailures != 0));
-      size_t index = 0;
-      for (const auto& [code, failure]: failures) {
-        encoded[index].setCode(code.c_str()); encoded[index].setCount(failure.count); ++index;
+      if (local) {
+        PublicExecution::RpcFailures counts;
+        counts.reserve(failures.size() + (plainFailures != 0));
+        for (const auto& [code, failure]: failures) counts.emplace_back(code, failure.count);
+        if (plainFailures != 0) counts.emplace_back("EXECUTION_FAILED", plainFailures);
+        co_await local->observeRpc(released ? ExecutionRpcEvent::RELEASED : ExecutionRpcEvent::CALL,
+            count, std::move(counts));
+      } else {
+        auto request = control.rpcEventRequest();
+        request.setEvent(released ? Event::RELEASED : Event::CALL);
+        request.setCalls(count);
+        auto encoded = request.initFailures(failures.size() + (plainFailures != 0));
+        size_t index = 0;
+        for (const auto& [code, failure]: failures) {
+          encoded[index].setCode(code.c_str()); encoded[index].setCount(failure.count); ++index;
+        }
+        if (plainFailures != 0) {
+          encoded[index].setCode("EXECUTION_FAILED"); encoded[index].setCount(plainFailures);
+        }
+        co_await request.send();
       }
-      if (plainFailures != 0) {
-        encoded[index].setCode("EXECUTION_FAILED"); encoded[index].setCount(plainFailures);
-      }
-      co_await request.send();
       if (released || (count == rpcCalls && !rpcReleased && rpcFailures.empty() && rpcPlainFailures == 0)) co_return;
     }
   }

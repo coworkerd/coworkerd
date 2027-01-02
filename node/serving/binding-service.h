@@ -513,6 +513,9 @@ public:
   ~RemoteBindingExecutionPolicy() noexcept(false) override {
     if (rpcStarted && !rpcReleased) server.observeRpcReleased();
   }
+  std::shared_ptr<coworkerd::RequestLease> objectCaller() override {
+    return durable && !handoff ? caller : nullptr;
+  }
   rpc::CallerLease::Client callerLease() override {
     return caller ? rpc::CallerLease::Client(kj::heap<CallerLeaseServer>(caller)) : rpc::CallerLease::Client(nullptr);
   }
@@ -846,7 +849,7 @@ public:
           expiresAtMonotonicMs = request.allocation ? request.allocation->expiresAtMonotonicMs : server.rootDeadline();
         } else {
           auto allocation = server.allocateChild(treeId, parentInvocationId, callSequence, orderSequence,
-              expiresAtMonotonicMs, request.target.isDatabase() ? SubrequestKind::d1 : SubrequestKind::object, queued);
+              expiresAtMonotonicMs, request.target.isDatabase() ? SubrequestKind::d1 : SubrequestKind::object, queued, &caller);
           expiresAtMonotonicMs = allocation.expiresAtMonotonicMs;
           allocation.timing = timing;
           request.allocation = std::move(allocation);
@@ -961,12 +964,13 @@ public:
         context.initResults().setDispatcher(rejectedDispatcher(factory, headerTable, *refused, expiresAtMonotonicMs));
         co_return;
       }
+      const VersionPin pin{workerId, versionId, contentHash, definitionHash};
       auto allocation = server.allocateChild(
           treeId,
           parentInvocationId,
           callSequence,
           orderSequence,
-          expiresAtMonotonicMs, SubrequestKind::worker, queued);
+          expiresAtMonotonicMs, SubrequestKind::worker, queued, &pin);
       // From here on the lease's own deadline: a WebSocket connection's is renewed past the one its runtime presents.
       expiresAtMonotonicMs = allocation.expiresAtMonotonicMs;
       allocation.timing = timing;
@@ -974,8 +978,7 @@ public:
       allocation.nativeProps = std::move(nativeProps);
       allocation.fallbackProps = std::move(fallbackProps);
       pathMark(timing, "allocate-child");
-      const VersionPin pin{workerId, versionId, contentHash, definitionHash};
-      auto loopback = server.loopbackTarget(parentInvocationId, pin);
+      auto loopback = server.loopbackTarget(allocation, pin);
       const bool selfExport = loopback.has_value();
       if (!selfExport && !server.perCallForTest() && !server.pinMatches(allocation.pins, pin)) {
         auto reason = "Binding version fields disagree with parent lease version pins";

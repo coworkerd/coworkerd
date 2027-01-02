@@ -286,6 +286,7 @@ struct ServerConfig {
   bool loadCheck = true;
   // An optional ceiling for ingress WebSockets. 0 uses the node's resource limits.
   uint32_t webSocketsPerNode = 0;
+  uint32_t residentHttpMaxInFlight = 0;
   // Effective count limit and its descriptor component, set when the node plans its descriptors.
   uint32_t webSocketAdmissionLimit = 0, webSocketDescriptorLimit = 0;
   struct TcpKeepalive {

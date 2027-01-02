@@ -84,7 +84,8 @@ public:
   OpenEvent openGranted(ExecutionGrant grant,
       std::shared_ptr<capnp::MallocMessageBuilder> localProps = {},
       std::shared_ptr<RequestLease> localLease = {}, std::function<void()> afterReport = {},
-      NativeExecutionState::Delivery delivery = NativeExecutionState::Delivery::EVENT);
+      NativeExecutionState::Delivery delivery = NativeExecutionState::Delivery::EVENT,
+      std::shared_ptr<capnp::MallocMessageBuilder> objectAction = {});
 
   kj::Promise<NativeExecutionPrepared> openThreaded(std::string ownedDescriptor,
       std::shared_ptr<capnp::MallocMessageBuilder> nativeProps, kj::Maybe<capnp::Capability::Client> budgetLifetime,
@@ -160,11 +161,12 @@ private:
   struct SharedRoute {
     uint64_t session;
     SharedRoutes::iterator recent;
+    NativeRpcSession::ObjectRoute object;
   };
   static constexpr size_t SHARED_ROUTE_BYTES_PER_SESSION = 16 * 1024;
   // Include both index and LRU list nodes in the estimate, including allocator
   // overhead. The string backing each index key is owned by the live session.
-  static constexpr size_t SHARED_ROUTE_OVERHEAD = 128;
+  static constexpr size_t SHARED_ROUTE_OVERHEAD = 128 + sizeof(NativeRpcSession::ObjectRoute);
   static size_t sharedRouteBytes(const std::string& key) {
     return key.capacity() + 1 + SHARED_ROUTE_OVERHEAD;
   }

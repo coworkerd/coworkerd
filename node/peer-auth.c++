@@ -278,7 +278,7 @@ PeerCapabilities PeerAuth::verifyConnectCapabilities(const kj::HttpHeaders& head
   if (!parsed) return 0;
   const auto expected = hmac(key->secret, connectCapabilitiesMessage(challenge, direction, bits->cStr()));
   return CRYPTO_memcmp(expected.data(), signature->begin(), expected.size()) == 0
-      ? *parsed & KNOWN_PEER_CAPABILITIES : 0;
+      ? *parsed & (KNOWN_PEER_CAPABILITIES | PEER_SHORT_OBJECT | PEER_JOINED_METHOD) : 0;
 }
 
 void PeerAuth::refused(const char* listener, kj::StringPtr method, const Verdict& verdict) {

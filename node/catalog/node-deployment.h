@@ -54,7 +54,8 @@ public:
   // Object-store membership supplies the initial view synchronously.
   // Observe every subsequent publication before the log can coalesce it.
   // Destroy the subscription before the log, membership or this object.
-  [[nodiscard]] auto follow(Membership& membership, std::function<void(const MembershipView&)> publish) {
+  [[nodiscard]] auto follow(Membership& membership, std::function<void(const MembershipView&)> publish,
+      bool pinnedIngress = false) {
     const auto& view = membership.view();
     KJ_REQUIRE(!following && view.backend == "objectStore" && !view.stopping && !view.identityTaken &&
         bool(publish), "invalid catalog membership");
@@ -65,10 +66,10 @@ public:
       current.forgetMembers();
       following = false;
     });
-    membership.onMembers([this, &current, &membership, self = std::move(self), publish = std::move(publish)] {
+    membership.onMembers([this, &current, &membership, pinnedIngress, self = std::move(self), publish = std::move(publish)] {
       following = true;
       const auto& next = membership.view();
-      current.observeMembers(self, next);
+      current.observeMembers(self, next, pinnedIngress);
       publish(next);
     });
     KJ_REQUIRE(following, "membership did not supply the initial view");

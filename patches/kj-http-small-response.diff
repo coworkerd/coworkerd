@@ -1,0 +1,78 @@
+--- a/c++/src/kj/compat/http.c++
++++ b/c++/src/kj/compat/http.c++
+@@ -2482,14 +2482,29 @@
+     return broken;
+   }
+
+-  void writeHeaders(String content) {
++  void writeHeaders(String content, uint64_t fixedResponseSize = 0) {
+     // Writes some header content and begins a new entity body.
+
+     KJ_REQUIRE(!writeInProgress, "concurrent write()s not allowed") { return; }
+     KJ_REQUIRE(!inBody, "previous HTTP message body incomplete; can't write more messages");
+     inBody = true;
+
+-    queueWrite(kj::mv(content));
++    if (fixedResponseSize > 0 && fixedResponseSize <= 1024) {
++      // A non-empty fixed-length response cannot finish before its first
++      // write has passed this queue. Let a complete first write take the
++      // header until this callback starts. Never wait for the body.
++      pendingHeader = kj::mv(content);
++      pendingBodySize = fixedResponseSize;
++      writeQueue = writeQueue.then([this]() -> Promise<void> {
++        if (pendingBodySize == 0) return kj::READY_NOW;
++        pendingBodySize = 0;
++        auto header = kj::mv(pendingHeader);
++        auto promise = inner.write(header.asBytes());
++        return promise.attach(kj::mv(header));
++      });
++    } else {
++      queueWrite(kj::mv(content));
++    }
+   }
+
+   void writeBodyData(kj::String content) {
+@@ -2507,8 +2522,19 @@
+     auto fork = writeQueue.fork();
+     writeQueue = fork.addBranch();
+
+-    co_await fork;
+-    co_await inner.write(buffer);
++    // Keep borrowed application bytes in the cancellable body write.
++    // A split write or a header already submitted to the stream uses the
++    // ordinary write path. Both wait for the same preceding queue.
++    if (pendingBodySize != 0 && pendingBodySize == buffer.size()) {
++      pendingBodySize = 0;
++      auto header = kj::mv(pendingHeader);
++      co_await fork;
++      ArrayPtr<const byte> parts[] = {header.asBytes(), buffer};
++      co_await inner.write(kj::arrayPtr(parts, 2));
++    } else {
++      co_await fork;
++      co_await inner.write(buffer);
++    }
+
+     // We intentionally don't use KJ_DEFER to clean this up because if an exception is thrown, we
+     // want to block further writes.
+@@ -2590,6 +2616,8 @@
+
+ private:
+   AsyncOutputStream& inner;
++  String pendingHeader;
++  uint64_t pendingBodySize = 0;
+   kj::Promise<void> writeQueue = kj::READY_NOW;
+   bool inBody = false;
+   bool broken = false;
+@@ -8463,8 +8491,11 @@
+       }
+     }
+
++    bool hasBody = !isHeadRequest && statusCode >= 200 &&
++        statusCode != 204 && statusCode != 205 && statusCode != 304;
+     httpOutput.writeHeaders(headers.serializeResponse(
+-        statusCode, statusText, connectionHeadersArray));
++        statusCode, statusText, connectionHeadersArray),
++        hasBody ? expectedBodySize.orDefault(0) : 0);
+
+     if (isHeadRequest) {
+       // Ignore entity-body.

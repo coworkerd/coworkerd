@@ -285,7 +285,12 @@ void loadAdmission(kj::WaitScope& wait) {
   check(!driver.admitsLoad(), "ignored the dirty row limit");
   check(writer.rows.flush({"n", first, "site"}).wait(wait) && driver.admitsLoad(),
       "a confirmed flush did not reopen admission");
+  driver.chargeResidentHttp("site", 3, 5000000);
+  check(!driver.admitsLoad(), "resident usage did not reach the live ledger");
+  check(writer.rows.flush({"n", first, "site"}).wait(wait), "live resident usage failed to flush");
   driver.stop();
+  driver.chargeResidentHttp("site", 1, 2500000);
+  check(!writer.rows.dirtyCount(), "a late delta dirtied the lost identity");
   check(!driver.admitsLoad(), "admitted a load after losing the writer");
 }
 

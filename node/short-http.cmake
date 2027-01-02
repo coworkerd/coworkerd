@@ -1,0 +1,10 @@
+add_executable(coworkerd-short-http-test EXCLUDE_FROM_ALL node/short-http-test.c++)
+target_link_libraries(coworkerd-short-http-test PRIVATE common)
+add_test(NAME node-short-http COMMAND coworkerd-short-http-test)
+add_dependencies(check coworkerd-short-http-test)
+set_tests_properties(node-short-http PROPERTIES TIMEOUT 20)
+
+add_executable(coworkerd-short-caller-test EXCLUDE_FROM_ALL node/short-caller-test.c++)
+target_link_libraries(coworkerd-short-caller-test PRIVATE common)
+add_test(NAME node-short-caller COMMAND coworkerd-short-caller-test)
+add_dependencies(check coworkerd-short-caller-test)

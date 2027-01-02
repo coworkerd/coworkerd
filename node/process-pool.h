@@ -158,6 +158,7 @@ public:
   // increment foreign, rather than evidence against a workerd SIGKILL exit.
   void setHostCheckOomGuard(std::function<bool()> guard);
   // The limits in force for one Worker here: what it names, else this node's own.
+  void recordInstalledPeak(const std::string& worker, uint64_t memoryMiB, uint64_t peak);
   WorkerLimits effectiveLimits(const std::string& workerId, bool durable = false) const;
   bool hot(const std::string& worker, const std::string& hash, uint32_t idleMs) const;
   std::shared_ptr<ProcessCall> select(const std::string& worker);
@@ -257,6 +258,8 @@ public:
   // CONTROL-only: consume already-published native facts before interpreting a
   // transport failure. Does not poll the transport or create retry authority.
   void drainExecutionReports();
+  // Runs on CONTROL after a batch of durable budget tickets is returned.
+  void setDurableBudgetWake(std::function<void()> wake);
   size_t pendingExecutionReports() const;
   // Final CONTROL-side claim before the grant leaves. Binds the lease once;
   // it neither creates a capability nor submits a native attempt.

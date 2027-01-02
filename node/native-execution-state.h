@@ -2,6 +2,7 @@
 
 #include "coworkerd.capnp.h"
 #include "execution-client-state.h"
+#include <capnp/message.h>
 #include <kj/async.h>
 #include <array>
 #include <cstdint>
@@ -94,6 +95,7 @@ struct NativeExecutionState {
   const bool ordinaryCpuHeadroom;
   enum class Delivery { EVENT, PUBLIC_HTTP, PUBLIC_UPGRADE };
   Delivery delivery = Delivery::EVENT;
+  std::shared_ptr<capnp::MallocMessageBuilder> objectAction;
   const std::shared_ptr<NativeExecutionLifetime> lifetime;
   // Only CONTROL adapters install this. true is an explicit coroutine
   // completion/error boundary; false is frame cancellation and may only enqueue

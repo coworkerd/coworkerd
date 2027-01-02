@@ -14,12 +14,14 @@
 //
 // Thread confinement matches LoopMailbox: RequestLease objects stay in their
 // own loop's table and are touched and destroyed only on that loop's thread.
-// Only POD values, IDs, and thread-safe mailbox handles cross threads.
+// Only values, IDs, thread-safe mailbox handles and a one-shot cross-thread
+// admission signal cross threads. The promise stays on the forwarding loop.
 
 #include "loop-mailbox.h"
 #include "request-lease.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -42,6 +44,7 @@ struct PeerCallerLeaseState {
   bool closed = false;
   bool sourceActive = true;
   bool controlAttached = false;
+  bool shortHttp = false;  // Immutable after the offer leaves the source loop.
 };
 
 void releasePeerCallerLeaseSource(const std::shared_ptr<PeerCallerLeaseState>& state);
@@ -74,9 +77,45 @@ public:
     return state;
   }
 
+  // Installed on the source loop before publishing the offer, and only
+  // when the complete first operation is already held on that loop.
+  kj::Promise<void> expectShortObjectAdmission() {
+    KJ_REQUIRE(!claimed && !hasShortObject(), "duplicate short object admission request");
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<void>();
+    admission = kj::mv(pair.fulfiller);
+    return kj::mv(pair.promise);
+  }
+
+  bool hasShortObject() const { return admission.get() != nullptr; }
+
+  // CONTROL after route acceptance. The source may have closed while its
+  // update is queued for CONTROL. Serialize against the source observer,
+  // not the (possibly stale) local mirror. A still-live drain is allowed.
+  bool admitShortObject(kj::TimePoint now) {
+    {
+      std::lock_guard lock(state->mutex);
+      KJ_REQUIRE(claimed && hasShortObject() && !admitted, "invalid short object admission");
+      if (!state->sourceActive || !state->controlAttached || state->closed ||
+          (state->closing && now >= kj::origin<kj::TimePoint>() + state->deadlineNanos * kj::NANOSECONDS) ||
+          !admission->isWaiting()) return false;
+      admitted = true;
+    }
+    admission->fulfill();
+    return true;
+  }
+
+  // The notification and the completed preparation travel on different
+  // queues. A very fast result may be observed before its notification.
+  bool shortObjectAdmitted() const {
+    std::lock_guard lock(state->mutex);
+    return admitted;
+  }
+
 private:
   std::shared_ptr<PeerCallerLeaseState> state;
+  kj::Own<kj::CrossThreadPromiseFulfiller<void>> admission;
   bool claimed = false;
+  bool admitted = false;
 };
 
 // CONTROL-side receiver for push-on-event peer caller lease transitions.
@@ -95,6 +134,11 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(PeerCallerLeaseControl);
 
   std::shared_ptr<Mailbox> mailbox() const { return toControl; }
+
+  // A transport completion and its budget can arrive on separate queues
+  // in either order. Consume only facts already published by their owners.
+  std::function<void()> consumeReturns;
+  bool hasShortHttp() const { return mirrors->shortHttpCount != 0; }
 
   void close() {
     closed = true;
@@ -191,13 +235,17 @@ private:
   // Shared with ControlWatch on CONTROL's thread so a late-destroyed
   // RequestLease cannot dangle if PeerCallerLeaseControl was destroyed first.
   struct MirrorTable {
+    size_t shortHttpCount = 0;
     std::unordered_map<uint64_t, std::weak_ptr<RequestLease>> entries;
   };
 
   struct ControlWatch {
     ControlWatch(std::shared_ptr<PeerCallerLeaseState> state, std::shared_ptr<MirrorTable> mirrors)
-        : state(std::move(state)), mirrors(std::move(mirrors)) {}
+        : state(std::move(state)), mirrors(std::move(mirrors)) {
+      if (this->state->shortHttp) ++this->mirrors->shortHttpCount;
+    }
     ~ControlWatch() {
+      if (state->shortHttp) --mirrors->shortHttpCount;
       mirrors->entries.erase(state->id);
       bool release = false;
       {
@@ -258,11 +306,12 @@ public:
     }
   }
 
-  std::shared_ptr<PeerCallerLeaseOffer> mirror(std::shared_ptr<RequestLease> lease) {
+  std::shared_ptr<PeerCallerLeaseOffer> mirror(std::shared_ptr<RequestLease> lease, bool shortHttp = false) {
     KJ_REQUIRE(lease != nullptr, "peer caller lease source requires a lease");
     const uint64_t id = idPrefix | (++nextSeq & ((uint64_t(1) << 48) - 1));
     auto state = std::make_shared<PeerCallerLeaseState>();
     state->id = id;
+    state->shortHttp = shortHttp;
     state->toSource = toSource;
     state->toControl = toControl;
     state->abandoned = lease->wasAbandoned();
@@ -291,6 +340,14 @@ public:
       sources.erase(found);
       if (entry.lease) entry.lease->clearObserver();
     }
+  }
+
+  std::function<void()> notifyHttpFinished() const {
+    return [mailbox = toControl] {
+      if (mailbox) mailbox->send([](PeerCallerLeaseControl& control) {
+        if (control.consumeReturns) control.consumeReturns();
+      });
+    };
   }
 
   size_t activeSourceCountForTest() const { return sources.size(); }

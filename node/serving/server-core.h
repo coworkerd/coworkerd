@@ -146,6 +146,9 @@ public:
         leaseConfig(leaseConfig),
         serverConfig(std::move(serverConfig)),
         membership(membership), factory(factory), headers(headers), timer(timer) {
+    if (this->serverConfig.residentHttpMaxInFlight && !this->leaseConfig.naive())
+      httpAdmission = std::make_shared<coworkerd::resident_http::Admission>(
+          this->serverConfig.residentHttpMaxInFlight);
     // Every cleaning hides the values of the secrets this Server's deployment view holds.
     auto& redactions = secretRedactions();
     redactions.stamp = [this]() {
@@ -192,6 +195,7 @@ public:
   }
   ~ServerCore() noexcept(false) {
     executionLifetime.reset();
+    if (httpAdmission) httpAdmission->ready = false;
     admissionCredits.stop();
     auto& redactions = secretRedactions();
     redactions.stamp = nullptr;
@@ -247,10 +251,59 @@ public:
   // processes retain the declared limits and their own node default.
   coworkerd::WorkerLimits namedLimits(const std::string& workerId) const;
   std::string tenantsJson() const;
-  std::string usageJson() const { return usage ? usage->json() : "null"; }
+  std::shared_ptr<coworkerd::resident_http::Admission> httpAdmission;
+  mutable std::vector<std::shared_ptr<coworkerd::resident_http::Report>> reports;
+  mutable uint64_t httpStarts = 0, httpUnconfirmed = 0, httpRefused = 0, httpCpuNs = 0;
+  bool directClosed = false;
+
+  void collectResidentHttp() const {
+    if (!httpAdmission || !usage || directClosed) return;
+    httpAdmission->collect(reports);
+    std::erase_if(reports, [&](const auto& row) {
+      // Acquire closure before sampling. A last publication cannot race
+      // removal, and a new generation never inherits this watermark.
+      const bool closed = row->closed.load();
+      const auto totals = row->sample();
+      const auto starts = totals.starts - row->collected;
+      const auto cpu = totals.cpuNs - row->chargedCpu;
+      const auto tenant = coworkerd::tenantOf(row->worker);
+      if (starts || cpu) {
+        usage->chargeResidentHttp(tenant, starts, cpu);
+        row->collected = totals.starts;
+        row->chargedCpu = totals.cpuNs;
+        httpStarts += starts;
+        httpCpuNs += cpu;
+        runtime.recordInstalledPeak(row->worker, totals.memoryMiB, totals.peak);
+      }
+      httpRefused += totals.refused - row->refused;
+      row->refused = totals.refused;
+      row->available = !closed && !tenantDeleting(tenant) && tenantUnavailable(tenant).empty() &&
+          !runtime.quarantined(row->worker);
+      if (!closed) return false;
+      // A disconnected child cannot prove whether an outstanding call ran.
+      // Track the gap explicitly. Never replay or invent a billable start.
+      httpUnconfirmed += row->sent.load() - totals.starts - totals.refused;
+      return true;
+    });
+  }
+
+  kj::Promise<void> watchDirectHealth() {
+    if (!httpAdmission) co_return co_await kj::Promise<void>(kj::NEVER_DONE);
+    for (;;) {
+      collectResidentHttp();
+      httpAdmission->ready = !directClosed && !lastResort() && usage && usage->admitsLoad() &&
+          !nodeMemoryRefusal(MemoryWork::ORDINARY);
+      co_await timer.afterDelay(25 * kj::MILLISECONDS);
+    }
+  }
+
+  std::string usageJson() const { collectResidentHttp(); return usage ? usage->json() : "null"; }
   // The last minute's usage, written while this node is still allowed to (the drain's step `usage-flushed`).
   kj::Promise<std::string> flushUsage() {
     if (usage == nullptr) return kj::Promise<std::string>(std::string("null"));
+    collectResidentHttp();
+    if (httpAdmission) httpAdmission->ready = false;
+    directClosed = true;
     return usage->flushNow();
   }
 
@@ -311,7 +364,7 @@ public:
   }
 
   std::optional<coworkerd::catalog::BoundTarget> loopbackTarget(
-      const std::string& parentId, const VersionPin& loaderPin) const;
+      const ChildAllocation& allocation, const VersionPin& loaderPin) const;
 
   bool pinMatches(const SharedVersionPins& pins, const VersionPin& value) const {
     auto found = pins->find(value.workerId);
@@ -581,7 +634,7 @@ public:
   uint64_t ingressInFlight() const {
     return ingressRequests + runtime.invocationSocketBudget()->forwardingIngressInFlight();
   }
-  uint32_t executionInFlight() const { return admissionCredits.activeTotal(); }
+  uint32_t executionInFlight() const { return admissionCredits.activeTotal() + (httpAdmission ? httpAdmission->running.load() : 0); }
   void ingressBegin() { ++ingressRequests; }
   void ingressEnd() { KJ_ASSERT(ingressRequests > 0, "ingress count underflow"); --ingressRequests; }
   std::string inFlightJson(const std::string& processes) const {
@@ -943,7 +996,7 @@ public:
       uint64_t callSequence,
       uint64_t orderSequence,
       double presentedExpiresAtMonotonicMs, SubrequestKind kind = SubrequestKind::worker,
-      const coworkerd::EnqueuedDebit* queued = nullptr);
+      const coworkerd::EnqueuedDebit* queued = nullptr, const VersionPin* bindingPin = nullptr);
 
   std::optional<ChildAllocation> allocateActorChild(const std::string& treeId, const std::string& invocationId,
       double presentedDeadline, bool database, const VersionPin& caller, const std::string& callerNamespace,
@@ -1147,6 +1200,10 @@ public:
   }
 
   void reapExpiredLeases();
+  void consumeDurableReturns() {
+    runtime.drainExecutionReports();
+    expireLeases(monotonicTimeMs());
+  }
 
   // The catalog outlives both HTTP and peer admission on CONTROL.
   coworkerd::catalog::GatewayIngress* catalogIngress() const { return tenantCatalog; }
@@ -1196,6 +1253,19 @@ public:
     ++peerOrigins[originServerId];
   }
   void observePeerLoopGrant() { ++peerLoopGrants; }
+  void observePeerObjectGrant(coworkerd::SelectedIngressRequest::Delivery delivery) {
+    ++peerLoopGrants;
+    using Delivery = coworkerd::SelectedIngressRequest::Delivery;
+    switch (delivery) {
+      case Delivery::GET: ++shortGets; break;
+      case Delivery::METHOD: ++shortMethods; break;
+      case Delivery::BIND: ++shortBinds; break;
+      case Delivery::DISPATCHER: break;
+    }
+  }
+  uint64_t shortGetCount() const { return shortGets; }
+  uint64_t shortMethodCount() const { return shortMethods; }
+  uint64_t shortBindCount() const { return shortBinds; }
   void observePeerLegacyFallback() { ++peerLegacyFallbacks; }
   uint64_t peerLoopGrantCount() const { return peerLoopGrants; }
   uint64_t peerLegacyFallbackCount() const { return peerLegacyFallbacks; }
@@ -1411,6 +1481,7 @@ private:
   uint64_t placementHopRejections = 0;
   uint64_t receivedPeerInvocations = 0;
   uint64_t peerLoopGrants = 0;
+  uint64_t shortGets = 0, shortMethods = 0, shortBinds = 0;
   uint64_t peerLegacyFallbacks = 0;
   uint64_t remoteInvocationBytes = 0;
   size_t remoteInvocationPinCount = 0;

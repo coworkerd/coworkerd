@@ -1,6 +1,7 @@
 #pragma once
 
 #include "node-opening.h"
+#include "object-activation.h"
 #include "confirmed-alarm.h"
 #include "writer-frames.h"
 #include "writer-admission.h"
@@ -64,6 +65,7 @@ public:
     std::function<void()> uploadsBehind;  // refused: the node waits for its uploads
     // Only its owner can authorize another open of the same file.
     std::function<kj::Promise<std::optional<NodeImage>>(std::weak_ptr<const IdleClose>)> reopen;
+    std::shared_ptr<ObjectActivation> activation;
   };
   void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,
@@ -105,6 +107,9 @@ public:
   bool failed() const;
   std::optional<uint32_t> cutForTest();
   bool available(const WriterRoute&) const;
+  // Publish only a single, fully attached SQLite root with no transition
+  // pending. The selected writer seals it before changing that condition.
+  bool stableRoot(const WriterRoute&) const;
   // An object that was closed while idle, and the next SELECT of each of
   // its databases can open the same file.
   bool canReopen(const WriterRoute&) const;

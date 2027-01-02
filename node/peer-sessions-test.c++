@@ -1,6 +1,7 @@
 #include "execution-completions.h"
 #include "execution-grant.h"
 #include "forwarding-loop.h"
+#include "short-http.h"
 #include "member-directory.h"
 #include "native-execution-transport.h"
 #include "native-execution-owner.h"
@@ -2378,6 +2379,8 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
     std::atomic<bool> gatePrepare{false};
     kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> releasePrepare;
     kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> prepareEntered;
+    bool shortProtocol = false;
+    uint64_t admissions = 0, claims = 0;
     uint64_t objectRoutes = 0, objectDispatches = 0, objectSettlements = 0;
     kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> objectCanContinue, objectDispatchEntered;
     kj::Maybe<kj::Promise<void>> objectExit;
@@ -2459,8 +2462,8 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
     kj::Promise<void> authorizeConnect(AuthorizeConnectContext context) override {
       auto results = context.getResults();
       results.setStatus(200);
-      results.setAuthenticated(false);
-      results.setCapabilities(0);
+      results.setAuthenticated(obs.shortProtocol);
+      results.setCapabilities(obs.shortProtocol ? coworkerd::PEER_SHORT_OBJECT : 0);
       auto out = results.initResponseHeaders(2);
       out[0].setName("X-Coworkerd-Tail-Owner"); out[0].setValue("1");
       out[1].setName("X-Coworkerd-Peer-Protocol"); out[1].setValue("2");
@@ -2613,6 +2616,52 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
         openAuth, factory, *headerTable, peerMailbox, objectMailbox, destination, incarnation, memory,
         nativeStarts, budgetReturns, watchControlCallerLease, obs));
   };
+  if (objectOnly) {
+    class ShortControl final: public coworkerd::ShortObjectAdmission {
+      class Prepared final: public rpc::EventDispatcher::Server {
+      public:
+        explicit Prepared(ShortControl& owner): owner(owner) {}
+        kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+          ++owner.obs.claims;
+          context.getResults().setHttp(owner.factory.kjToCapnp(kj::heap<MinimalIngressOwner>(owner.table)));
+          return kj::READY_NOW;
+        }
+      private:
+        ShortControl& owner;
+      };
+    public:
+      ShortControl(coworkerd::SelectedIngressMailbox& mailbox, coworkerd::PeerCallerLeaseControl& leases,
+          capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& table, ControlObs& obs)
+          : mailbox(mailbox), leases(leases), factory(factory), table(table), obs(obs) {}
+      kj::Promise<void> admitShort(Params::Reader params, rpc::InvocationOpenResult::Builder result) override {
+        auto selected = mailbox.take(params.getTicket());
+        KJ_REQUIRE(selected != nullptr && selected->callerLease && selected->grantReturn->isWaiting() &&
+            selected->objectReceiver && params.getAuthenticated() && !params.hasTransport() &&
+            params.totalSize().capCount == 0 && selected->callerLease->hasShortObject());
+        auto scope = leases.attach(selected->callerLease);
+        if (++obs.admissions == 1) {
+          auto rejection = result.initRejected();
+          rejection.setCode("TEST_REFUSAL");
+          rejection.setStatus(503);
+          co_return;
+        }
+        KJ_REQUIRE(selected->callerLease->admitShortObject(kj::systemPreciseMonotonicClock().now()));
+        // A legacy choice can arrive after the peer has been admitted.
+        // Only the prepared dispatcher is transferable, never a second open.
+        co_await kj::evalLater([] {});
+        result.setAccepted(kj::heap<Prepared>(*this));
+      }
+    private:
+      coworkerd::SelectedIngressMailbox& mailbox;
+      coworkerd::PeerCallerLeaseControl& leases;
+      capnp::HttpOverCapnpFactory& factory;
+      const kj::HttpHeaderTable& table;
+      ControlObs& obs;
+    };
+    recvPeerCfg.createShortAdmission = [&]() {
+      return kj::heap<ShortControl>(*objectMailbox, *peerCallerLeases, factory, *headerTable, obs);
+    };
+  }
   coworkerd::ForwardingLoops receiver(*io.lowLevelProvider, recvIngressOwner, factory, routing,
       std::make_unique<coworkerd::NodeListenPlan>(io, "127.0.0.1:0", "127.0.0.1:0"),
         2, coworkerd::ServerConfig::TcpKeepalive{}, sockets, memory, nullptr,
@@ -2625,6 +2674,38 @@ void testLeaseAndJsRpc(bool objectOnly = false) {
   directory.publish(dir);
 
   if (objectOnly) {
+    {
+      obs.shortProtocol = true;
+      auto wire = sendSignedConnect(io.provider->getNetwork(), timer, *headerTable, recvPeerAddr, {}).wait(io.waitScope);
+      KJ_REQUIRE(wire.statusCode == 200);
+      coworkerd::CoarseTwoPartyClient client(*wire.connection);
+      auto peer = client.bootstrap().castAs<rpc::PeerServer>();
+      for (uint64_t id: {1, 2}) {
+        auto req = peer.shortObjectRequest();
+        req.setAttempt(id);
+        req.setReplyBudgetMs(50);
+        req.initInvocation().setRemainingMs(5000);
+        req.initHttp().setUrl("https://example.test/short");
+        auto res = timer.timeoutAfter(2 * kj::SECONDS, req.send().dropPipeline()).wait(io.waitScope);
+        auto result = res.getResult();
+        if (id == 1) {
+          KJ_REQUIRE(result.isRejected() && result.getRejected().getCode() == "TEST_REFUSAL" &&
+              result.getRejected().getNotExecuted());
+        } else {
+          KJ_REQUIRE(result.isHttp());
+          // Both a prompt value and a continuation after the receipt
+          // budget expires must consume the very same fallback.
+          auto service = coworkerd::short_http::replay(result.getHttp(), factory, *headerTable);
+          auto http = kj::newHttpClient(*service);
+          kj::HttpHeaders headers(*headerTable);
+          auto call = http->request(kj::HttpMethod::GET, "https://example.test/short", headers, uint64_t{0});
+          auto reply = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(call.response)).wait(io.waitScope);
+          KJ_REQUIRE(reply.statusCode == 200 && reply.body->readAllText().wait(io.waitScope) == "ok");
+        }
+      }
+      KJ_REQUIRE(obs.admissions == 2 && obs.claims == 1 && obs.objectRoutes == 0 && kernelState.opens == 0);
+      obs.shortProtocol = false;
+    }
     auto openObject = [&](rpc::PeerServer::Client peer, double remainingMs = 5000,
         const std::shared_ptr<coworkerd::RequestLease>& caller = {}) {
       auto request = peer.openObjectInvocationRequest();

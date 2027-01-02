@@ -1,3 +1,4 @@
+#include "resident-http-limits.h"
 #include "control-native-execution.h"
 #include "process-culprit.h"
 #include "process-pool.h"
@@ -1234,6 +1235,11 @@ struct ProcessGeneration {
           auto key = callKey(report.getPid(), report.getInvocationId().cStr(),
               report.getWorkerId().cStr(), report.getVersionId().cStr());
           if (terminatedCalls[cause].insert(key).second) {
+            if (std::string_view(report.getInvocationId().cStr()).starts_with("http-invocation-")) {
+              using resident_http::Outcome;
+              resident_http::recordLimit(report.getInvocationId().cStr(),
+                  cause == 0 ? Outcome::CPU : cause == 1 ? Outcome::MEMORY : Outcome::PRESSURE);
+            }
             auto& order = terminatedCallOrder[cause];
             order.emplace_back(std::move(key), report.getInvocationId().cStr());
             // Retain all active calls and at most 4096 completed identities.
@@ -1598,6 +1604,7 @@ public:
   // values apply. Limit event rows name the limit in force at execution.
   ProcessPool::WorkerLimitsView workerLimits;
   std::function<kj::Promise<void>()> rootMaintenance;
+  std::function<void()> durableBudgetWake;
   bool maintainingRoots = false;
   std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnation;
   std::function<void()> summaryChangeCallback;
@@ -2813,6 +2820,7 @@ public:
         registry.returned(ticket);
         consumed += sizeof(ticket);
       }
+      if (consumed && durableBudgetWake) durableBudgetWake();
       partial = available - consumed;
       std::memmove(bytes.data(), bytes.data() + consumed, partial);
       // A burst of releases may keep the socket continuously readable.
@@ -3712,6 +3720,12 @@ std::shared_ptr<const ExecutionIncarnationPublication> ProcessPool::executionInc
   return impl->executionIncarnation;
 }
 void ProcessPool::setHostCheckOomGuard(std::function<bool()> guard) { impl->hostCheckOomGuard = std::move(guard); }
+void ProcessPool::recordInstalledPeak(const std::string& worker, uint64_t memoryMiB, uint64_t peak) {
+  if (memoryMiB && memoryMiB == impl->limitsOf(worker).memoryMiB) {
+    auto& current = impl->workerMemoryStats[worker].peakUsedBytes;
+    current = std::max(current, peak);
+  }
+}
 WorkerLimits ProcessPool::effectiveLimits(const std::string& workerId, bool durable) const { return impl->limitsOf(workerId, durable); }
 bool ProcessPool::hot(const std::string& worker, const std::string& hash, uint32_t idleMs) const {
   const auto quarantine = quarantined(worker);
@@ -3897,6 +3911,9 @@ std::optional<NativeStartReports::Sender> ProcessPool::reserveNativeStart(
   return sender;
 }
 void ProcessPool::drainExecutionReports() { impl->nativeStarts->drain(); }
+void ProcessPool::setDurableBudgetWake(std::function<void()> wake) {
+  impl->durableBudgetWake = std::move(wake);
+}
 size_t ProcessPool::pendingExecutionReports() const { return impl->nativeStarts->size(); }
 std::shared_ptr<ControlNativeExecution<ProcessCall>> ProcessPool::prepareDirectExecution(
     const std::shared_ptr<ProcessCall>& call, uint64_t leaseGeneration) {

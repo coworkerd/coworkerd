@@ -339,6 +339,15 @@ private:
     bool proxy, used = false;
   };
 
+  InvocationRejection drainingIngressRefusal() {
+    // Both local entry paths reject a new root before dispatch. A connected
+    // call cut at the drain deadline has no such retry guarantee.
+    server.countDrainRefusal("localIngress");
+    auto refusal = server.drainingRefusal(true);
+    refusal.notExecuted = refusal.retryable = true;
+    return refusal;
+  }
+
   kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareLocalIngress(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       std::shared_ptr<PreparedIngressLifetime> life, coworkerd::IngressAttemptOpener* opener) {
@@ -347,10 +356,7 @@ private:
       server.observeLocalRefusal(failure, "localIngress");
       return preparedResponse(failure.status, refusalBody(failure, deadline), life);
     };
-    if (server.draining()) {
-      server.countDrainRefusal("localIngress");
-      co_return reject(server.drainingRefusal(true));
-    }
+    if (server.draining()) co_return reject(drainingIngressRefusal());
     auto selection = selected->selection;
     if (!tenantIngress) {
       server.noteSelectedRoute(selection);
@@ -362,9 +368,13 @@ private:
     if (server.requestDescriptorsOverBudget())
       co_return reject(server.nodeResourceRefusal("node descriptors", true));
     std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
+    std::string getAuthority;
     if (tenantIngress) {
       kj::HttpHeaders headers(headerTable);
       for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
+      if (server.httpAdmission) {
+        KJ_IF_SOME(host, headers.get(kj::HttpHeaderId::HOST)) { getAuthority.assign(host.cStr(), host.size()); }
+      }
       auto resolved = co_await tenantIngress->resolve(
           selected->http->method, selected->http->url.c_str(), headers, deadline);
       using Reply = kj::Own<coworkerd::PreparedHttpReply>;
@@ -408,6 +418,30 @@ private:
       life->socket->versionId = selection.version->versionId;
     }
     life->lease = std::make_shared<coworkerd::RequestLease>(server.clock());
+    // Both placement and pinned-local execution release a grant. Publish
+    // only the selected self version. Object placement stays per operation.
+    auto publishHttp = [&](coworkerd::ExecutionGrant& grant) {
+      if (!tenantIngress || !server.httpAdmission || upgrade || !life->request || !life->source ||
+          selected->http->method != kj::HttpMethod::GET || getAuthority.empty() || !selection.version ||
+          !selection.pins || selection.pins->size() != 1) return;
+      const auto& version = *selection.version;
+      const auto& source = *life->source;
+      if (version.assets || !version.secrets.empty() || !version.bindings.empty() ||
+          source.attached() || source.needsPolicy() || !server.pinMatches(selection.pins, source.bound().pin) ||
+          source.bound().pin != coworkerd::versionPin(version)) return;
+      if (!version.durableObjects.empty() || !version.declaredClasses.empty()) {
+        if (server.placementConfig().ingressPlacement || version.durableObjects.empty()) return;
+        for (const auto& binding: version.durableObjects)
+          if (!binding.database.empty() || source.namespaceId(binding.className).empty()) return;
+      }
+      if (auto load = std::get_if<coworkerd::OrdinaryLoad>(&grant.load); load && load->secrets.empty()) {
+        const auto budget = server.invocationBudget(version, &source);
+        load->httpAdmission = server.httpAdmission;
+        load->httpWorker = version.workerId;
+        tenantIngress->publishGet(life->request->views().source, getAuthority, selected->path,
+            load->route, budget.subrequestLimit, static_cast<uint64_t>(server.assetTtlMs()), life->source);
+      }
+    };
     if (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)) {
       KJ_REQUIRE(opener != nullptr);
       auto allocation = server.allocateRoot(selection.pins, deadline);
@@ -421,6 +455,7 @@ private:
           -> kj::Promise<OpenEvent> {
         auto grant = server.releaseIngressExecution(preparation);
         if (!grant) co_return server.startExecutionPreparation(kj::mv(preparation));
+        publishHttp(*grant);
         if (upgrade) server.markSocketHandoffParent(*slot);
         auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, slot, life, selection.version->key(),
             selected->socketReports);
@@ -561,7 +596,7 @@ private:
           kj::heap<PreparedPlacedHttp>(*this, std::move(dispatcher), life, selected->host,
               selection.version->key(), proxy)});
     }
-    auto localResult = co_await prepareLocalRoot(std::move(selection), deadline, life->lease, life->timing, true, life->source);
+    auto localResult = co_await prepareLocalRoot(selection, deadline, life->lease, life->timing, true, life->source);
     placement.reset();
     if (localResult.is<LocalRootFailure>()) {
       auto& failure = localResult.get<LocalRootFailure>();
@@ -572,6 +607,7 @@ private:
     try {
       auto grant = server.releaseIngressExecution(local.preparation);
       if (grant) {
+        if (!server.placementConfig().ingressPlacement) publishHttp(*grant);
         if (upgrade) server.markSocketHandoffParent(*local.slot);
         life->nativeLeaseReports = true;
         auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, local.slot, life, local.targetKey,
@@ -714,11 +750,10 @@ private:
     if (server.draining()) {
       // A new root while draining: refused before anything executes; the client (or the
       // front load balancer) sends it to another Server.
-      auto refusal = server.drainingRefusal(true);
+      auto refusal = drainingIngressRefusal();
       server.observeLocalRefusal(refusal, "localIngress");
-      server.countDrainRefusal("localIngress");
       co_return co_await sendText(response, 503, "Service Unavailable",
-          rejectionJson(refusal.code, refusal.reason, 0), "application/json");
+          refusalBody(refusal, 0), "application/json");
     }
     // Counted until the response is complete, wherever the root executes (the Server's drain).
     server.ingressBegin();

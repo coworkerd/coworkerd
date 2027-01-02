@@ -156,6 +156,12 @@ interface ThreadedBootstrap @0xa0c731b2df279451 extends(WorkerdBootstrap) {
                        budgetTicket :UInt64, lease :NativeLeaseControl)
       -> (dispatcher :EventDispatcher, budgetAccepted :Bool) $Cxx.allowCancellation;
   socketControl @1 () -> (control :ThreadedSocketControl);
+  # Negotiated through the local execution installation. Eligibility is not
+  # a grant. The node still admits the operation against the current parent.
+  objectGet @2 (cfBlobJson :Text, request :ShortHttpRequest)
+      -> (reply :ShortHttpReply) $Cxx.allowCancellation;
+  objectSession @3 (cfBlobJson :Text)
+      -> (topLevel :JsRpcTarget, session :JsRpcSession) $Cxx.allowCancellation;
 }
 
 interface NativeLeaseControl @0xbbb54ed58665162a $Cxx.allowCancellation {
@@ -216,6 +222,9 @@ struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
   reuseRegisteredSession @5 :Bool;
   excludedOrdinaryOwner @6 :UInt64;
   excludedOrdinaryIncarnation @7 :UInt64;
+  # An optional second stream for a confirmed ordinary session. The full
+  # endpoint must match. This never selects a copy or opens an invocation.
+  residentHttp @8 :UInt64;
 }
 
 enum NativeRegistrationUnavailableCause @0xcad9e210a517fd41 {
@@ -285,6 +294,16 @@ enum NativeResource @0xb0015c042e8fab25 {
   residentObjects @7;
 }
 
+
+# A bounded first operation, never a lease or a reference to a prior event.
+# Results that require an external pusher wait for the original caller.
+struct NativeObjectAction @0xc4e220ca15d778e9 {
+  union {
+    get @0 :ShortHttpRequest;
+    method @1 :JsRpcTarget.CallParams;
+  }
+}
+
 struct NativeExecutionOpenResult @0x869a06fd588662bc {
   attempt @0 :NativeExecutionAttempt;
   union {
@@ -300,6 +319,21 @@ struct NativeExecutionOpenResult @0x869a06fd588662bc {
       http @8 :import "/capnp/compat/http-over-capnp.capnp".HttpService;
       # Both ends of this socket offer can deliver a complete message directly.
       directMessages @9 :Bool;
+      # A resident instance alone does not authorize the extra data stream.
+      residentHttpReady @10 :Bool;
+      # Only this exact authenticated session and resident root install
+      # a nonzero receiver. A deliver response returns the running result,
+      # not a dispatcher or permission to execute a second operation.
+      objectTree @11 :UInt64;
+      method @12 :JsRpcTarget;
+      session @13 :JsRpcSession;
+      inlineJsValues @14 :Bool;
+      # Only for a negotiated deliver(GET). A complete value replaces http.
+      # The response is final for this operation, including a zero-byte body.
+      httpValue @15 :ShortHttpValue;
+      # A negotiated method can return its single completed value instead
+      # of method. The result pipeline and session both remain live.
+      methodValue @16 :JsRpcTarget.CallResults;
     }
     refused :group {
       reason @4 :NativeExecutionRefusal;
@@ -337,7 +371,9 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
            # Only the authenticated, one-shot socketUpgrade route.
            directMessages :Bool,
            # The reply accepts a fixed response and body in a single call.
-           directResponse :Bool)
+           directResponse :Bool,
+           # Allow this warm, public HTTP Open to install a local GET plan.
+           installResidentHttp :Bool, directObjectBindings :Bool)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)
@@ -345,6 +381,13 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
   # Installed once per session. The child calls the observer after fencing opens.
   # The response confirms that the observer acknowledged the notification.
   observeDrain @2 (observer :NativeExecutionDrainObserver) -> () $Cxx.allowCancellation;
+  # A zero objectTree in an open receipt means no support. Never probe by
+  # executing an operation. Only an authenticated pre-entry refusal permits
+  # reselection. The same attempt sequence, budget and cancellation apply.
+  deliver @3 (attempt :NativeExecutionAttempt, cfBlobJson :Text, budgetTicket :UInt64,
+              residentInstance :UInt64, objectTree :UInt64, action :NativeObjectAction,
+              inlineGet :Bool = false, inlineMethod :Bool = false)
+      -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
 }
 
 interface NativeExecutionDrainObserver @0xdbb3f96b35a336ee {
@@ -395,6 +438,13 @@ struct NativePackedValue @0xe6bc08ecaeca0037 {
   bytes @0 :UInt32;
   capabilities @1 :UInt32;
   source @2 :NativeValueSource;
+  # For a negotiated small value only. Its typed payload and at most one
+  # capability cross the same membrane as the streamed representation.
+  # Holding this message retains the sender's bounded write credit.
+  inlineValue @3 :AnyPointer;
+  inlineCredit @4 :Capability;
+  # A request advertises reply support independently of its own encoding.
+  acceptInline @5 :Bool;
 }
 
 interface NativeValueSource @0xeff3d748065a3fc0 {
@@ -412,6 +462,50 @@ interface NativeJsTarget @0x9d28f77ac49ac690 {
       $Cxx.allowCancellation;
 }
 
+# Only for a bodyless GET. A live reply continues the same execution.
+struct ShortHttpRequest {
+  url @0 :Text;
+  headers @1 :List(PeerHeader);
+}
+
+struct ShortHttpValue {
+  status @0 :UInt16;
+  statusText @1 :Text;
+  headers @2 :List(PeerHeader);
+  body @3 :Data;
+}
+
+struct ShortHttpReply {
+  union {
+    value @0 :ShortHttpValue;
+    stream @1 :HttpService;
+  }
+}
+
+# Read only the external count of workerd's JsValue. An external may be
+# pushed separately from the serialized result. Never inspect V8 bytes.
+struct ShortJsValueShape {
+  serialized @0 :Data;
+  externals @1 :List(External);
+  struct External {}
+}
+
+struct ShortObjectResult {
+  # Only if a live result or background work still follows the original caller.
+  tail @2 :CallerLease;
+  union {
+    rejected @0 :InvocationRejection;
+    http @1 :ShortHttpReply;
+    # Already bound to the selected actor. The kernel's real call, including
+    # its pusher and result pipeline, still goes through the lease membrane.
+    methodTarget @3 :JsRpcTarget;
+    # Joined calls return the real result pipeline, or a continuation to
+    # attach the original pusher to the operation already in progress.
+    methodValue @4 :JsRpcTarget.CallResults;
+    methodWait @5 :JsRpcTarget;
+  }
+}
+
 interface PeerServer @0xab4d6df924ec776f {
   openInvocation @0 (invocation :RemoteInvocation)
       -> (result :InvocationOpenResult) $Cxx.allowCancellation;
@@ -427,6 +521,11 @@ interface PeerServer @0xab4d6df924ec776f {
   fetchDurableTail @3 (request :DurableTailRequest) -> (result :DurableTailResult);
   # One keepalive per authenticated session, regardless of the number of open calls.
   keepAlive @4 () -> ();
+  # Both sides must negotiate this on the authenticated session before sending.
+  shortObject @5 (attempt :UInt64, invocation :ObjectInvocation, http :ShortHttpRequest, method :Bool,
+                  operation :JsRpcTarget.CallParams, replyBudgetMs :UInt16 = 5)
+      -> (result :ShortObjectResult) $Cxx.allowCancellation;
+  updateShortCaller @6 (attempt :UInt64, state :CallerLeaseState, closed :Bool) -> ();
 }
 
 struct DurableLogSession {
@@ -817,6 +916,8 @@ struct ServerConfig {
     # Optional ceiling for ingress WebSockets. 0 uses the node's resource limits.
     webSocketsPerNode @0 :UInt32;
     tcpKeepalive @1 :TcpKeepalive;
+    # Bounded local resident GETs. Zero keeps the ordinary path.
+    residentHttpMaxInFlight @2 :UInt32;
 
     struct TcpKeepalive {
       idleSeconds @0 :UInt16 = 30;
@@ -1663,7 +1764,10 @@ interface SelectedIngress {
   # Private to one forwarding loop. A local handoff can return a one-shot
   # service (e.g. a prepared refusal), or need the transferable WebSocket
   # protocol. Only these cases import a capability across the private channel.
-  claim @7 (id :UInt64) -> (http :HttpService, control :IngressExecutionControl);
+  # A non-native object fallback claims its existing dispatcher here.
+  # It must not repeat the admission that produced it.
+  claim @7 (id :UInt64) -> (http :HttpService, control :IngressExecutionControl,
+                            dispatcher :EventDispatcher);
   # Each opened frame has one completion on CONTROL. The upload owner waits
   # for settlement before issuing another frame. Dropping it cancels delivery.
   interface SocketDelivery {

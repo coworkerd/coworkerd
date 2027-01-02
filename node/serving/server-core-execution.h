@@ -277,10 +277,10 @@ std::optional<coworkerd::ExecutionGrant> ServerCore::releaseBindingExecution(Roo
   auto& prepared = preparation.get<PreparedExecution>();
   KJ_REQUIRE(prepared.owner == this, "binding preparation was already released or has another owner");
   if ((!transferableOrdinary(prepared) && !transferableDurable(prepared)) || prepared.slot->root) return {};
-  auto grant = releasePreparedBinding(prepared);
-  // A subcall owns its transport lease, not the parent's request deadline.
-  grant.reportRequestLease = false;
-  return grant;
+  // The subcall cannot report a release or change its parent's deadline.
+  // Decide this before creating the corresponding CONTROL observer.
+  prepared.grant.reportRequestLease = false;
+  return releasePreparedBinding(prepared);
 }
 
 OpenEvent ServerCore::openManagedSocketEvent(RootPreparation preparation, std::shared_ptr<AdmissionSlot> slot) {
@@ -782,7 +782,12 @@ coworkerd::ExecutionGrant ServerCore::releasePreparedBinding(PreparedExecution& 
     });
   }
   bindPreparedHttp(prepared);
-  runtime.claimTrackedExecution(prepared.process, prepared.grant, prepared.slot->requestLease);
+  // Only a root reports responseEnded/requestReleased. Holding a second
+  // lease in the control report reader for a binding would pin the caller
+  // until its terminal bookkeeping was drained. Admission and waitUntil
+  // retain their own references for exactly as long as they need them.
+  runtime.claimTrackedExecution(prepared.process, prepared.grant,
+      prepared.grant.reportRequestLease ? prepared.slot->requestLease : nullptr);
   // All CONTROL registration is complete before handing over the owned value.
   // Sender/token destruction returns an abandoned transfer through its exact
   // reserved channels. No ProcessCall, AdmissionSlot or KJ capability moves.
