@@ -848,7 +848,8 @@ int run(Launch launch) {
   // Keep the subscription inside both the log and the catalog lifetime.
   kj::Own<void> subscription;
   if (deployment && membership->view().backend == "objectStore") {
-    auto follow = deployment->follow(*membership, [&logPort](const auto& view) { logPort.setMembers(view); });
+    auto follow = deployment->follow(*membership, [&logPort](const auto& view) { logPort.setMembers(view); },
+        !server.placementConfig().ingressPlacement);
     subscription = kj::heap<decltype(follow)>(kj::mv(follow));
   } else {
     membership->onMembers([&logPort, &membership]() { logPort.setMembers(membership->view()); });

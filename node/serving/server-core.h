@@ -364,7 +364,7 @@ public:
   }
 
   std::optional<coworkerd::catalog::BoundTarget> loopbackTarget(
-      const std::string& parentId, const VersionPin& loaderPin) const;
+      const ChildAllocation& allocation, const VersionPin& loaderPin) const;
 
   bool pinMatches(const SharedVersionPins& pins, const VersionPin& value) const {
     auto found = pins->find(value.workerId);
@@ -996,7 +996,7 @@ public:
       uint64_t callSequence,
       uint64_t orderSequence,
       double presentedExpiresAtMonotonicMs, SubrequestKind kind = SubrequestKind::worker,
-      const coworkerd::EnqueuedDebit* queued = nullptr);
+      const coworkerd::EnqueuedDebit* queued = nullptr, const VersionPin* bindingPin = nullptr);
 
   std::optional<ChildAllocation> allocateActorChild(const std::string& treeId, const std::string& invocationId,
       double presentedDeadline, bool database, const VersionPin& caller, const std::string& callerNamespace,

@@ -7,6 +7,7 @@
 #include "rpc-clock.h"
 #include "rpc-error.h"
 #include "short-method.h"
+#include "short-http.h"
 
 #include <capnp/compat/json.h>
 #include <capnp/membrane.h>
@@ -371,13 +372,15 @@ public:
       request.setResidentInstance(residentInstance);
       request.setObjectTree(object->tree);
       request.setAction(operation);
+      request.setInlineGet(operation.isGet());
+      request.setInlineMethod(operation.isMethod() && bulk != nullptr);
       return PreparedOpen(use(), kj::mv(request), {}, nullptr);
     }
     auto request = bootstrap.castAs<v1::rpc::NativeExecutionSession>().openRequest();
     request.initAttempt().setInvocationId(invocationId);
     request.setCfBlobJson(descriptor);
     kj::Own<capnp::MembranePolicy> values;
-    if (bulk && (!ingressHttp || props != kj::none))
+    if (bulk && props != kj::none)
       values = kj::refcounted<native::ValueMembrane>(bulk);
     KJ_IF_SOME(value, props) {
       auto target = request.getCoworkerdProps();
@@ -391,7 +394,10 @@ public:
     if (ingressHttp) {
       KJ_REQUIRE(!execution->durable && request.hasLease(), "HTTP delivery requires an ordinary request lease");
       request.setIngressHttp(true);
-      if (installResidentHttp) request.setInstallResidentHttp(true);
+      if (installResidentHttp) {
+        request.setInstallResidentHttp(true);
+        request.setDirectObjectBindings(true);
+      }
       request.setFixedResponse(bulk != nullptr);
       request.setDirectResponse(bulk != nullptr);
     }
@@ -536,6 +542,74 @@ private:
     kj::Function<void()> onNotice;
   };
 
+  // Only the bounded serialized value is local. Return the executor's
+  // actual pipeline through the native membrane. It may have speculative
+  // calls waiting before the caller even observes the value.
+  class CompletedMethod final: public short_method::Relay {
+  public:
+    CompletedMethod(short_method::Results::Reader result, short_method::Target::Client pipeline)
+        : result(result), pipeline(kj::mv(pipeline)) {}
+    kj::Promise<void> call(CallContext context) override {
+      KJ_REQUIRE(!std::exchange(used, true), "completed method already consumed");
+      auto reply = context.getResults();
+      reply.getResult().set(result.getResult());
+      reply.setCallPipeline(kj::mv(pipeline));
+      return kj::READY_NOW;
+    }
+  private:
+    short_method::Results::Reader result;
+    short_method::Target::Client pipeline;
+    bool used = false;
+  };
+
+  // A completed value borrows its delivery response. There is no executor
+  // capability to retain or re-open. Only the local downstream write remains.
+  class CompletedGet final: public capnp::HttpService::Server {
+  public:
+    explicit CompletedGet(v1::rpc::ShortHttpValue::Reader value): value(value) {
+      auto status = value.getStatus();
+      auto size = value.totalSize();
+      KJ_REQUIRE(size.capCount == 0 && size.wordCount <=
+              (short_http::METADATA_LIMIT + short_http::BODY_LIMIT) / sizeof(capnp::word) &&
+          status >= 200 && status <= 599 && kj::HttpHeaders::isValidHeaderValue(value.getStatusText()) &&
+          value.getBody().size() <= short_http::BODY_LIMIT &&
+          ((status != 204 && status != 304) || value.getBody().size() == 0),
+          "invalid completed object GET");
+      static thread_local const kj::HttpHeaderTable table;
+      auto headers = short_http::readHeaders(table, value.getHeaders());
+      KJ_REQUIRE(short_http::fits(value.getStatusText(), headers), "completed object metadata too large");
+    }
+
+    kj::Promise<void> request(RequestContext context) override {
+      KJ_REQUIRE(!std::exchange(used, true), "completed object GET already consumed");
+      auto start = context.getParams().getContext().startResponseRequest();
+      auto metadata = start.initResponse();
+      metadata.setStatusCode(value.getStatus());
+      metadata.setStatusText(value.getStatusText());
+      auto fields = metadata.initHeaders(value.getHeaders().size());
+      size_t i = 0;
+      for (auto h: value.getHeaders()) {
+        auto field = fields[i++].initUncommon();
+        field.setName(h.getName());
+        field.setValue(h.getValue());
+      }
+      auto data = value.getBody();
+      metadata.getBodySize().setFixed(data.size());
+      if (data.size()) start.setInlineBody(data);
+      auto result = co_await start.send();
+      if (!data.size() || result.getInlineAccepted()) co_return;
+      KJ_REQUIRE(result.hasBody(), "completed response has no receiver");
+      auto body = result.getBody();
+      auto write = body.writeRequest();
+      write.setBytes(data);
+      co_await write.send();
+      co_await body.endRequest().send();
+    }
+  private:
+    v1::rpc::ShortHttpValue::Reader value;
+    bool used = false;
+  };
+
   // The owner already started this GET. Expose its response exactly once
   // through the event interface expected by the binding forwarder.
   class DeliveredHttp final: public v1::rpc::EventDispatcher::Server {
@@ -592,6 +666,8 @@ private:
     const uint64_t tree = delivery ? delivery->getObjectTree() : 0;
     const uint64_t resident = delivery ? delivery->getResidentInstance() : 0;
     const bool method = delivery && delivery->getAction().isMethod();
+    const bool inlineGet = delivery && delivery->getInlineGet();
+    const bool inlineMethod = delivery && delivery->getInlineMethod();
     const bool ingressHttp = !delivery && request.get<ExecutionOpenRequest>().getIngressHttp();
     auto wireAttempt = delivery ? delivery->getAttempt() : request.get<ExecutionOpenRequest>().getAttempt();
     auto attempt = NativeExecutionAttempt{state.endpoint, kj::str(wireAttempt.getInvocationId()), ++state.lastSequence};
@@ -601,7 +677,7 @@ private:
     KJ_DEFER(state.submitting = false);
     registerAttempt(attempt);
     auto receive = [self = std::move(self), attempt = kj::mv(attempt), values = kj::mv(open.values),
-                       upgrade = std::move(open.upgrade), ingressHttp, tree, resident, method](auto response) mutable
+                       upgrade = std::move(open.upgrade), ingressHttp, tree, resident, method, inlineGet, inlineMethod](auto response) mutable
         -> NativeExecutionOpenResult {
       auto result = response.getResult();
       auto receipt = result.getAttempt();
@@ -615,22 +691,50 @@ private:
           // Match the submitted receiver, even if a newer receipt has since
           // advanced the session hint. A malformed reply is never a refusal.
           KJ_REQUIRE(objectTree == tree && instance == resident && prepared.getBudgetAccepted() &&
-              !prepared.hasDispatcher() && !prepared.getDirectMessages() && prepared.hasHttp() == !method &&
-              prepared.hasMethod() == method && prepared.hasSession() == method,
+              !prepared.hasDispatcher() && !prepared.getDirectMessages() &&
+              prepared.hasHttp() == (!method && !prepared.hasHttpValue()) &&
+              (!prepared.hasHttpValue() || (inlineGet && !method)) &&
+              prepared.hasMethod() == (method && !prepared.hasMethodValue()) &&
+              (!prepared.hasMethodValue() || (inlineMethod && method)) &&
+              prepared.hasSession() == method,
               "invalid native object delivery receipt");
+          if (prepared.hasHttpValue()) {
+            static const bool trace = std::getenv("COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST") != nullptr;
+            if (trace) fprintf(stderr, "[native-value-test] %llu %llu\n",
+                (unsigned long long)tree, (unsigned long long)attempt.sequence);
+            auto http = kj::heap<CompletedGet>(prepared.getHttpValue()).attach(kj::mv(response));
+            return NativeExecutionPrepared{kj::heap<DeliveredHttp>(kj::mv(http)), true,
+                instance, kj::none, objectTree};
+          }
+          if (prepared.hasMethodValue()) {
+            auto value = prepared.getMethodValue();
+            KJ_REQUIRE(short_method::inlineResult(value), "invalid completed method value");
+            auto credit = self->bulk->reservePacked(value.totalSize().wordCount * sizeof(capnp::word), 1, false);
+            auto target = capnp::reverseMembrane(value.getCallPipeline(),
+                kj::refcounted<native::ValueMembrane>(self->bulk, prepared.getInlineJsValues()));
+            auto session = prepared.getSession();
+            auto answer = kj::heap<CompletedMethod>(value, kj::mv(target))
+                .attach(kj::mv(response), kj::mv(credit));
+            auto dispatcher = kj::heap<binding_rpc::PreparedRpcDispatcher>(kj::mv(answer), kj::mv(session));
+            static const bool trace = std::getenv("COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST") != nullptr;
+            if (trace) fprintf(stderr, "[native-method-value-test] %llu %llu\n",
+                (unsigned long long)tree, (unsigned long long)attempt.sequence);
+            return NativeExecutionPrepared{self->retainInvocation(kj::mv(dispatcher)), true,
+                instance, kj::none, objectTree};
+          }
           if (method) {
             // Only the original result pusher crosses this hop. Keep the
             // ordinary JS codec for the continuation, pipeline and externals.
             auto target = prepared.getMethod();
             if (self->bulk) target = capnp::reverseMembrane(kj::mv(target),
-                kj::refcounted<native::ValueMembrane>(self->bulk));
+                kj::refcounted<native::ValueMembrane>(self->bulk, prepared.getInlineJsValues()));
             auto dispatcher = kj::heap<binding_rpc::PreparedRpcDispatcher>(
                 kj::heap<short_method::Resume>(kj::mv(target)), prepared.getSession());
             return NativeExecutionPrepared{self->retainInvocation(kj::mv(dispatcher)),
                 prepared.getBudgetAccepted(), instance, kj::none, objectTree};
           }
         } else {
-          KJ_REQUIRE(!prepared.hasMethod() && !prepared.hasSession() &&
+          KJ_REQUIRE(!prepared.hasHttpValue() && !prepared.hasMethodValue() && !prepared.hasMethod() && !prepared.hasSession() &&
               (objectTree == 0 || (self->execution->durable && instance != 0)),
               "unexpected native object delivery fields on open");
         }
@@ -659,7 +763,7 @@ private:
         KJ_REQUIRE(prepared.hasDispatcher(), "native execution receipt is missing its dispatcher");
         auto dispatcher = prepared.getDispatcher();
         // A legacy execution process may return a dispatcher for a typed offer.
-        if (self->bulk && !values.get()) values = kj::refcounted<native::ValueMembrane>(self->bulk);
+        if (self->bulk && !values.get()) values = kj::refcounted<native::ValueMembrane>(self->bulk, prepared.getInlineJsValues());
         if (values.get() != nullptr) dispatcher = capnp::reverseMembrane(kj::mv(dispatcher), kj::mv(values));
         dispatcher = self->retainInvocation(kj::mv(dispatcher));
         if (self->bulk) dispatcher = kj::heap<SharedDispatcher>(kj::mv(dispatcher), self->bulk, std::move(upgrade));

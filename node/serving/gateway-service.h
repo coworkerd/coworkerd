@@ -412,6 +412,30 @@ private:
       life->socket->versionId = selection.version->versionId;
     }
     life->lease = std::make_shared<coworkerd::RequestLease>(server.clock());
+    // Both placement and pinned-local execution release a grant. Publish
+    // only the selected self version. Object placement stays per operation.
+    auto publishHttp = [&](coworkerd::ExecutionGrant& grant) {
+      if (!tenantIngress || !server.httpAdmission || upgrade || !life->request || !life->source ||
+          selected->http->method != kj::HttpMethod::GET || getAuthority.empty() || !selection.version ||
+          !selection.pins || selection.pins->size() != 1) return;
+      const auto& version = *selection.version;
+      const auto& source = *life->source;
+      if (version.assets || !version.secrets.empty() || !version.bindings.empty() ||
+          source.attached() || source.needsPolicy() || !server.pinMatches(selection.pins, source.bound().pin) ||
+          source.bound().pin != coworkerd::versionPin(version)) return;
+      if (!version.durableObjects.empty() || !version.declaredClasses.empty()) {
+        if (server.placementConfig().ingressPlacement || version.durableObjects.empty()) return;
+        for (const auto& binding: version.durableObjects)
+          if (!binding.database.empty() || source.namespaceId(binding.className).empty()) return;
+      }
+      if (auto load = std::get_if<coworkerd::OrdinaryLoad>(&grant.load); load && load->secrets.empty()) {
+        const auto budget = server.invocationBudget(version, &source);
+        load->httpAdmission = server.httpAdmission;
+        load->httpWorker = version.workerId;
+        tenantIngress->publishGet(life->request->views().source, getAuthority, selected->path,
+            load->route, budget.subrequestLimit, static_cast<uint64_t>(server.assetTtlMs()), life->source);
+      }
+    };
     if (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)) {
       KJ_REQUIRE(opener != nullptr);
       auto allocation = server.allocateRoot(selection.pins, deadline);
@@ -425,21 +449,7 @@ private:
           -> kj::Promise<OpenEvent> {
         auto grant = server.releaseIngressExecution(preparation);
         if (!grant) co_return server.startExecutionPreparation(kj::mv(preparation));
-        if (tenantIngress && server.httpAdmission && !upgrade && life->request &&
-            selected->http->method == kj::HttpMethod::GET && selection.version &&
-            !selection.version->assets && selection.version->secrets.empty() &&
-            selection.version->bindings.empty() && selection.version->durableObjects.empty() &&
-            selection.version->declaredClasses.empty() && selection.pins && selection.pins->size() == 1) {
-          if (auto load = std::get_if<coworkerd::OrdinaryLoad>(&grant->load); load && load->secrets.empty()) {
-            if (!getAuthority.empty() && life->source) {
-              const auto budget = server.invocationBudget(*selection.version, life->source.get());
-              load->httpAdmission = server.httpAdmission;
-              load->httpWorker = selection.version->workerId;
-              tenantIngress->publishGet(life->request->views().source, getAuthority, selected->path,
-                  load->route, budget.subrequestLimit, static_cast<uint64_t>(server.assetTtlMs()), life->source);
-            }
-          }
-        }
+        publishHttp(*grant);
         if (upgrade) server.markSocketHandoffParent(*slot);
         auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, slot, life, selection.version->key(),
             selected->socketReports);
@@ -580,7 +590,7 @@ private:
           kj::heap<PreparedPlacedHttp>(*this, std::move(dispatcher), life, selected->host,
               selection.version->key(), proxy)});
     }
-    auto localResult = co_await prepareLocalRoot(std::move(selection), deadline, life->lease, life->timing, true, life->source);
+    auto localResult = co_await prepareLocalRoot(selection, deadline, life->lease, life->timing, true, life->source);
     placement.reset();
     if (localResult.is<LocalRootFailure>()) {
       auto& failure = localResult.get<LocalRootFailure>();
@@ -591,6 +601,7 @@ private:
     try {
       auto grant = server.releaseIngressExecution(local.preparation);
       if (grant) {
+        if (!server.placementConfig().ingressPlacement) publishHttp(*grant);
         if (upgrade) server.markSocketHandoffParent(*local.slot);
         life->nativeLeaseReports = true;
         auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, local.slot, life, local.targetKey,

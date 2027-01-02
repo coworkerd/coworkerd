@@ -1419,11 +1419,35 @@ public:
     prepared.setBudgetAccepted(id != "no-budget");
     if (id == "mixed") prepared.setDispatcher(kj::heap<Dispatcher>(dispatches));
     auto action = params.getAction();
+    KJ_REQUIRE(params.getInlineGet() == action.isGet() && params.getInlineMethod() == action.isMethod());
+    if (id == "value" || id == "value-and-http" || id == "value-and-method" || id == "oversize-value") {
+      auto value = prepared.initHttpValue();
+      value.setStatus(201);
+      value.setStatusText("Stored");
+      auto header = value.initHeaders(1)[0];
+      header.setName("X-Example");
+      header.setValue("test");
+      value.setBody(kj::StringPtr("ok").asBytes());
+      if (id == "oversize-value") value.initBody(16385);
+      if (id == "value" || id == "oversize-value") return kj::READY_NOW;
+    }
     if (action.isMethod()) {
       KJ_REQUIRE(action.getMethod().getMethodName() == "read" && action.totalSize().capCount == 0);
       rpc::JsRpcTarget::Client method = kj::heap<Continuation>();
-      prepared.setMethod(capnp::membrane(kj::mv(method),
-          kj::refcounted<coworkerd::native::ValueMembrane>(bulk)));
+      if (id.startsWith("ready-")) {
+        auto reply = prepared.initMethodValue();
+        reply.getResult().initAs<rpc::ShortJsValueShape>().setSerialized(kj::StringPtr("payload").asBytes());
+        reply.setHasDisposer(id == "ready-disposer");
+        if (id != "ready-missing") {
+          rpc::JsRpcTarget::Client pipeline = kj::heap<SmallJsCall>(pipelined);
+          reply.setCallPipeline(capnp::membrane(kj::mv(pipeline),
+              kj::refcounted<coworkerd::native::ValueMembrane>(bulk)));
+        }
+        if (id == "ready-mixed") prepared.setMethod(kj::mv(method));
+      } else {
+        prepared.setMethod(capnp::membrane(kj::mv(method),
+            kj::refcounted<coworkerd::native::ValueMembrane>(bulk)));
+      }
       class Session final: public rpc::JsRpcSession::Server {};
       if (id != "no-session") prepared.setSession(kj::heap<Session>());
     } else {
@@ -1458,6 +1482,7 @@ private:
   coworkerd::NativeExecutionEndpoint endpoint;
   ExecutionBootstrap::Opens& received;
   std::shared_ptr<coworkerd::native::BulkTransport> bulk;
+  size_t pipelined = 0;
   uint dispatches = 0;
 };
 
@@ -1538,6 +1563,45 @@ void exerciseObjectDelivery() {
   };
   checkOther("B/get");
   {
+    struct Sink final: capnp::HttpService::ClientRequestContext::Server {
+      explicit Sink(uint& starts): starts(starts) {}
+      kj::Promise<void> startResponse(StartResponseContext context) override {
+        auto fields = context.getParams().getResponse();
+        KJ_REQUIRE(fields.getStatusCode() == 201 && fields.getStatusText() == "Stored");
+        KJ_REQUIRE(fields.getHeaders().size() == 1 &&
+            fields.getHeaders()[0].getUncommon().getValue() == "test");
+        KJ_REQUIRE(fields.getBodySize().getFixed() == 2 &&
+            context.getParams().getInlineBody() == kj::StringPtr("ok").asBytes());
+        context.getResults().setInlineAccepted(true);
+        ++starts;
+        return kj::READY_NOW;
+      }
+      uint& starts;
+    };
+    auto take = [&] {
+      auto result = wait(prepare("value").send(record));
+      auto& dispatcher = result.get<Prepared>().dispatcher;
+      return wait(dispatcher.getHttpServiceRequest().send()).getHttp();
+    };
+    // The borrowed delivery response must survive the prepared dispatcher.
+    auto http = take();
+    uint starts = 0;
+    auto consume = [&] {
+      auto request = http.requestRequest();
+      request.setContext(kj::heap<Sink>(starts));
+      wait(request.send());
+    };
+    consume();
+    fails(consume, "already consumed");
+    KJ_REQUIRE(starts == 1);
+  }
+  for (kj::StringPtr id: {"value-and-http", "value-and-method", "oversize-value"}) {
+    auto pending = prepare(id, id == "value-and-method");
+    fails([&] { wait(pending.send(record)); },
+        id == "oversize-value" ? "invalid completed object GET" : "invalid native object delivery receipt");
+    KJ_REQUIRE(received == registered);
+  }
+  {
     size_t callbacks = 0;
     auto result = wait(prepare("method", true).send(record));
     auto& dispatcher = result.get<Prepared>().dispatcher;
@@ -1552,6 +1616,23 @@ void exerciseObjectDelivery() {
     KJ_REQUIRE(data.size() == 1'048'593 && data[data.size() - 1] == 71 && callbacks == 1);
     fails([&] { wait(target.callRequest().send()); }, "already taken");
     fails([&] { wait(dispatcher.jsRpcSessionRequest().send()); }, "already consumed");
+  }
+  {
+    auto result = wait(prepare("ready-value", true).send(record));
+    auto started = wait(result.get<Prepared>().dispatcher.jsRpcSessionRequest().send());
+    auto target = started.getTopLevel();
+    auto sent = target.callRequest().send();
+    auto pending = sent.getCallPipeline().callRequest().send();
+    auto value = wait(kj::mv(sent));
+    KJ_REQUIRE(value.getResult().getAs<rpc::ShortJsValueShape>().getSerialized() == kj::StringPtr("payload").asBytes());
+    KJ_REQUIRE(wait(kj::mv(pending)).getResult().getAs<capnp::Text>() == "callback");
+    fails([&] { wait(target.callRequest().send()); }, "already consumed");
+  }
+  for (kj::StringPtr id: {"ready-disposer", "ready-mixed", "ready-missing"}) {
+    auto pending = prepare(id, true);
+    fails([&] { wait(pending.send(record)); },
+        id == "ready-mixed" ? "invalid native object delivery receipt" : "invalid completed method value");
+    KJ_REQUIRE(received == registered);
   }
   for (kj::StringPtr id: {"stale", "wrong-tree", "wrong-instance", "no-budget", "mixed", "no-session"}) {
     auto pending = prepare(id, id == "no-session");
@@ -1568,33 +1649,103 @@ void exerciseObjectDelivery() {
   fails([&] { (void)prepare("revoked"); }, "resident object tree");
   KJ_REQUIRE(!session->noteResident(other, 2, 0), "a delayed fence cannot evict a fresh receiver");
   checkOther("B/survives");
-  KJ_REQUIRE(received == registered && received.size() == 13);
+  KJ_REQUIRE(received == registered && received.size() == 21);
   session.reset();
   wait(deferredDeletes.onEmpty());
 }
 
-class LargeJsCall final: public rpc::JsRpcTarget::Server {
+void exerciseInlineNativeJsEncoding() {
+  namespace native = coworkerd::native;
+  auto io = kj::setupAsyncIo();
+  std::array<size_t, 2> used = {};
+  auto bulk = std::make_shared<native::BulkTransport>(kj::none,
+      [&used](size_t bytes, bool outgoing) -> kj::Own<void> {
+    used[outgoing] += bytes;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&used, bytes, outgoing] { used[outgoing] -= bytes; }));
+  });
+  auto policy = kj::refcounted<native::ValueMembrane>(bulk);
+  capnp::MallocMessageBuilder input;
+  auto value = input.initRoot<rpc::JsRpcTarget::CallParams>();
+  value.setMethodName("read");
+  size_t callbacks = 0;
+  value.getResultsStreamHandler().setExternalPusher(kj::heap<SmallJsCall>(callbacks));
+  auto checkEncoding = [&](bool supported, bool expectedInline) {
+    capnp::MallocMessageBuilder output;
+    auto meta = output.initRoot<native::PackedValue>();
+    native::InlineJsValue::put(meta, value.asReader(), bulk, policy->addRef(), supported);
+    KJ_REQUIRE(meta.hasSource() != expectedInline && meta.hasInlineValue() == expectedInline &&
+        meta.hasInlineCredit() == expectedInline && used[1] > 0);
+    if (expectedInline) {
+      KJ_REQUIRE(meta.getCapabilities() == 1 && bulk->writeCredits().senders == 1);
+      auto received = native::InlineJsValue::check(meta.asReader(), *bulk);
+      KJ_REQUIRE(used[0] > 0 && received.get() != nullptr);
+    }
+  };
+  checkEncoding(false, false);
+  checkEncoding(true, true);
+  KJ_REQUIRE(used[0] == 0 && used[1] == 0 && bulk->writeCredits().senders == 0);
+  {
+    // A full window sends the same operation once on the streaming path.
+    std::vector<kj::Own<void>> held;
+    for (;;) {
+      KJ_IF_SOME(credit, bulk->tryReserveSmallMessage(0)) {
+        held.push_back(kj::mv(credit));
+      } else {
+        break;
+      }
+    }
+    checkEncoding(true, false);
+  }
+  KJ_REQUIRE(used[0] == 0 && used[1] == 0 && bulk->writeCredits().bytes == 0);
+  {
+    capnp::MallocMessageBuilder output;
+    auto meta = output.initRoot<native::PackedValue>();
+    native::InlineJsValue::put(meta, value.asReader(), bulk, policy->addRef(), true);
+    auto reject = [&] {
+      auto error = kj::runCatchingExceptions([&] { (void)native::InlineJsValue::check(meta.asReader(), *bulk); });
+      KJ_REQUIRE(error != kj::none && used[0] == 0);
+    };
+    auto count = meta.getBytes();
+    meta.setBytes(count + 8);
+    reject();
+    meta.setBytes(count);
+    meta.setCapabilities(0);
+    reject();
+    meta.setCapabilities(1);
+    meta.setSource(kj::heap<native::PackedSource>(value.asReader(), bulk, policy->addRef()));
+    reject();
+  }
+  value.getOperation().initCallWithArgs().initAs<rpc::JsRpcTarget::CallResults>().setCallPipeline(
+      kj::heap<SmallJsCall>(callbacks));
+  checkEncoding(true, false);
+  value.getOperation().initCallWithArgs().initAs<capnp::Data>(8192);
+  checkEncoding(true, false);
+  KJ_REQUIRE(callbacks == 0 && used[0] == 0 && used[1] == 0);
+}
+
+class RoundTripJsCall final: public rpc::JsRpcTarget::Server {
 public:
-  explicit LargeJsCall(rpc::JsRpcTarget::Client next): next(kj::mv(next)) {}
+  RoundTripJsCall(rpc::JsRpcTarget::Client next, size_t length): next(kj::mv(next)), length(length) {}
 
   kj::Promise<void> call(CallContext context) override {
     auto params = context.getParams();
     auto bytes = params.getOperation().getCallWithArgs().getAs<capnp::Data>();
-    KJ_REQUIRE(bytes.size() == 1'048'593 && bytes[1'048'592] == 71);
+    KJ_REQUIRE(bytes.size() == length && bytes[length - 1] == 71);
     auto external = params.getResultsStreamHandler().getExternalPusher().castAs<rpc::JsRpcTarget>();
     auto back = co_await external.callRequest().send();
     KJ_REQUIRE(back.getResult().getAs<capnp::Text>() == "callback");
     auto value = context.getResults().getResult().initAs<rpc::JsRpcTarget::CallParams>();
     value.getOperation().initCallWithArgs().setAs<capnp::Data>(bytes);
-    value.getResultsStreamHandler().setExternalPusher(kj::cp(next));
+    if (length > 512) value.getResultsStreamHandler().setExternalPusher(kj::cp(next));
     context.getResults().setCallPipeline(kj::cp(next));
   }
 
 private:
   rpc::JsRpcTarget::Client next;
+  size_t length;
 };
 
-void exerciseLargeNativeJsValue() {
+void exerciseNativeJsValue(size_t length, bool sendInline) {
   namespace native = coworkerd::native;
   int pair[2];
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
@@ -1613,18 +1764,18 @@ void exerciseLargeNativeJsValue() {
   size_t callbacks = 0;
   size_t targets = 0;
   auto receiving = kj::refcounted<native::ValueMembrane>(executor);
-  rpc::JsRpcTarget::Client target = kj::heap<LargeJsCall>(
-      rpc::JsRpcTarget::Client(kj::heap<SmallJsCall>(targets)));
+  rpc::JsRpcTarget::Client target = kj::heap<RoundTripJsCall>(
+      rpc::JsRpcTarget::Client(kj::heap<SmallJsCall>(targets)), length);
   coworkerd::CoarseTwoPartyServer server(
       capnp::membrane(kj::mv(target), kj::mv(receiving)));
   TaskErrors errors;
   kj::TaskSet tasks(errors);
   tasks.add(server.accept(*right));
   coworkerd::CoarseTwoPartyClient client(*left);
-  auto sending = kj::refcounted<native::ValueMembrane>(dialer);
+  auto sending = kj::refcounted<native::ValueMembrane>(dialer, sendInline);
   auto entry = capnp::reverseMembrane(client.bootstrap().castAs<rpc::JsRpcTarget>(), kj::mv(sending));
   auto req = entry.callRequest();
-  auto bytes = req.getOperation().initCallWithArgs().initAs<capnp::Data>(1'048'593);
+  auto bytes = req.getOperation().initCallWithArgs().initAs<capnp::Data>(length);
   std::memset(bytes.begin(), 71, bytes.size());
   req.getResultsStreamHandler().setExternalPusher(kj::heap<SmallJsCall>(callbacks));
   auto sent = req.send();
@@ -1634,12 +1785,19 @@ void exerciseLargeNativeJsValue() {
   auto answer = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(sent)).wait(wait);
   const auto output = answer.getResult().getAs<rpc::JsRpcTarget::CallParams>();
   const auto returned = output.getOperation().getCallWithArgs().getAs<capnp::Data>();
-  KJ_REQUIRE(returned.size() == 1'048'593);
+  KJ_REQUIRE(returned.size() == length);
   for (auto c: returned) KJ_REQUIRE(c == 71);
-  auto returnedCap = output.getResultsStreamHandler().getExternalPusher().castAs<rpc::JsRpcTarget>();
+  auto returnedCap = length > 512
+      ? output.getResultsStreamHandler().getExternalPusher().castAs<rpc::JsRpcTarget>()
+      : answer.getCallPipeline();
   KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, returnedCap.callRequest().send()).wait(wait)
       .getResult().getAs<capnp::Text>() == "callback");
+  // The last response credit is returned when the sender sees the release.
+  const auto deadline = timer.now() + 2 * kj::SECONDS;
+  while ((used[0] != 0 || used[1] != 0) && timer.now() < deadline)
+    timer.afterDelay(kj::MILLISECONDS).wait(wait);
   KJ_REQUIRE(callbacks == 1 && targets == 2 && used[0] == 0 && used[1] == 0);
+  KJ_REQUIRE(dialer->writeCredits().senders == 0 && executor->writeCredits().senders == 0);
 }
 }  // namespace
 
@@ -1686,5 +1844,8 @@ int main() {
   run("native inline response", exerciseInlineResponse);
   run("native fixed reply", exerciseNativeFixedReply);
   run("native body window", exerciseNativeBodyWindow);
-  run("large native JS value", exerciseLargeNativeJsValue);
+  run("native JS encoding and window", exerciseInlineNativeJsEncoding);
+  run("native JS small bidirectional", [] { exerciseNativeJsValue(2, true); });
+  run("native JS small reply only", [] { exerciseNativeJsValue(2, false); });
+  run("large native JS value", [] { exerciseNativeJsValue(1'048'593, true); });
 }

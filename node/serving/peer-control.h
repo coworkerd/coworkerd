@@ -355,6 +355,11 @@ public:
       server.observePeerObjectGrant(selected->peerDelivery);
       co_return OpenEvent{nullptr, kj::READY_NOW};
     };
+    // A caller starting a new tree need not be retained by receivePeerObject.
+    // Keep the mirror attached until CONTROL decides on its first operation.
+    auto admissionLease = selected->callerLease && selected->callerLease->hasShortObject()
+        ? callerLease : nullptr;
+    const auto deadline = params.getReceivedAtMonotonicMs() + params.getInvocation().getRemainingMs();
     auto received = co_await receivePeerObject(server, durable, params.getInvocation(),
         params.getReceivedAtMonotonicMs(), params.getAuthenticated(), params.getCapabilities(),
         {params.getCallerClosing(), params.getCallerAbandoned(), params.getCallerDeadlineNanos()},
@@ -364,9 +369,25 @@ public:
       writeRefusal(context.initResults().initResult(), *received.refusal);
       co_return;
     }
-    // Retain the normal deferred-open boundary. CONTROL admits once, and
-    // waits for the dispatcher operation without carrying that operation.
-    co_await transport.awaitObjectDispatchRequest().send();
+    if (admissionLease) {
+      using Delivery = coworkerd::SelectedIngressRequest::Delivery;
+      KJ_REQUIRE(selected->peerDelivery == Delivery::GET || selected->peerDelivery == Delivery::METHOD,
+          "short admission requires a complete operation");
+      KJ_REQUIRE(selected->grantReturn->isWaiting(), "peer object preparation cancelled during admission");
+      // The source clock can have advanced since CONTROL last polled.
+      if (deadline <= monotonicTimeMs() || admissionLease->remainingMs() == 0 ||
+          !selected->callerLease->admitShortObject(kj::systemPreciseMonotonicClock().now())) {
+        kj::throwFatalException(coworkerd::tagRpcError(KJ_EXCEPTION(FAILED,
+            "jsg.Error: LEASE_EXPIRED: the peer object dispatcher expired before use"), "LEASE_EXPIRED"));
+      }
+      // The receipt must not wait for cold start. From here on failures
+      // are execution outcomes, never a peer refusal proving non-execution.
+      admissionLease.reset();
+    } else {
+      // A returned dispatcher, unjoined method or unmirrored caller still
+      // needs the receiving loop to open the gate on its first operation.
+      co_await transport.awaitObjectDispatchRequest().send();
+    }
     auto opened = co_await received.open();
     if (nativeOpened) context.initResults().initResult().setAccepted(nullptr);
     else context.initResults().initResult().setAccepted(kj::heap<DeferredObjectDispatcher>(kj::mv(opened)));

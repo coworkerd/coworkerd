@@ -501,6 +501,8 @@ struct LeaseSourceLoop {
     kj::Timer& timer;
     PeerCallerLeaseSource& source;
     std::map<uint64_t, std::shared_ptr<RequestLease>> held;
+    unsigned receipts = 0;
+    kj::Promise<void> admission = kj::READY_NOW;
   };
 
   template <typename Func>
@@ -691,6 +693,52 @@ void callerLease() {
       KJ_REQUIRE(mirrorDraining->isClosing() && mirrorDraining->wasAbandoned() && !mirrorDraining->isClosed(),
           "stopWatchingCaller must preserve existing deadline while ignoring subsequent source close");
       waitUntil([&]() { return sourceCount() == 0; }, "draining stopWatchingCaller must reap source lease");
+    }
+
+    // The complete object operation receives one notification, without
+    // waiting for its result or a round trip back to the source thread.
+    {
+      auto offerCall = [&](bool http) {
+        return src.run([http](auto& h) {
+          h.held[4] = std::make_shared<RequestLease>(h.timer);
+          auto offer = h.source.mirror(h.held[4], http);
+          h.admission = offer->expectShortObjectAdmission()
+              .then([&h] { ++h.receipts; }).eagerlyEvaluate(nullptr);
+          return offer;
+        });
+      };
+      auto receipts = [&] { return src.run([](auto& h) { return h.receipts; }); };
+      for (const bool http : {true, false}) {
+        auto offer = offerCall(http);
+        auto mirror = control.attach(offer);
+        KJ_REQUIRE(offer->hasShortObject() && !offer->shortObjectAdmitted());
+        const auto before = receipts();
+        src.run([](auto& h) { h.held[4]->beginDrain(10 * kj::SECONDS); });
+        KJ_REQUIRE(offer->admitShortObject(timer.now()));
+        KJ_REQUIRE(offer->shortObjectAdmitted());
+        waitUntil([&] { return receipts() == before + 1; }, "missing short object admission");
+        src.run([](auto& h) { h.held[4]->close(); });
+        KJ_REQUIRE(offer->shortObjectAdmitted(), "a late close must not undo admission");
+      }
+      enum class Reason { CLOSED, EXPIRED, CANCELLED };
+      for (const auto reason : {Reason::CLOSED, Reason::EXPIRED, Reason::CANCELLED}) {
+        auto offer = offerCall(false);
+        auto mirror = control.attach(offer);
+        src.run([reason](auto& h) {
+          if (reason == Reason::CLOSED) h.held[4]->close();
+          if (reason == Reason::EXPIRED) h.held[4]->beginDrain(5 * kj::SECONDS);
+          if (reason == Reason::CANCELLED) h.admission = kj::READY_NOW;
+        });
+        // src.run() is synchronous. CONTROL has not pumped the queued
+        // source transitions and the local mirror still looks open.
+        KJ_REQUIRE(!mirror->isClosing());
+        KJ_REQUIRE(!offer->admitShortObject(timer.now() + 10 * kj::SECONDS));
+        KJ_REQUIRE(!offer->shortObjectAdmitted());
+        src.run([](auto& h) { h.admission = kj::READY_NOW; });
+      }
+      src.run([](auto& h) { h.held.erase(4); });
+      waitUntil([&] { return sourceCount() == 0; }, "short object caller leaked");
+      KJ_REQUIRE(receipts() == 2);
     }
 
     // 6. Concurrent race hammer across both event-loop threads (TSan coverage).

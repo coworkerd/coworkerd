@@ -335,11 +335,13 @@ kj::Promise<std::shared_ptr<const VersionDefinition>> ServerCore::availableVersi
 }
 
 std::optional<coworkerd::catalog::BoundTarget> ServerCore::loopbackTarget(
-    const std::string& parentId, const VersionPin& loaderPin) const {
-  auto* parent = leases.find(parentId);
-  if (!parent || !parent->workerSource || !parent->live(monotonicTimeMs())) return {};
-  const auto& source = parent->workerSource;
-  if (!source->matchesLoopbackPin(loaderPin) || !pinMatches(parent->pins, source->bound().pin)) return {};
+    const ChildAllocation& allocation, const VersionPin& loaderPin) const {
+  auto* parent = leases.find(allocation.parentInvocationId);
+  if (parent && !parent->live(monotonicTimeMs())) return {};
+  // Only an admitted direct self export already carries a Worker source.
+  const auto& source = parent ? parent->workerSource : allocation.workerSource;
+  if (!source || !source->matchesLoopbackPin(loaderPin) ||
+      !allocation.pins || !pinMatches(allocation.pins, source->bound().pin)) return {};
   return coworkerd::catalog::BoundTarget{
       std::shared_ptr<const VersionDefinition>(source, &source->version()), source, nullptr};
 }
@@ -948,7 +950,8 @@ ChildAllocation ServerCore::allocateChild(
     std::string parentInvocationId,
     uint64_t callSequence,
     uint64_t orderSequence,
-    double presentedExpiresAtMonotonicMs, SubrequestKind kind, const coworkerd::EnqueuedDebit* queued) {
+    double presentedExpiresAtMonotonicMs, SubrequestKind kind, const coworkerd::EnqueuedDebit* queued,
+    const VersionPin* bindingPin) {
   const auto nowMonotonicMs = monotonicTimeMs();
   expireLeases(nowMonotonicMs);
   // Coworkerd Servers are assumed to share one trust domain. The trusted runtime
@@ -956,6 +959,15 @@ ChildAllocation ServerCore::allocateChild(
   // trust-domain boundary requires a new authentication and authorization design.
   applyPublishedSocketEnd(parentInvocationId);
   auto* parent = leases.find(parentInvocationId);
+  using coworkerd::resident_http::DirectCall;
+  DirectCall::Parent direct;
+  if (!parent && httpAdmission && bindingPin &&
+      (kind == SubrequestKind::worker || (!serverConfig.ingressPlacement && kind == SubrequestKind::object))) {
+    direct = DirectCall::bindingParent(parentInvocationId, treeId, *bindingPin,
+        presentedExpiresAtMonotonicMs, nowMonotonicMs, serverConfig.serverId, timer,
+        kind == SubrequestKind::worker ? DirectCall::Binding::LOOPBACK : DirectCall::Binding::OBJECT);
+    parent = direct.root.get();
+  }
   if (!coworkerd::validBindingParent(parent, treeId, presentedExpiresAtMonotonicMs, nowMonotonicMs)) {
     if (parent && !parent->live(nowMonotonicMs) &&
         !parent->held && !parent->budgetHeld) {
@@ -1004,13 +1016,14 @@ ChildAllocation ServerCore::allocateChild(
     leaseConfig.naive() ? 0u : 1u,
     after,
     depth,
-    parent->childDeadline(nowMonotonicMs, leaseConfig.ttlMs),
+    direct.root ? direct.childDeadline(nowMonotonicMs, leaseConfig.ttlMs)
+                : parent->childDeadline(nowMonotonicMs, leaseConfig.ttlMs),
     parent->pins,
     false,
     inherited.ingressServerId,
   };
-  allocation.requestLease = leases.shareTaskLease(*parent);
-  if (kind == SubrequestKind::object || kind == SubrequestKind::d1)
+  allocation.requestLease = direct.root ? std::move(direct.scope) : leases.shareTaskLease(*parent);
+  if (direct.root || kind == SubrequestKind::object || kind == SubrequestKind::d1)
     allocation.workerSource = parent->workerSource;
   return allocation;
 }

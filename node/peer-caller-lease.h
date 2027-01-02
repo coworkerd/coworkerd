@@ -14,7 +14,8 @@
 //
 // Thread confinement matches LoopMailbox: RequestLease objects stay in their
 // own loop's table and are touched and destroyed only on that loop's thread.
-// Only POD values, IDs, and thread-safe mailbox handles cross threads.
+// Only values, IDs, thread-safe mailbox handles and a one-shot cross-thread
+// admission signal cross threads. The promise stays on the forwarding loop.
 
 #include "loop-mailbox.h"
 #include "request-lease.h"
@@ -76,9 +77,45 @@ public:
     return state;
   }
 
+  // Installed on the source loop before publishing the offer, and only
+  // when the complete first operation is already held on that loop.
+  kj::Promise<void> expectShortObjectAdmission() {
+    KJ_REQUIRE(!claimed && !hasShortObject(), "duplicate short object admission request");
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<void>();
+    admission = kj::mv(pair.fulfiller);
+    return kj::mv(pair.promise);
+  }
+
+  bool hasShortObject() const { return admission.get() != nullptr; }
+
+  // CONTROL after route acceptance. The source may have closed while its
+  // update is queued for CONTROL. Serialize against the source observer,
+  // not the (possibly stale) local mirror. A still-live drain is allowed.
+  bool admitShortObject(kj::TimePoint now) {
+    {
+      std::lock_guard lock(state->mutex);
+      KJ_REQUIRE(claimed && hasShortObject() && !admitted, "invalid short object admission");
+      if (!state->sourceActive || !state->controlAttached || state->closed ||
+          (state->closing && now >= kj::origin<kj::TimePoint>() + state->deadlineNanos * kj::NANOSECONDS) ||
+          !admission->isWaiting()) return false;
+      admitted = true;
+    }
+    admission->fulfill();
+    return true;
+  }
+
+  // The notification and the completed preparation travel on different
+  // queues. A very fast result may be observed before its notification.
+  bool shortObjectAdmitted() const {
+    std::lock_guard lock(state->mutex);
+    return admitted;
+  }
+
 private:
   std::shared_ptr<PeerCallerLeaseState> state;
+  kj::Own<kj::CrossThreadPromiseFulfiller<void>> admission;
   bool claimed = false;
+  bool admitted = false;
 };
 
 // CONTROL-side receiver for push-on-event peer caller lease transitions.

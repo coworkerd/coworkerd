@@ -156,6 +156,12 @@ interface ThreadedBootstrap @0xa0c731b2df279451 extends(WorkerdBootstrap) {
                        budgetTicket :UInt64, lease :NativeLeaseControl)
       -> (dispatcher :EventDispatcher, budgetAccepted :Bool) $Cxx.allowCancellation;
   socketControl @1 () -> (control :ThreadedSocketControl);
+  # Negotiated through the local execution installation. Eligibility is not
+  # a grant. The node still admits the operation against the current parent.
+  objectGet @2 (cfBlobJson :Text, request :ShortHttpRequest)
+      -> (reply :ShortHttpReply) $Cxx.allowCancellation;
+  objectSession @3 (cfBlobJson :Text)
+      -> (topLevel :JsRpcTarget, session :JsRpcSession) $Cxx.allowCancellation;
 }
 
 interface NativeLeaseControl @0xbbb54ed58665162a $Cxx.allowCancellation {
@@ -321,6 +327,13 @@ struct NativeExecutionOpenResult @0x869a06fd588662bc {
       objectTree @11 :UInt64;
       method @12 :JsRpcTarget;
       session @13 :JsRpcSession;
+      inlineJsValues @14 :Bool;
+      # Only for a negotiated deliver(GET). A complete value replaces http.
+      # The response is final for this operation, including a zero-byte body.
+      httpValue @15 :ShortHttpValue;
+      # A negotiated method can return its single completed value instead
+      # of method. The result pipeline and session both remain live.
+      methodValue @16 :JsRpcTarget.CallResults;
     }
     refused :group {
       reason @4 :NativeExecutionRefusal;
@@ -360,7 +373,7 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
            # The reply accepts a fixed response and body in a single call.
            directResponse :Bool,
            # Allow this warm, public HTTP Open to install a local GET plan.
-           installResidentHttp :Bool)
+           installResidentHttp :Bool, directObjectBindings :Bool)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)
@@ -372,7 +385,8 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
   # executing an operation. Only an authenticated pre-entry refusal permits
   # reselection. The same attempt sequence, budget and cancellation apply.
   deliver @3 (attempt :NativeExecutionAttempt, cfBlobJson :Text, budgetTicket :UInt64,
-              residentInstance :UInt64, objectTree :UInt64, action :NativeObjectAction)
+              residentInstance :UInt64, objectTree :UInt64, action :NativeObjectAction,
+              inlineGet :Bool = false, inlineMethod :Bool = false)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
 }
 
@@ -424,6 +438,13 @@ struct NativePackedValue @0xe6bc08ecaeca0037 {
   bytes @0 :UInt32;
   capabilities @1 :UInt32;
   source @2 :NativeValueSource;
+  # For a negotiated small value only. Its typed payload and at most one
+  # capability cross the same membrane as the streamed representation.
+  # Holding this message retains the sender's bounded write credit.
+  inlineValue @3 :AnyPointer;
+  inlineCredit @4 :Capability;
+  # A request advertises reply support independently of its own encoding.
+  acceptInline @5 :Bool;
 }
 
 interface NativeValueSource @0xeff3d748065a3fc0 {
@@ -502,7 +523,7 @@ interface PeerServer @0xab4d6df924ec776f {
   keepAlive @4 () -> ();
   # Both sides must negotiate this on the authenticated session before sending.
   shortObject @5 (attempt :UInt64, invocation :ObjectInvocation, http :ShortHttpRequest, method :Bool,
-                  operation :JsRpcTarget.CallParams)
+                  operation :JsRpcTarget.CallParams, replyBudgetMs :UInt16 = 5)
       -> (result :ShortObjectResult) $Cxx.allowCancellation;
   updateShortCaller @6 (attempt :UInt64, state :CallerLeaseState, closed :Bool) -> ();
 }

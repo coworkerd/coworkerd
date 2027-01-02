@@ -958,6 +958,10 @@ private:
 };
 
 class LoopPeerObjectDispatcher;
+class AcceptingIngressAttempt;
+class PublicIngress;
+kj::Own<void> registerObjectReceiver(PublicIngress&, SelectedIngressRequest&,
+    const std::shared_ptr<AcceptingIngressAttempt>&);
 
 class LoopPeerBootstrap final: public v1::rpc::PeerServer::Server {
 public:
@@ -966,7 +970,7 @@ public:
       NativeExecutionOwner& native,
       std::shared_ptr<PeerInvocationMailbox> mailbox,
       std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox,
-      PeerCallerLeaseSource* peerCallerLeases,
+      PublicIngress& ingress, PeerCallerLeaseSource* peerCallerLeases,
       std::shared_ptr<BindingFrameRoute> frameRoute,
       std::shared_ptr<NativeExecutionByteBudget> memory,
       kj::Timer& timer,
@@ -981,7 +985,7 @@ public:
       std::atomic<uint64_t>& peerBindingRefusals)
       : peerControl(kj::mv(peerControl)), factory(factory), native(native),
         mailbox(std::move(mailbox)), peerObjectMailbox(std::move(peerObjectMailbox)),
-        peerCallerLeases(peerCallerLeases), frameRoute(std::move(frameRoute)), memory(std::move(memory)), timer(timer),
+        ingress(ingress), peerCallerLeases(peerCallerLeases), frameRoute(std::move(frameRoute)), memory(std::move(memory)), timer(timer),
         background(background), liveness(std::move(liveness)),
         authenticated(authenticated), peerCapabilities(peerCapabilities),
         rpcMessages(rpcMessages), sentCounter(sentCounter), receivedCounter(receivedCounter),
@@ -1252,6 +1256,7 @@ private:
   NativeExecutionOwner& native;
   std::shared_ptr<PeerInvocationMailbox> mailbox;
   std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+  PublicIngress& ingress;
   PeerCallerLeaseSource* peerCallerLeases;
   std::shared_ptr<BindingFrameRoute> frameRoute;
   std::shared_ptr<NativeExecutionByteBudget> memory;
@@ -1277,7 +1282,7 @@ public:
       NativeExecutionOwner& native,
       std::shared_ptr<PeerInvocationMailbox> mailbox,
       std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox,
-      PeerCallerLeaseSource* peerCallerLeases,
+      PublicIngress& ingress, PeerCallerLeaseSource* peerCallerLeases,
       std::shared_ptr<BindingFrameRoute> frameRoute,
       std::shared_ptr<NativeExecutionByteBudget> memory,
       kj::Timer& timer,
@@ -1291,7 +1296,7 @@ public:
       std::unique_ptr<PeerInboundSessionBudget::Slot> slot)
       : peerControl(kj::mv(peerControl)), headerTable(headerTable), factory(factory),
         native(native), mailbox(std::move(mailbox)), peerObjectMailbox(std::move(peerObjectMailbox)),
-        peerCallerLeases(peerCallerLeases), frameRoute(std::move(frameRoute)), memory(std::move(memory)),
+        ingress(ingress), peerCallerLeases(peerCallerLeases), frameRoute(std::move(frameRoute)), memory(std::move(memory)),
         timer(timer), background(background), peerClock(peerClock),
         rpcMessages(rpcMessages), sentCounter(sentCounter), receivedCounter(receivedCounter),
         peerIngressRefusals(peerIngressRefusals), peerBindingRefusals(peerBindingRefusals),
@@ -1333,7 +1338,7 @@ public:
 
     auto liveness = std::make_shared<PeerReceiveLiveness>(peerClock);
     CoarseTwoPartyServer rpcServer(v1::rpc::PeerServer::Client(kj::heap<LoopPeerBootstrap>(
-        peerControl, factory, native, mailbox, peerObjectMailbox, peerCallerLeases, frameRoute, memory, timer, background, liveness,
+        peerControl, factory, native, mailbox, peerObjectMailbox, ingress, peerCallerLeases, frameRoute, memory, timer, background, liveness,
         reply.getAuthenticated(), reply.getCapabilities(), rpcMessages, sentCounter, receivedCounter,
         peerIngressRefusals, peerBindingRefusals)));
     auto session = rpcServer.accept(connection, &rpcMessages).exclusiveJoin(liveness->whenExpired());
@@ -1353,6 +1358,7 @@ private:
   NativeExecutionOwner& native;
   std::shared_ptr<PeerInvocationMailbox> mailbox;
   std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+  PublicIngress& ingress;
   PeerCallerLeaseSource* peerCallerLeases;
   std::shared_ptr<BindingFrameRoute> frameRoute;
   std::shared_ptr<NativeExecutionByteBudget> memory;
@@ -1378,6 +1384,13 @@ public:
     KJ_REQUIRE(selected->grantReturn->isWaiting(), "ingress placement caller cancelled");
     kj::Maybe<v1::rpc::CallerLease::Client> callerLease;
     CallerLeaseSnapshot callerState;
+    if (ownsCallerLease && selected->objectReceiver) {
+      auto sink = selected->objectGrants.lock();
+      KJ_REQUIRE(sink != nullptr, "object receiver loop ended");
+      auto offered = sink->offer(selected, kj::mv(execution));
+      sink.reset();
+      co_return co_await offered;
+    }
     if (!ownsCallerLease) {
       callerLease = execution.policy->callerLease();
       callerState = execution.policy->callerLeaseSnapshot();
@@ -1398,6 +1411,16 @@ public:
       RemotePeerAttempt attempt, kj::Own<IngressExecutionPolicy> policy) override {
     KJ_REQUIRE(peerEnabled, "peer attempts not enabled on this ingress transport");
     KJ_REQUIRE(selected->grantReturn->isWaiting(), "ingress placement caller cancelled");
+    if (selected->objectReceiver && attempt.object && !attempt.object->socketOffer) {
+      if (auto caller = policy->objectCaller()) {
+        auto sink = selected->objectGrants.lock();
+        KJ_REQUIRE(sink != nullptr, "object sending loop ended");
+        auto sent = sink->forward(selected, std::move(attempt),
+            kj::mv(policy), std::move(caller));
+        sink.reset();
+        co_return co_await sent;
+      }
+    }
     auto caller = policy->callerLease();
     const auto callerState = policy->callerLeaseSnapshot();
     auto receipt = policy->takePeerReceipt();
@@ -1855,7 +1878,8 @@ public:
   }
   kj::Promise<void> openPeer(uint64_t ticket, v1::rpc::IngressExecutionControl::Client control,
       v1::rpc::CallerLease::Client caller, bool followsCaller, CallerLeaseSnapshot initial,
-      std::optional<v1::rpc::PeerSocketHandoff::Client> receipt, std::shared_ptr<PublicExecution> local = {}) {
+      std::optional<v1::rpc::PeerSocketHandoff::Client> receipt, std::shared_ptr<PublicExecution> local = {},
+      std::shared_ptr<RequestLease> mirroredCaller = {}) {
     KJ_REQUIRE(!withdrawn && !opening && !accepted, "ingress peer attempt cancelled, overlapping or already accepted");
     KJ_REQUIRE(peerSessions != nullptr, "peer sessions not configured on this forwarding loop");
     opening = true;
@@ -1886,7 +1910,8 @@ public:
         std::move(reserved), std::move(local));
     lease = std::make_shared<RequestLease>(timer);
 
-    auto callerLease = followsCaller ? watchCallerLease(timer, kj::mv(caller), initial)
+    auto callerLease = mirroredCaller ? std::move(mirroredCaller) :
+        followsCaller ? watchCallerLease(timer, kj::mv(caller), initial)
                                      : selected->binding ? nullptr : lease;
     kj::Maybe<kj::Rc<PeerSession>> session;
     bool sentOpen = false;
@@ -2003,6 +2028,9 @@ public:
               const auto id = connected->nextShortAttempt();
               auto request = connected->client().shortObjectRequest();
               request.setAttempt(id);
+              // Allow the receiver to carry a completed value through queueing.
+              // Reserve most of the caller's peer timeout for transit and fallback.
+              request.setReplyBudgetMs(std::min<uint32_t>(50, attempt->peerTimeoutMs / 4));
               // The first method is pipelined by workerd. If it has already
               // reached this loop, send its plain arguments with the open.
               // Never hold admission waiting for a hypothetical JS call.
@@ -2372,9 +2400,9 @@ private:
   bool opening = false, accepted = false, acceptedPeer = false, consumed = false, withdrawn = false;
 };
 
-// The peer sees its shard decision before the request is submitted. The
-// receiving loop releases the second barrier when the accepted capability is
-// used. Both promises are confined to that loop.
+// For a dispatcher without its operation, the peer sees its shard decision
+// before dispatch. The receiving loop releases the second barrier when the
+// accepted capability is used. Both promises are confined to that loop.
 struct PeerObjectDispatchGate {
   kj::PromiseFulfillerPair<void> admitted = kj::newPromiseAndFulfiller<void>();
   kj::PromiseFulfillerPair<void> dispatch = kj::newPromiseAndFulfiller<void>();
@@ -2522,6 +2550,13 @@ public:
       kj::Timer& timer, double deadline, std::shared_ptr<RequestLease> caller)
       : gate(std::move(gate)), preparation(kj::mv(preparation)), attempt(std::move(attempt)), factory(factory),
         deadline(deadline), caller(std::move(caller)) {
+    // CONTROL already committed a complete operation. A delayed receipt
+    // cannot turn that decision back into an idle dispatcher expiration.
+    if (!this->gate) {
+      admittedOperation = true;
+      this->caller.reset();
+      return;
+    }
     const auto latest = kj::origin<kj::TimePoint>() + std::numeric_limits<int64_t>::max() * kj::NANOSECONDS;
     const auto maxDelayMs = (latest - timer.now()) / kj::MILLISECONDS;
     const auto remaining = std::clamp(deadline - monotonicTimeMs(), 0.0, double(maxDelayMs));
@@ -2560,6 +2595,7 @@ private:
   }
 
   bool openGate() {
+    if (std::exchange(admittedOperation, false)) return true;
     if (gate && (deadline <= monotonicTimeMs() || (caller && caller->remainingMs() == 0))) {
       expiry = kj::READY_NOW;
       expire();
@@ -2649,6 +2685,7 @@ private:
   capnp::HttpOverCapnpFactory& factory;
   const double deadline;
   std::shared_ptr<RequestLease> caller;
+  bool admittedOperation = false;
   bool expired = false;
   // Cancel the idle wait before destroying the gate or anything it releases.
   kj::Promise<void> expiry = kj::READY_NOW;
@@ -2676,7 +2713,8 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
   }
 }
 
-// Both entries must pass the same CONTROL admission and owner dispatch gate.
+// Both entries must pass the same CONTROL admission. A complete operation
+// can commit there without asking this loop for a second dispatch decision.
 // A combined call already owns its caller locally. Re-exporting it to this
 // session and watching that capability would create a second lease.
 kj::Promise<LoopPeerBootstrap::ObjectAdmission> LoopPeerBootstrap::admitObject(
@@ -2721,7 +2759,16 @@ kj::Promise<LoopPeerBootstrap::ObjectAdmission> LoopPeerBootstrap::admitObject(
     attempt->frameRoute.emplace(BindingFrameRoute{kj::cp(frameRoute->gateway), frameRoute->mailbox, frameRoute->headers});
     attempt->peerObject = true;
   }
-  auto gate = std::make_shared<PeerObjectDispatchGate>();
+  std::shared_ptr<PeerObjectDispatchGate> gate;
+  kj::Promise<void> admitted = kj::NEVER_DONE;
+  if (attempt->objectAction && selected->callerLease &&
+      (shortHttp || delivery == SelectedIngressRequest::Delivery::METHOD)) {
+    admitted = selected->callerLease->expectShortObjectAdmission();
+  } else {
+    gate = std::make_shared<PeerObjectDispatchGate>();
+    admitted = kj::mv(gate->admitted.promise);
+  }
+  auto registration = gate ? kj::Own<void>() : registerObjectReceiver(ingress, *selected, attempt);
   const auto ticket = peerObjectMailbox->put(selected);
   KJ_DEFER(peerObjectMailbox->cancel(ticket));
   auto request = peerControl.preparePeerObjectRequest();
@@ -2752,13 +2799,20 @@ kj::Promise<LoopPeerBootstrap::ObjectAdmission> LoopPeerBootstrap::admitObject(
       prepared->fallback = result.getAccepted();
     }
     return prepared;
-  }).attach(kj::mv(receiver)).fork();
-  auto route = co_await kj::mv(gate->admitted.promise).then([] {
+  }).attach(kj::mv(receiver), kj::mv(registration)).fork();
+  auto route = co_await kj::mv(admitted).then([] {
     return std::shared_ptr<PeerObjectPreparation>{};
   }).exclusiveJoin(preparation.addBranch());
   if (route) {
-    KJ_REQUIRE(route->refusal.has_value(), "peer object admission settled before route acknowledgement");
-    co_return ObjectAdmission(std::move(*route->refusal));
+    // CONTROL sends the short receipt before opening, but its final result
+    // can win the race across queues. Never convert a post-admission result
+    // into proof that the caller can retry.
+    const bool committed = !gate && selected->callerLease->shortObjectAdmitted();
+    if (route->refusal) {
+      KJ_REQUIRE(!committed, "peer object refused after dispatch");
+      co_return ObjectAdmission(std::move(*route->refusal));
+    }
+    KJ_REQUIRE(committed, "peer object admission settled before route acknowledgement");
   }
   co_return ObjectAdmission(kj::heap<LoopPeerObjectDispatcher>(
       std::move(gate), preparation.addBranch(), std::move(attempt), factory, timer, deadline, std::move(caller)));
@@ -2784,7 +2838,9 @@ kj::Promise<void> LoopPeerBootstrap::shortObject(ShortObjectContext context) {
     headers = short_http::decodeRequest(params.getHttp(), frameRoute->headers);
     KJ_REQUIRE(headers != kj::none, "invalid short object request");
   }
-  const auto receipt = timer.now() + 5 * kj::MILLISECONDS;
+  // A stream can switch immediately. The timer only bounds a pending
+  // response, it does not classify an already queued operation as a stream.
+  const auto receipt = timer.now() + std::min<uint16_t>(50, params.getReplyBudgetMs()) * kj::MILLISECONDS;
   const auto callerState = readCallerLeaseState(timer, remote.getCallerLeaseState());
   auto entry = shortCallers.begin(timer, params.getAttempt(), callerState);
   auto result = context.initResults().initResult();
@@ -2811,7 +2867,7 @@ kj::Promise<void> LoopPeerBootstrap::shortObject(ShortObjectContext context) {
     }
     auto admission = co_await admitObject(remote, callerState, entry->lease, nullptr, delivery, std::move(first));
     if (auto* refusal = std::get_if<InvocationRejection>(&admission)) {
-      // This owner alone can prove the dispatch gate was never opened.
+      // Only a refusal before the owner committed the operation can reach here.
       refusal->notExecuted = true;
       writePeerRejection(result.initRejected(), *refusal);
       co_return;
@@ -2834,8 +2890,10 @@ kj::Promise<void> LoopPeerBootstrap::shortObject(ShortObjectContext context) {
     co_await short_http::serve(params.getHttp().getUrl(), KJ_ASSERT_NONNULL(headers), result.initHttp(), kj::mv(service),
         frameRoute->headers, factory, timer.atTime(receipt));
   }
+  // The reply budget covers queueing and the foreground operation only.
+  // A slow waitUntil must not hold up a completed HTTP response.
   auto follow = result.getHttp().isValue()
-      ? co_await entry->finishValue(timer.atTime(receipt))
+      ? co_await entry->finishValue(timer.atTime(kj::min(receipt, timer.now() + 5 * kj::MILLISECONDS)))
       : entry->answered();
   KJ_IF_SOME(tail, follow) { result.setTail(kj::mv(tail)); }
 }
@@ -2915,9 +2973,13 @@ public:
       : factory(factory), service(kj::heap<Service>(
             factory, std::move(memory), std::move(pending), kj::mv(preparing))) {}
 
-  kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+  kj::Own<kj::HttpService> take() {
     KJ_REQUIRE(service.get() != nullptr, "Binding HTTP service already consumed");
-    context.getResults().setHttp(factory.kjToCapnp(kj::mv(service)));
+    return kj::mv(service);
+  }
+
+  kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
+    context.getResults().setHttp(factory.kjToCapnp(take()));
     return kj::READY_NOW;
   }
 
@@ -2976,14 +3038,14 @@ private:
 // CONTROL sees only the owned descriptor and per-attempt control messages.
 class LoopBindingBootstrap final: public v1::rpc::ThreadedBootstrap::Server {
 public:
-  LoopBindingBootstrap(v1::rpc::SelectedIngress::Client gateway,
+  LoopBindingBootstrap(PublicIngress* ingress, v1::rpc::SelectedIngress::Client gateway,
       std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
       NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,
       PeerSessionPool* peerSessions, std::atomic<uint64_t>* peerSent, std::atomic<uint64_t>* peerReceived,
       ObjectCallerLeaseFactory newObjectCallerLease = nullptr,
       AcceptingWebSocketReports* socketReports = nullptr, const kj::HttpHeaderTable* headers = nullptr,
       AssetLayer* assets = nullptr)
-      : headers(headers), gateway(kj::mv(gateway)), mailbox(std::move(mailbox)), memory(std::move(memory)),
+      : ingress(ingress), headers(headers), gateway(kj::mv(gateway)), mailbox(std::move(mailbox)), memory(std::move(memory)),
         native(native), factory(factory), timer(timer), background(background), peerSessions(peerSessions),
         peerSent(peerSent), peerReceived(peerReceived), newObjectCallerLease(newObjectCallerLease),
         socketReports(socketReports), assets(assets) {}
@@ -3017,6 +3079,60 @@ public:
       context.getResults().setDispatcher(kj::heap<BindingMemoryRefusalDispatcher>(factory, error));
     }
   }
+  kj::Promise<void> objectSession(ObjectSessionContext context) override {
+    const auto envelope = context.getParams().getCfBlobJson();
+    KJ_REQUIRE(envelope.size() > 0 && envelope.size() <= 65536, "invalid object Binding descriptor size");
+    try {
+      // Start normal Binding admission in arrival order. Publish the promised
+      // target immediately so Join can collect the pipelined application call
+      // while CONTROL selects the owner. Only the descriptor travels here.
+      auto credit = reserveBindingMemory(memory, sizeof(short_method::Join) + envelope.size());
+      auto pending = joinMethod(envelope);
+      auto done = kj::newPromiseAndFulfiller<void>();
+      auto preparing = prepareMethod(kj::str(envelope), {}, kj::mv(done.fulfiller), pending)
+          .attach(std::move(credit));
+      context.releaseParams();
+      auto results = context.getResults();
+      if (pending) {
+        results.setTopLevel(kj::heap<short_method::Join>(std::move(pending), kj::mv(preparing)));
+      } else {
+        // A peer without the joined operation still uses the same admission.
+        results.setTopLevel(short_method::Target::Client(kj::mv(preparing)));
+      }
+      // The lease membrane keeps the downstream session alive for returned
+      // stubs and streams, even after the first method has completed.
+      results.setSession(done.promise.then([] { return v1::rpc::JsRpcSession::Client(nullptr); },
+          [](kj::Exception&&) { return v1::rpc::JsRpcSession::Client(nullptr); }));
+      return kj::READY_NOW;
+    } catch (const BindingMemoryRefused& error) {
+      return error.rpcError();
+    }
+  }
+  // Receive the operation with the binding. The same admission and dispatch
+  // gate still govern both local and remote objects. A stream keeps that
+  // operation alive, including its input and memory.
+  kj::Promise<void> objectGet(ObjectGetContext context) override {
+    auto params = context.getParams();
+    auto descriptor = params.getCfBlobJson();
+    auto get = params.getRequest();
+    KJ_REQUIRE(headers && descriptor.size() <= 65536 && descriptor.contains("\"durableObject\"") &&
+        short_http::validRequest(get, *headers), "invalid object GET");
+    auto reply = context.initResults().initReply();
+    auto memoryHold = kj::heap<NativeExecutionByteCredit>(memory, NativeExecutionBytes::BINDING,
+        2 * short_http::METADATA_LIMIT + short_http::BODY_LIMIT);
+    if (!memoryHold->isAcquired()) {
+      auto busy = reply.initValue();
+      busy.setStatus(503);
+      busy.setStatusText("Service Unavailable");
+      co_return;
+    }
+    auto pending = std::make_shared<PendingBindingHttp>();
+    auto job = prepare(std::string(descriptor.cStr(), descriptor.size()), {}, nullptr, pending).attach(thisCap());
+    PreparedBindingHttp dispatch(factory, memory, std::move(pending), kj::mv(job));
+    co_await short_http::serve(get, reply, dispatch.take().attach(kj::mv(memoryHold)),
+        *headers, factory, timer.afterDelay(50 * kj::MILLISECONDS));
+  }
+
   void observeRpcFailure(const std::string& code) {
     auto request = gateway.bindingFailureRequest(); request.setCode(code.c_str());
     background.add(request.send().ignoreResult());
@@ -3123,6 +3239,8 @@ private:
         newObjectCallerLease, socketReports);
     attempt->pendingHttp = pending;
     attempt->pendingMethod = std::move(method);
+    auto registration = ingress && (pending || attempt->pendingMethod) && !selected->bindingHasProps
+        ? registerObjectReceiver(*ingress, *selected, attempt) : kj::Own<void>();
     if (headers) attempt->frameRoute.emplace(BindingFrameRoute{kj::cp(gateway), mailbox, *headers});
     KJ_DEFER(if (attempt) attempt->releaseRequest());
     const auto ticket = mailbox->put(selected);
@@ -3148,6 +3266,7 @@ private:
     }
     co_return response.getDispatcher();
   }
+  PublicIngress* ingress;
   const kj::HttpHeaderTable* headers;
   v1::rpc::SelectedIngress::Client gateway;
   std::shared_ptr<SelectedIngressMailbox> mailbox;
@@ -3229,16 +3348,22 @@ using Preparation = v1::rpc::SelectedIngress::Preparation;
 using PublicResult = std::tuple<Preparation, PublicHandle, std::optional<PublicGrant>>;
 
 struct PublicQueues {
+  std::weak_ptr<PeerObjectGrants> objectGrants;
   std::shared_ptr<LoopMailbox<PublicControl>> control = std::make_shared<LoopMailbox<PublicControl>>();
   std::shared_ptr<LoopMailbox<PublicIngress>> ingress = std::make_shared<LoopMailbox<PublicIngress>>();
 };
 
-class PublicControl final: private kj::TaskSet::ErrorHandler {
+class PublicControl final: public PeerObjectGrants, private kj::TaskSet::ErrorHandler {
 public:
   PublicControl(SelectedIngressOwner& owner, kj::Timer& timer,
       std::shared_ptr<NativeExecutionByteBudget> memory, bool peers)
-      : owner(owner), memory(std::move(memory)), peers(peers), end(*this, queues.control, timer, *this) {}
+      : owner(owner), timer(timer), memory(std::move(memory)), peers(peers), end(*this, queues.control, timer, *this) {}
   PublicQueues queues;
+  kj::Promise<void> offer(std::shared_ptr<const SelectedIngressRequest> selected,
+      PreparedIngressExecution execution) override;
+  kj::Promise<RemotePeerAttemptResult> forward(
+      std::shared_ptr<const SelectedIngressRequest> selected, RemotePeerAttempt attempt,
+      kj::Own<IngressExecutionPolicy> policy, std::shared_ptr<RequestLease> caller) override;
 
   // The existing capability channel is used only for a prepared service,
   // failure classification or a socket that actually needs transfer.
@@ -3307,7 +3432,9 @@ private:
   }
   PublicHandle retain(kj::Own<IngressExecutionPolicy> policy);
 
+  kj::Promise<void> watchCaller(uint64_t id, std::shared_ptr<RequestLease> caller);
   SelectedIngressOwner& owner;
+  kj::Timer& timer;
   std::shared_ptr<NativeExecutionByteBudget> memory;
   bool peers;
   uint64_t last = 0;
@@ -3319,7 +3446,60 @@ class PublicIngress final {
 public:
   PublicIngress(PublicQueues queues, kj::Timer& timer, kj::TaskSet::ErrorHandler& errors,
       v1::rpc::SelectedIngress::Client gateway)
-      : queues(std::move(queues)), gateway(kj::mv(gateway)), end(*this, this->queues.ingress, timer, errors) {}
+      : queues(std::move(queues)), timer(timer), gateway(kj::mv(gateway)), end(*this, this->queues.ingress, timer, errors) {}
+
+  kj::Own<void> registerObject(SelectedIngressRequest& selected,
+      const std::shared_ptr<AcceptingIngressAttempt>& attempt) {
+    KJ_REQUIRE(last != UINT64_MAX && !selected.objectReceiver);
+    const auto id = ++last;
+    selected.objectReceiver = id;
+    selected.objectGrants = queues.objectGrants;
+    KJ_REQUIRE(registry->objects.emplace(id, attempt).second);
+    return kj::heap(kj::defer([weak = std::weak_ptr(registry), id] {
+      if (auto table = weak.lock()) table->objects.erase(id);
+    }));
+  }
+  kj::Promise<void> offer(uint64_t id, PublicHandle handle, uint64_t ticket) {
+    auto it = registry->objects.find(id);
+    KJ_REQUIRE(it != registry->objects.end(), "object receiver withdrawn");
+    auto attempt = it->second.lock();
+    KJ_REQUIRE(attempt != nullptr, "object operation withdrawn");
+    // Every retry still requires a fresh grant from the admission owner.
+    return attempt->open(ticket, nullptr, kj::none, {}, execution(kj::mv(handle), true))
+        .attach(kj::mv(attempt));
+  }
+
+  void callerChanged(uint64_t id, bool closed, bool abandoned, int64_t deadlineNanos) {
+    auto found = registry->callers.find(id);
+    if (found == registry->callers.end()) return;
+    if (auto scope = found->second.lock()) {
+      if (closed) {
+        if (abandoned) scope->abandonAt(timer.now(), 0 * kj::MILLISECONDS);
+        scope->close();
+      } else {
+        const auto start = kj::origin<kj::TimePoint>() + deadlineNanos * kj::NANOSECONDS - REQUEST_DRAIN_LIMIT;
+        if (abandoned) scope->abandonAt(start);
+        else scope->beginDrainAt(start);
+      }
+    }
+  }
+  kj::Promise<void> forward(uint64_t receiver, uint64_t ticket, PublicHandle policy,
+      PublicHandle subscription, bool closing, bool closed, bool abandoned, int64_t deadlineNanos) {
+    auto it = registry->objects.find(receiver);
+    KJ_REQUIRE(it != registry->objects.end(), "binding receiver withdrawn");
+    auto attempt = it->second.lock();
+    KJ_REQUIRE(attempt != nullptr, "binding operation withdrawn");
+    auto scope = std::make_shared<RequestLease>(timer);
+    const auto id = subscription.number();
+    KJ_REQUIRE(registry->callers.emplace(id, scope).second);
+    scope->watchCaller(kj::Promise<void>(kj::NEVER_DONE).attach(
+        kj::defer([weak = std::weak_ptr(registry), id] {
+          if (auto table = weak.lock()) table->callers.erase(id);
+        }), kj::mv(subscription)));
+    if (closing || closed) callerChanged(id, closed, abandoned, deadlineNanos);
+    return attempt->openPeer(ticket, nullptr, nullptr, false, {}, {}, execution(kj::mv(policy), true),
+        std::move(scope)).attach(kj::mv(attempt));
+  }
 
   template <typename Release>
   kj::Promise<PublicResult> prepare(std::shared_ptr<const SelectedIngressRequest> selected,
@@ -3353,8 +3533,8 @@ public:
   }
   std::shared_ptr<PublicExecution> execution(PublicHandle handle, bool watching = false);
   void exited(uint64_t id, kj::Exception error) {
-    auto it = watches.find(id);
-    if (it != watches.end() && it->second->isWaiting()) it->second->reject(kj::mv(error));
+    auto it = registry->watches.find(id);
+    if (it != registry->watches.end() && it->second->isWaiting()) it->second->reject(kj::mv(error));
   }
   kj::Promise<capnp::HttpService::Client> takeService(PublicHandle handle) {
     auto take = gateway.claimRequest();
@@ -3377,10 +3557,18 @@ private:
     return iter->second.attempt;
   }
   PublicQueues queues;
+  kj::Timer& timer;
   v1::rpc::SelectedIngress::Client gateway;
   uint64_t last = 0;
+  // The RPC connection can release an exported attempt after this loop
+  // owner has stopped. Teardown only gets a weak view of this table.
+  struct Registrations {
+    std::unordered_map<uint64_t, std::weak_ptr<RequestLease>> callers;
+    std::unordered_map<uint64_t, std::weak_ptr<AcceptingIngressAttempt>> objects;
+    std::unordered_map<uint64_t, kj::Own<kj::PromiseFulfiller<void>>> watches;
+  };
+  std::shared_ptr<Registrations> registry = std::make_shared<Registrations>();
   std::unordered_map<uint64_t, Pending> attempts;
-  std::unordered_map<uint64_t, kj::Own<kj::PromiseFulfiller<void>>> watches;
   LoopEnd<PublicIngress> end;
 };
 
@@ -3414,17 +3602,31 @@ public:
       }, handle.number());
     }
     auto exit = kj::newPromiseAndFulfiller<void>();
-    KJ_REQUIRE(ingress.watches.emplace(handle.number(), kj::mv(exit.fulfiller)).second);
-    return exit.promise.attach(kj::defer([self = shared_from_this()] {
-      self->ingress.watches.erase(self->handle.number());
+    KJ_REQUIRE(ingress.registry->watches.emplace(handle.number(), kj::mv(exit.fulfiller)).second);
+    return exit.promise.attach(kj::defer([self = shared_from_this(), weak = std::weak_ptr(ingress.registry),
+                                            controlQueue = ingress.queues.control] {
+      auto table = weak.lock();
+      if (!table) return;
+      table->watches.erase(self->handle.number());
       // Only a detached socket can keep the handle after HTTP has ended.
       // For HTTP the handle itself retires the watch with the policy.
       if (self->socket || self->imported) {
-        self->ingress.queues.control->send([](PublicControl& control, uint64_t id) {
+        controlQueue->send([](PublicControl& control, uint64_t id) {
           control.stopWatching(id);
         }, self->handle.number());
       }
     }));
+  }
+  kj::Promise<void> observeRpc(ExecutionRpcEvent event, uint64_t calls, RpcFailures failures) override {
+    // STARTED and the final cumulative count use the same FIFO as the
+    // grant and handle return. Never race an independent capability import.
+    return ingress.end.ask<void>(ingress.queues.control, [](PublicControl& control, uint64_t id,
+        ExecutionRpcEvent event, uint64_t calls, RpcFailures failures) {
+      auto& record = control.get(id);
+      KJ_REQUIRE(!record.upgradeHandedOff, "RPC report after upgrade");
+      record.policy->rpcEvent(event, {}, calls);
+      for (const auto& [code, count]: failures) record.policy->rpcFailure(code, count);
+    }, handle.number(), event, calls, std::move(failures));
   }
   void complete(int64_t at, uint64_t wall) override {
     // FIFO with late failure and the handle's final return. No reply.
@@ -3496,6 +3698,87 @@ private:
 
 std::shared_ptr<PublicExecution> PublicIngress::execution(PublicHandle handle, bool watching) {
   return std::make_shared<Execution>(*this, kj::mv(handle), watching);
+}
+
+kj::Own<void> registerObjectReceiver(PublicIngress& ingress, SelectedIngressRequest& selected,
+    const std::shared_ptr<AcceptingIngressAttempt>& attempt) {
+  return ingress.registerObject(selected, attempt);
+}
+
+kj::Promise<void> PublicControl::offer(std::shared_ptr<const SelectedIngressRequest> selected,
+      PreparedIngressExecution execution) {
+  auto handle = retain(kj::mv(execution.policy));
+  KJ_REQUIRE(bool(handle), "node object policy memory");
+  const auto id = handle.number();
+  auto& grants = *selected->attempts;
+  const auto ticket = grants.put(std::move(execution.grant), memory);
+  KJ_DEFER(grants.cancel(ticket));
+  // A posted Stop can lose to the queued offer. Withdraw the ticket first.
+  auto opening = end.askWithCancel<void>(queues.ingress,
+      [mailbox = selected->attempts, ticket]() noexcept { mailbox->cancel(ticket); },
+      [](PublicIngress& ingress, uint64_t receiver, PublicHandle handle, uint64_t ticket) {
+    return ingress.offer(receiver, kj::mv(handle), ticket);
+  }, selected->objectReceiver, kj::mv(handle), ticket);
+  watch(id);
+  co_await opening;
+}
+
+// A returned stream or remote background task can outlive the attempt.
+// Its subscription holds only the original caller's close signal. It does
+// not hold the policy, HTTP request, JS target or a grant on either loop.
+kj::Promise<void> PublicControl::watchCaller(uint64_t id, std::shared_ptr<RequestLease> caller) {
+  auto publish = [&] {
+    auto state = snapshotCallerLease(timer, *caller);
+    queues.ingress->send([](PublicIngress& ingress, uint64_t id, bool closed, bool abandoned, int64_t at) {
+      ingress.callerChanged(id, closed, abandoned, at);
+    }, id, caller->isClosed(), state.abandoned, state.deadlineNanos);
+  };
+  if (!caller->isClosing()) {
+    co_await caller->whenClosing();
+    publish();
+  }
+  if (!caller->isClosed()) {
+    co_await caller->whenClosed();
+    publish();
+  }
+}
+
+kj::Promise<RemotePeerAttemptResult> PublicControl::forward(
+    std::shared_ptr<const SelectedIngressRequest> selected, RemotePeerAttempt attempt,
+    kj::Own<IngressExecutionPolicy> policy, std::shared_ptr<RequestLease> caller) {
+  // No RPC clients in the request or the reply. All placement and refusal
+  // decisions, including a fenced retry, stay with the granting owner.
+  auto handle = retain(kj::mv(policy));
+  auto credit = std::make_unique<NativeExecutionByteCredit>(memory, NativeExecutionBytes::BINDING,
+      sizeof(Entry) + sizeof(RequestLease) + sizeof(NativeExecutionByteCredit));
+  if (!handle || !credit->isAcquired()) {
+    co_return RemotePeerAttemptResult{RemotePeerAttemptResult::Outcome::LOCAL_OVERLOAD, std::nullopt,
+        "node binding control memory", monotonicTimeMs(), 0, attempt.memberIdentity};
+  }
+  auto subscription = keep({{}, {}, std::move(credit)});
+  const auto id = handle.number();
+  const auto callerId = subscription.number();
+  auto initial = snapshotCallerLease(timer, *caller);
+  const auto member = attempt.memberIdentity;
+  const auto start = monotonicTimeMs();
+  auto& attempts = selected->peerAttempts();
+  const auto ticket = attempts.put(std::move(attempt));
+  KJ_DEFER(attempts.cancel(ticket));
+  auto opening = end.askWithCancel<void>(queues.ingress,
+      [selected, ticket]() noexcept { selected->peerAttempts().cancel(ticket); },
+      [](PublicIngress& ingress, uint64_t receiver, uint64_t ticket,
+      PublicHandle policy, PublicHandle scope, bool closing, bool closed, bool abandoned, int64_t at) {
+    return ingress.forward(receiver, ticket, kj::mv(policy), kj::mv(scope), closing, closed, abandoned, at);
+  }, selected->objectReceiver, ticket, kj::mv(handle), kj::mv(subscription), initial.closing, caller->isClosed(),
+      initial.abandoned, initial.deadlineNanos);
+  entries.at(callerId).watching = watchCaller(callerId, std::move(caller)).eagerlyEvaluate(nullptr);
+  watch(id);
+  auto error = co_await opening.then([] { return std::string(); },
+      [](kj::Exception&& e) { return std::string(e.getDescription().cStr()); });
+  auto result = attempts.takeResult(ticket);
+  if (!result) co_return RemotePeerAttemptResult{RemotePeerAttemptResult::Outcome::UNCERTAIN, std::nullopt,
+      error.empty() ? "remote peer attempt ended without a result" : std::move(error), start, 0, member};
+  co_return std::move(*result);
 }
 
 // Public roots have no parent caller, props or peer receipt. Those objects
@@ -4375,7 +4658,7 @@ struct ResidentRun {
     }
   }
   static kj::Promise<void> cancel(resident_http::Stream peer, ResidentRun lifetime) {
-    lifetime.call->beginDrain(monotonicTimeMs());
+    lifetime.call->beginDrain(monotonicTimeMs(), true);
     peer->shutdownWrite();
     kj::NullStream sink;
     co_await lifetime.transport->timer->timeoutAfter(REQUEST_DRAIN_LIMIT, peer->pumpTo(sink));
@@ -4874,6 +5157,7 @@ struct LoopPeerRuntime {
   std::shared_ptr<PeerPurposeRouter> purposeRouter;
   std::shared_ptr<PeerInvocationMailbox> peerInvocationMailbox;
   std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+  PublicIngress& ingress;
   PeerCallerLeaseSource* peerCallerLeases = nullptr;
   std::shared_ptr<BindingFrameRoute> frameRoute;
   kj::Timer& timer;
@@ -4931,7 +5215,7 @@ kj::Promise<void> servePeerConnection(LoopPeerRuntime& runtime, kj::Own<kj::Asyn
     }
     return kj::heap<LoopPeerConnectService>(
         runtime.peerControl, *runtime.headerTable, runtime.factory, runtime.native,
-        runtime.peerInvocationMailbox, runtime.peerObjectMailbox, runtime.peerCallerLeases, runtime.frameRoute, runtime.memory, runtime.timer, runtime.background,
+        runtime.peerInvocationMailbox, runtime.peerObjectMailbox, runtime.ingress, runtime.peerCallerLeases, runtime.frameRoute, runtime.memory, runtime.timer, runtime.background,
         runtime.peerSessions.livenessClock(), runtime.peerSessions.messageCounts(),
         runtime.peerSent, runtime.peerReceived,
         runtime.peerIngressRefusals, runtime.peerBindingRefusals, std::move(slot));
@@ -5047,7 +5331,7 @@ v1::rpc::ThreadedBootstrap::Client newLoopBindingBootstrap(v1::rpc::SelectedIngr
     std::shared_ptr<SelectedIngressMailbox> mailbox, std::shared_ptr<NativeExecutionByteBudget> memory,
     NativeExecutionOwner& native, capnp::HttpOverCapnpFactory& factory, kj::Timer& timer, kj::TaskSet& background,
     AcceptingWebSocketReports* socketReports, AssetLayer* assets) {
-  return kj::heap<LoopBindingBootstrap>(kj::mv(gateway), std::move(mailbox), std::move(memory),
+  return kj::heap<LoopBindingBootstrap>(nullptr, kj::mv(gateway), std::move(mailbox), std::move(memory),
       native, factory, timer, background, nullptr, nullptr, nullptr, nullptr, socketReports, nullptr, assets);
 }
 
@@ -5163,9 +5447,10 @@ public:
       std::shared_ptr<SelectedIngressMailbox> mailbox, bool preparesNative, unsigned loopCount, bool traceOwnerForTest,
       std::string bindingAddress, std::optional<PeerInit> peerInit, std::optional<ForwardingAssetConfig> assetConfig,
       std::shared_ptr<DurableSocketFrameBudget> socketFrames)
-      : direct(gateway, provider.getTimer(), memory, createPeerControl != nullptr),
+      : direct(std::make_shared<PublicControl>(gateway, provider.getTimer(), memory, createPeerControl != nullptr)),
         owner(v1::rpc::SelectedIngress::Client(kj::heap<SelectedGateway>(
-            gateway, factory, mailbox, memory, bindingOwner, std::move(createPeerControl), &direct))) {
+            gateway, factory, mailbox, memory, bindingOwner, std::move(createPeerControl), direct.get()))) {
+    direct->queues.objectGrants = direct;
     auto channel = ownerChannel();
     owner.accept(provider.wrapSocketFd(kj::mv(channel[0])));
     auto exit = kj::newPromiseAndCrossThreadFulfiller<void>();
@@ -5175,7 +5460,7 @@ public:
     auto handoff = std::make_unique<Handoff>(Handoff{
         std::move(listeners), kj::mv(channel[1]), std::move(peerInit), {}, kj::mv(exit.fulfiller), kj::mv(drained.fulfiller)});
     auto ready = handoff->started.get_future();
-    thread = std::thread([this, queues = direct.queues, handoff = std::move(handoff), bindingAddress = std::move(bindingAddress),
+    thread = std::thread([this, queues = direct->queues, handoff = std::move(handoff), bindingAddress = std::move(bindingAddress),
         id, keepalive, preparesNative, loopCount, traceOwnerForTest, assetConfig, &draining, routing, sockets = std::move(sockets),
         memory = std::move(memory), mailbox = std::move(mailbox), socketFrames = std::move(socketFrames)] {
       ForwardingLogCallback logCallback(diagnostics);
@@ -5245,7 +5530,7 @@ public:
               kj::mv(peerControl), headers, factory, native, *peerSessions,
               sockets, memory, std::move(init.inboundBudget), std::move(init.purposeRouter),
               std::move(init.peerInvocationMailbox), std::move(init.peerObjectMailbox),
-              peerCallerLeaseSource.get(),
+              ingress, peerCallerLeaseSource.get(),
               std::make_shared<BindingFrameRoute>(BindingFrameRoute{kj::cp(selectedGateway), mailbox, *headers, &socketReports}),
               timer, background, *peerHttpServer,
               peerSent, peerReceived, peerIngressRefusals, peerBindingRefusals});
@@ -5269,7 +5554,7 @@ public:
             {.errorHandler = service, .callbacks = service, .cancelHttpOnClientDisconnect = true});
 
         LoopBindingService bindingService(kj::heap<LoopBindingBootstrap>(
-            client.bootstrap().castAs<v1::rpc::SelectedIngress>(), mailbox, memory, native, factory, timer, background,
+            &ingress, client.bootstrap().castAs<v1::rpc::SelectedIngress>(), mailbox, memory, native, factory, timer, background,
             peerSessions.get(), &peerSent, &peerReceived,
             handoff->peerInit ? handoff->peerInit->newObjectCallerLease : nullptr, &socketReports, headers.get(), assetLayer), *headers);
         kj::HttpServer bindingServer(timer, *headers, bindingService);
@@ -5351,7 +5636,7 @@ private:
     std::promise<Commands> started;
     kj::Own<kj::CrossThreadPromiseFulfiller<void>> exit, drained;
   };
-  PublicControl direct;
+  std::shared_ptr<PublicControl> direct;
   capnp::TwoPartyServer owner;
   Commands commands;
   std::thread thread;

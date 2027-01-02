@@ -55,6 +55,9 @@ public:
   virtual kj::Promise<void> watchExit() = 0;
   virtual std::optional<v1::rpc::PeerSocketHandoff::Client> takePeerReceipt() { return {}; }
   virtual v1::rpc::CallerLease::Client callerLease() { return nullptr; }
+  // Only queried on the policy's owner loop. A forwarder gets a local
+  // mirror, never a reference to this KJ timer or its observers.
+  virtual std::shared_ptr<RequestLease> objectCaller() { return {}; }
   virtual CallerLeaseSnapshot callerLeaseSnapshot() { return {}; }
   // The returned service emits a platform refusal, not a retry of execution.
   // Once responseStatus is nonzero, only accounting is permitted; leave refusal empty.

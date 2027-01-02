@@ -3590,8 +3590,24 @@ void directoryOnce(kj::WaitScope& wait) {
 void residentHttpLatePublication(kj::WaitScope& wait) {
   Node n(wait);
   n.contents.assets.clear();
-  n.add("site", "two", package("a", n.contents));
-  n.tenant.workers.at("site").routes = {{"*", "/a"}};
+  auto directory = package("a", n.contents);
+  VersionDefinition version;
+  version.versionId = "two";
+  version.compatibilityDate = "2025-01-01";
+  version.mainModule = "main.js";
+  version.contentHash = directory.key.hash;
+  version.declaredClasses = {"Owner"};
+  version.durableObjects = {{"OBJECT", "Owner", ""}};
+  auto definitionObject = definition("a", "site", version);
+  n.store.put(directory);
+  n.store.put(definitionObject);
+  auto& site = n.tenant.workers.at("site");
+  site.routes = {{"*", "/a"}};
+  site.versions["two"] = {definitionObject.key.hash, 1};
+  site.active = ManifestPointer{"two", definitionObject.key.hash, {}};
+  const std::string ns(64, 'a');
+  site.namespaces["Owner"] = {ns, 1, "active", 1024};
+  n.store.data[key(NamespaceKey{ns, false})] = encodeRegistration({ns, "a", NamespaceRegistration::CLASS, 1024, 1});
   n.store.publish(n.tenant);
   MembershipView view;
   view.epoch = "3";
@@ -3605,20 +3621,44 @@ void residentHttpLatePublication(kj::WaitScope& wait) {
   };
   check(select() == "a/site", "tenant route should win initially");
   auto tenant = std::get<Tenant>(n.live.tenants().byId("a").wait(wait));
+  auto source = gateway.worker->takeSource();
+  check(source->namespaceId("Owner") == ns, "missing admitted durable namespace");
   auto publish = [&] {
-    n.live.publishGet(tenant, "entry.test", "/a/b", "tenant-copy", 10, 100, {});
+    n.live.publishGet(tenant, "entry.test", "/a/b", "tenant-copy", 10, 100, source);
   };
   auto hit = [&] {
     bool expired = false;
     return n.live.residentAssets().matchGet("entry.test", "/a/b", 0, expired);
   };
+  n.live.publishGet(tenant, "entry.test", "/a/b", "invalid", 10, 100, {});
+  check(!hit(), "a route was published without an admitted source");
   publish();
-  check(hit() && hit()->route == "tenant-copy", "direct publication never warmed");
+  check(hit() && hit()->route == "tenant-copy" && hit()->admitted == source, "direct publication never warmed");
+  view.members.emplace("peer", Member{"peer", "other:1234", "4", 1});
+  n.live.observeMembers("node", view);
+  publish();
+  check(!hit(), "unplaced multi-member call retained an old local grant");
+  n.live.observeMembers("node", view, true);
+  publish();
+  check(bool(hit()), "local placement should allow a live member");
+  view.members.at("node").epoch = "5";
+  n.live.observeMembers("node", view, true);
+  publish();
+  check(!hit(), "a replaced node republished its old local route");
+  view.members.at("node").epoch = view.epoch;
+  view.draining = true;
+  n.live.observeMembers("node", view, true);
+  publish();
+  check(!hit(), "a draining node admitted another invocation");
+  view.draining = false;
+  view.members.erase("peer");
+  n.live.observeMembers("node", view);
+  publish();
+  check(bool(hit()), "the original selection did not warm again");
   check(select() == "a/site", "second selection did not hold the original route");
 
   // Keep the admitted identity after the preparation deadline. The drain
   // changes its lifetime exactly once and cannot mint another subrequest.
-  auto source = gateway.worker->takeSource();
   auto report = std::make_shared<resident_http::Report>("a/site", "p0", 1, 3);
   report->allowance = 2;
   auto& pin = source->loaderPin();
@@ -3638,6 +3678,87 @@ void residentHttpLatePublication(kj::WaitScope& wait) {
     check(debit(55000) == EgressDebit::expired, "a second drain extended the lease");
   }
   check(!DirectCall::lookup(event), "settled invocation survived in the live parent table");
+
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>() + 25 * kj::SECONDS};
+  const std::string tree = "http-tree-" + nonce;
+  using Binding = DirectCall::Binding;
+  auto loopback = [&](const VersionPin& caller) {
+    return DirectCall::bindingParent(event.invocationId, tree, caller, 30000, 25000, "node", timer,
+        Binding::LOOPBACK);
+  };
+  auto object = [&](double now) {
+    return DirectCall::bindingParent(event.invocationId, tree, pin, 30000, now, "node", timer, Binding::OBJECT);
+  };
+  {
+    DirectCall call(nonce.data(), source, report, 30000);
+    auto wrong = pin;
+    wrong.versionId += "-wrong";
+    auto refused = [&](const std::string& presentedTree, const VersionPin& presentedPin, double expiry) {
+      return !DirectCall::bindingParent(event.invocationId, presentedTree, presentedPin, expiry, 25000,
+          "node", timer, Binding::OBJECT).root;
+    };
+    check(refused(tree, wrong, 30000) && refused("wrong", pin, 30000) && refused(tree, pin, 31000),
+        "unrelated invocation materialized a binding scope");
+    auto otherTenant = pin;
+    otherTenant.workerId = "b/site";
+    check(!loopback(otherTenant).root && !loopback(source->bound().pin).root &&
+        refused(tree, otherTenant, 30000), "a different tenant or Service Binding entered a direct call");
+    auto first = object(25000);
+    check(first.root && first.scope && first.root->matchesExecution(event.execution) &&
+        first.root->workerSource == source && first.root->ingressServerId == "node" &&
+        first.root->pins && first.root->pins->at(pin.workerId) == source->bound().pin &&
+        first.root->requestLease == nullptr && first.root->budget.debit(false) == BudgetDebit::charged,
+        "first self binding lost its root, stored pin or execution source");
+    auto stale = event;
+    ++stale.execution.processGeneration;
+    check(!DirectCall::lookup(stale) && !DirectCall::bindingParent(event.invocationId, tree, pin,
+        30000, 25000, "wrong", timer, Binding::OBJECT).root, "another source reused the direct invocation");
+    auto again = object(25000);
+    auto self = loopback(pin);
+    check(again.root == first.root && again.scope == first.scope &&
+        self.root == first.root && self.scope == first.scope &&
+        debitEgressEvent(event, DirectCall::lookup(event).get(), false, false, 25000) == EgressDebit::charged &&
+        first.root->budget.debit(false) == BudgetDebit::subrequestsExhausted,
+        "an outbound request and a binding spent different budgets");
+    auto closing = first.scope->whenClosing();
+    std::thread ingress([&] { call.beginDrain(25000, true); });
+    ingress.join();
+    closing.wait(wait);
+    check(first.scope->wasAbandoned() && first.scope->remainingMs() == 30000 &&
+        object(35000).scope == first.scope, "late child did not inherit cancellation or drain");
+    call.beginDrain(35000);
+    timer.advanceTo(timer.now() + 30 * kj::SECONDS);
+    check(!object(55000).root, "a later child renewed an expired drain");
+  }
+  check(!object(56000).root, "a settled GET could still allocate object work");
+  {
+    auto call = std::make_unique<DirectCall>(nonce.data(), source, report, 30000);
+    auto self = loopback(pin);
+    check(self.scope && self.root && !self.scope->isClosing(), "first self export missed its admitted root");
+    auto old = std::weak_ptr<RequestLease>(self.scope);
+    check(self.root->budget.debit(false) == BudgetDebit::charged, "missing self export budget");
+    self.scope.reset();
+    check(old.expired(), "a quiet HTTP invocation retained CONTROL's child scope");
+    auto next = object(25000);
+    check(next.root == self.root && next.scope && next.root->budget.balance().subrequests == 1,
+        "a second child recreated the parent budget");
+    auto closing = next.scope->whenClosing();
+    std::thread ingress([call = std::move(call)]() mutable { call.reset(); });
+    ingress.join();
+    closing.wait(wait);
+    check(next.scope->isClosing() && !next.scope->wasAbandoned() && !loopback(pin).root &&
+        !DirectCall::lookup(event), "settled HTTP request retained a grant or abandoned an active child");
+  }
+  {
+    DirectCall call(nonce.data(), source, report, 30000);
+    call.beginDrain(55000);
+    auto late = object(56000);
+    check(late.root && late.scope && late.scope->isClosing() && !late.scope->wasAbandoned() &&
+        late.childDeadline(56000, 500) == 56500 && late.childDeadline(56000, 50000) == 85000 &&
+        late.root->budget.balance().subrequests == 2, "first waitUntil binding did not inherit its own drain");
+    report->closed = true;
+    check(!object(56000).root && !DirectCall::lookup(event), "closed session admitted another child");
+  }
 
   Fixture system("default");
   system.add("system", "one", package("default", system.contents));

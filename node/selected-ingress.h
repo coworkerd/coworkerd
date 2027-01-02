@@ -169,6 +169,20 @@ private:
   std::optional<BindingAssetSelection> selection;
 };
 
+struct PreparedIngressExecution;
+struct SelectedIngressRequest;
+
+// CONTROL alone can redeem a local receiver. The request only names a
+// forwarding loop and a non-reused number, never the attempt or a KJ client.
+class PeerObjectGrants {
+public:
+  virtual kj::Promise<void> offer(std::shared_ptr<const SelectedIngressRequest> selected,
+      PreparedIngressExecution execution) = 0;
+  virtual kj::Promise<RemotePeerAttemptResult> forward(
+      std::shared_ptr<const SelectedIngressRequest> selected, RemotePeerAttempt attempt,
+      kj::Own<IngressExecutionPolicy> policy, std::shared_ptr<RequestLease> caller) = 0;
+};
+
 // The credit is acquired before retaining a version and survives owner handoff.
 // No event-loop objects or mutable deployment state cross this boundary.
 struct SelectedIngressRequest {
@@ -190,6 +204,8 @@ struct SelectedIngressRequest {
   // packets, lease updates or unsuccessful placement attempts.
   enum class Delivery { DISPATCHER, GET, METHOD, BIND };
   Delivery peerDelivery = Delivery::DISPATCHER;
+  uint64_t objectReceiver = 0;
+  std::weak_ptr<PeerObjectGrants> objectGrants;
   std::optional<WebSocketBindingObservation> bindingSocketObservation;
   bool bindingHasProps = false;
   std::shared_ptr<BindingAssetHandoff> bindingAsset;

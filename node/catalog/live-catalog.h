@@ -173,9 +173,13 @@ public:
 
   // Observe the initial view and every onMembers event before forwarding
   // it to the log. Both data directions resolve the same live registration.
-  void observeMembers(const std::string& self, const MembershipView& view) {
+  void observeMembers(const std::string& self, const MembershipView& view, bool pinnedIngress = false) {
+    // With placement disabled the ordinary ingress stays here even when other
+    // members join. This authorizes no object owner or peer destination.
+    const auto member = view.members.find(self);
     const bool local = !view.selfExpired && !view.identityTaken && !view.stopping && !view.draining &&
-        view.members.size() == 1 && view.members.contains(self);
+        (pinnedIngress || view.members.size() == 1) && member != view.members.end() &&
+        member->second.epoch == view.epoch && member->second.state == "active";
     assets.localMember(local ? view.epoch : std::string());
     nodes.observe(self, view, tasks);
   }
@@ -190,8 +194,10 @@ public:
   void publishGet(const Tenant& tenant, const std::string& authority, const std::string& path,
       const std::string& route, uint32_t subrequests, uint64_t ttl, std::shared_ptr<const WorkerSource> admitted) {
     const auto host = runtimeHostname(authority);
-    if (!running() || tenant->manifest.outbound ||
-        !catalog.isCurrent(tenant)) return;
+    if (!running() || !tenant || !admitted || admitted->tenant() != tenant ||
+        tenant->manifest.outbound || !catalog.isCurrent(tenant)) return;
+    const auto worker = source.selectWorker(host, path, tenant);
+    if (!worker || *worker != workerNameOf(admitted->loaderPin().workerId)) return;
     const auto now = source.monotonicMs();
     if (progress.hostname(host, now)) return;
     auto hostname = catalog.pathProof(host);

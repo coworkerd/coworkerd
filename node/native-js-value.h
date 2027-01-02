@@ -201,15 +201,80 @@ private:
   capnp::ReaderCapabilityTable caps;
 };
 
+// A small native call already has a message and a capability table. Copy
+// directly into them, preserving the policy on every introduced capability.
+// The credit has no operations. Dropping the remote message (also on cancel
+// or disconnect) releases its sender window without another explicit call.
+class InlineJsCredit final: public capnp::Capability::Server {
+public:
+  explicit InlineJsCredit(kj::Own<void> credit): credit(kj::mv(credit)) {}
+  DispatchCallResult dispatchCall(uint64_t interfaceId, uint16_t methodId,
+      capnp::CallContext<capnp::AnyPointer, capnp::AnyPointer>) override {
+    return internalUnimplemented("InlineJsCredit", interfaceId, methodId);
+  }
+private:
+  kj::Own<void> credit;
+};
+
+struct InlineJsValue {
+  static constexpr size_t MAX_WORDS = 512;
+  static constexpr size_t MAX_CAPS = 1;
+
+  template <typename Reader>
+  static void put(PackedValue::Builder meta, Reader value, const std::shared_ptr<BulkTransport>& transport,
+      kj::Own<capnp::MembranePolicy> policy, bool sendInline) {
+    if (sendInline) {
+      const auto size = value.totalSize();
+      if (size.wordCount <= MAX_WORDS && size.capCount <= MAX_CAPS) {
+        const auto bytes = size.wordCount * sizeof(capnp::word);
+        // The small-message reservation covers two copies, the cap table
+        // and a write window. Include room for the envelope and credit.
+        KJ_IF_SOME(credit, transport->tryReserveSmallMessage(bytes + 256)) {
+          auto payload = meta.getInlineValue();
+          payload.adopt(capnp::copyOutOfMembrane(value,
+              capnp::Orphanage::getForMessageContaining(payload), kj::mv(policy)));
+          const auto actual = payload.asReader().targetSize();
+          KJ_REQUIRE(actual.wordCount <= size.wordCount && actual.capCount <= size.capCount,
+              "native inline JS RPC value exceeded reservation");
+          meta.setBytes(actual.wordCount * sizeof(capnp::word));
+          meta.setCapabilities(actual.capCount);
+          meta.setInlineCredit(capnp::Capability::Client(kj::heap<InlineJsCredit>(kj::mv(credit))));
+          return;
+        }
+      }
+    }
+    // Fallback precedes the only send. A failed operation is never replayed.
+    PackedSource::put(meta, value, transport, kj::mv(policy));
+  }
+
+  // Require a single representation. Validate the actual message before
+  // exposing capabilities or allowing a metadata-controlled allocation.
+  static kj::Own<void> check(PackedValue::Reader meta, BulkTransport& transport) {
+    KJ_REQUIRE(meta.hasInlineValue() == meta.hasInlineCredit() &&
+        meta.hasInlineValue() != meta.hasSource(), "invalid native JS RPC encoding");
+    if (!meta.hasInlineValue()) return {};
+    auto value = meta.getInlineValue();
+    KJ_REQUIRE(value.isStruct(), "invalid native inline JS RPC payload");
+    const auto size = value.targetSize();
+    KJ_REQUIRE(size.wordCount <= MAX_WORDS && size.capCount <= MAX_CAPS &&
+        size.wordCount * sizeof(capnp::word) == meta.getBytes() && size.capCount == meta.getCapabilities(),
+        "invalid native inline JS RPC size");
+    return transport.reservePacked(meta.getBytes(), meta.getCapabilities(), false);
+  }
+};
+
 class JsSender final: public JsTarget::Server {
 public:
   JsSender(WireJsTarget::Client target, std::shared_ptr<BulkTransport> transport,
-      kj::Own<capnp::MembranePolicy> policy)
-      : target(kj::mv(target)), transport(std::move(transport)), policy(kj::mv(policy)) {}
+      kj::Own<capnp::MembranePolicy> policy, bool sendInline)
+      : target(kj::mv(target)), transport(std::move(transport)), policy(kj::mv(policy)),
+        sendInline(sendInline) {}
 
   kj::Promise<void> call(CallContext context) override {
     auto req = target.callRequest();
-    PackedSource::put(req.initParams(), context.getParams(), transport, policy->addRef());
+    auto params = req.initParams();
+    params.setAcceptInline(true);
+    InlineJsValue::put(params, context.getParams(), transport, policy->addRef(), sendInline);
     context.releaseParams();
     auto called = req.send();
     capnp::PipelineBuilder<JsTarget::CallResults> pipeline;
@@ -217,7 +282,15 @@ public:
         called.getPipeline().castAs<JsTarget>(), policy->addRef()));
     context.setPipeline(pipeline.build());
     auto reply = co_await called;
-    auto value = co_await UnpackedValue::read(reply.getResult(), transport, policy->addRef());
+    auto result = reply.getResult();
+    auto credit = InlineJsValue::check(result, *transport);
+    if (result.hasInlineValue()) {
+      auto payload = result.getInlineValue().getAs<JsTarget::CallResults>();
+      context.adoptResults(capnp::copyIntoMembrane(payload, context.getResultsOrphanage(payload.totalSize()),
+          policy->addRef()));
+      co_return;
+    }
+    auto value = co_await UnpackedValue::read(result, transport, policy->addRef());
     context.setResults(value->root().getAs<JsTarget::CallResults>());
   }
 
@@ -225,6 +298,7 @@ private:
   WireJsTarget::Client target;
   std::shared_ptr<BulkTransport> transport;
   kj::Own<capnp::MembranePolicy> policy;
+  bool sendInline;
 };
 
 class JsReceiver final: public WireJsTarget::Server {
@@ -234,13 +308,31 @@ public:
       : target(kj::mv(target)), transport(std::move(transport)), policy(kj::mv(policy)) {}
 
   kj::Promise<void> call(CallContext context) override {
-    auto pending = UnpackedValue::read(context.getParams().getParams(), transport, policy->addRef());
-    context.releaseParams();
-    auto assembled = co_await pending;
-    auto payload = assembled->root();
+    auto params = context.getParams().getParams();
+    const bool inlineReply = params.getAcceptInline();
+    const bool inlineRequest = params.hasInlineValue();
+    auto credit = InlineJsValue::check(params, *transport);
+    kj::Own<UnpackedValue> assembled;
+    capnp::AnyPointer::Reader payload;
+    if (inlineRequest) {
+      payload = params.getInlineValue();
+    } else {
+      auto pending = UnpackedValue::read(params, transport, policy->addRef());
+      context.releaseParams();
+      assembled = co_await pending;
+      payload = assembled->root();
+    }
     auto req = target.typelessRequest(capnp::typeId<JsTarget>(), 0, payload.targetSize(), {});
-    req.set(payload);
-    assembled = nullptr;
+    if (inlineRequest) {
+      auto orphanage = capnp::Orphanage::getForMessageContaining(
+          static_cast<capnp::AnyPointer::Builder&>(req));
+      req.adopt(capnp::copyIntoMembrane(payload, orphanage, policy->addRef()));
+      context.releaseParams();
+      credit = nullptr;
+    } else {
+      req.set(payload);
+      assembled = nullptr;
+    }
     auto called = req.send();
     JsTarget::CallResults::Pipeline local(called.noop());
     auto exported = capnp::membrane(local.getCallPipeline(), policy->addRef());
@@ -250,7 +342,8 @@ public:
     auto result = co_await called;
     auto outgoing = context.getResults();
     outgoing.setPipeline(kj::mv(exported));
-    PackedSource::put(outgoing.initResult(), result.getAs<JsTarget::CallResults>(), transport, policy->addRef());
+    InlineJsValue::put(outgoing.initResult(), result.getAs<JsTarget::CallResults>(), transport,
+        policy->addRef(), inlineReply);
   }
 
 private:
@@ -263,7 +356,8 @@ private:
 // JS RPC interface to it. Exports speak the fragmented form to the native hop.
 class ValueMembrane final: public capnp::MembranePolicy, public kj::Refcounted {
 public:
-  explicit ValueMembrane(std::shared_ptr<BulkTransport> transport): transport(std::move(transport)) {}
+  explicit ValueMembrane(std::shared_ptr<BulkTransport> transport, bool sendInline = false)
+      : transport(std::move(transport)), sendInline(sendInline) {}
 
   kj::Maybe<capnp::Capability::Client> inboundCall(
       uint64_t interfaceId, uint16_t method, capnp::Capability::Client inner) override {
@@ -276,7 +370,7 @@ public:
   kj::Maybe<capnp::Capability::Client> outboundCall(
       uint64_t interfaceId, uint16_t method, capnp::Capability::Client outer) override {
     if (method == 0 && interfaceId == capnp::typeId<JsTarget>())
-      return capnp::Capability::Client(kj::heap<JsSender>(outer.castAs<WireJsTarget>(), transport, addRef()));
+      return capnp::Capability::Client(kj::heap<JsSender>(outer.castAs<WireJsTarget>(), transport, addRef(), sendInline));
     KJ_REQUIRE(method != 0 || interfaceId != capnp::typeId<WireJsTarget>(), "invalid nested native JS RPC call");
     return kj::none;
   }
@@ -286,6 +380,7 @@ public:
 
 private:
   std::shared_ptr<BulkTransport> transport;
+  bool sendInline;
 };
 
 } // namespace coworkerd::native
