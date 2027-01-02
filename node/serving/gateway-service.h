@@ -362,9 +362,13 @@ private:
     if (server.requestDescriptorsOverBudget())
       co_return reject(server.nodeResourceRefusal("node descriptors", true));
     std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
+    std::string getAuthority;
     if (tenantIngress) {
       kj::HttpHeaders headers(headerTable);
       for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
+      if (server.httpAdmission) {
+        KJ_IF_SOME(host, headers.get(kj::HttpHeaderId::HOST)) { getAuthority.assign(host.cStr(), host.size()); }
+      }
       auto resolved = co_await tenantIngress->resolve(
           selected->http->method, selected->http->url.c_str(), headers, deadline);
       using Reply = kj::Own<coworkerd::PreparedHttpReply>;
@@ -421,6 +425,21 @@ private:
           -> kj::Promise<OpenEvent> {
         auto grant = server.releaseIngressExecution(preparation);
         if (!grant) co_return server.startExecutionPreparation(kj::mv(preparation));
+        if (tenantIngress && server.httpAdmission && !upgrade && life->request &&
+            selected->http->method == kj::HttpMethod::GET && selection.version &&
+            !selection.version->assets && selection.version->secrets.empty() &&
+            selection.version->bindings.empty() && selection.version->durableObjects.empty() &&
+            selection.version->declaredClasses.empty() && selection.pins && selection.pins->size() == 1) {
+          if (auto load = std::get_if<coworkerd::OrdinaryLoad>(&grant->load); load && load->secrets.empty()) {
+            if (!getAuthority.empty() && life->source) {
+              const auto budget = server.invocationBudget(*selection.version, life->source.get());
+              load->httpAdmission = server.httpAdmission;
+              load->httpWorker = selection.version->workerId;
+              tenantIngress->publishGet(life->request->views().source, getAuthority, selected->path,
+                  load->route, budget.subrequestLimit, static_cast<uint64_t>(server.assetTtlMs()), life->source);
+            }
+          }
+        }
         if (upgrade) server.markSocketHandoffParent(*slot);
         auto policy = kj::heap<LocalIngressExecutionPolicy>(server, headerTable, slot, life, selection.version->key(),
             selected->socketReports);

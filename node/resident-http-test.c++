@@ -1,0 +1,124 @@
+#include "resident-http-account.h"
+
+#include <kj/async.h>
+#include <array>
+
+namespace {
+using namespace coworkerd::resident_http;
+
+// A full response window on one lane must not delay the next response on
+// its neighbor. Cancel one outstanding read and verify that it can never
+// receive bytes after the caller has reclaimed its buffer.
+void flowControl(kj::WaitScope& wait) {
+  auto client = std::make_shared<Bus>();
+  auto server = std::make_shared<Bus>();
+  auto pipe = kj::newTwoWayPipe();
+  client->wire = kj::mv(pipe.ends[0]);
+  server->wire = kj::mv(pipe.ends[1]);
+  std::vector<Stream> accepted;
+  auto opened = kj::newPromiseAndFulfiller<void>();
+  server->accept = [&](Stream lane) {
+    accepted.push_back(kj::mv(lane));
+    if (accepted.size() == 2) opened.fulfiller->fulfill();
+  };
+  server->sample = [] { return Totals{2, 99, 0, 0, 0}; };
+  Totals observed{};
+  client->observe = [&](Totals totals) { observed = totals; };
+  auto readClient = client->readLoop().eagerlyEvaluate(nullptr);
+  auto readServer = server->readLoop().eagerlyEvaluate(nullptr);
+  auto slow = client->open();
+  auto fast = client->open();
+  const kj::byte word[] = {42};
+  slow->write(kj::arrayPtr(word, 1)).wait(wait);
+  fast->write(kj::arrayPtr(word, 1)).wait(wait);
+  opened.promise.wait(wait);
+  constexpr size_t payload = QUANTUM / 2 - 8;
+  auto block = kj::heapArray<kj::byte>(payload);
+  memset(block.begin(), 21, payload);
+  for (unsigned i = 0; i < 4; ++i) accepted[0]->write(block.asPtr()).wait(wait);
+  auto blocked = accepted[0]->write(block.asPtr()).eagerlyEvaluate(nullptr);
+  KJ_REQUIRE(!blocked.poll(wait));
+
+  kj::byte abandoned = 7;
+  {
+    auto outstanding = fast->tryRead(&abandoned, 1, 1);
+    KJ_REQUIRE(!outstanding.poll(wait));
+  }
+  accepted[1]->write(kj::arrayPtr(word, 1)).wait(wait);
+  kj::byte answer = 0;
+  fast->read(kj::arrayPtr(&answer, 1)).wait(wait);
+  KJ_REQUIRE(answer == 42 && abandoned == 7);
+  KJ_REQUIRE(observed.starts == 2 && observed.cpuNs == 99);
+  KJ_REQUIRE(!blocked.poll(wait));
+
+  auto read = kj::heapArray<kj::byte>(2 * payload);
+  slow->read(read.asPtr()).wait(wait);
+  for (auto byte : read) KJ_REQUIRE(byte == 21);
+  blocked.wait(wait);
+
+  auto ending = accepted[1]->whenWriteDisconnected();
+  fast->shutdownWrite();
+  ending.wait(wait);
+  auto pending = fast->tryRead(&answer, 1, 1);
+  server->stop();
+  KJ_REQUIRE(pending.wait(wait) == 0);
+  KJ_REQUIRE(client->dead);
+}
+
+template <class F>
+void mustReject(F&& input) {
+  bool rejected = false;
+  try {
+    input();
+  } catch (const kj::Exception&) {
+    rejected = true;
+  }
+  KJ_REQUIRE(rejected);
+}
+
+void accounting() {
+  auto row = std::make_shared<Report>("default/service", "p1", 3, 7);
+  Admission gate(2);
+  gate.announce(row);
+  std::vector<std::shared_ptr<Report>> rows;
+  gate.collect(rows);
+  gate.collect(rows);
+  KJ_REQUIRE(rows.size() == 1);
+  KJ_REQUIRE(gate.enter());
+  KJ_REQUIRE(gate.enter());
+  KJ_REQUIRE(!gate.enter());
+  --gate.running;
+  KJ_REQUIRE(gate.enter());
+  row->sent = 3;
+  row->publish({1, 30, 0, 0, 1});
+  row->publish({2, 50, 0, 0, 1});
+  mustReject([&] { row->publish({1, 50, 0, 0, 1}); });
+  mustReject([&] { row->publish({2, 40, 0, 0, 1}); });
+  mustReject([&] { row->publish({2, 50, 0, 0, 0}); });
+  mustReject([&] { row->publish({3, 50, 0, 0, 1}); });
+  KJ_REQUIRE(row->sample().starts == 2 && row->sample().cpuNs == 50);
+}
+
+void invalidFrames(kj::WaitScope& wait) {
+  for (auto length : {uint32_t(9), uint32_t(MAX_PART + 1)}) {
+    auto bus = std::make_shared<Bus>();
+    auto pipe = kj::newTwoWayPipe();
+    bus->wire = kj::mv(pipe.ends[0]);
+    const uint32_t header[] = {1, length};
+    auto reading = bus->readLoop().eagerlyEvaluate(nullptr);
+    pipe.ends[1]->write(kj::arrayPtr(header, 2).asBytes()).wait(wait);
+    pipe.ends[1]->shutdownWrite();
+    mustReject([&] { reading.wait(wait); });
+    KJ_REQUIRE(bus->dead);
+  }
+}
+
+}  // namespace
+
+int main() {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  flowControl(wait);
+  accounting();
+  invalidFrames(wait);
+}

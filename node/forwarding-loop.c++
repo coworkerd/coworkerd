@@ -1,3 +1,8 @@
+#include "resident-http-channel.h"
+#include "resident-http-call.h"
+#include <openssl/rand.h>
+#include "resident-http-limits.h"
+#include <chrono>
 #include "asset-layer.h"
 #include "catalog/resident-assets.h"
 #include "forwarding-loop.h"
@@ -3770,6 +3775,220 @@ HttpRelayHooks acceptingIngressHooks(IngressExecutionHttp& policy, const OpenEve
   return hooks;
 }
 
+struct WireResult {
+  bool refused = false;
+  bool sent = false;
+  bool pending = false;
+  bool released = false;
+};
+
+kj::Promise<void> receiveWire(kj::AsyncIoStream& stream, kj::HttpService::Response& out,
+                              const kj::HttpHeaderTable& table, WireResult& result, resident_http::Report& epoch) {
+  constexpr size_t prefix = 5;
+  constexpr size_t maxPayload = 32768;
+  constexpr size_t maxHead = maxPayload;
+  kj::byte buffer[prefix + maxPayload];
+  size_t pos = 0, limit = 0;
+  kj::Own<kj::AsyncOutputStream> body;
+  auto abortIncomplete = kj::defer([&body] {
+    if (body.get()) body->abortWrite(KJ_EXCEPTION(DISCONNECTED, "incomplete worker response"));
+  });
+  uint64_t remaining = UINT64_MAX;
+  result = {};
+
+  for (;;) {
+    // Read ahead within one bounded buffer. A short H + body + Z fits in one read.
+    if (limit - pos < prefix) {
+      size_t kept = limit - pos;
+      if (kept != 0) std::memmove(buffer, buffer + pos, kept);
+      pos = 0;
+      auto n = co_await stream.tryRead(buffer + kept, prefix - kept, sizeof(buffer) - kept);
+      limit = kept + n;
+      KJ_REQUIRE(limit >= prefix, "missing response frame");
+    }
+    auto tag = buffer[pos++];
+    uint32_t size;
+    std::memcpy(&size, buffer + pos, sizeof(size));
+    pos += sizeof(size);
+    KJ_REQUIRE(size <= maxPayload, "oversized response frame");
+    if (tag == 'N') {
+      KJ_REQUIRE(!result.sent && size == 0 && pos == limit);
+      result.refused = true;
+      co_return;
+    }
+    if (tag == 'X') {
+      KJ_REQUIRE(!result.sent && size == 0 && pos == limit, "unexpected worker failure frame");
+      co_return;
+    }
+    if (tag == 'Z' || tag == 'W') {
+      KJ_REQUIRE(result.sent && size == 0, "unexpected response end");
+      KJ_REQUIRE(remaining == 0 || remaining == UINT64_MAX, "truncated response body");
+      result.pending = tag == 'W';
+      // Never wait for F here. The caller owns the stream until the worker is released.
+      if (pos != limit) {
+        KJ_REQUIRE(result.pending && limit - pos == 1 && buffer[pos] == 'F',
+                   "unexpected bytes after response end");
+        result.released = true;
+      }
+      abortIncomplete.cancel();
+      co_return;
+    }
+    KJ_REQUIRE((tag == 'H' && !result.sent) || (tag == 'B' && result.sent), "unexpected response frame");
+    if (limit - pos < size) {
+      size_t kept = limit - pos;
+      if (kept != 0) std::memmove(buffer, buffer + pos, kept);
+      pos = 0;
+      auto n = co_await stream.tryRead(buffer + kept, size - kept, sizeof(buffer) - kept);
+      limit = kept + n;
+      KJ_REQUIRE(limit >= size, "truncated response frame");
+    }
+    auto p = buffer + pos;
+    pos += size;
+    auto end = buffer + pos;
+    if (tag == 'H') {
+      KJ_REQUIRE(size >= 14 + sizeof(uint64_t), "truncated response head");
+      auto headEnd = p + (size < maxHead ? size : maxHead);
+      uint64_t observed;
+      std::memcpy(&observed, p, sizeof(observed));
+      p += sizeof(observed);
+      KJ_REQUIRE(observed > 0 && observed <= epoch.sent.load());
+
+      uint16_t status;
+      std::memcpy(&status, p, sizeof(status));
+      p += sizeof(status);
+      std::memcpy(&remaining, p, sizeof(remaining));
+      p += sizeof(remaining);
+      KJ_REQUIRE(status >= 100 && status <= 599, "invalid response status");
+      auto readText = [&]() -> kj::StringPtr {
+        uint16_t length;
+        KJ_REQUIRE(static_cast<size_t>(headEnd - p) >= sizeof(length), "missing field length");
+        std::memcpy(&length, p, sizeof(length));
+        p += sizeof(length);
+        KJ_REQUIRE(headEnd - p >= length, "invalid response field length");
+        // Reuse one byte of the length prefix to make room for the NUL required
+        // by StringPtr. send() consumes all header views before we reuse buffer.
+        auto text = reinterpret_cast<char*>(p - 1);
+        std::memmove(text, p, length);
+        text[length] = '\0';
+        p += length;
+        KJ_REQUIRE(std::memchr(text, '\0', length) == nullptr && std::memchr(text, '\r', length) == nullptr &&
+                       std::memchr(text, '\n', length) == nullptr,
+                   "invalid response field");
+        return kj::StringPtr(text, length);
+      };
+      auto statusText = readText();
+      kj::HttpHeaders headers(table);
+      for (;;) {
+        auto name = readText();
+        if (name.size() == 0) break;
+        headers.addPtrPtr(name, readText());
+      }
+      kj::Maybe<uint64_t> expected;
+      if (remaining != UINT64_MAX) {
+        KJ_REQUIRE(static_cast<uint64_t>(end - p) <= remaining, "response exceeds content length");
+        expected = remaining;
+      }
+      result.sent = true;
+      body = out.send(status, statusText, headers, expected);
+    }
+    size_t count = end - p;
+    if (remaining != UINT64_MAX) {
+      KJ_REQUIRE(count <= remaining, "response exceeds content length");
+      remaining -= count;
+    }
+    if (count != 0) co_await body->write(kj::arrayPtr(static_cast<const kj::byte*>(p), count));
+  }
+}
+
+// Activity belongs to the native registration until the worker settles its
+// background work, even if the foreground HTTP client disconnects.
+struct ResidentRun {
+  std::shared_ptr<resident_http::Channel> channel;
+  NativeRpcSession::Use registration;
+  std::shared_ptr<NativeExecutionTransport> transport;
+  std::unique_ptr<resident_http::DirectCall> call;
+
+  ResidentRun(std::shared_ptr<resident_http::Channel> channel, NativeRpcSession::Use registration,
+              std::shared_ptr<NativeExecutionTransport> transport)
+      : channel(std::move(channel)), registration(std::move(registration)), transport(std::move(transport)) {}
+  ResidentRun(ResidentRun&&) = default;
+  ~ResidentRun() {
+    if (channel) {
+      call.reset();
+      --channel->admission->running;
+    }
+  }
+  static kj::Promise<void> cancel(resident_http::Stream peer, ResidentRun lifetime) {
+    peer->shutdownWrite();
+    kj::NullStream sink;
+    co_await peer->pumpTo(sink);
+  }
+  static kj::Promise<void> drain(resident_http::Stream peer, ResidentRun lifetime) {
+    char end;
+    co_await peer->read(kj::arrayPtr(&end, 1).asBytes());
+    KJ_REQUIRE(end == 'F');
+    lifetime.channel->park(kj::mv(peer));
+  }
+};
+
+struct CycleIds {
+  char text[64];
+  void generate() {
+    unsigned char random[32];
+    KJ_REQUIRE(RAND_bytes(random, sizeof(random)) == 1);
+    constexpr char digits[] = "0123456789abcdef";
+    for (unsigned i = 0; i < 32; ++i) {
+      text[2 * i] = digits[random[i] >> 4];
+      text[2 * i + 1] = digits[random[i] & 15];
+    }
+  }
+};
+
+inline std::string encodeRun(uint64_t resident, uint64_t handle, uint64_t deadline, uint32_t allowance,
+                             const CycleIds& ids, const std::string& host, kj::StringPtr url,
+                             const kj::HttpHeaders& headers) {
+  constexpr uint16_t compact = 85;
+  constexpr size_t front = 4 + 8 + 2 + compact;
+  constexpr size_t max = 16384;
+  constexpr std::string_view scheme = "http://";
+  if (host.size() > max || url.size() > max) return {};
+  size_t targetSize = scheme.size() + host.size() + url.size();
+  if (front + 2 + targetSize > max) return {};
+  std::string frame;
+  frame.reserve(front + targetSize + 128);
+  frame.resize(front);
+  auto* p = frame.data();
+  memcpy(p + 4, &resident, 8);
+  memcpy(p + 12, &compact, 2);
+  p[14] = '@';
+  memcpy(p + 15, &handle, 8);
+  memcpy(p + 23, &deadline, 8);
+  memcpy(p + 31, &allowance, 4);
+  memcpy(p + 35, ids.text, 64);
+  auto length = [&](uint16_t n) { frame.append(reinterpret_cast<const char*>(&n), 2); };
+  length(static_cast<uint16_t>(targetSize));
+  frame.append(scheme.data(), scheme.size());
+  frame.append(host);
+  frame.append(url.cStr(), url.size());
+  bool tooLarge = false;
+  auto add = [&](kj::StringPtr text) {
+    if (tooLarge || text.size() > max || frame.size() + 2 + text.size() > max) {
+      tooLarge = true;
+      return;
+    }
+    length(static_cast<uint16_t>(text.size()));
+    frame.append(text.cStr(), text.size());
+  };
+  headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+    add(name);
+    add(value);
+  });
+  if (tooLarge) return {};
+  uint32_t size = frame.size() - 4;
+  memcpy(frame.data(), &size, 4);
+  return frame;
+}
+
 class ForwardingService final: public kj::HttpService, public kj::HttpServerCallbacks, public kj::HttpServerErrorHandler {
 public:
   ForwardingService(PublicIngress& direct, v1::rpc::SelectedIngress::Client gateway, capnp::HttpOverCapnpFactory& factory,
@@ -3814,6 +4033,112 @@ public:
     IngressWait wait(sockets);
     const bool descriptors = wait.overBudget();
     auto policyMemory = preparesNative && !descriptors ? IngressExecutionHttp::tryReserve(memory) : nullptr;
+    // A miss is free to take ordinary admission only until the first send.
+    // Once submitted, neither a disconnect nor a refusal triggers a replay.
+    const auto target = std::string_view(url.cStr(), url.size());
+    if (policyMemory && !reader && residentAssets && !resident_http::installed.empty() &&
+        method == kj::HttpMethod::GET && target.starts_with('/') && !headers.isWebSocket() &&
+        body.tryGetLength().orDefault(1) == 0) {
+      KJ_IF_SOME(raw, headers.get(kj::HttpHeaderId::HOST)) {
+        bool expired = false;
+        auto match =
+            residentAssets->matchGet(std::string_view(raw.cStr(), raw.size()), target.substr(0, target.find('?')),
+                                     (timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS, expired);
+        if (match) {
+          auto& index = resident_http::installed;
+          auto found = index.find(match->route);
+          if (found != index.end()) {
+            auto session = found->second.session.lock();
+            auto transport = found->second.transport.lock();
+            auto channel = session ? session->residentHttp : nullptr;
+            if (!channel || channel->bus->dead || !transport || transport->destination->isRetired() ||
+                session->isDraining() || session->residentInstance(match->route) != channel->report->resident) {
+              index.erase(found);
+            } else if (channel->report->available.load() && channel->admission->ready.load() &&
+                       !draining.load(std::memory_order_acquire) &&
+                       match->subrequests == channel->report->allowance) {
+              auto host = ingressHost(raw.cStr());
+              CycleIds ids;
+              ids.generate();
+              const auto now = uint64_t(monotonicTimeMs());
+              const auto deadline = now + match->ttl;
+              auto frame = encodeRun(channel->report->resident, channel->session, deadline, match->subrequests,
+                                     ids, host, url, headers);
+              if (!host.empty() && !frame.empty()) {
+                auto& gate = *channel->admission;
+                if (!gate.enter()) {
+                  refusals.fetch_add(1, std::memory_order_relaxed);
+                  auto outHeaders = headers.cloneShallow();
+                  outHeaders.clear();
+                  outHeaders.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+                  InvocationRejection rejection{503, "OVERLOADED", "local HTTP capacity", gate.running.load(),
+                                                gate.limit};
+                  rejection.notExecuted = rejection.retryable = true;
+                  const auto msg = invocationRefusalBody(rejection, now, rejection.reason);
+                  auto out = traced.send(rejection.status, "Service Unavailable", outHeaders, msg.size());
+                  co_return co_await out->write(kj::arrayPtr(msg.data(), msg.size()).asBytes());
+                }
+                ResidentRun active(channel, session->use(), std::move(transport));
+                active.call = std::make_unique<resident_http::DirectCall>(ids.text, match->admitted,
+                                                                          channel->report, deadline);
+                WireResult result;
+                try {
+                  auto peer = channel->take();
+                  KJ_DEFER({
+                    if (peer.get() != nullptr && !static_cast<resident_http::Lane&>(*peer).fresh) {
+                      background.add(
+                          ResidentRun::cancel(kj::mv(peer), std::move(active)).catch_([](kj::Exception&&) {}));
+                    }
+                  });
+                  ++gate.attempted;
+                  ++channel->report->sent;
+                  co_await peer->write(kj::arrayPtr(frame.data(), frame.size()).asBytes());
+                  co_await timer.timeoutAfter(int64_t(match->ttl) * kj::MILLISECONDS,
+                                              receiveWire(*peer, traced, errorHeaders, result, *channel->report));
+                  if (result.refused) {
+                    channel->park(kj::mv(peer));
+                    co_return co_await traced.sendError(503, "Service Unavailable", errorHeaders);
+                  }
+                  KJ_REQUIRE(result.sent, "worker failed before resident HTTP response");
+                  ++gate.responses;
+                  if (result.pending && !result.released)
+                    background.add(
+                        ResidentRun::drain(kj::mv(peer), std::move(active)).catch_([](kj::Exception&&) {}));
+                  else
+                    channel->park(kj::mv(peer));
+                  co_return;
+                } catch (const kj::Exception&) {
+                  ++gate.failures;
+                  if (result.sent) throw;
+                }
+                // CPU-limit events arrive on the process supervisor pipe,
+                // independently of the response. Never infer one from JS text.
+                const auto id = std::string("http-invocation-") + std::string(ids.text, 32);
+                for (unsigned i = 0; i <= 10; ++i) {
+                  if (resident_http::takeLimit(id)) {
+                    auto outHeaders = headers.cloneShallow();
+                    outHeaders.clear();
+                    outHeaders.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+                    const auto at = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count();
+                    auto message = kj::str(
+                        "{\"error\":\"CPU limit exceeded during execution\","
+                        "\"reason\":\"CPU limit exceeded during execution\",\"code\":\"CPU_LIMIT_EXCEEDED\","
+                        "\"observedAtUnixMs\":",
+                        at, ",\"expiresAtMonotonicMs\":", deadline, "}");
+                    auto out = traced.send(503, "Service Unavailable", outHeaders, message.size());
+                    co_return co_await out->write(message.asBytes());
+                  }
+                  if (i < 10) co_await timer.afterDelay(kj::MILLISECONDS);
+                }
+                co_return co_await traced.sendError(503, "Service Unavailable", errorHeaders);
+              }
+            }
+          }
+        }
+      }
+    }
     auto selected = descriptors || (preparesNative && !policyMemory) ? nullptr
         : captureIngressRequest(reader ? &*reader : nullptr, memory, method, url, headers, {}, std::move(wait));
     if (selected && preparesNative && method == kj::HttpMethod::GET && selected->http->webSocket) {

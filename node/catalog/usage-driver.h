@@ -27,6 +27,10 @@ public:
             settings, std::move(sources), timer, std::move(wallMs)) { this->recovery = std::move(recovery); }
   KJ_DISALLOW_COPY_AND_MOVE(UsageDriver);
 
+  void chargeResidentHttp(const std::string& tenant, uint64_t n, uint64_t cpu) {
+    KJ_REQUIRE(!closing);
+    sampler.charge(tenant, sampler.currentHour(),{.requests=n,.cpuMs=double(cpu)/1000000.});
+  }
   void request(const std::string& tenant) { if (!closing) sampler.request(tenant); }
   void egress(const std::string& tenant, uint64_t bytes) { if (!closing) sampler.egress(tenant, bytes); }
   // A pending intent pauses publication only. Keep collecting charges.

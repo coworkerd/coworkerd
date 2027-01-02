@@ -1,3 +1,4 @@
+#include "resident-http-limits.h"
 #include "control-native-execution.h"
 #include "process-culprit.h"
 #include "process-pool.h"
@@ -1234,6 +1235,8 @@ struct ProcessGeneration {
           auto key = callKey(report.getPid(), report.getInvocationId().cStr(),
               report.getWorkerId().cStr(), report.getVersionId().cStr());
           if (terminatedCalls[cause].insert(key).second) {
+            if (!cause && std::string_view(report.getInvocationId().cStr()).starts_with("http-invocation-"))
+              resident_http::recordLimit(report.getInvocationId().cStr());
             auto& order = terminatedCallOrder[cause];
             order.emplace_back(std::move(key), report.getInvocationId().cStr());
             // Retain all active calls and at most 4096 completed identities.
@@ -3712,6 +3715,12 @@ std::shared_ptr<const ExecutionIncarnationPublication> ProcessPool::executionInc
   return impl->executionIncarnation;
 }
 void ProcessPool::setHostCheckOomGuard(std::function<bool()> guard) { impl->hostCheckOomGuard = std::move(guard); }
+void ProcessPool::recordInstalledPeak(const std::string& worker, uint64_t memoryMiB, uint64_t peak) {
+  if (memoryMiB && memoryMiB == impl->limitsOf(worker).memoryMiB) {
+    auto& current = impl->workerMemoryStats[worker].peakUsedBytes;
+    current = std::max(current, peak);
+  }
+}
 WorkerLimits ProcessPool::effectiveLimits(const std::string& workerId, bool durable) const { return impl->limitsOf(workerId, durable); }
 bool ProcessPool::hot(const std::string& worker, const std::string& hash, uint32_t idleMs) const {
   const auto quarantine = quarantined(worker);

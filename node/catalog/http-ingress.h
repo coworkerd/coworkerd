@@ -69,6 +69,11 @@ public:
     return live.receive(std::move(worker), std::move(pins), limits, open);
   }
 
+  void publishGet(const Tenant& tenant, const std::string& host, const std::string& path,
+      const std::string& route, uint32_t subrequests, uint64_t ttl, std::shared_ptr<const WorkerSource> admitted) override {
+    live.publishGet(tenant, host, path, route, subrequests, ttl, std::move(admitted));
+  }
+
   kj::Promise<Resolution> resolve(kj::HttpMethod method, kj::StringPtr url,
       const kj::HttpHeaders& headers, double deadline) override {
     std::string host = "localhost";

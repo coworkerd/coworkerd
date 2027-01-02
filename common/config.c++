@@ -294,6 +294,8 @@ ServerConfig ServerConfig::load(const fs::path& path) {
   result.suspectProbation = root.getSuspectProbation();
   result.drainTimeoutMs = root.getDrainTimeoutMs();
   result.loadCheck = root.getLoadCheck();
+  result.residentHttpMaxInFlight = root.getIngress().getResidentHttpMaxInFlight();
+  KJ_REQUIRE(result.residentHttpMaxInFlight <= 192, "ingress.residentHttpMaxInFlight must be 0 to 192");
   result.webSocketsPerNode = root.getIngress().getWebSocketsPerNode();
   const auto keepalive = root.getIngress().getTcpKeepalive().asReader();
   KJ_REQUIRE(keepalive.getIdleSeconds() > 0 && keepalive.getIdleSeconds() <= 32767 &&

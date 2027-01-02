@@ -101,6 +101,8 @@ coworkerd::InvocationBudget ServerCore::invocationBudget(const VersionDefinition
 ServerCore::OutboundContext ServerCore::outboundContext(const coworkerd::EgressInvocation& invocation) const {
   OutboundContext result;
   const auto* lease = leases.find(invocation.invocationId);
+  auto direct = lease ? nullptr : coworkerd::resident_http::DirectCall::lookup(invocation);
+  if (direct) lease = direct.get();
   const bool matches = lease && lease->matchesExecution(invocation.execution);
   if (matches) result.durableShard = lease->durableShard;
   if (matches && lease->hasActiveBudget(monotonicTimeMs()) &&
@@ -179,7 +181,10 @@ coworkerd::EgressCharge ServerCore::chargeEgress(const coworkerd::EgressInvocati
       receiveSocketMessage(invocation.invocationId, current->generation, source->publishedFrame(), true);
     }
   }
-  const auto result = coworkerd::debitEgressEvent(invocation, leases.find(invocation.invocationId),
+  auto* parent = leases.find(invocation.invocationId);
+  auto direct = parent ? nullptr : coworkerd::resident_http::DirectCall::lookup(invocation);
+  if (direct && direct->workerSource == context.source && !context.role && !attached) parent = direct.get();
+  const auto result = coworkerd::debitEgressEvent(invocation, parent,
       attached, context.unavailable, monotonicTimeMs(), submitted ? &*submitted : nullptr);
   if (result == coworkerd::EgressDebit::expired) ++expiredLeaseRejections;
   if (result == coworkerd::EgressDebit::exhausted) ++budgetRejections;

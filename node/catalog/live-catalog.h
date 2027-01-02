@@ -174,15 +174,41 @@ public:
   // Observe the initial view and every onMembers event before forwarding
   // it to the log. Both data directions resolve the same live registration.
   void observeMembers(const std::string& self, const MembershipView& view) {
+    const bool local = !view.selfExpired && !view.identityTaken && !view.stopping && !view.draining &&
+        view.members.size() == 1 && view.members.contains(self);
+    assets.localMember(local ? view.epoch : std::string());
     nodes.observe(self, view, tasks);
   }
-  void forgetMembers() noexcept { nodes.clear(); }
+  void forgetMembers() noexcept { assets.localMember({}); nodes.clear(); }
   std::optional<state::MemberFeatures> admittedNode(const state::NodeRegistration& id) const {
     return nodes.lookup(id);
   }
 
   TenantAccess& tenants() { return catalog; }
   const ResidentAssets& residentAssets() const { return assets; }
+
+  void publishGet(const Tenant& tenant, const std::string& authority, const std::string& path,
+      const std::string& route, uint32_t subrequests, uint64_t ttl, std::shared_ptr<const WorkerSource> admitted) {
+    const auto host = runtimeHostname(authority);
+    if (!running() || tenant->manifest.outbound ||
+        !catalog.isCurrent(tenant)) return;
+    const auto now = source.monotonicMs();
+    if (progress.hostname(host, now)) return;
+    auto hostname = catalog.pathProof(host);
+    if (!hostname || !hostname->valid(now)) return;
+    // A non-default path owner competes with the default tenant. A
+    // publication invalidation for either contender withdraws the result.
+    TenantCatalog::PathProof pathProof;
+    auto id = state::pathTenant(path);
+    if (tenant->manifest.tenantId != DEFAULT_TENANT) {
+      if (!id || *id != tenant->manifest.tenantId || !catalog.resident(DEFAULT_TENANT)) return;
+    } else if (id && *id != DEFAULT_TENANT) {
+      auto miss = catalog.absentPathTenant(*id);
+      if (!miss || !miss->valid(now)) return;
+      pathProof = *miss;
+    }
+    assets.publishGet(authority, path, route, *hostname, pathProof, subrequests, ttl, std::move(admitted));
+  }
 
   void publishAsset(std::string host, const Tenant& tenant, ResidentAssets::Selection asset) {
     if (!running() || tenant->manifest.outbound || tenant->manifest.tenantId == DEFAULT_TENANT ||

@@ -43,6 +43,8 @@ struct AdmittedIngress {
 class GatewayIngress {
 public:
   virtual ~GatewayIngress() noexcept(false) = default;
+  virtual void publishGet(const Tenant&, const std::string&, const std::string&, const std::string&,
+      uint32_t, uint64_t, std::shared_ptr<const WorkerSource>) {}
   using Resolution = kj::OneOf<AdmittedIngress, kj::Own<PreparedHttpReply>>;
   virtual kj::Promise<Resolution> resolve(kj::HttpMethod method, kj::StringPtr url,
       const kj::HttpHeaders& headers, double deadline) = 0;
