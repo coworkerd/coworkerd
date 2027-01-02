@@ -44,6 +44,19 @@ pre-release tag and the SHA-256 of each published Linux archive.
 When companion product code relies on the new kernel behavior, land that code and the published pin
 in the same product change. Roll back the pin and the dependent product code together.
 
+Check stored values in both directions when changing serializers. For example, the kernel in
+0.7.20 (`2b62d12705`) cannot read a `QuotaExceededError` instance written by
+[the workerd v1.20261229.1 sync](https://github.com/coworkerd/workerd/commit/668368102394be037c52ac2f5a92e7c4e02fbe6f).
+This can also break a list that includes the key. While an older kernel can still
+serve requests or be restored, store [plain error records](guide/durable-objects.md#storing-exception-details).
+If such instances have already been written, use the newer reader to convert them before rolling
+back. Verify both `get()` and `list()` with the older reader on a copy of the data.
+
+When [upstream's DOMException self-reference test](https://github.com/cloudflare/workerd/blob/8163594ee5ed57aa893f56ef5609473600e993f0/src/tests/dom-exception/serialization.js#L126-L161)
+changes, recheck storage and WebSocket attachments separately. A write should either round-trip
+or fail before replacing the previous value. Check direct and nested references, ordinary cycles,
+shared references and a read after restarting the nodes.
+
 The hosted tag takes the form `kernel-<commit-prefix>-run-<id>-<attempt>`. Each build attempt has its
 own tag and the publisher resumes interrupted drafts using the exact same archive bytes. The scheduled
 Bazel cache jobs compile for reuse and create no release assets. They skip the first pin, which already
